@@ -281,10 +281,25 @@ fn find_webp(region: &[u8]) -> Option<usize> {
         .find(|&i| &region[i..i + 4] == b"RIFF" && &region[i + 8..i + 12] == b"WEBP")
 }
 
-/// A `data:` URI for an extracted image, for self-contained HTML previews.
+/// A `data:` URI for an extracted raster image, shared by semantic exporters.
 pub(crate) fn data_uri(img: &Image) -> Option<String> {
     let bytes = img.bytes.as_ref()?;
-    let mime = img.mime.as_deref()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    // Never interpolate a document-supplied media type into HTML/Markdown.
+    // Opaque metafiles, SVG, and internal raw RGBA are not web image payloads.
+    let supplied_mime = img.mime.as_deref()?;
+    let mime = [
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/bmp",
+        "image/tiff",
+        "image/webp",
+    ]
+    .into_iter()
+    .find(|mime| mime.eq_ignore_ascii_case(supplied_mime))?;
     Some(format!("data:{mime};base64,{}", base64(bytes)))
 }
 
@@ -326,6 +341,57 @@ mod tests {
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foob"), "Zm9vYg==");
         assert_eq!(base64(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn data_uri_accepts_only_nonempty_rasters_with_canonical_media_types() {
+        for mime in [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/bmp",
+            "image/tiff",
+            "image/webp",
+        ] {
+            let image = Image {
+                bytes: Some(vec![1, 2, 3]),
+                mime: Some(mime.to_ascii_uppercase()),
+                ..Image::default()
+            };
+            assert_eq!(data_uri(&image), Some(format!("data:{mime};base64,AQID")));
+        }
+        for mime in [
+            "image/svg+xml",
+            "image/x-emf",
+            "image/x-rwml-rgba",
+            "text/html",
+            "image/png\" onerror=\"bad",
+            "image/png)\n![x](https://bad)",
+        ] {
+            let image = Image {
+                bytes: Some(vec![1, 2, 3]),
+                mime: Some(mime.into()),
+                ..Image::default()
+            };
+            assert_eq!(data_uri(&image), None);
+        }
+        for bytes in [None, Some(Vec::new())] {
+            assert_eq!(
+                data_uri(&Image {
+                    bytes,
+                    mime: Some("image/png".into()),
+                    ..Image::default()
+                }),
+                None
+            );
+        }
+        assert_eq!(
+            data_uri(&Image {
+                bytes: Some(vec![1]),
+                ..Image::default()
+            }),
+            None
+        );
     }
 
     #[test]

@@ -85,6 +85,22 @@ For plain-text indexing, use the shorter path:
 let text = rwml::extract_text(&std::fs::read("legacy.doc")?)?;
 ```
 
+### Images in Markdown and HTML
+
+`Document::to_markdown()`, `to_html()`, and `rwml convert` embed extracted
+PNG, JPEG, GIF, BMP, TIFF, and WebP bytes as base64 `data:` image targets.
+Images retain their document order; Markdown tables containing images use HTML
+tables to preserve mixed text and images. No asset files are written and the
+string-returning APIs are unchanged.
+
+The output includes each image occurrence, with base64 adding roughly one third
+to its byte size. Display depends on the reader's image-format and data-URI
+support; the exporter does not transcode images. Missing bytes and unsupported
+media types (including SVG, metafiles, and internal raw pixels) produce visible
+`[image unavailable: ...]` placeholders instead of empty image links. Applications
+that need separate files can use `Document::images()` and assign their own safe
+asset names and output paths.
+
 ### Create a styled DOCX
 
 ```rust

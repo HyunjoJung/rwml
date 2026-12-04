@@ -59,7 +59,7 @@ fn render_block(block: &Block) -> String {
     match block {
         Block::Paragraph(p) => render_paragraph(p),
         Block::Table(t) => render_table_fragment(t),
-        Block::Image(img) => format!("<img alt=\"{}\">", escaped_image_alt(img)),
+        Block::Image(img) => render_image(img),
         Block::Chart(chart) => format!(
             "<figure class=\"chart\" aria-label=\"{}\"></figure>",
             escape_attr(
@@ -98,11 +98,7 @@ fn render_runs(runs: &[Run]) -> String {
     let mut out = String::new();
     for run in runs {
         if let Some(img) = &run.image {
-            let alt = escaped_image_alt(img);
-            match crate::image::data_uri(img) {
-                Some(src) => out.push_str(&format!("<img src=\"{src}\" alt=\"{alt}\">")),
-                None => out.push_str(&format!("<img alt=\"{alt}\">")),
-            }
+            out.push_str(&render_image(img));
             continue;
         }
         if run.props.hidden {
@@ -136,6 +132,14 @@ fn render_runs(runs: &[Run]) -> String {
 
 fn escaped_image_alt(image: &crate::model::Image) -> String {
     escape_attr(image.alt.as_deref().unwrap_or("image"))
+}
+
+fn render_image(image: &crate::model::Image) -> String {
+    let alt = escaped_image_alt(image);
+    match crate::image::data_uri(image) {
+        Some(src) => format!("<img src=\"{src}\" alt=\"{alt}\">"),
+        None => format!("<span class=\"image-placeholder\">[image unavailable: {alt}]</span>"),
+    }
 }
 
 /// Render a table as an HTML `<table>` fragment. Used both by the HTML exporter
@@ -307,7 +311,7 @@ mod tests {
 
         assert_eq!(
             render(&doc),
-            "<img alt=\"Block &quot;chart&quot;\"><p><img alt=\"Inline &lt;icon&gt;\"></p>"
+            "<span class=\"image-placeholder\">[image unavailable: Block &quot;chart&quot;]</span><p><span class=\"image-placeholder\">[image unavailable: Inline &lt;icon&gt;]</span></p>"
         );
     }
 }

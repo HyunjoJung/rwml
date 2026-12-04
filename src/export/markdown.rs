@@ -32,7 +32,7 @@ fn render_block(block: &Block) -> String {
     match block {
         Block::Paragraph(p) => render_paragraph(p),
         Block::Table(t) => render_table(t),
-        Block::Image(img) => format!("![{}]()", escaped_image_alt(img)),
+        Block::Image(img) => render_image(img),
         Block::Chart(chart) => format!(
             "![{}]()",
             chart
@@ -64,7 +64,7 @@ fn render_runs(runs: &[Run]) -> String {
     let mut out = String::new();
     for run in runs {
         if let Some(image) = &run.image {
-            out.push_str(&format!("![{}]()", escaped_image_alt(image)));
+            out.push_str(&render_image(image));
             continue;
         }
         if run.text.is_empty() {
@@ -88,7 +88,23 @@ fn render_runs(runs: &[Run]) -> String {
 }
 
 fn escaped_image_alt(image: &crate::model::Image) -> String {
-    escape(image.alt.as_deref().unwrap_or("image"))
+    escape(
+        &image
+            .alt
+            .as_deref()
+            .unwrap_or("image")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn render_image(image: &crate::model::Image) -> String {
+    let alt = escaped_image_alt(image);
+    match crate::image::data_uri(image) {
+        Some(src) => format!("![{alt}]({src})"),
+        None => format!("\\[image unavailable: {alt}\\]"),
+    }
 }
 
 fn emphasis(text: String, run: &Run) -> String {
@@ -107,8 +123,16 @@ fn emphasis(text: String, run: &Run) -> String {
 }
 
 fn render_table(t: &Table) -> String {
-    if !t.is_simple_grid() || t.rows.is_empty() {
-        // Merges or block-content cells: GFM cannot express these losslessly.
+    let has_inline_image = t.rows.iter().any(|row| {
+        row.cells.iter().any(|cell| {
+            cell.blocks.iter().any(|block| {
+                matches!(block, Block::Paragraph(p) if p.runs.iter().any(|run| run.image.is_some()))
+            })
+        })
+    });
+    if !t.is_simple_grid() || t.rows.is_empty() || has_inline_image {
+        // Merges, block content, or images: preserve rich cell content and
+        // text/image order rather than reducing the cell to its plain text.
         return super::html::render_table_fragment(t);
     }
     // Cap the column count: every row is padded to `ncols`, so an unbounded `ncols` makes a
@@ -345,7 +369,100 @@ mod tests {
 
         assert_eq!(
             render(&doc),
-            "![Block \\[chart\\]]()\n\n![Inline \\<icon\\>]()"
+            "\\[image unavailable: Block \\[chart\\]\\]\n\n\\[image unavailable: Inline \\<icon\\>\\]"
         );
+    }
+
+    #[test]
+    fn image_data_uri_preserves_block_and_inline_order_and_escaped_alt() {
+        let image = Image {
+            alt: Some("a]\\b\n<icon>|".into()),
+            bytes: Some(vec![1, 2, 3]),
+            mime: Some("image/png".into()),
+            ..Image::default()
+        };
+        let doc = DocModel {
+            blocks: vec![
+                Block::Image(image.clone()),
+                para(vec![
+                    run("before", false, false),
+                    Run {
+                        image: Some(image),
+                        ..Run::default()
+                    },
+                    run("after", false, false),
+                ]),
+            ],
+            ..DocModel::default()
+        };
+        let target = "![a\\]\\\\b \\<icon\\>\\|](data:image/png;base64,AQID)";
+        assert_eq!(render(&doc), format!("{target}\n\nbefore{target}after"));
+        assert_eq!(
+            super::super::html::render(&doc)
+                .matches("data:image/png;base64,AQID")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn table_images_preserve_mixed_content_in_html_fallback() {
+        for span in [1, 2] {
+            let table = Table {
+                rows: vec![Row {
+                    cells: vec![Cell {
+                        col_span: span,
+                        blocks: vec![para(vec![
+                            run("before<&>", false, false),
+                            Run {
+                                image: Some(Image {
+                                    alt: Some("\"icon\"".into()),
+                                    bytes: Some(vec![1, 2, 3]),
+                                    mime: Some("image/png".into()),
+                                    ..Image::default()
+                                }),
+                                ..Run::default()
+                            },
+                            run("after", false, false),
+                        ])],
+                        ..Cell::default()
+                    }],
+                }],
+                ..Table::default()
+            };
+            let output = render_table(&table);
+            assert!(output.starts_with("<table>"));
+            assert!(output.contains("before&lt;&amp;&gt;<img src=\"data:image/png;base64,AQID\" alt=\"&quot;icon&quot;\">after"));
+        }
+    }
+
+    #[test]
+    fn unsupported_image_is_explicit_in_markdown_and_table_fallback() {
+        let image = Image {
+            alt: Some("</span><script>bad</script>".into()),
+            bytes: Some(vec![1, 2, 3]),
+            mime: Some("image/svg+xml".into()),
+            ..Image::default()
+        };
+        let markdown = render_image(&image);
+        assert!(markdown.starts_with("\\[image unavailable:"));
+        assert!(!markdown.contains("data:"));
+        assert!(!markdown.contains("<script>"));
+        let table = Table {
+            rows: vec![Row {
+                cells: vec![Cell {
+                    blocks: vec![para(vec![Run {
+                        image: Some(image),
+                        ..Run::default()
+                    }])],
+                    ..Cell::default()
+                }],
+            }],
+            ..Table::default()
+        };
+        let output = render_table(&table);
+        assert!(output.contains("image unavailable: &lt;/span&gt;&lt;script&gt;bad&lt;/script&gt;"));
+        assert!(!output.contains("<script>"));
+        assert!(!output.contains("data:"));
     }
 }

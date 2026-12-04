@@ -5052,7 +5052,9 @@ fn image_builder_adds_alt_text_and_size() {
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].bytes.as_deref(), Some(png.as_slice()));
     assert_eq!(images[0].alt.as_deref(), Some("Chart <trend>"));
-    assert_eq!(reopened.to_markdown(), "![Chart \\<trend\\>]()");
+    assert!(reopened
+        .to_markdown()
+        .starts_with("![Chart \\<trend\\>](data:image/png;base64,"));
     assert!(
         reopened.to_html().contains(r#"alt="Chart &lt;trend&gt;""#),
         "HTML export must preserve escaped image alt text"
