@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `rwml-wasm` packages Word read, Markdown/HTML export, and diagnostics for
+  Node.js and browsers. Both entry points ship compiled WASM and TypeScript
+  declarations, with structured errors and a 32 MiB input limit.
+
 ### Fixed
 
 - Require `zip` 9.0.5 or later for RUSTSEC-2026-0548 and update the root and

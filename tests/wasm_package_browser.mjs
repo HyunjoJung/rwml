@@ -1,0 +1,90 @@
+// Exercise the installed package's web entry in a real Chromium page.
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { readFile, readdir } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { extname, isAbsolute, relative, resolve } from "node:path";
+
+const [packageArg, fixturesArg, toolsArg] = process.argv.slice(2);
+if (!packageArg || !fixturesArg || !toolsArg) {
+  throw new Error("usage: node tests/wasm_package_browser.mjs <package> <fixtures> <devtools>");
+}
+const packageRoot = resolve(packageArg), fixtureRoot = resolve(fixturesArg);
+const requireTools = createRequire(resolve(toolsArg, "package.json"));
+const { chromium } = requireTools("playwright");
+const fixtures = (await readdir(fixtureRoot)).filter((name) => /\.(doc|docx)$/.test(name)).sort();
+assert.ok(fixtures.some((name) => name.endsWith(".doc")));
+assert.ok(fixtures.some((name) => name.endsWith(".docx")));
+const server = createServer(async (request, response) => {
+  try {
+    const pathname = decodeURIComponent(new URL(request.url, "http://localhost").pathname);
+    if (pathname === "/") {
+      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      response.end("<!doctype html><meta charset=utf-8><title>rwml-wasm package test</title>");
+      return;
+    }
+    const root = pathname.startsWith("/package/") ? packageRoot
+      : pathname.startsWith("/fixtures/") ? fixtureRoot : null;
+    if (!root) { response.writeHead(404).end(); return; }
+    const prefix = root === packageRoot ? "/package/" : "/fixtures/";
+    const path = resolve(root, pathname.slice(prefix.length));
+    const nested = relative(root, path);
+    if (nested.startsWith("..") || isAbsolute(nested)) { response.writeHead(403).end(); return; }
+    const mime = { ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json" }[extname(path)] || "application/octet-stream";
+    const payload = await readFile(path);
+    response.writeHead(200, { "Content-Type": mime, "Cache-Control": "no-store" });
+    response.end(payload);
+  } catch { response.writeHead(404).end(); }
+});
+await new Promise((accept, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", accept); });
+let browser;
+try {
+  browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  await page.goto(`http://127.0.0.1:${server.address().port}/`);
+  const result = await page.evaluate(async (files) => {
+    const wasm = await import("/package/web/rwml_wasm.js");
+    await wasm.default();
+    const limit = wasm.maxInputBytes();
+    if (limit !== 32 * 1024 * 1024) throw new Error("Unexpected synchronous input limit");
+    const cases = [];
+    for (const name of files) {
+      const bytes = new Uint8Array(await (await fetch(`/fixtures/${encodeURIComponent(name)}`)).arrayBuffer());
+      for (const [fn, suffix] of [["extractText", ".txt"], ["toMarkdown", ".md"], ["toHtml", ".html"], ["reportJson", ".report.json"]]) {
+        const response = await fetch(`/fixtures/${encodeURIComponent(name + suffix)}`);
+        if (!response.ok) throw new Error(`Missing expected ${name + suffix}`);
+        if (wasm[fn](bytes) !== await response.text()) throw new Error(`${name}: ${fn} differs from native output`);
+      }
+      cases.push({ name, format: JSON.parse(wasm.reportJson(bytes)).format });
+    }
+    const failures = [];
+    for (const fn of ["extractText", "toMarkdown", "toHtml", "reportJson"]) {
+      for (const [input, expectedKind, expectedLocation] of [
+        [new Uint8Array([1, 2, 3]), "not_ole2", "container"],
+        [new Uint8Array(limit + 1), "input_too_large", "input"],
+        ...[null, "text", [1, 2, 3], new ArrayBuffer(3)].map((value) => [value, "input_type", "input"]),
+      ]) {
+        try { wasm[fn](input); throw new Error(`${fn} accepted invalid input`); }
+        catch (error) {
+          if (!(error instanceof Error) || error.name !== "RwmlError" || error.kind !== expectedKind
+              || error.location !== expectedLocation || error.cause !== null) {
+            throw new Error(`${fn}: unexpected structured error ${error}`);
+          }
+          failures.push({ function: fn, kind: error.kind });
+        }
+      }
+    }
+    const first = new Uint8Array(await (await fetch(`/fixtures/${encodeURIComponent(files[0])}`)).arrayBuffer());
+    if (!wasm.extractText(first).length) throw new Error("Module did not recover after rejected input");
+    return { cases, failures, maxInputBytes: limit };
+  }, fixtures);
+  assert.deepEqual(pageErrors, []);
+  assert.equal(result.cases.length, fixtures.length);
+  assert.equal(result.failures.length, 24);
+  console.log(JSON.stringify({ browser: browser.version(), ...result }));
+} finally {
+  await browser?.close();
+  await new Promise((accept) => server.close(accept));
+}

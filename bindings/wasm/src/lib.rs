@@ -1,0 +1,128 @@
+//! Bounded JavaScript adapters over the shared `rwml::wasm` read-side API.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use wasm_bindgen::prelude::*;
+
+/// Maximum accepted synchronous input size: 32 MiB.
+pub const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
+
+#[wasm_bindgen(typescript_custom_section)]
+const ERROR_TYPES: &str = r#"
+/** Stable error shape thrown by rwml-wasm read functions. */
+export interface RwmlErrorObject extends Error {
+  readonly name: "RwmlError";
+  readonly kind: string;
+  readonly location: string;
+  readonly cause: string | null;
+}
+"#;
+
+fn error_details(error: &rwml::Error) -> (&'static str, &'static str, Option<String>) {
+    use rwml::Error;
+    match error {
+        Error::NotOle2 => ("not_ole2", "container", None),
+        Error::Cfb(cause) => ("cfb", "container", Some(cause.to_string())),
+        Error::MissingStream(cause) => ("missing_stream", "container", Some((*cause).into())),
+        Error::Fib(cause) => ("fib", "document", Some((*cause).into())),
+        Error::PieceTable(cause) => ("piece_table", "document", Some(cause.clone())),
+        Error::Encrypted { .. } => ("encrypted", "document", None),
+        Error::UnsupportedVersion(_) => ("unsupported_version", "document", None),
+        Error::NoText => ("no_text", "document", None),
+        Error::Docx(cause) => ("docx", "document", Some(cause.clone())),
+        Error::Render(cause) => ("render", "output", Some(cause.clone())),
+    }
+}
+
+fn make_error(kind: &str, message: &str, location: &str, cause: Option<&str>) -> JsValue {
+    let error = js_sys::Error::new(message);
+    error.set_name("RwmlError");
+    for (key, value) in [
+        ("kind", JsValue::from_str(kind)),
+        ("location", JsValue::from_str(location)),
+        ("cause", cause.map_or(JsValue::NULL, JsValue::from_str)),
+    ] {
+        let _ = js_sys::Reflect::set(error.as_ref(), &JsValue::from_str(key), &value);
+    }
+    error.into()
+}
+
+fn js_error(error: rwml::Error) -> JsValue {
+    let (kind, location, cause) = error_details(&error);
+    make_error(kind, &error.to_string(), location, cause.as_deref())
+}
+
+fn read(
+    bytes: &js_sys::Uint8Array,
+    operation: fn(&[u8]) -> rwml::Result<String>,
+) -> Result<String, JsValue> {
+    if !bytes.is_instance_of::<js_sys::Uint8Array>() {
+        return Err(make_error(
+            "input_type",
+            "Expected Uint8Array input",
+            "input",
+            None,
+        ));
+    }
+    if bytes.length() as usize > MAX_INPUT_BYTES {
+        return Err(make_error(
+            "input_too_large",
+            "rwml-wasm accepts at most 33554432 input bytes (32 MiB)",
+            "input",
+            None,
+        ));
+    }
+    operation(&bytes.to_vec()).map_err(js_error)
+}
+
+/// Return the maximum accepted input size in bytes.
+#[wasm_bindgen(js_name = maxInputBytes)]
+pub fn max_input_bytes() -> usize {
+    MAX_INPUT_BYTES
+}
+
+/// Extract normalized plain text from legacy `.doc` or modern `.docx` bytes.
+#[wasm_bindgen(js_name = extractText)]
+pub fn extract_text(bytes: &js_sys::Uint8Array) -> Result<String, JsValue> {
+    read(bytes, rwml::wasm::extract_text)
+}
+
+/// Export Markdown using the shared document model and exporter.
+#[wasm_bindgen(js_name = toMarkdown)]
+pub fn to_markdown(bytes: &js_sys::Uint8Array) -> Result<String, JsValue> {
+    read(bytes, rwml::wasm::markdown)
+}
+
+/// Export an HTML fragment using the shared document model and exporter.
+#[wasm_bindgen(js_name = toHtml)]
+pub fn to_html(bytes: &js_sys::Uint8Array) -> Result<String, JsValue> {
+    read(bytes, rwml::wasm::html)
+}
+
+/// Return compact feature diagnostics JSON for the document.
+#[wasm_bindgen(js_name = reportJson)]
+pub fn report_json(bytes: &js_sys::Uint8Array) -> Result<String, JsValue> {
+    read(bytes, rwml::wasm::report_json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_preserve_typed_kind_location_and_cause() {
+        assert_eq!(
+            error_details(&rwml::Error::NotOle2),
+            ("not_ole2", "container", None)
+        );
+        assert_eq!(
+            error_details(&rwml::Error::Fib("truncated")),
+            ("fib", "document", Some("truncated".into()))
+        );
+        assert_eq!(
+            error_details(&rwml::Error::Encrypted { obfuscated: true }),
+            ("encrypted", "document", None)
+        );
+    }
+}

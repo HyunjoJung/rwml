@@ -62,6 +62,11 @@ The source format changes the parser, not the application-facing model:
 | Package-preserving edits | `Document` edit methods, `EditSession`, `save` |
 | Browser inspection | `rwml::wasm`, `examples/wasm-demo/` |
 
+For Node and browser applications, the `rwml-wasm` package provides text,
+Markdown, HTML and JSON diagnostics without a native executable. See the
+[package API](bindings/wasm/npm/README.md) and
+[build, verification and publication guide](docs/npm-release.md).
+
 ## Quick start
 
 ### Read DOC or DOCX
@@ -160,6 +165,28 @@ Version 0.1.5 adds font-isolated diagnostics:
 and fail on missing visible glyph resources. The `to_pdf` example accepts ordered
 `--font` paths; see the [diagnostic font contract](corpus/public/oracle/README.md#font-isolated-native-pdfs).
 Ordinary and bundled-font rendering APIs still allow system fallback.
+
+### Node.js and browsers
+
+Install the read-only WASM package. Node.js 20 and later can use the same API
+from CommonJS or ESM, with no Rust toolchain or install script.
+
+```sh
+npm install rwml-wasm
+```
+
+```js
+import { readFileSync } from "node:fs";
+import { toMarkdown } from "rwml-wasm";
+
+console.log(toMarkdown(readFileSync("report.docx")));
+```
+
+The package also supports text, HTML and diagnostics for `.doc` and `.docx`.
+Browser code can initialize the `rwml-wasm/web` entry. See the
+[package guide](bindings/wasm/npm/README.md) for initialization, typed errors and
+input limits. The WASM package covers reading and exports. Use the native CLI
+for PDF previews.
 
 ## Preservation
 
