@@ -10,6 +10,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Require `zip` 9.0.5 or later for RUSTSEC-2026-0548 and update the root and
   fuzz lockfiles to 9.0.5, retaining the Rust 1.88 minimum.
+- Markdown exports embed extracted raster images as data URIs instead of empty
+  links. Image-bearing tables preserve mixed content through HTML, and both
+  exporters show explicit placeholders for unavailable image payloads. Shared
+  image targets accept canonical raster media types only.
 - Explicit automatic paragraph line spacing uses the font's ascent, descent and
   leading. PDF page fitting retains the visible last-line extent while keeping
   the full advance between lines; absolute spacing, painted boxes and links keep
