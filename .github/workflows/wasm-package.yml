@@ -19,6 +19,9 @@ jobs:
     name: Pack and test Node and browser consumers
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
@@ -34,6 +37,7 @@ jobs:
         run: |
           cargo +1.92.0 install wasm-bindgen-cli --version 0.2.126 --locked
           cargo +1.92.0 fetch --manifest-path bindings/wasm/Cargo.toml --locked
+          python3 scripts/generate_wasm_notices.py --check
           npm install --prefix target/npm-tools --ignore-scripts --no-audit --no-fund --package-lock=false --save-exact playwright@1.54.1 typescript@5.9.3
           node target/npm-tools/node_modules/playwright/cli.js install --with-deps chromium
       - name: Build offline and generate native expectations

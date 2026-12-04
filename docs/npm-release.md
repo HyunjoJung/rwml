@@ -43,6 +43,8 @@ node tests/wasm_package_browser.mjs <consumer>/node_modules/rwml-wasm target/was
 These checks compare Korean CP949 DOC and Korean DOCX outputs with native Rust,
 exercise structured errors, verify Node/browser exports and declarations, and
 compare every installed file with the build inventory. The
+installed WASM also checks all five PNG occurrences in the licensed
+`having-images.docx` fixture for nonempty data URI targets and PNG signatures. The
 [WASM npm package workflow](../.github/workflows/wasm-package.yml) runs the same
 packed-consumer checks and retains the tarball, source revision and SHA-256 for
 14 days. It never publishes, including on manual dispatch.
