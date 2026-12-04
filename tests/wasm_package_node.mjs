@@ -1,0 +1,35 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { resolve, join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [packagePath, fixturePath] = process.argv.slice(2);
+assert.ok(packagePath && fixturePath, "Usage: node tests/wasm_package_node.mjs package-directory fixture-directory");
+const directory = resolve(packagePath);
+const require = createRequire(pathToFileURL(join(directory, "package.json")));
+const rwml = require(directory);
+assert.equal(rwml.maxInputBytes(), 32 * 1024 * 1024);
+for (const name of ["korean-cp949.doc", "korean.docx"]) {
+  const bytes = new Uint8Array(await readFile(join(fixturePath, name)));
+  for (const [api, suffix] of [["extractText", "txt"], ["toMarkdown", "md"], ["toHtml", "html"], ["reportJson", "report.json"]]) {
+    const actual = rwml[api](bytes);
+    const expected = await readFile(join(fixturePath, `${name}.${suffix}`), "utf8");
+    assert.equal(actual, expected, `${name}: ${api} matches native Rust`);
+  }
+  assert.equal(rwml.extractText(bytes), "한글 문서 테스트");
+}
+for (const operation of [rwml.extractText, rwml.toMarkdown, rwml.toHtml, rwml.reportJson]) {
+  for (const invalid of [null, "text", [1, 2, 3], new ArrayBuffer(3)]) {
+    assert.throws(() => operation(invalid), (error) => error.kind === "input_type");
+  }
+  for (const [bytes, kind] of [[Uint8Array.of(1, 2, 3), "not_ole2"],
+    [new Uint8Array(rwml.maxInputBytes()), "not_ole2"],
+    [new Uint8Array(rwml.maxInputBytes() + 1), "input_too_large"]]) {
+    assert.throws(() => operation(bytes), (error) => error instanceof Error && error.name === "RwmlError"
+      && error.kind === kind && typeof error.location === "string" && error.cause === null);
+  }
+}
+const esm = await import(pathToFileURL(join(directory, "node/rwml_wasm.js")));
+assert.equal(esm.extractText, rwml.extractText);
+console.log("wasm_package_node: DOC cp949 + DOCX; four native-matched APIs; CJS/ESM; structured errors and exact/over input limit passed");

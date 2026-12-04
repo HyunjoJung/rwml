@@ -1,0 +1,26 @@
+[package]
+name = "rwml-wasm"
+version = "0.1.5"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Read-only Node.js and browser WebAssembly bindings for rwml"
+repository = "https://github.com/HyunjoJung/rwml"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+js-sys = "=0.3.103"
+rwml = { path = "../..", version = "0.1.5", default-features = false, features = ["docx", "external-wasm-bindings"] }
+wasm-bindgen = "=0.2.126"
+
+[dev-dependencies]
+cfb = "0.10"
+encoding_rs = "0.8"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

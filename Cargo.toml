@@ -46,6 +46,8 @@ default = ["docx"]
 docx = ["dep:zip", "dep:quick-xml", "dep:flate2"]
 render = ["dep:krilla", "dep:parley", "dep:skrifa"]
 bundled-fonts = ["render", "dep:rwml-fonts"]
+# Use typed byte helpers when another crate owns the wasm-bindgen exports.
+external-wasm-bindings = []
 
 [dev-dependencies]
 rwml-fonts = { version = "0.1.5", path = "rwml-fonts" }

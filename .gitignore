@@ -1,4 +1,5 @@
 /target
+/bindings/wasm/target
 fuzz/target
 __pycache__/
 .pytest_cache/

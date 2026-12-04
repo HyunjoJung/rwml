@@ -1,0 +1,27 @@
+{
+  "name": "rwml-wasm",
+  "version": "0.1.5",
+  "description": "Read, export and diagnose Word DOC and DOCX files in Node.js and browsers with WebAssembly",
+  "license": "MIT",
+  "author": { "name": "Hyunjo Jung", "url": "https://github.com/HyunjoJung" },
+  "repository": { "type": "git", "url": "git+https://github.com/HyunjoJung/rwml.git", "directory": "bindings/wasm" },
+  "homepage": "https://github.com/HyunjoJung/rwml",
+  "keywords": ["word", "doc", "docx", "wasm", "markdown", "rust"],
+  "type": "commonjs",
+  "main": "./node/rwml_wasm.js",
+  "types": "./node/rwml_wasm.d.ts",
+  "exports": {
+    ".": {
+      "browser": { "types": "./web/rwml_wasm.d.ts", "default": "./web/rwml_wasm.js" },
+      "node": { "types": "./node/rwml_wasm.d.ts", "default": "./node/rwml_wasm.js" },
+      "types": "./node/rwml_wasm.d.ts",
+      "default": "./node/rwml_wasm.js"
+    },
+    "./web": { "types": "./web/rwml_wasm.d.ts", "default": "./web/rwml_wasm.js" },
+    "./web/rwml_wasm_bg.wasm": "./web/rwml_wasm_bg.wasm"
+  },
+  "files": ["node", "web", "README.md", "LICENSE", "THIRD_PARTY_LICENSES.md", "THIRD_PARTY_NOTICES.txt"],
+  "sideEffects": false,
+  "engines": { "node": ">=20" },
+  "publishConfig": { "access": "public" }
+}
