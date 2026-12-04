@@ -17,7 +17,8 @@ concurrency:
 jobs:
   package:
     name: Pack and test Node and browser consumers
-    runs-on: ubuntu-latest
+    # Playwright 1.54.1 provides Chromium and its dependencies for Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     defaults:
       run:
