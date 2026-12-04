@@ -62,6 +62,11 @@ The source format changes the parser, not the application-facing model:
 | Package-preserving edits | `Document` edit methods, `EditSession`, `save` |
 | Browser inspection | `rwml::wasm`, `examples/wasm-demo/` |
 
+For Node and browser applications, the `rwml-wasm` package provides text,
+Markdown, HTML and JSON diagnostics without a native executable. See the
+[package API](bindings/wasm/npm/README.md) and
+[build, verification and publication guide](docs/npm-release.md).
+
 ## Quick start
 
 ### Read DOC or DOCX
