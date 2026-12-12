@@ -54,6 +54,7 @@ mod clx;
 mod docx;
 mod error;
 mod export;
+mod ffdata;
 mod ffn;
 mod fib;
 mod image;
@@ -589,7 +590,7 @@ struct DocState {
     annotation_owners: Vec<String>,
     /// Legacy comment metadata from `PlcfandRef` ATRD records.
     annotation_metadata: Vec<annotation::LegacyDocCommentMetadata>,
-    /// The `Data` stream bytes (inline pictures), empty if absent.
+    /// The `Data` stream bytes (inline pictures and field operands), empty if absent.
     data: Vec<u8>,
     enc: &'static encoding_rs::Encoding,
 }
@@ -6100,7 +6101,7 @@ impl DocState {
         let fonts = ffn::parse(&table, fib.fc_sttbf_ffn, fib.lcb_sttbf_ffn);
         let annotation_owners = annotation::legacy_doc_comment_owners(&fib, &table);
         let annotation_metadata = annotation::legacy_doc_comment_metadata(&fib, &table);
-        // The Data stream holds inline picture bytes (absent in most text docs).
+        // The Data stream holds inline pictures and binary field operands.
         let data = container.stream("Data")?.unwrap_or_default();
         // List tables for autonumber reconstruction.
         let lists = list::parse(
@@ -6313,6 +6314,7 @@ mod tests {
 
     #[derive(Default)]
     struct SyntheticDocTables<'a> {
+        data: Option<&'a [u8]>,
         stylesheet: Option<&'a [u8]>,
         plcf_hdd_cps: Option<&'a [u32]>,
         plcf_sed_cps: Option<&'a [u32]>,
@@ -6566,8 +6568,184 @@ mod tests {
             .unwrap()
             .write_all(&clx)
             .unwrap();
+        if let Some(data) = tables.data {
+            comp.create_stream("/Data")
+                .unwrap()
+                .write_all(data)
+                .unwrap();
+        }
         comp.flush().unwrap();
         comp.into_inner().into_inner()
+    }
+
+    // NilPICFAndBinData containing a checkbox FFData with empty Xstz strings.
+    fn checkbox_record(current: u8, default: u16) -> Vec<u8> {
+        let mut record = vec![0; 104];
+        record[..4].copy_from_slice(&104u32.to_le_bytes());
+        record[4..6].copy_from_slice(&68u16.to_le_bytes());
+        record[68..72].copy_from_slice(&u32::MAX.to_le_bytes());
+        record[72] = 1 | (current << 2);
+        record[82..84].copy_from_slice(&default.to_le_bytes());
+        record
+    }
+
+    fn legacy_checkbox_doc(text: &str, data: &[u8], offsets: &[u32]) -> Document {
+        let mut runs = Vec::new();
+        let mut offsets = offsets.iter();
+        for (cp, unit) in text.encode_utf16().enumerate() {
+            if unit == 1 {
+                let mut grpprl = vec![0x55, 0x08, 1, 0x06, 0x08, 1, 0x03, 0x6a];
+                grpprl.extend_from_slice(&offsets.next().unwrap().to_le_bytes());
+                runs.push(SyntheticChpxRun {
+                    cp_lim: cp as u32,
+                    grpprl: Vec::new(),
+                });
+                runs.push(SyntheticChpxRun {
+                    cp_lim: cp as u32 + 1,
+                    grpprl,
+                });
+            }
+        }
+        assert!(offsets.next().is_none());
+        let bytes = synth_doc_with_ccp_and_tables(
+            text,
+            "",
+            0x00c1,
+            0,
+            0,
+            [text.encode_utf16().count() as u32, 0, 0, 0, 0, 0],
+            SyntheticDocTables {
+                data: Some(data),
+                chpx_runs: (!runs.is_empty()).then_some(&runs),
+                ..Default::default()
+            },
+        );
+        Document::open(&bytes).unwrap()
+    }
+
+    #[test]
+    fn legacy_checkbox_recovers_current_states_and_keeps_ordinary_characters() {
+        let text = concat!(
+            "☑☐ ",
+            "\x13 FORMCHECKBOX \x01\x14\x15",
+            "\x13 FORMCHECKBOX\x01\x15",
+            "\x13 formcheckbox \x01\x14stale\x13 PAGE \x143\x15\x15!"
+        );
+        let mut data = checkbox_record(0, 1);
+        let checked = data.len() as u32;
+        data.extend(checkbox_record(1, 0));
+        let undefined = data.len() as u32;
+        data.extend(checkbox_record(25, 1));
+        let doc = legacy_checkbox_doc(text, &data, &[checked, 0, undefined]);
+        let fields = doc.fields();
+        assert_eq!(
+            fields.iter().map(|f| f.result.as_str()).collect::<Vec<_>>(),
+            ["☒", "☐", "☐"]
+        );
+        assert!(fields
+            .iter()
+            .all(|f| f.kind == FieldKind::FormField("FORMCHECKBOX".into())
+                && f.computed_result.as_ref() == Some(&f.result)));
+        let model = doc.model();
+        let Block::Paragraph(p) = &model.blocks[0] else {
+            panic!("expected paragraph")
+        };
+        assert_eq!(p.text(), "☑☐ ☒☐☐!");
+        let report = doc.report();
+        assert_eq!(report.features.fields, 3);
+        assert!(report.features.unsupported_field_kinds.is_empty());
+        #[cfg(feature = "render")]
+        {
+            let rendered = doc.try_to_pdf_with_report().unwrap();
+            assert!(rendered.report.warnings.is_empty());
+            let swapped = legacy_checkbox_doc(text, &data, &[0, checked, undefined]);
+            assert!(
+                rendered.pdf != swapped.try_to_pdf_with_report().unwrap().pdf,
+                "swapping checkbox states must change the rendered page"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_checkbox_in_another_instruction_stays_hidden() {
+        let doc = legacy_checkbox_doc(
+            "\x13 QUOTE \x13 FORMCHECKBOX \x01\x14\x15\x14cached\x15!",
+            &checkbox_record(1, 0),
+            &[0],
+        );
+        let fields = doc.fields();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].instruction, "QUOTE");
+        assert_eq!(fields[0].result, "cached");
+    }
+
+    #[test]
+    fn legacy_checkbox_reports_unrecoverable_fields_even_in_an_empty_paragraph() {
+        let mut data = checkbox_record(2, 1); // reserved iRes, plausible default
+        let truncated = data.len() as u32;
+        data.extend(&checkbox_record(1, 0)[..74]); // declared lcb extends past Data
+        let text = concat!(
+            "\x13 FORMCHECKBOX \x01\x14\x15\r",
+            "\x13 FORMCHECKBOX \x01\x15\r",
+            "\x13 FORMCHECKBOX \x14☒\x15\r",
+            "\x13 FORMCHECKBOX \x01\x15"
+        );
+        let doc = legacy_checkbox_doc(text, &data, &[0, truncated, u32::MAX]);
+        let fields = doc.fields();
+        assert_eq!(
+            fields.iter().map(|f| f.result.as_str()).collect::<Vec<_>>(),
+            ["", "", "☒", ""]
+        );
+        assert!(fields.iter().all(|field| field.computed_result.is_none()));
+        let report = doc.report();
+        assert_eq!(
+            report.features.unsupported_field_reasons,
+            [FieldEvaluationReasonCount {
+                reason: FieldEvaluationReason::NoComputedResult,
+                count: 4
+            }]
+        );
+        #[cfg(feature = "render")]
+        {
+            let rendered = doc.try_to_pdf_with_report().unwrap();
+            assert_eq!(
+                rendered.report.unsupported.unsupported_field_reasons,
+                report.features.unsupported_field_reasons
+            );
+            assert!(rendered.report.warnings.iter().any(|w| matches!(
+                w,
+                RenderWarning::UnsupportedFieldEvaluation { count: 4, .. }
+            )));
+        }
+    }
+
+    #[test]
+    fn legacy_checkbox_rejects_mistyped_or_ambiguous_operands() {
+        let mut wrong_type = checkbox_record(1, 0);
+        wrong_type[72] = 2; // a dropdown FFData
+        let mut wrong_header = checkbox_record(1, 0);
+        wrong_header[4] = 8;
+        let mut wrong_version = checkbox_record(1, 0);
+        wrong_version[68] = 0;
+        let mut broken_name = checkbox_record(1, 0);
+        broken_name[78..80].copy_from_slice(&u16::MAX.to_le_bytes());
+        for data in [wrong_type, wrong_header, wrong_version, broken_name] {
+            let doc = legacy_checkbox_doc("\x13 FORMCHECKBOX \x01\x14\x15", &data, &[0]);
+            assert_eq!(
+                doc.report().features.unsupported_field_reasons[0].reason,
+                FieldEvaluationReason::NoComputedResult
+            );
+        }
+        // Two pointers in one instruction cannot identify a unique state.
+        let doc = legacy_checkbox_doc(
+            "\x13 FORMCHECKBOX \x01\x01\x15",
+            &checkbox_record(1, 0),
+            &[0, 0],
+        );
+        assert_eq!(
+            doc.report().features.unsupported_field_reasons[0].reason,
+            FieldEvaluationReason::NoComputedResult
+        );
     }
 
     fn append_synthetic_chpx(

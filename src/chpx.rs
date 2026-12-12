@@ -51,6 +51,7 @@ const SPRM_C_F_SMALL_CAPS: u16 = 0x083A;
 const SPRM_C_F_CAPS: u16 = 0x083B;
 const SPRM_C_F_VANISH: u16 = 0x083C; // hidden text (NOT 0x0838 — that is Outline)
 const SPRM_C_F_SPEC: u16 = 0x0855; // run's special char is a real object (1-byte)
+const SPRM_C_F_DATA: u16 = 0x0806; // U+0001 points to binary field data
 const SPRM_C_F_BIDI: u16 = 0x085A; // right-to-left run layout (ToggleOperand)
 const SPRM_C_HIGHLIGHT: u16 = 0x2A0C; // one-byte Ico highlight palette
 const SPRM_C_ISTD: u16 = 0x4A30; // apply a character style
@@ -72,12 +73,15 @@ const SPRM_T_DEF_TABLE: u16 = 0xD608;
 const TC80_LEN: usize = 20;
 
 // Prm0 uses compact `isprm` values rather than the 16-bit Sprm encodings above.
+const ISPRM_C_F_DATA: u8 = 0x47;
+const ISPRM_C_PLAIN: u8 = 0x53;
 const ISPRM_C_F_BOLD: u8 = 0x55;
 const ISPRM_C_F_ITALIC: u8 = 0x56;
 const ISPRM_C_F_STRIKE: u8 = 0x57;
 const ISPRM_C_F_SMALL_CAPS: u8 = 0x5A;
 const ISPRM_C_F_CAPS: u8 = 0x5B;
 const ISPRM_C_F_VANISH: u8 = 0x5C;
+const ISPRM_C_F_SPEC: u8 = 0x75;
 
 /// Map a legacy `sprmCIco` palette index (0–16) to RGB ([MS-DOC] Ico).
 pub(crate) fn ico_color(i: u8) -> Option<Color> {
@@ -151,9 +155,10 @@ pub(crate) struct Chp {
     pub caps: Option<bool>,
     /// Literal direct `sprmCFBiDi`; style-relative operands stay unknown.
     pub rtl: Option<bool>,
-    /// For a special-char run (`fSpec`) that is an inline picture, the `fcPic`
-    /// offset into the `Data` stream.
-    pub pic: Option<u32>,
+    // Keep the three operands independent until the piece modifier is applied.
+    pic: Option<u32>,
+    special: u8,
+    binary_data: bool,
 }
 
 impl Chp {
@@ -165,12 +170,18 @@ impl Chp {
         if raw & 1 != 0 {
             return;
         }
+        let isprm = ((raw >> 1) & 0x7F) as u8;
+        match isprm {
+            ISPRM_C_F_SPEC => self.special = (raw >> 8) as u8,
+            ISPRM_C_F_DATA => self.binary_data = (raw >> 8) == 1,
+            _ => {}
+        }
         let value = match (raw >> 8) as u8 {
             0 => false,
             1 => true,
             _ => return,
         };
-        match ((raw >> 1) & 0x7F) as u8 {
+        match isprm {
             ISPRM_C_F_BOLD => self.bold = value,
             ISPRM_C_F_ITALIC => self.italic = value,
             ISPRM_C_F_STRIKE => self.strike = value,
@@ -196,6 +207,10 @@ impl Chp {
     /// Collapse distinct legacy encodings that materialize as the same shared
     /// model properties before run comparison.
     pub(crate) fn normalize_model_defaults(&mut self) {
+        // Object operands identify a special character and do not style text.
+        self.pic = None;
+        self.special = 0;
+        self.binary_data = false;
         if self.highlight == Some(0) {
             self.highlight = None;
         }
@@ -217,6 +232,9 @@ impl Chp {
 /// Sparse deterministic character effects compiled once from one CLX PRC.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PcdPrm1Patch {
+    pic: Option<u32>,
+    special: Option<u8>,
+    binary_data: Option<bool>,
     bold: Option<bool>,
     italic: Option<bool>,
     underline: Option<bool>,
@@ -231,6 +249,13 @@ pub(crate) struct PcdPrm1Patch {
 
 impl PcdPrm1Patch {
     fn apply(self, chp: &mut Chp) {
+        chp.pic = self.pic.or(chp.pic);
+        if let Some(value) = self.special {
+            chp.special = value;
+        }
+        if let Some(value) = self.binary_data {
+            chp.binary_data = value;
+        }
         if let Some(value) = self.bold {
             chp.bold = value;
         }
@@ -295,6 +320,9 @@ fn compile_pcd_prm1_patch(grpprl: &[u8]) -> Option<PcdPrm1Patch> {
                     return None;
                 }
                 SPRM_C_F_BOLD => patch.bold = Some(literal_toggle(operand)?),
+                SPRM_C_F_DATA => patch.binary_data = Some(operand[0] == 1),
+                SPRM_C_F_SPEC => patch.special = Some(operand[0]),
+                SPRM_C_PIC_LOCATION => patch.pic = u32le(operand, 0),
                 SPRM_C_F_ITALIC => patch.italic = Some(literal_toggle(operand)?),
                 SPRM_C_F_STRIKE => patch.strike = Some(literal_toggle(operand)?),
                 SPRM_C_F_VANISH => patch.hidden = Some(literal_toggle(operand)?),
@@ -453,7 +481,31 @@ impl ChpxTable {
     /// The `fcPic` (offset into the `Data` stream) for an inline-picture run at
     /// `fc`, if this run is a picture.
     pub(crate) fn pic_at(&self, fc: u32) -> Option<u32> {
-        self.chp_at(fc).pic
+        let chp = self.chp_at(fc);
+        chp.pic.filter(|_| chp.special != 0)
+    }
+
+    /// Resolve the effective properties at the instruction's U+0001 before
+    /// following its binary field data ([MS-DOC] 2.6.1 and 2.9.215).
+    pub(crate) fn field_data_at(
+        &self,
+        fc: u32,
+        prm: u16,
+        patches: &[Option<PcdPrm1Patch>],
+    ) -> Option<u32> {
+        let mut chp = self.chp_at(fc);
+        if prm & 1 != 0 {
+            patches
+                .get(usize::from(prm >> 1))?
+                .as_ref()?
+                .apply(&mut chp);
+        } else {
+            if ((prm >> 1) & 0x7f) as u8 == ISPRM_C_PLAIN {
+                return None;
+            }
+            chp.apply_pcd_prm0(prm);
+        }
+        chp.pic.filter(|_| chp.special == 1 && chp.binary_data)
     }
 }
 
@@ -641,8 +693,6 @@ fn parse_chpx(page: &[u8], off: usize, metadata_end: usize) -> Option<Chp> {
 /// or truncated sprm.
 fn scan_grpprl(gp: &[u8]) -> Chp {
     let mut chp = Chp::default();
-    let mut fspec = false;
-    let mut picloc = None;
     let mut pos = 0;
     while pos + 2 <= gp.len() {
         let Some(sprm) = u16le(gp, pos) else { break };
@@ -664,10 +714,11 @@ fn scan_grpprl(gp: &[u8]) -> Chp {
             SPRM_C_F_SMALL_CAPS => apply_direct_toggle(&mut chp.small_caps, operand[0]),
             SPRM_C_F_CAPS => apply_direct_toggle(&mut chp.caps, operand[0]),
             SPRM_C_F_VANISH => chp.hidden = toggle(),
-            SPRM_C_F_SPEC => fspec = operand.first().copied().unwrap_or(0) != 0,
+            SPRM_C_F_SPEC => chp.special = operand[0],
+            SPRM_C_F_DATA => chp.binary_data = operand[0] == 1,
             SPRM_C_F_BIDI => apply_direct_toggle(&mut chp.rtl, operand[0]),
             SPRM_C_KUL => chp.underline = operand.first().copied().unwrap_or(0) != 0,
-            SPRM_C_PIC_LOCATION => picloc = u32le(operand, 0),
+            SPRM_C_PIC_LOCATION => chp.pic = u32le(operand, 0),
             SPRM_C_HPS => chp.size_half_pt = u16le(operand, 0),
             SPRM_C_RG_FTC0 => chp.ftc = u16le(operand, 0),
             SPRM_C_HIGHLIGHT => {
@@ -715,8 +766,6 @@ fn scan_grpprl(gp: &[u8]) -> Chp {
         }
         pos = operand_end;
     }
-    // A picture run sets both fSpec and a picture location.
-    chp.pic = if fspec { picloc } else { None };
     chp
 }
 
@@ -749,6 +798,30 @@ mod tests {
 
     const BOLD_ON: &[u8] = &[0x35, 0x08, 0x01];
     const ITALIC_ON: &[u8] = &[0x36, 0x08, 0x01];
+
+    #[test]
+    fn binary_field_operand_requires_both_character_flags() {
+        for (special, data, expected) in
+            [(1, 1, true), (1, 0, false), (0, 1, false), (0x80, 1, false)]
+        {
+            let chp = scan_grpprl(&[
+                0x03, 0x6a, 0, 0, 0, 0, 0x06, 0x08, data, 0x55, 0x08, special,
+            ]);
+            let table = ChpxTable {
+                entries: vec![ChpEntry {
+                    fc_start: 0,
+                    fc_lim: 1,
+                    chp,
+                }],
+            };
+            assert_eq!(table.field_data_at(0, 0, &[]), expected.then_some(0));
+            assert_eq!(table.field_data_at(0, prm0(ISPRM_C_F_DATA, 0), &[]), None);
+            let patch =
+                compile_pcd_prm1_patch(&[0x55, 0x08, 1, 0x06, 0x08, 1, 0x03, 0x6a, 42, 0, 0, 0]);
+            assert_eq!(table.field_data_at(0, 1, &[patch]), Some(42));
+            assert_eq!(table.field_data_at(0, 1, &[None]), None);
+        }
+    }
 
     fn plc(boundaries: &[u32], pages: &[u32]) -> Vec<u8> {
         assert_eq!(boundaries.len(), pages.len() + 1);
