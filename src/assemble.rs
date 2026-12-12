@@ -17,11 +17,11 @@ use crate::fib::{self, Fib};
 use crate::list::Numberer;
 use crate::model::{
     normalize_field_instruction, Align, Block, CharProps, DocGrid, DocGridType, DocMeta, DocModel,
-    DocSetup, FieldRole, Image, Indent, LineSpacingHint, ListInfo, PageNumberFormat, PageSetup,
-    PaginationHint, ParaProps, Paragraph, RunningSurfaceDistanceHints, SectionBreakKind,
-    SectionColumnHint, SectionColumnLayoutHints, SectionSetup, SourceRegion, SourceRegionKind,
-    Spacing, Stats, TableCellLineSpacingHints, TableCellPaginationHints, TableRowPaginationHint,
-    TextDirection,
+    DocSetup, FieldRole, FieldUnsupportedReason, Image, Indent, LineSpacingHint, ListInfo,
+    PageNumberFormat, PageSetup, PaginationHint, ParaProps, Paragraph, RunningSurfaceDistanceHints,
+    SectionBreakKind, SectionColumnHint, SectionColumnLayoutHints, SectionSetup, SourceRegion,
+    SourceRegionKind, Spacing, Stats, TableCellLineSpacingHints, TableCellPaginationHints,
+    TableRowPaginationHint, TextDirection,
 };
 #[cfg(feature = "docx")]
 use crate::model::{
@@ -2114,6 +2114,38 @@ struct FieldState {
     separated: bool,
     instr_buf: Vec<u16>,
     role: FieldRole,
+    data_offset: Option<u32>,
+    unsupported_reason: Option<FieldUnsupportedReason>,
+}
+
+impl FieldState {
+    /// Finalize the instruction once, at its separator or (if absent) its end.
+    /// Only the checkbox handler interprets U+0001 as a field-data operand.
+    fn resolve_instruction(&mut self, data: &[u8]) -> Option<bool> {
+        let instr = String::from_utf16_lossy(&self.instr_buf);
+        let keyword = instr
+            .split(|c: char| c.is_whitespace() || c == '\x01')
+            .find(|token| !token.is_empty());
+        if !keyword.is_some_and(|s| s.eq_ignore_ascii_case("FORMCHECKBOX")) {
+            self.role = field_role_from_instruction(&instr);
+            return None;
+        }
+        let instruction = normalize_field_instruction(&instr.replace('\x01', " "));
+        let valid_syntax = crate::annotation::legacy_form_field_syntax(&instruction).is_some();
+        self.role = FieldRole::Simple { instruction };
+        if !valid_syntax {
+            self.unsupported_reason = Some(FieldUnsupportedReason::UnsupportedSwitch);
+            return None;
+        }
+        let state = self
+            .data_offset
+            .filter(|_| instr.bytes().filter(|&b| b == 1).count() == 1)
+            .and_then(|offset| crate::ffdata::checkbox_state(data, offset));
+        if state.is_none() {
+            self.unsupported_reason = Some(FieldUnsupportedReason::NoComputedResult);
+        }
+        state
+    }
 }
 
 // Local alias to the model Run (avoid a name clash with the field below).
@@ -2287,7 +2319,20 @@ impl<'a, 'l> Asm<'a, 'l> {
     }
 
     fn run_with_prms(&mut self, units: &[u16], fcs: &[u32], prms: &[u16], source_cp_base: usize) {
+        let mut replaced_result_depth = 0usize;
         for (i, &u) in units.iter().enumerate() {
+            // A recovered checkbox replaces its cached result (possibly empty).
+            // Resume at its matching end, including in the presence of nested fields.
+            if replaced_result_depth != 0 {
+                match u {
+                    FIELD_BEGIN => replaced_result_depth += 1,
+                    FIELD_END => replaced_result_depth -= 1,
+                    _ => {}
+                }
+                if replaced_result_depth != 0 {
+                    continue;
+                }
+            }
             let fc = fcs.get(i).copied().unwrap_or(0);
             let prm = prms.get(i).copied().unwrap_or(0);
             let terminal_section_mark =
@@ -2298,28 +2343,24 @@ impl<'a, 'l> Asm<'a, 'l> {
                     self.field_stack.push(FieldState::default());
                     self.unseparated += 1;
                 }
-                FIELD_SEP => {
-                    // Mark the innermost field as separated → its result follows.
-                    let n = self.field_stack.len();
-                    if n > 0 && !self.field_stack[n - 1].separated {
-                        self.field_stack[n - 1].separated = true;
-                        self.unseparated -= 1;
-                    }
-                    if let Some(field) = self.field_stack.last_mut() {
-                        let instr = String::from_utf16_lossy(&field.instr_buf);
-                        field.role = field_role_from_instruction(&instr);
-                    }
+                FIELD_SEP | FIELD_END => {
                     self.flush_run();
+                    let recovered =
+                        self.begin_field_result(fc, prm, source_cp_base.saturating_add(i));
+                    if u == FIELD_END {
+                        self.field_stack.pop();
+                    } else if recovered {
+                        replaced_result_depth = 1;
+                    }
                 }
-                FIELD_END => {
-                    self.flush_run();
-                    if let Some(field) = self.field_stack.pop() {
-                        if !field.separated {
-                            self.unseparated -= 1;
+                _ if self.in_instruction() => {
+                    if u == 1 {
+                        if let Some(field) = self.field_stack.last_mut().filter(|f| !f.separated) {
+                            field.data_offset = self.chpx.field_data_at(fc, prm, self.prm1_patches);
                         }
                     }
+                    self.push_instruction_unit(u);
                 }
-                _ if self.in_instruction() => self.push_instruction_unit(u),
                 PARA_MARK => self.end_paragraph(fc, false),
                 CELL_MARK => self.end_paragraph(fc, true),
                 0x0001 => self.picture(fc),
@@ -2331,6 +2372,42 @@ impl<'a, 'l> Asm<'a, 'l> {
                     source_cp_base.saturating_add(i),
                 ),
             }
+        }
+    }
+
+    /// Emit one static control, or retain a field marker that can collect
+    /// cached text and explain the missing value even if that text is empty.
+    fn begin_field_result(&mut self, fc: u32, prm: u16, source_cp: usize) -> bool {
+        let Some(field) = self.field_stack.last_mut().filter(|f| !f.separated) else {
+            return false;
+        };
+        field.separated = true;
+        self.unseparated -= 1;
+        let checked = field.resolve_instruction(self.data);
+        if self.unseparated != 0 || (checked.is_none() && field.unsupported_reason.is_none()) {
+            return false;
+        }
+        // An empty ordinary run separates adjacent identical fields for the
+        // model consumers which coalesce consecutive formatted result runs.
+        if self
+            .para_runs
+            .last()
+            .is_some_and(|run| run.field == field.role)
+        {
+            self.para_runs.push(Run_::default());
+        }
+        if let Some(checked) = checked {
+            let glyph = if checked { 0x2612 } else { 0x2610 };
+            self.push_content(glyph, fc, prm, false, source_cp);
+            self.flush_run();
+            true
+        } else {
+            self.para_runs.push(Run_ {
+                field: field.role.clone(),
+                field_unsupported_reason: field.unsupported_reason,
+                ..Run_::default()
+            });
+            false
         }
     }
 
@@ -2486,7 +2563,10 @@ impl<'a, 'l> Asm<'a, 'l> {
             props: self.run_props.clone(),
             field: self.run_field.clone(),
             field_dirty: false,
-            field_unsupported_reason: None,
+            field_unsupported_reason: self
+                .field_stack
+                .last()
+                .and_then(|field| field.unsupported_reason),
             image: None,
             comment: None,
             revision: None,
@@ -2640,7 +2720,7 @@ impl<'a, 'l> Asm<'a, 'l> {
 
         if !in_table {
             self.flush_table();
-            if !para.is_blank()
+            if !discardable_paragraph(&para)
                 || !column_break_offsets.is_empty()
                 || !page_break_offsets.is_empty()
             {
@@ -2678,7 +2758,7 @@ impl<'a, 'l> Asm<'a, 'l> {
         }
         // The row-terminating paragraph (`fTtp`) is an empty marker, not a real
         // cell — don't emit it as a phantom trailing column.
-        let blank_terminator = ttp && para.is_blank() && self.cell_blocks.is_empty();
+        let blank_terminator = ttp && discardable_paragraph(&para) && self.cell_blocks.is_empty();
         if !blank_terminator {
             self.cell_blocks.push(Block::Paragraph(para));
             self.cell_pagination.push(Some(pagination));
@@ -2797,7 +2877,7 @@ impl<'a, 'l> Asm<'a, 'l> {
                 column_break_offsets,
                 page_break_offsets,
             } = self.take_paragraph(u32::MAX);
-            if !para.is_blank()
+            if !discardable_paragraph(&para)
                 || !column_break_offsets.is_empty()
                 || !page_break_offsets.is_empty()
             {
@@ -3154,6 +3234,14 @@ fn field_role_from_instruction(instr: &str) -> FieldRole {
     } else {
         FieldRole::Simple { instruction }
     }
+}
+
+fn discardable_paragraph(para: &Paragraph) -> bool {
+    para.is_blank()
+        && para
+            .runs
+            .iter()
+            .all(|run| run.field_unsupported_reason.is_none())
 }
 
 /// Aggregate paragraph/table/figure/character counts over a block tree. Shared

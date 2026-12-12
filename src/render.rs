@@ -1134,6 +1134,28 @@ fn named_stack(name: &str) -> FontFamily<'static> {
     ]))
 }
 
+/// Common-script fallback can miss these ballot boxes even when a system
+/// symbol font covers them. Keep authored and normal fallback faces first.
+fn add_ballot_box_fallbacks(
+    builder: &mut parley::RangedBuilder<'_, rgb::Color>,
+    text: &str,
+    ranges: &[(usize, usize, CharProps)],
+) {
+    for (start, glyph) in text.match_indices(['☐', '☒']) {
+        let mut stack = props_at(ranges, start)
+            .and_then(|props| props.font.as_deref())
+            .filter(|name| !name.is_empty())
+            .map_or_else(font_stack, named_stack);
+        if let FontFamily::List(families) = &mut stack {
+            families.to_mut().extend([
+                FontFamilyName::Named(Cow::Borrowed("Segoe UI Symbol")),
+                FontFamilyName::Named(Cow::Borrowed("Noto Sans Symbols 2")),
+            ]);
+        }
+        builder.push(StyleProperty::FontFamily(stack), start..start + glyph.len());
+    }
+}
+
 /// The `CharProps` range covering byte `pos`.
 fn props_at(ranges: &[(usize, usize, CharProps)], pos: usize) -> Option<&CharProps> {
     // `ranges` are appended in run order, so they are sorted by start and non-overlapping:

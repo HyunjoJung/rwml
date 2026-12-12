@@ -1017,12 +1017,21 @@ fn field_from_role(
                 None
             } else {
                 let kind = model_field_kind(&instruction, bookmark_names, unsupported_reason);
+                // A resolved checkbox is materialized in the model as one ballot
+                // box. A cached fallback carries its explicit unsupported reason,
+                // even if its text happens to look exactly like a checkbox.
+                let computed_result =
+                    (matches!(&kind, FieldKind::FormField(name) if name == "FORMCHECKBOX")
+                        && unsupported_reason.is_none()
+                        && matches!(result, "☒" | "☐")
+                        && legacy_form_field_syntax(&instruction).is_some())
+                    .then(|| result.to_string());
                 Some(ModelFieldEntry {
                     field: Field {
                         kind,
                         instruction,
                         result: result.to_string(),
-                        computed_result: None,
+                        computed_result,
                     },
                     unsupported_reason,
                 })
