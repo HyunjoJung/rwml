@@ -220,11 +220,19 @@ fn nested_row_visual_lines(
             .cant_split
             .then(|| state.allocate_cant_split_group())
             .flatten();
+        // Every fragment repeats all cells of the row, so a long cell beside many others
+        // is cut into fewer, taller fragments.
+        let fragments = (MAX_NESTED_ROW_FRAGMENT_CELLS / row.cells.len().max(1)).max(1);
+        let least = if row.cells.iter().any(|cell| cell.lines.len() > fragments) {
+            row.height / fragments as f32
+        } else {
+            0.0
+        };
         loop {
             let legal_budget = if keep_whole {
                 row.height
             } else {
-                first_row_fragment_height(&row)
+                row_fragment_height(&row, least)
             };
             let budget = legal_budget.min(max_height.max(1.0));
             let (fragment, rest) = if row.height <= budget + f32::EPSILON {
@@ -309,7 +317,7 @@ pub(super) fn shape_cell(
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn shape_cell_with_pagination(
+pub(super) fn shape_cell_with_pagination(
     cell: &Cell,
     pagination: Option<&[Option<PaginationHint>]>,
     line_spacing: Option<&[Option<LineSpacingHint>]>,
@@ -992,8 +1000,9 @@ pub(super) fn split_row(row: RowLayout, avail: f32) -> (RowLayout, Option<RowLay
             // terminal fragment when only that inset exceeds the page budget.
             fitting_nonterminal_cell_split(&lines, content_budget)
         };
-        let mut head = lines;
-        let tail = head.split_off(cut);
+        // Not `split_off`, which leaves the whole cell's capacity with every fragment.
+        let mut tail = lines;
+        let mut head = tail.drain(..cut).collect::<Vec<_>>();
         let forced_visual_budget = if tail.is_empty() {
             (content_budget - insets.bottom).max(0.0)
         } else {

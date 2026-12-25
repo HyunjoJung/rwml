@@ -796,7 +796,7 @@ fn deeply_nested_margin_markup_compatibility_is_bounded_and_recovers() {
     );
     let nested_row_scope = nested_alternate_content(
         format!(r#"<w:tblPrEx>{over_budget_row_property}</w:tblPrEx>"#),
-        63,
+        71,
     );
     let xml = format!(
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"

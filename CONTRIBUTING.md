@@ -117,7 +117,7 @@ complete matrix on every pull request and remains authoritative.
 |---|---|
 | Legacy `.doc` core, feature boundaries, or optional dependencies | `cargo test --all-targets --no-default-features` |
 | Renderer or all-feature behavior | `cargo clippy --all-targets --all-features -- -D warnings`<br>`cargo test --all-targets --features render`<br>`cargo test --doc --all-features`<br>`cargo doc --no-deps --all-features` |
-| Public Rust API, Rustdoc, or examples | `python3 scripts/semver_check.py --baseline-rev v0.1.5 --toolchain 1.92.0`<br>`cargo test --doc --all-features`<br>`cargo doc --no-deps --all-features` |
+| Public Rust API, Rustdoc, or examples | `python3 scripts/semver_check.py --toolchain 1.92.0`<br>`cargo test --doc --all-features`<br>`cargo doc --no-deps --all-features` |
 | Public corpus or corpus manifests | `python3 scripts/gen_public_corpus.py --check`<br>`cargo test --release --test performance --locked -- --ignored --nocapture` |
 | Python scripts or release/evidence tooling | `python3 -m unittest discover -s tests -p 'test_*.py'` |
 | Fuzz targets or parsing/edit/render surfaces used by fuzzing | `cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked` |
@@ -129,7 +129,9 @@ complete matrix on every pull request and remains authoritative.
 Install `cargo-semver-checks` 0.48.0 before running the public-API row. The
 script builds the baseline tag with its committed `Cargo.lock`, so yanked
 baseline dependencies still resolve, and compares default and all-feature
-rustdoc JSON from the named toolchain:
+rustdoc JSON from the named toolchain. The baseline is the newest stable `v*`
+tag before the version being checked, so fetch tags first (`git fetch --tags`);
+the script prints the tag it uses and `--baseline-rev` overrides it:
 
 ```sh
 cargo install cargo-semver-checks --version 0.48.0 --locked
@@ -148,10 +150,19 @@ Release publishing is tag-bound. Create the version-matching `v*` tag only
 after the protected-branch CI result is green; the release workflow rejects
 branch dispatches, verifies that the tag points at the exact workflow revision
 and that revision is on protected `origin/main`, and compares the package against
-the latest published `v0.1.5` API baseline built from that tag's lockfile. It
-then generates strict render and extraction evidence, packages both crates,
+the previous stable tag's API, built from that tag's lockfile. It then generates strict render and extraction evidence, packages both crates,
 records checksums, and attaches the exact packages and evidence to the GitHub
 Release.
+
+The GitHub Release text starts with the version's `CHANGELOG.md` section, followed
+by the generated pull request list. The workflow stops before publishing anything
+when that section is missing, empty, or has no release date, so replace
+`Unreleased` in its heading with the publication day before tagging. Preview the
+text with:
+
+```sh
+python3 scripts/release_notes.py --version X.Y.Z
+```
 
 Install the pinned `cargo-audit` command above, then use the non-publishing
 preflight to reproduce the release evidence and package contract. It requires a

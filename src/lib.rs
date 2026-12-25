@@ -146,14 +146,19 @@ pub fn extract_text(bytes: &[u8]) -> Result<String> {
 /// [`Document::add_image_png`] / [`Document::replace_image_png`] and
 /// JPEG/GIF/BMP/TIFF/WebP counterparts do validate, since they accept arbitrary
 /// caller input.
+///
+/// Returns an empty buffer when the model cannot be written, for example when it
+/// nests more than 64 tables inside one another. Use [`try_write_docx`] to get the
+/// reason.
 #[cfg(feature = "docx")]
 pub fn write_docx(model: &DocModel) -> Vec<u8> {
     write::to_docx(model)
 }
 
-/// Fallible variant of [`write_docx`]: returns the serialization error instead of
-/// an empty buffer if packaging ever fails. Prefer this when you need to surface
-/// write failures rather than silently emit nothing.
+/// Fallible variant of [`write_docx`]: returns the error instead of an empty buffer
+/// if packaging fails or the model nests more than 64 tables inside one another.
+/// Prefer this when you need to surface write failures rather than silently emit
+/// nothing.
 #[cfg(feature = "docx")]
 pub fn try_write_docx(model: &DocModel) -> Result<Vec<u8>> {
     write::try_to_docx(model)
@@ -164,14 +169,17 @@ pub fn try_write_docx(model: &DocModel) -> Result<Vec<u8>> {
 /// The rendering entry point for previews and generated reports: rich text
 /// (color/size/font), lists, indentation, bordered tables with shaded cells, and
 /// images. Available with the `render` feature.
+///
+/// Returns an empty buffer when rendering fails, for example when the model nests
+/// more than 64 tables inside one another. Use [`try_render_pdf`] to get the reason.
 #[cfg(feature = "render")]
 pub fn render_pdf(model: &DocModel) -> Vec<u8> {
     render::to_pdf(model)
 }
 
-/// Fallible variant of [`render_pdf`]: returns PDF serialization errors instead
-/// of collapsing them to an empty byte buffer. Available with the `render`
-/// feature.
+/// Fallible variant of [`render_pdf`]: returns PDF serialization errors, and the
+/// refusal of models that nest more than 64 tables, instead of collapsing them to an
+/// empty byte buffer. Available with the `render` feature.
 #[cfg(feature = "render")]
 pub fn try_render_pdf(model: &DocModel) -> Result<Vec<u8>> {
     render::try_to_pdf(model)
@@ -181,7 +189,8 @@ pub fn try_render_pdf(model: &DocModel) -> Result<Vec<u8>> {
 /// bundled Korean face via `include_bytes!`). Use this in headless/server
 /// environments that lack system CJK fonts: each blob is added to the layout font
 /// collection, made available by its family name and used for script fallback.
-/// Available with the `render` feature.
+/// Available with the `render` feature. Returns an empty buffer in the same cases as
+/// [`render_pdf`].
 #[cfg(feature = "render")]
 pub fn render_pdf_with_fonts(model: &DocModel, fonts: &[Vec<u8>]) -> Vec<u8> {
     render::to_pdf_with_fonts(model, fonts)
@@ -211,7 +220,8 @@ pub fn layout_pages_with_fonts(model: &DocModel, fonts: &[Vec<u8>]) -> Result<La
 /// first. The bundled faces cover KS X 1001 Hangul, 4,885 of 4,888 KS X 1001
 /// hanja, common Arabic and Hebrew ranges, and Basic Latin. Other scripts fall
 /// back to system fonts exactly like [`render_pdf_with_fonts`]. Available with
-/// the `render` and `bundled-fonts` features.
+/// the `render` and `bundled-fonts` features. Returns an empty buffer in the same
+/// cases as [`render_pdf`].
 #[cfg(all(feature = "render", feature = "bundled-fonts"))]
 pub fn render_pdf_bundled(model: &DocModel) -> Vec<u8> {
     let fonts = bundled_render_fonts();
@@ -896,6 +906,11 @@ impl Document {
     /// so check this before treating the text, exports or rendered pages as
     /// complete. Header and footer parts that no section uses are not read and
     /// not reported.
+    ///
+    /// DOCX markup nested deeper than 512 XML elements is not read, and unclosed tags
+    /// count as nesting. A header, footer, note or comment part like that is reported
+    /// here as [`ContentWarning::UnreadablePart`]; in the body, styles, numbering,
+    /// settings or extended comment data, [`Document::open`] returns an error.
     pub fn content_warnings(&self) -> Vec<ContentWarning> {
         let mut warnings = Vec::new();
         #[cfg(feature = "docx")]
@@ -6685,6 +6700,58 @@ mod tests {
             },
         );
         Document::open(&bytes).unwrap()
+    }
+
+    #[test]
+    fn deeply_nested_eq_fields_in_legacy_documents_are_bounded() {
+        // Release builds get the 1 MiB that Windows main threads have.
+        const STACK: usize = if cfg!(debug_assertions) { 2 } else { 1 } * 1024 * 1024;
+        let unsupported = |open: &str, depth: usize| {
+            let bytes = synth_doc(
+                &format!(
+                    "\x13 EQ {}1{}\x14cached\x15\r",
+                    open.repeat(depth),
+                    ")".repeat(depth)
+                ),
+                "",
+            );
+            std::thread::Builder::new()
+                .stack_size(STACK)
+                .spawn(move || {
+                    let document = Document::open(&bytes).unwrap();
+                    let unsupported = document
+                        .report()
+                        .features
+                        .unsupported_field_reasons
+                        .iter()
+                        .any(|item| item.reason == FieldEvaluationReason::UnsupportedSwitch);
+                    assert!(!unsupported || document.text().contains("cached"));
+                    unsupported
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        };
+        // A literal ")" on every level must not hide the nesting from the limit.
+        for open in [
+            r"\x(",
+            r"\l(",
+            r"\f(1,",
+            r"\s\up2(",
+            r"\r(",
+            r"\a(",
+            r"\o(",
+            r"\b(",
+            r"\i(1,2,",
+            r"\d \fo2(",
+            r"\l(\),",
+            r"\f(\),",
+        ] {
+            for (depth, expected) in [(3, false), (64, false), (65, true), (2_000, true)] {
+                assert_eq!(unsupported(open, depth), expected, "{open} x {depth}");
+            }
+        }
+        assert!(unsupported(r#"\l(")","#, 2_000));
     }
 
     #[test]

@@ -110,9 +110,7 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn(
             "cargo install cargo-semver-checks --version 0.48.0 --locked", text
         )
-        self.assertIn(
-            "python3 scripts/semver_check.py --baseline-rev v0.1.5", check_job
-        )
+        self.assertIn("run: python3 scripts/semver_check.py\n", check_job)
         self.assertNotIn("cargo semver-checks check-release --baseline-rev", text)
 
     def test_ci_workflow_runs_pinned_rustsec_audit(self):

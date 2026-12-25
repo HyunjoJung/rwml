@@ -12,6 +12,7 @@ if (!packageArg || !fixturesArg || !toolsArg) {
 const packageRoot = resolve(packageArg), fixtureRoot = resolve(fixturesArg);
 const requireTools = createRequire(resolve(toolsArg, "package.json"));
 const { chromium } = requireTools("playwright");
+const hostile = createRequire(import.meta.url)("./wasm_deep_nesting.cjs");
 const fixtures = (await readdir(fixtureRoot)).filter((name) => /\.(doc|docx)$/.test(name)).sort();
 assert.ok(fixtures.some((name) => name.endsWith(".doc")));
 assert.ok(fixtures.some((name) => name.endsWith(".docx")));
@@ -21,6 +22,12 @@ const server = createServer(async (request, response) => {
     if (pathname === "/") {
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       response.end("<!doctype html><meta charset=utf-8><title>rwml-wasm package test</title>");
+      return;
+    }
+    if (pathname.startsWith("/hostile/")) {
+      const [, , group, index] = pathname.split("/");
+      response.writeHead(200, { "Content-Type": "application/octet-stream" });
+      response.end(hostile[group][Number(index)][1]);
       return;
     }
     const root = pathname.startsWith("/package/") ? packageRoot
@@ -44,7 +51,7 @@ try {
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
   await page.goto(`http://127.0.0.1:${server.address().port}/`);
-  const result = await page.evaluate(async (files) => {
+  const result = await page.evaluate(async ({ files, rejected, accepted, partial }) => {
     const wasm = await import("/package/web/rwml_wasm.js");
     await wasm.default();
     const limit = wasm.maxInputBytes();
@@ -78,8 +85,35 @@ try {
     }
     const first = new Uint8Array(await (await fetch(`/fixtures/${encodeURIComponent(files[0])}`)).arrayBuffer());
     if (!wasm.extractText(first).length) throw new Error("Module did not recover after rejected input");
-    return { cases, failures, maxInputBytes: limit };
-  }, fixtures);
+    // A trap here would break every later call: re-running init() cannot recover the module.
+    const load = async (path) => new Uint8Array(await (await fetch(path)).arrayBuffer());
+    const expected = wasm.extractText(first);
+    for (const [index, [label, cause]] of rejected.entries()) {
+      const bytes = await load(`/hostile/rejected/${index}`);
+      for (const fn of ["extractText", "toMarkdown", "toHtml", "reportJson"]) {
+        let error;
+        try { wasm[fn](bytes); } catch (caught) { error = caught; }
+        if (error?.name !== "RwmlError" || error.kind !== "docx" || error.cause !== cause) {
+          throw new Error(`${label}: ${fn}: unexpected result ${error}`);
+        }
+        if (wasm.extractText(first) !== expected) throw new Error(`${label}: module did not recover`);
+      }
+    }
+    for (const [index, label] of accepted.entries()) {
+      if (wasm.extractText(await load(`/hostile/accepted/${index}`)) !== "deep") throw new Error(`${label}: text lost`);
+    }
+    for (const [index, [label, missing]] of partial.entries()) {
+      const bytes = await load(`/hostile/partial/${index}`);
+      if (wasm.extractText(bytes).trim() !== "after") throw new Error(`${label}: text lost`);
+      const { warnings } = JSON.parse(wasm.reportJson(bytes));
+      if (!warnings.some((warning) => Object.keys(missing).every((key) => warning[key] === missing[key]))) {
+        throw new Error(`${label}: silent loss`);
+      }
+      if (wasm.extractText(first) !== expected) throw new Error(`${label}: module did not recover`);
+    }
+    return { cases, failures, maxInputBytes: limit, hostileDocuments: rejected.length + accepted.length + partial.length };
+  }, { files: fixtures, rejected: hostile.rejected.map(([label, , cause]) => [label, cause]),
+    accepted: hostile.accepted.map(([label]) => label), partial: hostile.partial.map(([label, , missing]) => [label, missing]) });
   assert.deepEqual(pageErrors, []);
   assert.equal(result.cases.length, fixtures.length);
   assert.equal(result.failures.length, 24);

@@ -33,7 +33,7 @@ use crate::text;
 use crate::CoreProperties;
 
 pub(crate) use self::xml_text::skip_subtree as skip_xml_subtree;
-use self::xml_text::{inline_marker_text, read_i64_text, read_text, skip_subtree};
+use self::xml_text::{check_xml_depth, inline_marker_text, read_i64_text, read_text, skip_subtree};
 
 mod body;
 pub(crate) mod chart;
@@ -426,10 +426,10 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     let rels = part(&mut zip, "word/_rels/document.xml.rels")
         .map(|s| parse_rels(&s))
         .unwrap_or_default();
-    let styles = part(&mut zip, "word/styles.xml")
+    let styles = wml_part(&mut zip, "word/styles.xml")?
         .map(|s| styles::parse(&s))
         .unwrap_or_default();
-    let numbering = part(&mut zip, "word/numbering.xml")
+    let numbering = wml_part(&mut zip, "word/numbering.xml")?
         .map(|s| numbering::parse(&s))
         .unwrap_or_default();
     let media = read_media(&mut zip, &rels);
@@ -452,7 +452,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     let extended_properties = part(&mut zip, "docProps/app.xml")
         .map(|s| parse_extended_properties(&s))
         .unwrap_or_default();
-    let settings_xml = part(&mut zip, "word/settings.xml");
+    let settings_xml = wml_part(&mut zip, "word/settings.xml")?;
     let document_variables = settings_xml
         .as_deref()
         .map(parse_document_variables)
@@ -587,6 +587,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         field_bookmarks: Default::default(),
         counters: Default::default(),
         paragraph_charts: Default::default(),
+        content_too_deep: Default::default(),
         section_column_capture: Default::default(),
         pagination_capture: Default::default(),
         #[cfg(feature = "render")]
@@ -746,6 +747,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     let body_shape_count = floating_shapes.len();
     floating_shapes.extend(note_part.floating_shapes);
     let mut text_boxes = read_text_boxes(&doc_xml, &ctx, &floating_shapes);
+    content_parts.record_depth("word/document.xml", &ctx);
     text_boxes.extend(note_part.text_boxes);
     // Running headers/footers referenced by the body's sectPr(s). `ctx` only holds
     // shared (&) borrows of rels/styles/numbering, so the &mut zip pass is fine.
@@ -790,7 +792,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         )
     };
     let comments_xml = content_parts.optional(&mut zip, "word/comments.xml");
-    let comments_ext_xml = part(&mut zip, "word/commentsExtended.xml");
+    let comments_ext_xml = wml_part(&mut zip, "word/commentsExtended.xml")?;
     let mut comments = if let Some(xml) = comments_xml.as_deref() {
         let comments_section_context = fields::section_context_with_properties(
             xml,
@@ -1886,6 +1888,7 @@ fn read_hf_parts(
             field_bookmarks: Default::default(),
             counters: Default::default(),
             paragraph_charts: Default::default(),
+            content_too_deep: Default::default(),
             section_column_capture: Default::default(),
             pagination_capture: Default::default(),
             #[cfg(feature = "render")]
@@ -1956,6 +1959,7 @@ fn read_hf_parts(
         }
         hf_ctx.begin_pagination_capture();
         let part_blocks = body::parse_hdrftr(&xml, &hf_ctx);
+        content_parts.record_depth(&path, &hf_ctx);
         let part_layout_hints = hf_ctx.take_layout_hints();
         if seen_blocks.insert((path.clone(), type_name.to_string())) {
             match type_name {
@@ -2302,6 +2306,7 @@ fn read_notes(
         field_bookmarks: Default::default(),
         counters: Default::default(),
         paragraph_charts: Default::default(),
+        content_too_deep: Default::default(),
         section_column_capture: Default::default(),
         pagination_capture: Default::default(),
         #[cfg(feature = "render")]
@@ -2362,6 +2367,7 @@ fn read_notes(
         .then(|| ctx.clone());
     ctx.begin_pagination_capture();
     let note_entries = body::parse_note_entries(&xml, &ctx, tag);
+    content_parts.record_depth(name, &ctx);
     let layout_hints = ctx.take_layout_hints();
     let mut source_entries = Vec::with_capacity(note_entries.len());
     let mut block_offset = 0usize;
@@ -2728,13 +2734,13 @@ fn read_floating_shapes(
                 }
                 if in_body {
                     if current_body_block_index.is_none()
-                        && body_block_candidate_depths.contains(&body_depth)
+                        && body_block_candidate_depths.last() == Some(&body_depth)
                         && is_transparent_body_block_container(name)
                     {
                         body_block_candidate_depths.push(body_depth + 1);
                     }
                     if current_body_block_index.is_none()
-                        && body_block_candidate_depths.contains(&body_depth)
+                        && body_block_candidate_depths.last() == Some(&body_depth)
                         && is_body_block(name)
                     {
                         current_body_block_index = Some(next_body_block_index);
@@ -2879,7 +2885,7 @@ fn read_floating_shapes(
                 let name = local(qname.as_ref());
                 if in_body
                     && current_body_block_index.is_none()
-                    && body_block_candidate_depths.contains(&body_depth)
+                    && body_block_candidate_depths.last() == Some(&body_depth)
                     && is_body_block(name)
                 {
                     next_body_block_index += 1;
@@ -5058,6 +5064,7 @@ impl ContentParts {
         let index = entry_index(zip, NAME).ok_or_else(|| Error::Docx(format!("missing {NAME}")))?;
         let xml = content_part(zip, index)
             .map_err(|reason| Error::Docx(format!("cannot read {NAME}: {reason}")))?;
+        check_xml_depth(&xml).map_err(|reason| Error::Docx(format!("{NAME}: {reason}")))?;
         self.warnings.extend(markup_warnings(NAME, &xml));
         Ok(xml)
     }
@@ -5072,7 +5079,9 @@ impl ContentParts {
         self.referenced(zip, name)
     }
 
-    /// A part the document points to; its absence is reported.
+    /// A part the document points to; its absence is reported. So is element nesting
+    /// the recursive readers cannot follow: the part is left out, and the body, which
+    /// does not depend on it, is still read.
     fn referenced(
         &mut self,
         zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
@@ -5080,7 +5089,8 @@ impl ContentParts {
     ) -> Option<String> {
         let read = entry_index(zip, name)
             .ok_or_else(|| "the part is missing from the file".to_string())
-            .and_then(|index| content_part(zip, index));
+            .and_then(|index| content_part(zip, index))
+            .and_then(|xml| check_xml_depth(&xml).map(|()| xml));
         if self.checked.insert(name.to_string()) {
             match &read {
                 Ok(xml) => self.warnings.extend(markup_warnings(name, xml)),
@@ -5091,6 +5101,17 @@ impl ContentParts {
             }
         }
         read.ok()
+    }
+
+    /// Warn once about `part` when a reader using `ctx` skipped content in it that
+    /// nests too deep.
+    fn record_depth(&mut self, part: &str, ctx: &body::Ctx<'_>) {
+        let warning = ContentWarning::TooDeepPart {
+            part: part.to_string(),
+        };
+        if ctx.content_too_deep.get() && !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
     }
 }
 
@@ -5157,6 +5178,20 @@ fn markup_warnings(part: &str, xml: &str) -> Vec<ContentWarning> {
 
 fn error_offset(reader: &Reader<&[u8]>) -> usize {
     usize::try_from(reader.error_position()).unwrap_or(usize::MAX)
+}
+
+/// Read a WordprocessingML part, rejecting element nesting the recursive readers
+/// cannot follow. An absent part is still `None`; an over-deep one is an error, not a
+/// silently missing part.
+fn wml_part(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    name: &str,
+) -> Result<Option<String>> {
+    let xml = part(zip, name);
+    if let Some(xml) = &xml {
+        check_xml_depth(xml).map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
+    }
+    Ok(xml)
 }
 
 /// Read a ZIP entry to raw bytes (for media), bounded like [`part`].

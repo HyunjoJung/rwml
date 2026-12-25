@@ -30,6 +30,22 @@ for (const operation of [rwml.extractText, rwml.toMarkdown, rwml.toHtml, rwml.re
       && error.kind === kind && typeof error.location === "string" && error.cause === null);
   }
 }
+const hostile = createRequire(import.meta.url)("./wasm_deep_nesting.cjs");
+const good = new Uint8Array(await readFile(join(fixturePath, "korean.docx")));
+for (const operation of [rwml.extractText, rwml.toMarkdown, rwml.toHtml, rwml.reportJson]) {
+  for (const [label, bytes, cause] of hostile.rejected) {
+    assert.throws(() => operation(bytes), (error) => error.name === "RwmlError" && error.kind === "docx"
+      && error.location === "document" && error.cause === cause, label);
+    assert.equal(rwml.extractText(good), "한글 문서 테스트", `${label}: later documents still read`);
+  }
+}
+for (const [label, bytes] of hostile.accepted) assert.equal(rwml.extractText(bytes), "deep", label);
+for (const [label, bytes, expected] of hostile.partial) {
+  assert.equal(rwml.extractText(bytes).trim(), "after", label);
+  const { warnings } = JSON.parse(rwml.reportJson(bytes));
+  assert.deepEqual(warnings.find(({ kind }) => kind === expected.kind), expected, label);
+  assert.equal(rwml.extractText(good), "한글 문서 테스트", `${label}: later documents still read`);
+}
 const esm = await import(pathToFileURL(join(directory, "node/rwml_wasm.js")));
 assert.equal(esm.extractText, rwml.extractText);
 console.log("wasm_package_node: DOC cp949 + DOCX; four native-matched APIs; CJS/ESM; structured errors and exact/over input limit passed");

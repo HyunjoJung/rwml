@@ -299,10 +299,25 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "cargo install cargo-semver-checks --version 0.48.0 --locked", text
         )
         verify = step_body(text, "Verify the crate builds, tests, and packages")
-        self.assertIn(
-            "python3 scripts/semver_check.py --baseline-rev v0.1.5", verify
-        )
+        self.assertIn("          python3 scripts/semver_check.py\n", verify)
         self.assertNotIn("cargo semver-checks check-release --baseline-rev", text)
+
+    def test_release_notes_come_from_the_changelog_before_anything_is_published(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        extract = step_body(text, "Extract release notes from the changelog")
+        create_release = step_body(text, "Create GitHub Release")
+
+        self.assertIn('scripts/release_notes.py --version "$RWML_VERSION"', extract)
+        self.assertIn('--output "$RUNNER_TEMP/rwml-release-notes.md"', extract)
+        self.assertIn('--notes-file "$RUNNER_TEMP/rwml-release-notes.md"', create_release)
+        self.assertLess(
+            text.index("- name: Verify release identity"),
+            text.index("- name: Extract release notes from the changelog"),
+        )
+        self.assertLess(
+            text.index("- name: Extract release notes from the changelog"),
+            text.index("- name: Publish bundled font crate dependency"),
+        )
 
     def test_release_removes_transient_cargo_sources_before_cache_save(self):
         text = WORKFLOW.read_text(encoding="utf-8")

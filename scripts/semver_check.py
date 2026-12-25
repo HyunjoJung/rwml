@@ -83,6 +83,50 @@ def cargo(toolchain: str | None) -> list[str]:
     return ["cargo", f"+{toolchain}"] if toolchain else ["cargo"]
 
 
+def stable_version(text: str) -> tuple[int, int, int] | None:
+    """Parse `X.Y.Z`; pre-releases and anything else are not stable versions."""
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", text)
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def select_baseline(tags: list[str], head_tags: list[str], version: str) -> str:
+    """The newest stable tag up to `version` that is not the checked commit itself.
+
+    A release run checks out its own tag, so that tag must not be its baseline.
+    """
+    current = stable_version(version.split("-")[0].split("+")[0])
+    if current is None:
+        raise SystemExit(f"cannot parse the {CRATE} version {version!r}")
+    candidates = [
+        (parsed, tag)
+        for tag in tags
+        if tag.startswith("v")
+        and tag not in head_tags
+        and (parsed := stable_version(tag[1:])) is not None
+        and parsed <= current
+    ]
+    if not candidates:
+        raise SystemExit(
+            f"no released v* tag before {version}; fetch tags or pass --baseline-rev"
+        )
+    return max(candidates)[1]
+
+
+def released_baseline() -> str:
+    def tags(*arguments: str) -> list[str]:
+        return subprocess.run(
+            ["git", "-C", str(ROOT), "tag", *arguments],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+
+    manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    return select_baseline(
+        tags("--list", "v*"), tags("--points-at", "HEAD"), manifest["package"]["version"]
+    )
+
+
 def export_baseline(rev: str, dest: pathlib.Path) -> pathlib.Path:
     """Extract the committed tree of `rev`, including its Cargo.lock."""
     if dest.exists():
@@ -136,7 +180,10 @@ def rustdoc_json(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline-rev", required=True, help="released tag, e.g. v0.1.4")
+    parser.add_argument(
+        "--baseline-rev",
+        help="released tag, e.g. v0.1.4 (default: the newest stable tag before this version)",
+    )
     parser.add_argument("--release-type", default="patch", choices=["patch", "minor", "major"])
     parser.add_argument(
         "--output-dir",
@@ -146,6 +193,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--toolchain", help="rustup toolchain for rustdoc, e.g. 1.92.0")
     args = parser.parse_args(argv)
+
+    if args.baseline_rev is None:
+        args.baseline_rev = released_baseline()
+    print(f"== API baseline: {args.baseline_rev}", flush=True)
 
     out = args.output_dir.resolve()
     safe_rev = re.sub(r"[^A-Za-z0-9._-]", "_", args.baseline_rev)

@@ -1484,7 +1484,41 @@ struct FormulaParenFrame {
     saw_operand: bool,
 }
 
+/// Maximum nesting accepted in a field expression: parentheses in an `=` formula,
+/// layouts in an `EQ` field. Each evaluator counts its own recursion against this limit,
+/// because only the evaluator knows which characters nest and which are literal. A deeper expression is reported as an unsupported field and
+/// keeps its cached result.
+pub(crate) const MAX_FIELD_EXPRESSION_DEPTH: usize = 64;
+
+/// Most characters an evaluator may read in one formula, counting each once per
+/// parenthesis around it: the table evaluator reads it again at every level. Far above
+/// any real formula; a long one at the deepest nesting would otherwise take minutes.
+const MAX_FORMULA_READS: usize = 1 << 20;
+
+/// Whether the parentheses of a formula pair up, nest at most
+/// [`MAX_FIELD_EXPRESSION_DEPTH`] deep, and keep it within [`MAX_FORMULA_READS`].
+/// Unlike in `EQ`, a parenthesis in a formula is never literal text.
+pub(crate) fn formula_parentheses_are_bounded(expression: &str) -> bool {
+    let mut depth = 0usize;
+    let mut reads = 0usize;
+    for ch in expression.chars() {
+        match ch {
+            '(' if depth == MAX_FIELD_EXPRESSION_DEPTH => return false,
+            '(' => depth += 1,
+            ')' if depth == 0 => return false,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        reads = reads.saturating_add(depth);
+    }
+    depth == 0 && reads <= MAX_FORMULA_READS
+}
+
 fn formula_expression_shape_syntax(expression: &str) -> bool {
+    // Keep what is reported as supported in step with what the evaluators accept.
+    if !formula_parentheses_are_bounded(expression) {
+        return false;
+    }
     let chars = expression.chars().collect::<Vec<_>>();
     let mut index = 0usize;
     let mut expecting_operand = true;

@@ -21,4 +21,19 @@ assert.equal(report.stats.paragraphs, 2);
 assert.equal(report.features.comments, 2);
 assert.throws(() => rwml.reportJson(Uint8Array.of(1, 2, 3)));
 
+const hostile = require("./wasm_deep_nesting.cjs");
+for (const operation of [rwml.extractText, rwml.markdown, rwml.html, rwml.reportJson]) {
+  for (const [label, document, cause] of hostile.rejected) {
+    assert.throws(() => operation(document), (error) => String(error).includes(cause), label);
+    assert.equal(rwml.extractText(bytes), "Alpha\nBeta", `${label}: later documents still read`);
+  }
+}
+for (const [label, document] of hostile.accepted) assert.equal(rwml.extractText(document), "deep", label);
+for (const [label, document, expected] of hostile.partial) {
+  assert.equal(rwml.extractText(document).trim(), "after", label);
+  const { warnings } = JSON.parse(rwml.reportJson(document));
+  assert.deepEqual(warnings.find(({ kind }) => kind === expected.kind), expected, label);
+  assert.equal(rwml.extractText(bytes), "Alpha\nBeta", `${label}: later documents still read`);
+}
+
 console.log("wasm_node_smoke exports=4 fixture=comments.docx status=pass");

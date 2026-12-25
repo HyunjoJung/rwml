@@ -89,6 +89,30 @@ class SemverCheckTests(unittest.TestCase):
             self.assertTrue(command[command.index("--current-rustdoc") + 1].endswith(f"current-{name}.json"))
             self.assertEqual(command[command.index("--release-type") + 1], "patch")
 
+    def test_baseline_is_the_newest_stable_tag_before_the_checked_version(self):
+        select = self.module.select_baseline
+        tags = ["v0.1.9", "v0.1.10", "v0.1.11-rc.1", "v0.2.0", "vendor", "0.1.10"]
+
+        # A release candidate and the commits after an older release.
+        self.assertEqual(select(tags, [], "0.1.11"), "v0.1.10")
+        self.assertEqual(select(tags, [], "0.1.10"), "v0.1.10")
+        # A release run checks out its own tag; later releases never count.
+        self.assertEqual(select(tags, ["v0.1.10"], "0.1.10"), "v0.1.9")
+        self.assertEqual(select(tags, ["v0.2.0"], "0.2.0"), "v0.1.10")
+        with self.assertRaisesRegex(SystemExit, "fetch tags"):
+            select([], [], "0.1.11")
+
+    def test_main_uses_the_released_baseline_unless_one_is_named(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            self.module, "released_baseline", return_value="v9.9.9"
+        ), mock.patch.object(
+            self.module, "export_baseline", side_effect=SystemExit("stop")
+        ) as export:
+            for arguments, expected in [([], "v9.9.9"), (["--baseline-rev", "v0.1.4"], "v0.1.4")]:
+                with self.assertRaises(SystemExit):
+                    self.module.main([*arguments, "--output-dir", tmp])
+                self.assertEqual(export.call_args.args[0], expected)
+
     def write_manifest(self, directory, text):
         path = pathlib.Path(directory) / "Cargo.toml"
         path.write_text(text, encoding="utf-8")

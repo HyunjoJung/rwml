@@ -28,6 +28,48 @@ pub(crate) fn skip_alternate_content_branch(
     }
 }
 
+/// Maximum element nesting accepted in a WordprocessingML part before any reader
+/// runs. Several readers recurse once per XML level (field results, table formulas,
+/// `mc:AlternateContent` property branches, style run properties), so this one
+/// linear preflight bounds the native stack for all of them. Documents produced by
+/// Word stay far below it; it leaves room for deep-but-harmless property markup that
+/// the structural readers already skip.
+pub(crate) const MAX_WML_XML_DEPTH: usize = 512;
+
+/// Reject XML whose element nesting exceeds [`MAX_WML_XML_DEPTH`], giving the reason.
+///
+/// End-tag mismatches are recoverable for the readers, which leave one level on an
+/// error, so the scan keeps going after them instead of trusting the first error.
+pub(crate) fn check_xml_depth(xml: &str) -> std::result::Result<(), String> {
+    let mut r = Reader::from_str(xml);
+    r.config_mut().check_end_names = false;
+    let mut depth = 0usize;
+    let mut last_error_position = None;
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(_)) if depth < MAX_WML_XML_DEPTH => depth += 1,
+            Ok(Event::Start(_)) => return Err(xml_depth_reason()),
+            Ok(Event::Empty(_)) if depth >= MAX_WML_XML_DEPTH => {
+                return Err(xml_depth_reason());
+            }
+            Ok(Event::End(_)) => depth = depth.saturating_sub(1),
+            Ok(Event::Eof) => return Ok(()),
+            Err(_) => {
+                let position = r.buffer_position();
+                if last_error_position.replace(position) == Some(position) {
+                    return Ok(());
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn xml_depth_reason() -> String {
+    format!("XML nesting exceeds {MAX_WML_XML_DEPTH} elements")
+}
+
 pub(crate) fn skip_subtree(r: &mut Reader<&[u8]>) {
     let mut depth = 1usize;
     loop {
