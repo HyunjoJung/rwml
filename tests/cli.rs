@@ -249,3 +249,73 @@ fn cli_to_pdf_registers_bundled_fonts_when_feature_is_enabled() {
         .unwrap();
     assert_eq!(std::fs::read(output).unwrap(), expected);
 }
+
+#[test]
+fn cli_warns_when_the_document_body_is_cut_off() {
+    let bytes = docx_fixture(&[(
+        "word/document.xml",
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Kept</w:t></w:r></w:p><w:p><w:r><w:t>Los"#,
+    )]);
+    let path = write_temp_docx("cut-body", &bytes);
+    let path = path.to_str().unwrap();
+    let docx = temp_output_path("cut-body-output");
+    let docx = docx.to_str().unwrap();
+
+    for args in [
+        &["extract", path][..],
+        &["convert", path, "txt"],
+        &["convert", path, "md"],
+        &["convert", path, "html"],
+        &["to-docx", path, docx],
+    ] {
+        let out = run_rwml(args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("warning: word/document.xml is cut off or malformed at byte"),
+            "{args:?}: {stderr}"
+        );
+        if args[0] != "to-docx" {
+            assert!(String::from_utf8_lossy(&out.stdout).contains("Kept"));
+        }
+    }
+
+    let out = run_rwml(&["diagnose", path]);
+    let json = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        json.matches(r#""kind":"IncompleteBody""#).count(),
+        1,
+        "{json}"
+    );
+}
+
+#[cfg(feature = "render")]
+#[test]
+fn cli_render_report_includes_content_warnings() {
+    let bytes = docx_fixture(&[(
+        "word/document.xml",
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Kept"#,
+    )]);
+    let input = write_temp_docx("cut-body-pdf", &bytes);
+    let pdf = temp_output_path_with_ext("cut-body", "pdf");
+    let report = temp_output_path_with_ext("cut-body", "json");
+    let out = run_rwml_render(&[
+        "to-pdf",
+        input.to_str().unwrap(),
+        pdf.to_str().unwrap(),
+        "--report-json",
+        report.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = std::fs::read_to_string(&report).unwrap();
+    assert_eq!(
+        json.matches(r#""kind":"IncompleteBody""#).count(),
+        1,
+        "{json}"
+    );
+}

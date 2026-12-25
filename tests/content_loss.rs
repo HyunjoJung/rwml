@@ -3,27 +3,39 @@
 
 use std::io::Write;
 
-use rwml::Document;
+use rwml::{ContentWarning, Document};
 
 const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
 const R: &str = r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
 
 fn package(parts: &[(&str, String)]) -> Vec<u8> {
+    let parts: Vec<_> = parts
+        .iter()
+        .map(|(name, body)| (*name, body.as_bytes()))
+        .collect();
+    package_bytes(&parts)
+}
+
+fn package_bytes(parts: &[(&str, &[u8])]) -> Vec<u8> {
+    package_with(parts, zip::CompressionMethod::Deflated)
+}
+
+fn package_with(parts: &[(&str, &[u8])], method: zip::CompressionMethod) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let options = zip::write::SimpleFileOptions::default();
-    let fixed = [
+    let options = zip::write::SimpleFileOptions::default().compression_method(method);
+    let fixed: [(&str, &[u8]); 2] = [
         (
             "[Content_Types].xml",
-            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.to_string(),
+            br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
         ),
         (
             "_rels/.rels",
-            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#.to_string(),
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
         ),
     ];
     for (name, body) in fixed.iter().chain(parts) {
         zip.start_file(*name, options).unwrap();
-        zip.write_all(body.as_bytes()).unwrap();
+        zip.write_all(body).unwrap();
     }
     zip.finish().unwrap().into_inner()
 }
@@ -124,4 +136,90 @@ fn unrecognized_input_error_names_both_word_formats() {
              nor a .docx (ZIP) file"
         );
     }
+}
+
+#[test]
+fn a_cut_or_malformed_body_is_read_as_far_as_possible_and_reported() {
+    let complete = document(&["첫째", "둘째", "셋째"].map(paragraph).concat());
+    let open = |xml: &[u8]| Document::open(&package_bytes(&[("word/document.xml", xml)]));
+
+    let between = complete.find("셋째").unwrap();
+    let inside_character = between + 1;
+    let inside_tag = complete.rfind("<w:p>").unwrap() + 2;
+    for (cut, text, offset) in [
+        (between, "첫째\n둘째", between),
+        (inside_character, "첫째\n둘째", between),
+        (inside_tag, "첫째\n둘째", inside_tag - 2),
+    ] {
+        let doc = open(&complete.as_bytes()[..cut]).unwrap();
+        assert_eq!(doc.text(), text, "cut at {cut}");
+        let warnings = doc.content_warnings();
+        let [ContentWarning::IncompleteBody { byte_offset }] = warnings[..] else {
+            panic!("cut at {cut}: {warnings:?}");
+        };
+        assert_eq!(byte_offset, offset, "cut at {cut}");
+        assert!(doc
+            .report()
+            .to_json_with_content_warnings(&warnings)
+            .ends_with(&format!(
+                r#"{{"kind":"IncompleteBody","byte_offset":{offset}}}]}}"#
+            )));
+    }
+
+    let mismatched = complete.replacen("</w:r>", "</w:x>", 1);
+    assert_eq!(
+        open(mismatched.as_bytes())
+            .unwrap()
+            .content_warnings()
+            .len(),
+        1
+    );
+    assert_eq!(open(b"").unwrap().content_warnings().len(), 1);
+}
+
+#[test]
+fn a_fully_read_body_has_no_content_warning() {
+    let complete = document(&paragraph("Whole"));
+    let after_body = complete.replace("</w:document>", "<w:broken");
+    let self_closed = format!("<w:document {W}/>");
+    for xml in [complete.as_str(), &after_body, &self_closed] {
+        let doc = Document::open(&package(&[("word/document.xml", xml.to_string())])).unwrap();
+        assert_eq!(doc.content_warnings(), []);
+    }
+}
+
+#[test]
+fn main_part_errors_name_the_actual_cause() {
+    let error = |bytes: &[u8]| Document::open(bytes).unwrap_err().to_string();
+    assert!(error(&package(&[])).ends_with("missing word/document.xml"));
+
+    let utf16: Vec<u8> = "\u{FEFF}<w:document/>"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let message = error(&package_bytes(&[("word/document.xml", &utf16)]));
+    assert!(message.ends_with("cannot read word/document.xml: invalid UTF-8 at byte 0"));
+
+    let large = vec![b' '; (64 << 20) + 1];
+    let message = error(&package_bytes(&[("word/document.xml", &large)]));
+    assert!(message.contains("word/document.xml is too large: 67108865 bytes"));
+
+    // A stored entry whose bytes no longer match its checksum.
+    let mut damaged = package_with(
+        &[(
+            "word/document.xml",
+            document(&paragraph("Original")).as_bytes(),
+        )],
+        zip::CompressionMethod::Stored,
+    );
+    let at = damaged
+        .windows(8)
+        .position(|window| window == b"Original")
+        .unwrap();
+    damaged[at] = b'o';
+    let message = error(&damaged);
+    assert!(
+        message.contains("cannot read word/document.xml: ") && !message.contains("missing"),
+        "{message}"
+    );
 }

@@ -326,6 +326,35 @@ pub enum DocumentWarning {
     },
 }
 
+/// Content that is stored in the document but missing from, or not faithfully
+/// represented in, everything rwml reads out of it.
+///
+/// Returned by [`crate::Document::content_warnings`]. These are separate from
+/// [`DocumentReport::warnings`] and [`RenderReport::warnings`]; the `rwml` command
+/// line and the WASM report JSON list both kinds together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ContentWarning {
+    /// The main document XML ends early or is malformed before its body closes.
+    /// Content up to that point was read; anything after it is missing.
+    IncompleteBody {
+        /// Byte offset in the uncompressed `word/document.xml` where reading stopped.
+        byte_offset: usize,
+    },
+}
+
+impl std::fmt::Display for ContentWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ContentWarning::IncompleteBody { byte_offset } => write!(
+                f,
+                "word/document.xml is cut off or malformed at byte {byte_offset}; \
+                 content after that point is missing"
+            ),
+        }
+    }
+}
+
 /// Summary of the opened document's format, visible stats, observed feature
 /// markers, and warnings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,6 +452,12 @@ impl DocumentReport {
     /// `format`, `stats`, `core_properties`, `custom_properties`, `edit`,
     /// `edited_parts`, `features`, and `warnings`.
     pub fn to_json(&self) -> String {
+        self.to_json_with_content_warnings(&[])
+    }
+
+    /// Serialize this report like [`Self::to_json`], appending `content` from
+    /// [`crate::Document::content_warnings`] to the `warnings` array.
+    pub fn to_json_with_content_warnings(&self, content: &[ContentWarning]) -> String {
         let mut out = String::new();
         out.push('{');
         json_field_str(&mut out, "format", self.format.as_json_str());
@@ -453,11 +488,16 @@ impl DocumentReport {
         feature_inventory_json(&mut out, &self.features);
         out.push(',');
         out.push_str("\"warnings\":[");
-        for (i, warning) in self.warnings.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
+        let mut separator = "";
+        for warning in &self.warnings {
+            out.push_str(separator);
             warning_json(&mut out, warning);
+            separator = ",";
+        }
+        for warning in content {
+            out.push_str(separator);
+            content_warning_json(&mut out, warning);
+            separator = ",";
         }
         out.push_str("]}");
         out
@@ -471,6 +511,12 @@ impl RenderReport {
     /// The schema is intended for CLI and validation-script output:
     /// `pages`, `unsupported`, and `warnings`.
     pub fn to_json(&self) -> String {
+        self.to_json_with_content_warnings(&[])
+    }
+
+    /// Serialize this render report like [`Self::to_json`], appending `content` from
+    /// [`crate::Document::content_warnings`] to the `warnings` array.
+    pub fn to_json_with_content_warnings(&self, content: &[ContentWarning]) -> String {
         let mut out = String::new();
         out.push('{');
         json_field_num(&mut out, "pages", self.pages);
@@ -479,11 +525,16 @@ impl RenderReport {
         feature_inventory_json(&mut out, &self.unsupported);
         out.push(',');
         out.push_str("\"warnings\":[");
-        for (i, warning) in self.warnings.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
+        let mut separator = "";
+        for warning in &self.warnings {
+            out.push_str(separator);
             render_warning_json(&mut out, warning);
+            separator = ",";
+        }
+        for warning in content {
+            out.push_str(separator);
+            content_warning_json(&mut out, warning);
+            separator = ",";
         }
         out.push_str("]}");
         out
@@ -1304,6 +1355,18 @@ fn metafile_info_json(out: &mut String, item: &MetafileInfo) {
     json_field_opt_num(out, "width_px", item.width_px);
     out.push(',');
     json_field_opt_num(out, "height_px", item.height_px);
+    out.push('}');
+}
+
+fn content_warning_json(out: &mut String, warning: &ContentWarning) {
+    out.push('{');
+    match warning {
+        ContentWarning::IncompleteBody { byte_offset } => {
+            json_field_str(out, "kind", "IncompleteBody");
+            out.push(',');
+            json_field_num(out, "byte_offset", byte_offset);
+        }
+    }
     out.push('}');
 }
 
