@@ -193,6 +193,35 @@ fn cli_to_docx_writes_reopenable_docx() {
     assert_eq!(doc.text(), "Hello CLI\nSecond line");
 }
 
+#[test]
+fn cli_to_docx_keeps_an_inherited_header_once() {
+    const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+    let document = format!(
+        r#"<w:document {NS}><w:body><w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rId1"/></w:sectPr></w:pPr><w:r><w:t>One</w:t></w:r></w:p><w:p><w:r><w:t>Two</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
+    );
+    let header = format!(
+        r#"<w:hdr {NS}><w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r><w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p></w:hdr>"#
+    );
+    let bytes = docx_fixture(&[
+        ("word/document.xml", document.as_str()),
+        ("word/header1.xml", header.as_str()),
+        (
+            "word/_rels/document.xml.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>"#,
+        ),
+    ]);
+    let input = write_temp_docx("to-docx-header-input", &bytes);
+    let output = temp_output_path("to-docx-header-output");
+    let out = run_rwml(&["to-docx", input.to_str().unwrap(), output.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let saved = rwml::Document::open(&std::fs::read(&output).unwrap()).unwrap();
+    assert_eq!(saved.text(), "One\nTwo\nPage 1");
+}
+
 #[cfg(feature = "render")]
 #[test]
 fn cli_to_pdf_writes_pdf_and_report_json() {

@@ -169,6 +169,34 @@ fn running_surface_pagination_docx(include_pagination: bool) -> Vec<u8> {
     ])
 }
 
+/// Sections of a saved document that reference the one header or footer part
+/// holding `marker`.
+fn sections_showing(parts: &std::collections::BTreeMap<String, Vec<u8>>, marker: &str) -> usize {
+    let text = |name: &str| std::str::from_utf8(&parts[name]).unwrap();
+    let holders = parts
+        .keys()
+        .filter(|name| name.starts_with("word/header") || name.starts_with("word/footer"))
+        .filter(|name| text(name).contains(marker))
+        .collect::<Vec<_>>();
+    assert_eq!(holders.len(), 1, "{marker} is stored once: {holders:?}");
+    let target = holders[0].strip_prefix("word/").unwrap();
+    let rels = text("word/_rels/document.xml.rels");
+    let rel = rels
+        .split("<Relationship ")
+        .find(|rel| rel.contains(&format!(r#"Target="{target}""#)))
+        .unwrap();
+    let id = rel
+        .split(r#"Id=""#)
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    text("word/document.xml")
+        .matches(&format!(r#"r:id="{id}""#))
+        .count()
+}
+
 fn paragraph_with_marker<'a>(xml: &'a str, marker: &str) -> &'a str {
     let marker = format!(">{marker}</w:t>");
     let text_start = xml
@@ -803,7 +831,8 @@ fn docx_section_defaults_inherit_from_previous_section_when_omitted() {
                     .filter(|xml| xml.contains(marker))
             })
             .collect::<Vec<_>>();
-        assert_eq!(selected.len(), 2, "{marker}: {selected:?}");
+        assert_eq!(selected.len(), 1, "{marker}: {selected:?}");
+        assert_eq!(sections_showing(&parts, marker), 2, "{marker}");
         for xml in selected {
             let paragraph = paragraph_with_marker(xml, marker);
             assert!(paragraph.contains("<w:keepNext/>"), "{paragraph}");
@@ -1379,8 +1408,9 @@ fn opened_docx_running_table_cell_absolute_spacing_roundtrips_through_fresh_conv
             .collect::<Vec<_>>()
     };
     let headers = running_parts("HEADER TABLE");
+    assert_eq!(headers.len(), 1);
     assert_eq!(
-        headers.len(),
+        sections_showing(&parts, "HEADER TABLE"),
         2,
         "default header is effective in both sections"
     );
@@ -1389,8 +1419,9 @@ fn opened_docx_running_table_cell_absolute_spacing_roundtrips_through_fresh_conv
         .all(|xml| { xml.contains(r#"<w:spacing w:line="100" w:lineRule="exact"/>"#) }));
 
     let default_footers = running_parts("DEFAULT FOOTER TABLE");
+    assert_eq!(default_footers.len(), 1);
     assert_eq!(
-        default_footers.len(),
+        sections_showing(&parts, "DEFAULT FOOTER TABLE"),
         2,
         "default footer is effective in both sections"
     );
@@ -1553,8 +1584,9 @@ fn opened_docx_running_surface_paragraph_tabs_roundtrip_through_fresh_conversion
             .collect::<Vec<_>>()
     };
     let headers = running_parts("DEFAULT HEADER MARKER");
+    assert_eq!(headers.len(), 1);
     assert_eq!(
-        headers.len(),
+        sections_showing(&parts, "DEFAULT HEADER MARKER"),
         2,
         "default header is effective in both sections"
     );
@@ -1752,8 +1784,9 @@ fn opened_docx_running_table_cell_tabs_roundtrip_through_fresh_conversion() {
             .collect::<Vec<_>>()
     };
     let headers = running_parts("HEADER PREFIX");
+    assert_eq!(headers.len(), 1);
     assert_eq!(
-        headers.len(),
+        sections_showing(&parts, "HEADER PREFIX"),
         2,
         "default header is effective in both sections"
     );
@@ -2080,7 +2113,7 @@ fn opened_docx_running_layout_isolates_six_variants_and_inheritance() {
     );
 
     let parts = unzip_parts(&converted);
-    for (label, line_twips, tab_twips, expected_parts) in [
+    for (label, line_twips, tab_twips, expected_sections) in [
         ("DEFAULT HEADER", 201, 701, 2),
         ("FIRST HEADER", 202, 702, 1),
         ("EVEN HEADER", 203, 703, 1),
@@ -2097,7 +2130,12 @@ fn opened_docx_running_layout_isolates_six_variants_and_inheritance() {
                 .then_some(xml)
             })
             .collect::<Vec<_>>();
-        assert_eq!(running_parts.len(), expected_parts, "{label}");
+        assert_eq!(running_parts.len(), 1, "{label}");
+        assert_eq!(
+            sections_showing(&parts, &format!("{label} NESTED A")),
+            expected_sections,
+            "{label}"
+        );
         for xml in running_parts {
             let top_marker = format!("{label} TOP A");
             let top_paragraph = paragraph_with_marker(xml, &top_marker);
@@ -2162,8 +2200,8 @@ fn opened_docx_running_layout_isolates_six_variants_and_inheritance() {
                         .is_ok_and(|xml| xml.contains("https://example.com/running-nested"))
             })
             .count(),
-        2,
-        "the inherited default header keeps a local hyperlink relationship in both sections"
+        1,
+        "the shared default header keeps its local hyperlink relationship"
     );
 
     let standalone = unzip_parts(&standalone);

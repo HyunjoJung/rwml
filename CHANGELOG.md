@@ -24,6 +24,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   were not affected. When consecutive sections show the same DOCX header or
   footer part, its text still appears once; separate parts are kept even when
   their words are equal.
+- Saving a document as DOCX no longer repeats headers and footers.
+  `rwml to-docx` and `Document::to_docx` wrote a copy of an inherited or shared
+  header or footer for every section, so reading the saved file back listed its
+  text once per section. The part is now written once and every section refers to
+  it, with its fields intact. Separate parts with equal text stay separate.
+- `rwml to-docx` uses `Document::to_docx`. For a legacy `.doc`, header and footer
+  text no longer also appears at the end of the body. Supported footnotes and
+  endnotes stay real notes instead of becoming body paragraphs, and tab stops,
+  keep-with-next settings, column gaps and header and footer distances are kept.
+  `write_docx(&document.model())` is unchanged and still has these limits.
 - Legacy `.doc` text views no longer glue paragraphs and table cells together.
   `Document::main_text`, the note, header, comment and text-box text, and
   `DocModel::source_region_text` now put each paragraph and table row on its own

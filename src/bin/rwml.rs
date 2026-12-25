@@ -82,7 +82,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(64);
             };
             match open_document(&input)
-                .map(|doc| rwml::write_docx(&doc.model()))
+                .map(|doc| doc.to_docx())
                 .and_then(|bytes| write_file(&output, &bytes))
             {
                 Ok(()) => ExitCode::SUCCESS,

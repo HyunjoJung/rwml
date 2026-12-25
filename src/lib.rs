@@ -640,6 +640,8 @@ fn doc_model_from_doc_state(state: &DocState) -> DocModel {
             running_tab_stops: _running_tab_stops,
         #[cfg(any(feature = "docx", feature = "render"))]
             running_table_cell_tab_stops: _running_table_cell_tab_stops,
+        #[cfg(feature = "docx")]
+            running_surface_parts: _running_surface_parts,
         running_surface_distances: _running_surface_distances,
     } = legacy_build_output_from_doc_state(state);
     model
@@ -1274,6 +1276,9 @@ impl Document {
     /// other fields, annotations, nested notes, source IDs and numbering,
     /// separators, custom marks, complex anchors, and page-bottom placement remain
     /// outside the bounded opened-DOCX note path.
+    /// A header or footer part that several sections of the source share is
+    /// written once and referenced by each of them. [`write_docx`] cannot tell a
+    /// shared part from equal separate ones and writes a copy per section.
     /// Standalone [`write_docx`] remains model-only for all of these private
     /// hints and does not emit note parts; it does serialize modeled body/running
     /// internal anchors and bookmarks.
@@ -1296,6 +1301,7 @@ impl Document {
                         final_layout: assembled.final_section_column_layout.as_ref(),
                         final_separator: assembled.final_section_column_separator,
                         final_rtl: assembled.final_section_column_rtl,
+                        running_surface_parts: &assembled.running_surface_parts,
                         running_surface_distances: &assembled.running_surface_distances,
                         running_line_spacing: &assembled.running_line_spacing_hints,
                         running_pagination: &assembled.running_pagination_hints,
@@ -1337,6 +1343,7 @@ impl Document {
                         final_layout: state.final_section_column_layout.as_ref(),
                         final_separator: state.final_section_column_separator,
                         final_rtl: state.final_section_column_rtl,
+                        running_surface_parts: &state.running_surface_parts,
                         running_surface_distances: &state.running_surface_distances,
                         running_line_spacing: &state.running_line_spacing_hints,
                         running_pagination: &state.running_pagination_hints,
@@ -11236,6 +11243,31 @@ mod tests {
         assert_eq!(reopened_model.setup.page.margin_top_pt, Some(72.0));
         assert_eq!(reopened_model.setup.page.margin_bottom_pt, Some(36.0));
         assert!(reopened_model.setup.page.landscape);
+    }
+
+    #[cfg(feature = "docx")]
+    #[test]
+    fn legacy_header_copied_into_every_section_is_saved_as_one_part() {
+        // One header story without a section index, shown by both sections.
+        let bytes = synth_doc_with_ccp_plcfhdd_and_plcfsed(
+            "ABCDEabcdeHEAD",
+            [10, 0, 4, 0, 0, 0],
+            &[],
+            &[0, 5, 10],
+            None,
+        );
+        let doc = Document::open(&bytes).unwrap();
+        assert_eq!(doc.header_text(), "HEAD");
+
+        let converted = doc.to_docx();
+        let parts = docx_running_parts(&converted);
+        assert_eq!(parts.len(), 1, "{parts:?}");
+        let document_xml = docx_part(&converted, "word/document.xml");
+        assert_eq!(document_xml.matches("<w:headerReference").count(), 2);
+        assert_eq!(
+            Document::open(&converted).unwrap().text(),
+            "ABCDE\nabcde\nHEAD"
+        );
     }
 
     #[cfg(feature = "docx")]

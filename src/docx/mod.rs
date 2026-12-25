@@ -340,6 +340,8 @@ pub(crate) struct DocxState {
     pub running_table_layout_hints: Vec<crate::model::RunningSurfaceTableLayoutHints>,
     /// Source-only manual column breaks in ordinary section running-surface paragraphs.
     pub running_column_break_offsets: Vec<crate::model::RunningSurfaceColumnBreakHints>,
+    /// Package parts behind each running surface by section.
+    pub running_surface_parts: Vec<crate::model::RunningSurfaceParts>,
     /// Source-only header/footer edge distances by section.
     pub running_surface_distances: Vec<crate::model::RunningSurfaceDistanceHints>,
     /// Source-only resolved explicit tab stops aligned to body model blocks.
@@ -770,6 +772,8 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         running_table_layout_by_model_section(&blocks, &section_header_footers);
     let running_column_break_offsets =
         running_column_breaks_by_model_section(&blocks, &section_header_footers);
+    let running_surface_parts =
+        running_surface_parts_by_model_section(&blocks, &section_header_footers);
     let running_surface_distances =
         running_surface_distances_by_model_section(&blocks, &section_header_footers);
     apply_section_header_footers(&mut blocks, &section_header_footers);
@@ -1019,6 +1023,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         running_table_cell_tab_stops,
         running_table_layout_hints,
         running_column_break_offsets,
+        running_surface_parts,
         running_surface_distances,
         tab_stops,
         column_break_offsets,
@@ -1070,7 +1075,7 @@ struct SectionHeaderFooter {
     first_footer: Vec<Block>,
     even_footer: Vec<Block>,
     /// Package parts behind each surface, in [`SectionHeaderFooter::surfaces`] order.
-    parts: [Vec<String>; 6],
+    parts: crate::model::RunningSurfaceParts,
     line_spacing: crate::model::RunningSurfaceLineSpacingHints,
     pagination: crate::model::RunningSurfacePaginationHints,
     tab_stops: crate::model::RunningSurfaceTabStopHints,
@@ -1657,6 +1662,28 @@ fn running_column_breaks_by_model_section(
     }
     if let (Some(target), Some(source)) = (aligned.last_mut(), sections.last()) {
         *target = source.column_breaks.clone();
+    }
+    aligned
+}
+
+fn running_surface_parts_by_model_section(
+    blocks: &[Block],
+    sections: &[SectionHeaderFooter],
+) -> Vec<crate::model::RunningSurfaceParts> {
+    let section_break_count = blocks
+        .iter()
+        .filter(|block| matches!(block, Block::SectionBreak(_)))
+        .count();
+    let mut aligned = vec![crate::model::RunningSurfaceParts::default(); section_break_count + 1];
+    for (target, source) in aligned
+        .iter_mut()
+        .take(section_break_count)
+        .zip(sections.iter())
+    {
+        *target = source.parts.clone();
+    }
+    if let (Some(target), Some(source)) = (aligned.last_mut(), sections.last()) {
+        *target = source.parts.clone();
     }
     aligned
 }
