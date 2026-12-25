@@ -982,7 +982,7 @@ mod tests {
             }],
             ..Table::default()
         };
-        let row_hints = vec![TableRowPaginationHint { cant_split: false }];
+        let row_hints = vec![TableRowPaginationHint::cant_split(false)];
         let cell_hints = TableCellPaginationHints::new();
         let line_spacing_hints = TableCellLineSpacingHints::new();
         let nested_hints = TableCellNestedPaginationHints::new();
@@ -1017,6 +1017,7 @@ mod tests {
                 nested: Some(&nested_hints),
                 cell_tabs: Some(&tab_stop_hints),
                 default_tab_stop_pt: Some(36.0),
+                headers_break_alone: false,
                 depth: 0,
             },
             geom,

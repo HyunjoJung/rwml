@@ -166,6 +166,15 @@ pub(super) fn row_fragment_height(row: &RowLayout, least: f32) -> f32 {
         .min(row.height)
 }
 
+/// The least height a row needs before a page may break inside or after it.
+fn row_start_height(row: &RowLayout) -> f32 {
+    if row.cant_split {
+        row.height
+    } else {
+        first_row_fragment_height(row)
+    }
+}
+
 enum TableRowFragmentStep {
     MoveToFreshTrack,
     Place {
@@ -268,6 +277,9 @@ struct TableContinuationCursor {
     next_row: usize,
     repeated_headers: Vec<RowLayout>,
     header_rows: usize,
+    /// End of the kept-row group already considered, so that an oversized group
+    /// is not reconsidered at each of its rows.
+    kept_until: usize,
     first_page: Option<usize>,
 }
 
@@ -285,40 +297,53 @@ impl TableContinuationCursor {
             next_row: 0,
             repeated_headers,
             header_rows,
+            kept_until: 0,
             first_page: None,
         }
     }
 
-    /// Start the table on a fresh track when its repeated header fits the
-    /// remaining space but the first body row does not. Otherwise the header
-    /// would be stranded there and then repeated above that row. The w:tblHeader
-    /// definition in ECMA-376 leaves this case open; Word moves both.
-    fn keep_headers_with_first_body_row(
-        &self,
+    /// Move a group of kept rows that is about to start to a fresh track when it
+    /// fits there but not in the remaining space. A group too tall for a fresh
+    /// track breaks where it falls, so this never leaves an empty track behind.
+    fn keep_next_group_together(
+        &mut self,
         pages: &mut Pages,
         cursor: &mut FlowCursor,
         geom: Geom,
+        following_height: f32,
     ) {
-        let Some(body) = self.rows.as_slice().get(self.repeated_headers.len()) else {
-            return;
-        };
-        if self.repeated_headers.is_empty() || !cursor.column_nonempty {
+        if self.next_row < self.kept_until {
             return;
         }
-        let body_height = if body.cant_split {
-            body.height
+        let rows = self.rows.as_slice();
+        let kept = rows.iter().take_while(|row| row.keep_next).count();
+        if kept == 0 {
+            return;
+        }
+        self.kept_until = self.next_row + kept;
+        if !cursor.column_nonempty {
+            return;
+        }
+        let repeated_headers = if self.next_row < self.header_rows {
+            &[]
         } else {
-            first_row_fragment_height(body)
+            self.repeated_headers.as_slice()
         };
-        let fits_from = |top: f32| {
-            let below_headers = self
-                .repeated_headers
+        // Add heights in placement order, so rounding matches `place_row`.
+        let fits_from = |top: f32, headers: &[RowLayout]| {
+            let mut y = headers
                 .iter()
-                .fold(top, |y, header| y + header.height);
-            body_height <= geom.bottom() - below_headers
+                .chain(&rows[..kept])
+                .fold(top, |y, row| y + row.height);
+            y += match rows.get(kept) {
+                Some(row) => row_start_height(row),
+                None => following_height,
+            };
+            y <= geom.bottom()
         };
-        if !fits_from(cursor.y) && fits_from(geom.top()) {
+        if !fits_from(cursor.y, &[]) && fits_from(geom.top(), repeated_headers) {
             cursor.advance(pages, geom);
+            repeat_headers(pages, cursor, repeated_headers);
         }
     }
 
@@ -346,17 +371,22 @@ impl TableContinuationCursor {
 }
 
 /// Paginate a table: place every row, repeating the header rows after each break.
+/// `following_height` is what a kept last row needs below the table.
 fn place_table(
     pages: &mut Pages,
     cursor: &mut FlowCursor,
     rows: Vec<RowLayout>,
     header_rows: usize,
     geom: Geom,
+    following_height: f32,
 ) -> Option<usize> {
     let mut table = TableContinuationCursor::new(rows, header_rows, geom);
-    table.keep_headers_with_first_body_row(pages, cursor, geom);
-    while table.place_next(pages, cursor, geom) {}
-    table.first_page()
+    loop {
+        table.keep_next_group_together(pages, cursor, geom, following_height);
+        if !table.place_next(pages, cursor, geom) {
+            return table.first_page();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -615,6 +645,30 @@ struct BlockPaginationMetrics {
     last_line_extent: f32,
     total_height: f32,
     is_paragraph: bool,
+    table: Option<TableKeepMetrics>,
+}
+
+/// What a table needs directly below a paragraph that is kept with it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TableKeepMetrics {
+    /// The leading kept rows plus the start of the first row that is not kept.
+    leading_height: f32,
+    /// Every row is kept, so the group continues into the next block.
+    continues_below: bool,
+}
+
+impl TableKeepMetrics {
+    fn new(rows: &[RowLayout]) -> Option<Self> {
+        if rows.is_empty() {
+            return None;
+        }
+        let kept = rows.iter().take_while(|row| row.keep_next).count();
+        let kept_height = rows[..kept].iter().map(|row| row.height).sum::<f32>();
+        Some(Self {
+            leading_height: kept_height + rows.get(kept).map_or(0.0, row_start_height),
+            continues_below: kept == rows.len(),
+        })
+    }
 }
 
 struct BlockPaginationMetricAccumulator {
@@ -624,6 +678,7 @@ struct BlockPaginationMetricAccumulator {
     first_line_extent: Option<f32>,
     last_line_extent: f32,
     is_paragraph: bool,
+    table: Option<TableKeepMetrics>,
 }
 
 impl Default for BlockPaginationMetricAccumulator {
@@ -635,6 +690,7 @@ impl Default for BlockPaginationMetricAccumulator {
             first_line_extent: None,
             last_line_extent: 0.0,
             is_paragraph: true,
+            table: None,
         }
     }
 }
@@ -654,6 +710,11 @@ impl BlockPaginationMetricAccumulator {
             }
             FlowItem::BlockStart { .. } => unreachable!("block span excludes next anchor"),
             FlowItem::TopBottomBand { .. } => {}
+            FlowItem::Table { rows, .. } => {
+                self.is_paragraph = false;
+                self.table = TableKeepMetrics::new(rows);
+                self.extent += rows.iter().map(|row| row.height).sum::<f32>();
+            }
             FlowItem::PaginationBoundary
             | FlowItem::Row(_)
             | FlowItem::PageBreak
@@ -662,7 +723,6 @@ impl BlockPaginationMetricAccumulator {
             | FlowItem::SectionColumnLayout(_)
             | FlowItem::SectionColumnRtl
             | FlowItem::SectionBreak(_)
-            | FlowItem::Table { .. }
             | FlowItem::Picture { .. }
             | FlowItem::Chart { .. } => self.is_paragraph = false,
         }
@@ -682,6 +742,7 @@ impl BlockPaginationMetricAccumulator {
             is_paragraph: self.is_paragraph && !self.line_heights.is_empty(),
             line_heights: self.line_heights,
             line_fit_heights: self.line_fit_heights,
+            table: self.table,
         }
     }
 }
@@ -781,6 +842,7 @@ fn table_flow_items_equivalent(left: &FlowItem, right: &FlowItem) -> bool {
 fn row_layouts_equivalent(left: &RowLayout, right: &RowLayout) -> bool {
     same_f32(left.height, right.height)
         && left.cant_split == right.cant_split
+        && left.keep_next == right.keep_next
         && left.border == right.border
         && left.table_id == right.table_id
         && left.cells.len() == right.cells.len()
@@ -1172,21 +1234,26 @@ fn admit_block_start(
     block_projection.record_pending_page(pages.len().saturating_sub(1));
     if let Some(metric) = input.metric {
         if input.pagination.keep_next {
-            let chain_height = if continues_keep_chain {
+            let chain = if continues_keep_chain || !metric.is_paragraph {
                 None
             } else {
-                keep_next_chain_height(input.item_index, input.block_metrics, input.columns_by_item)
+                keep_next_chain(input.item_index, input.block_metrics, input.columns_by_item)
             };
-            if let Some(height) = chain_height {
+            // Word also starts a group with a table on a fresh page when it cannot
+            // fit there, which strands its first paragraph above the table. Break
+            // such a group where it falls instead.
+            if let Some(chain) = chain.as_ref().filter(|chain| {
+                !chain.reaches_table || chain.height <= track.geom.bottom() - track.geom.top()
+            }) {
                 move_to_fresh_column_for_required_height(
                     pages,
                     &mut track.cursor,
-                    height,
+                    chain.height,
                     track.geom,
                     block_exclusions.active_bands(),
                 );
             }
-            if continues_keep_chain || chain_height.is_some() {
+            if continues_keep_chain || chain.is_some() {
                 // ECMA-376 §17.3.1.14: an oversized keepNext group starts on a
                 // fresh page, then breaks as needed. Admit its bounded chain
                 // once, instead of moving each smaller suffix independently.
@@ -1843,35 +1910,60 @@ fn block_pagination_metrics(items: &[FlowItem]) -> Vec<Option<BlockPaginationMet
     metrics
 }
 
-fn keep_next_chain_height(
+struct KeepNextChain {
+    height: f32,
+    reaches_table: bool,
+}
+
+/// Measure the blocks from `start` that must share a page: each kept paragraph,
+/// then the first line of the paragraph or the leading rows of the table after
+/// them. In Word a kept paragraph holds on to a following table, and a table
+/// whose last row is kept holds on to the block below it.
+fn keep_next_chain(
     start: usize,
     metrics: &[Option<BlockPaginationMetrics>],
     columns_by_item: &[Option<u16>],
-) -> Option<f32> {
+) -> Option<KeepNextChain> {
     const MAX_KEEP_NEXT_CHAIN: usize = 32;
 
     let chain_columns = columns_by_item.get(start).copied().flatten();
     let mut current = start;
     let mut height = 0.0;
+    let mut reaches_table = false;
     for _ in 0..MAX_KEEP_NEXT_CHAIN {
         let metric = metrics.get(current)?.as_ref()?;
-        if !metric.is_paragraph || !metric.pagination.keep_next {
+        if let Some(table) = metric.table {
+            reaches_table = true;
+            if !table.continues_below {
+                return Some(KeepNextChain {
+                    height: height + table.leading_height,
+                    reaches_table,
+                });
+            }
+        } else if !metric.is_paragraph {
             return None;
+        } else if !metric.pagination.keep_next {
+            return Some(KeepNextChain {
+                height: height + metric.first_line_extent,
+                reaches_table,
+            });
         }
         height += metric.total_height;
-        let next = metric.next_start?;
-        if columns_by_item.get(next).copied().flatten() != chain_columns {
-            return None;
-        }
-        let next_metric = metrics.get(next)?.as_ref()?;
-        if !next_metric.is_paragraph {
-            return None;
-        }
-        if next_metric.pagination.keep_next {
-            current = next;
-        } else {
-            return Some(height + next_metric.first_line_extent);
-        }
+        let next = metric.next_start.filter(|next| {
+            columns_by_item.get(*next).copied().flatten() == chain_columns
+                && metrics
+                    .get(*next)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|next| next.is_paragraph || next.table.is_some())
+        });
+        let Some(next) = next else {
+            // Nothing below can join the group, but the table's own rows still do.
+            return metric.table.map(|table| KeepNextChain {
+                height: height - metric.total_height + table.leading_height,
+                reaches_table,
+            });
+        };
+        current = next;
     }
     None
 }
@@ -2210,8 +2302,22 @@ fn paginate_with_state(
             FlowItem::Table { rows, header_rows } => {
                 let cursor = &mut active_track.cursor;
                 let fallback_page = pages.len().saturating_sub(1);
-                let first_page = place_table(&mut pages, cursor, rows, header_rows, active_geom)
-                    .unwrap_or(fallback_page);
+                let following_height = block_cursor
+                    .current_block_start
+                    .and_then(|start| plan.block_metrics.get(start)?.as_ref()?.next_start)
+                    .and_then(|next| {
+                        keep_next_chain(next, &plan.block_metrics, &plan.columns_by_item)
+                    })
+                    .map_or(0.0, |chain| PARA_GAP + chain.height);
+                let first_page = place_table(
+                    &mut pages,
+                    cursor,
+                    rows,
+                    header_rows,
+                    active_geom,
+                    following_height,
+                )
+                .unwrap_or(fallback_page);
                 block_projection.record_pending_page(first_page);
             }
             FlowItem::PageBreak => {
@@ -2522,6 +2628,7 @@ mod tests {
                 border_edges: CellBorderEdges::outer(),
             }],
             cant_split: true,
+            keep_next: false,
             border: TableBorderPaints::default(),
             table_id: Some(7),
         };
@@ -2584,6 +2691,7 @@ mod tests {
                 border_edges: CellBorderEdges::outer(),
             }],
             cant_split: false,
+            keep_next: false,
             border: TableBorderPaints::default(),
             table_id: Some(table_id),
         };
@@ -3634,6 +3742,7 @@ mod tests {
                 last_line_extent: 30.0,
                 total_height: 30.0,
                 is_paragraph: true,
+                table: None,
             }),
             None,
             Some(BlockPaginationMetrics {
@@ -3645,6 +3754,7 @@ mod tests {
                 last_line_extent: 20.0,
                 total_height: 20.0,
                 is_paragraph: true,
+                table: None,
             }),
         ];
         let columns = vec![Some(1); metrics.len()];
@@ -3926,7 +4036,7 @@ mod tests {
             }],
             ..Table::default()
         };
-        let rows = vec![TableRowPaginationHint { cant_split: false }];
+        let rows = vec![TableRowPaginationHint::cant_split(false)];
         let cells = vec![vec![vec![Some(PaginationHint {
             keep_lines: true,
             ..PaginationHint::default()
@@ -3945,6 +4055,7 @@ mod tests {
             nested: Some(&nested),
             cell_tabs: Some(&cell_tabs),
             default_tab_stop_pt: Some(36.0),
+            headers_break_alone: false,
             depth: 0,
         };
         let geom = Geom::from_setup(&PageSetup::default());

@@ -441,6 +441,19 @@ pub(crate) struct PaginationHint {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TableRowPaginationHint {
     pub(crate) cant_split: bool,
+    /// Word keeps a row with the next one when the first paragraph of its first
+    /// cell has `w:keepNext`. The other cells and paragraphs do not matter.
+    pub(crate) keep_next: bool,
+}
+
+#[cfg(test)]
+impl TableRowPaginationHint {
+    pub(crate) fn cant_split(cant_split: bool) -> Self {
+        Self {
+            cant_split,
+            ..Self::default()
+        }
+    }
 }
 
 pub(crate) type TableCellPaginationHints = Vec<Vec<Vec<Option<PaginationHint>>>>;

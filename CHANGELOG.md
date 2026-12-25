@@ -124,9 +124,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a picture in the last row was the most visible case, and became common in
   0.1.6, which reads omitted top and bottom cell margins as zero. Page layout is
   unchanged.
-- PDF tables no longer leave a repeating header row alone at the bottom of a page.
-  When the first body row does not fit below it, the header moves with that row,
-  as in Word.
+- PDF output keeps a table caption, a repeating header row and the start of the
+  first body row on one page, as Word does. Paragraphs with `w:keepNext` before
+  a table now move with it, and a row whose first cell starts with a
+  `w:keepNext` paragraph stays with the next row or with the block below the
+  table. Page breaks can change in documents with captioned tables. A header
+  row alone is not held in documents saved in a compatibility mode below 15 or
+  in legacy `.doc` files, where Word also leaves it behind. A group too tall for
+  a whole page still breaks where it falls.
 
 ### Security
 

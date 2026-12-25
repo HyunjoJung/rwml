@@ -3373,6 +3373,8 @@ impl Document {
                         running_tab_stops: &assembled.running_tab_stops,
                         running_table_cell_tab_stops: &assembled.running_table_cell_tab_stops,
                         running_surface_distances: &assembled.running_surface_distances,
+                        // Word lays out binary documents in a compatibility mode.
+                        table_headers_break_alone: true,
                         ..render::SourceRenderHints::default()
                     },
                 )
@@ -3470,6 +3472,7 @@ impl Document {
                         running_table_cell_tab_stops: &d.running_table_cell_tab_stops,
                         running_surface_distances: &d.running_surface_distances,
                         default_tab_stop_pt: d.default_tab_stop_pt,
+                        table_headers_break_alone: d.compatibility_mode < 15,
                     },
                 )
             }
@@ -17562,6 +17565,81 @@ mod tests {
             assert!(reopened_hint(&modern_docx).cant_split);
             assert!(!reopened_hint(&modern_off_docx).cant_split);
         }
+    }
+
+    /// `seeds` paragraphs, a caption, then a repeated header row and an unsplittable
+    /// body row of three lines.
+    #[cfg(feature = "render")]
+    fn legacy_captioned_table_doc(seeds: usize, keep_caption: bool) -> Vec<u8> {
+        let mut text = String::new();
+        let mut runs = Vec::new();
+        let mut push = |content: &str, properties: &[u8], in_table: bool| {
+            text.push_str(content);
+            let mut grpprl = Vec::new();
+            if in_table {
+                grpprl.extend_from_slice(&[0x16, 0x24, 0x01]); // sprmPFInTable
+            }
+            push_legacy_pagination_fixture_spacing(&mut grpprl);
+            grpprl.extend_from_slice(properties);
+            runs.push(SyntheticPapxRun {
+                cp_lim: text.encode_utf16().count() as u32,
+                grpprl,
+            });
+        };
+        let mut row_end = vec![0x17, 0x24, 0x01]; // sprmPFTtp
+        row_end.extend_from_slice(&[0x08, 0xD6, 0x1A, 0x00, 0x01, 0x00, 0x00, 0xD0, 0x07]);
+        row_end.extend_from_slice(&[0; 20]); // sprmTDefTable: one 2000-twip cell
+        let header_end = [row_end.as_slice(), &[0x04, 0x34, 0x01]].concat(); // sprmTTableHeader
+        let body_end = [row_end.as_slice(), &[0x66, 0x34, 0x01]].concat(); // sprmTFCantSplit
+        push(&"seed\r".repeat(seeds), &[], false);
+        push("caption\r", &[0x06, 0x24, u8::from(keep_caption)], false); // sprmPFKeepFollow
+        push("head\u{7}", &[], true);
+        push("\u{7}", &header_end, true);
+        push("one\rtwo\rthree\u{7}", &[], true);
+        push("\u{7}", &body_end, true);
+        push("after\r", &[], false);
+        let text_end = text.encode_utf16().count() as u32;
+        synth_doc_with_ccp_and_tables(
+            &text,
+            "",
+            0x00C1,
+            0,
+            0,
+            [text_end, 0, 0, 0, 0, 0],
+            SyntheticDocTables {
+                papx_runs: Some(&runs),
+                ..SyntheticDocTables::default()
+            },
+        )
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn legacy_doc_keeps_a_caption_but_not_a_header_with_the_table_body() {
+        let fonts = vec![rwml_fonts::noto_sans_kr_subset().to_vec()];
+        let mut plain_captions_left = 0;
+        let mut headers_left = 0;
+        for seeds in 20..45 {
+            // Pages of the caption and of the first table row.
+            let first_pages = |layout: LayoutPages| {
+                let page = |index: usize| layout.block_pages[index].unwrap();
+                (page(seeds), page(seeds + 1))
+            };
+            let open = |keep| Document::open(&legacy_captioned_table_doc(seeds, keep)).unwrap();
+            let kept = open(true);
+            assert_eq!(kept.model().blocks.len(), seeds + 3);
+            let (caption, header) = first_pages(kept.layout_pages_with_fonts(&fonts).unwrap());
+            assert_eq!(caption, header, "{seeds} seeds");
+            let (caption, header) =
+                first_pages(open(false).layout_pages_with_fonts(&fonts).unwrap());
+            plain_captions_left += usize::from(caption < header);
+            // A model carries no compatibility mode, so it follows current Word.
+            let (_, model_header) =
+                first_pages(layout_pages_with_fonts(&kept.model(), &fonts).unwrap());
+            headers_left += usize::from(header < model_header);
+        }
+        assert!(plain_captions_left > 0, "a plain caption can stay behind");
+        assert!(headers_left > 0, "Word leaves the header in older layouts");
     }
 
     #[cfg(feature = "render")]

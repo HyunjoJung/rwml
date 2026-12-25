@@ -379,6 +379,9 @@ pub(crate) struct DocxState {
     /// Renderer-only document default tab interval from `word/settings.xml`.
     #[cfg(feature = "render")]
     pub default_tab_stop_pt: Option<f32>,
+    /// Renderer-only Word layout version from `word/settings.xml`.
+    #[cfg(feature = "render")]
+    pub compatibility_mode: u32,
     /// Exact running header/footer records parsed from referenced `.docx` parts.
     pub header_footers: Vec<HeaderFooter>,
     /// Core metadata parsed from `docProps/core.xml`.
@@ -470,6 +473,10 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         .unwrap_or_default();
     #[cfg(feature = "render")]
     let default_tab_stop_pt = settings_xml.as_deref().and_then(parse_default_tab_stop_pt);
+    #[cfg(feature = "render")]
+    let compatibility_mode = settings_xml
+        .as_deref()
+        .map_or(DEFAULT_COMPATIBILITY_MODE, parse_compatibility_mode);
     let document_properties = DocumentPropertyRefs {
         core: &core_properties,
         custom: &custom_property_fields,
@@ -1045,6 +1052,8 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         table_cell_tab_stops,
         #[cfg(feature = "render")]
         default_tab_stop_pt,
+        #[cfg(feature = "render")]
+        compatibility_mode,
         header_footers,
         core_properties,
         fields,
@@ -4931,6 +4940,30 @@ fn parse_document_id(xml: &str) -> Option<String> {
     None
 }
 
+/// The `compatibilityMode` setting ([MS-DOCX] 2.2.1): 15 is the layout of Word
+/// 2013 and later. Word reads a document without it as Word 2007, mode 12.
+#[cfg(any(feature = "render", test))]
+fn parse_compatibility_mode(xml: &str) -> u32 {
+    let mut r = Reader::from_str(xml);
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if local(e.name().as_ref()) == b"compatSetting"
+                    && attr_local(&e, b"name").as_deref() == Some("compatibilityMode") =>
+            {
+                if let Some(mode) = attr_local(&e, b"val").and_then(|v| v.trim().parse().ok()) {
+                    return mode;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => return DEFAULT_COMPATIBILITY_MODE,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(any(feature = "render", test))]
+const DEFAULT_COMPATIBILITY_MODE: u32 = 12;
+
 #[cfg(any(feature = "render", test))]
 fn parse_default_tab_stop_pt(xml: &str) -> Option<f32> {
     let mut r = Reader::from_str(xml);
@@ -5809,8 +5842,8 @@ pub(crate) fn toggle_on(val: Option<String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        custom_xml_item_id, normalize_part, parse_default_tab_stop_pt, parse_document_id,
-        parse_rels, toggle_on, MAX_REL_RECORDS,
+        custom_xml_item_id, normalize_part, parse_compatibility_mode, parse_default_tab_stop_pt,
+        parse_document_id, parse_rels, toggle_on, MAX_REL_RECORDS,
     };
     use super::{running_surface_distances_by_model_section, SectionHeaderFooter};
     use crate::model::{Block, RunningSurfaceDistanceHints, SectionSetup};
@@ -5940,6 +5973,24 @@ mod tests {
             parse_document_id(alternate_prefix).as_deref(),
             Some("6ECD4467")
         );
+    }
+
+    #[test]
+    fn parse_compatibility_mode_defaults_to_word_2007() {
+        let settings =
+            |inner: &str| format!("<w:settings><w:compat>{inner}</w:compat></w:settings>");
+        let mode = |value: &str| {
+            format!(r#"<w:compatSetting w:name="compatibilityMode" w:val="{value}"/>"#)
+        };
+        let other = r#"<w:compatSetting w:name="enableOpenTypeFeatures" w:val="1"/>"#;
+        assert_eq!(
+            parse_compatibility_mode(&settings(&format!("{other}{}", mode("15")))),
+            15
+        );
+        assert_eq!(parse_compatibility_mode(&settings(&mode("14"))), 14);
+        for missing in [settings(""), settings(other), settings(&mode("x"))] {
+            assert_eq!(parse_compatibility_mode(&missing), 12);
+        }
     }
 
     #[test]

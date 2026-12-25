@@ -211,15 +211,22 @@ fn nested_row_visual_lines(
     state: &mut CellShapeState,
 ) -> Vec<LineLayout> {
     let mut lines = Vec::new();
+    let mut header_group = None;
     for mut row in rows {
         if lines.len() >= MAX_CELL_LINES {
             break;
         }
         let keep_whole = row.cant_split && row.height <= max_height;
-        let group = row
-            .cant_split
-            .then(|| state.allocate_cant_split_group())
-            .flatten();
+        // A repeated header shares one unsplittable group with the start of the
+        // first body row, as in a top-level table.
+        let mut group = header_group.take();
+        if group.is_none() && (row.cant_split || row.keep_next) {
+            group = state.allocate_cant_split_group();
+        }
+        let keeps_group = row.cant_split || row.keep_next;
+        if row.keep_next {
+            header_group = group;
+        }
         // Every fragment repeats all cells of the row, so a long cell beside many others
         // is cut into fewer, taller fragments.
         let fragments = (MAX_NESTED_ROW_FRAGMENT_CELLS / row.cells.len().max(1)).max(1);
@@ -250,6 +257,9 @@ fn nested_row_visual_lines(
             );
             line.cell_cant_split_group = group;
             lines.push(line);
+            if !keeps_group {
+                group = None;
+            }
             if lines.len() >= MAX_CELL_LINES {
                 break;
             }
@@ -267,6 +277,7 @@ fn shape_nested_table(
     table: &Table,
     hints: Option<&TablePaginationHints>,
     default_tab_stop_pt: Option<f32>,
+    headers_break_alone: bool,
     inner_width: f32,
     max_height: f32,
     depth: u32,
@@ -292,6 +303,7 @@ fn shape_nested_table(
             nested: hints.map(|hints| &hints.nested),
             cell_tabs: hints.map(|hints| &hints.cell_tabs),
             default_tab_stop_pt,
+            headers_break_alone,
             depth,
         },
         lists,
@@ -311,7 +323,7 @@ pub(super) fn shape_cell(
     capture: &mut LayoutCapture,
 ) -> Vec<LineLayout> {
     shape_cell_with_pagination(
-        cell, None, None, None, None, None, inner_w, depth, cx, capture,
+        cell, None, None, None, None, None, false, inner_w, depth, cx, capture,
     )
 }
 
@@ -324,6 +336,7 @@ pub(super) fn shape_cell_with_pagination(
     tab_stops: Option<&[Vec<TabStop>]>,
     nested_pagination: Option<&[Option<TablePaginationHints>]>,
     default_tab_stop_pt: Option<f32>,
+    headers_break_alone: bool,
     inner_w: f32,
     depth: u32,
     cx: &mut TextCx<'_>,
@@ -337,6 +350,7 @@ pub(super) fn shape_cell_with_pagination(
         tab_stops,
         nested_pagination,
         default_tab_stop_pt,
+        headers_break_alone,
         inner_w,
         (PAGE_H - 2.0 * MARGIN).max(1.0),
         depth,
@@ -354,6 +368,7 @@ fn shape_cell_with_pagination_and_lists(
     tab_stops: Option<&[Vec<TabStop>]>,
     nested_pagination: Option<&[Option<TablePaginationHints>]>,
     default_tab_stop_pt: Option<f32>,
+    headers_break_alone: bool,
     inner_w: f32,
     max_visual_height: f32,
     depth: u32,
@@ -372,6 +387,7 @@ fn shape_cell_with_pagination_and_lists(
         tab_stops,
         nested_pagination,
         default_tab_stop_pt,
+        headers_break_alone,
         inner_w,
         max_visual_height,
         depth,
@@ -433,6 +449,7 @@ fn shape_cell_in_scope(
     tab_stops: Option<&[Vec<TabStop>]>,
     nested_pagination: Option<&[Option<TablePaginationHints>]>,
     default_tab_stop_pt: Option<f32>,
+    headers_break_alone: bool,
     inner_w: f32,
     max_visual_height: f32,
     depth: u32,
@@ -520,6 +537,7 @@ fn shape_cell_in_scope(
                     t,
                     table_pagination,
                     default_tab_stop_pt,
+                    headers_break_alone,
                     inner_w,
                     max_visual_height,
                     depth + 1,
@@ -569,6 +587,8 @@ pub(super) struct TablePaginationView<'a> {
     pub(super) nested: Option<&'a TableCellNestedPaginationHints>,
     pub(super) cell_tabs: Option<&'a TableCellTabStopHints>,
     pub(super) default_tab_stop_pt: Option<f32>,
+    /// Allow a page break between the repeated header and the first body row.
+    pub(super) headers_break_alone: bool,
     pub(super) depth: u32,
 }
 
@@ -743,6 +763,8 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
             edges
         };
 
+    let header_rows = t.header_rows.min(grid.len());
+    let body_follows_headers = header_rows < grid.len();
     // Pass 2: shape each cell richly at its column width and build the rows.
     let mut rows: Vec<RowLayout> = Vec::with_capacity(grid.len());
     for (row_index, placed_row) in grid.into_iter().enumerate() {
@@ -840,6 +862,7 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
                         direct_tab_stops,
                         direct_nested_pagination,
                         pagination.default_tab_stop_pt,
+                        pagination.headers_break_alone,
                         (width - insets.left - insets.right).max(1.0),
                         (geom.bottom() - geom.top() - insets.top - insets.bottom).max(1.0),
                         pagination.depth,
@@ -867,14 +890,20 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
         }
         // A minimum row height so empty rows still draw a band.
         row_h = row_h.max(14.0);
+        let row_pagination = pagination.rows.and_then(|rows| rows.get(row_index));
+        // Word does not keep the rows of a nested table together this way.
+        let row_keeps_next =
+            pagination.depth == 0 && row_pagination.is_some_and(|row| row.keep_next);
         rows.push(RowLayout {
             height: row_h,
             cells,
-            cant_split: pagination
-                .rows
-                .and_then(|rows| rows.get(row_index))
-                .map(|row| row.cant_split)
-                .unwrap_or(true),
+            cant_split: row_pagination.is_none_or(|row| row.cant_split),
+            // Word also keeps repeated headers with the first body row, which the
+            // w:tblHeader definition in ECMA-376 leaves open.
+            keep_next: row_keeps_next
+                || (row_index < header_rows
+                    && body_follows_headers
+                    && !pagination.headers_break_alone),
             border,
             table_id: Some(table_id),
         });
@@ -883,7 +912,6 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
     for row in &mut rows {
         row.border = border;
     }
-    let header_rows = t.header_rows.min(rows.len());
     out.push(FlowItem::Table { rows, header_rows });
 }
 
@@ -905,9 +933,13 @@ pub(super) fn legal_cell_split(lines: &[LineLayout], cut: usize) -> bool {
             return false;
         }
     }
-    let (Some(before), Some(after)) = (lines[cut - 1].cell_paragraph, lines[cut].cell_paragraph)
-    else {
+    let Some(before) = lines[cut - 1].cell_paragraph else {
         return true;
+    };
+    let Some(after) = lines[cut].cell_paragraph else {
+        // w:keepNext also holds a paragraph to a nested table directly below it.
+        return !(before.pagination.keep_next
+            && matches!(lines[cut].cell_visual, Some(CellVisual::NestedRow { .. })));
     };
     if before.scope_id != after.scope_id {
         return true;
@@ -975,6 +1007,7 @@ fn fit_forced_cell_visual_to_budget(lines: &mut [LineLayout], budget: f32) {
 
 pub(super) fn split_row(row: RowLayout, avail: f32) -> (RowLayout, Option<RowLayout>) {
     let cant_split = row.cant_split;
+    let keep_next = row.keep_next;
     let border = row.border;
     let table_id = row.table_id;
     let mut frag_cells = Vec::with_capacity(row.cells.len());
@@ -1057,6 +1090,7 @@ pub(super) fn split_row(row: RowLayout, avail: f32) -> (RowLayout, Option<RowLay
         height: avail,
         cells: frag_cells,
         cant_split,
+        keep_next,
         border,
         table_id,
     };
@@ -1069,6 +1103,7 @@ pub(super) fn split_row(row: RowLayout, avail: f32) -> (RowLayout, Option<RowLay
             height: rest_h.max(14.0),
             cells: rest_cells,
             cant_split,
+            keep_next,
             border,
             table_id,
         };

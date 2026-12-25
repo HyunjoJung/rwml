@@ -2834,6 +2834,11 @@ impl<'a, 'l> Asm<'a, 'l> {
             let def = self.papx.table_def_at(fc).cloned();
             let header = self.papx.table_header_at(fc);
             let bidi_visual = self.papx.table_bidi_visual_at(fc);
+            let leading_keep_next = self
+                .cur_row_cells
+                .first()
+                .and_then(|cell| cell.pagination.first().copied().flatten())
+                .is_some_and(|hint| hint.keep_next);
             let row = RowBuild {
                 cells: std::mem::take(&mut self.cur_row_cells),
                 def,
@@ -2841,6 +2846,7 @@ impl<'a, 'l> Asm<'a, 'l> {
             };
             let row_pagination = TableRowPaginationHint {
                 cant_split: self.papx.table_cant_split_at(fc),
+                keep_next: leading_keep_next,
             };
             if self
                 .cur_table_bidi_visual
@@ -3964,10 +3970,10 @@ mod tests {
             assembled.table_row_pagination,
             vec![
                 vec![
-                    TableRowPaginationHint { cant_split: true },
-                    TableRowPaginationHint { cant_split: false },
+                    TableRowPaginationHint::cant_split(true),
+                    TableRowPaginationHint::cant_split(false),
                 ],
-                vec![TableRowPaginationHint { cant_split: true }],
+                vec![TableRowPaginationHint::cant_split(true)],
             ]
         );
         assert_eq!(assembled.table_cell_pagination[0].len(), 2);

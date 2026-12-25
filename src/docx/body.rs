@@ -2460,10 +2460,14 @@ struct BlockBatch {
     nested_tables: Vec<Option<TablePaginationHints>>,
     tab_stops: Vec<Vec<TabStop>>,
     column_break_offsets: Vec<Vec<usize>>,
+    /// `w:keepNext` of the first source paragraph, kept even when that paragraph
+    /// is empty and leaves no block.
+    leading_keep_next: Option<bool>,
 }
 
 impl BlockBatch {
     fn push_table(&mut self, block: Block, pagination: TablePaginationHints) {
+        self.leading_keep_next.get_or_insert(false);
         self.blocks.push(block);
         self.pagination.push(None);
         self.line_spacing.push(None);
@@ -2479,6 +2483,7 @@ impl BlockBatch {
         self.nested_tables.extend(other.nested_tables);
         self.tab_stops.extend(other.tab_stops);
         self.column_break_offsets.extend(other.column_break_offsets);
+        self.leading_keep_next = self.leading_keep_next.or(other.leading_keep_next);
     }
 
     fn append_to(
@@ -3014,6 +3019,7 @@ fn read_paragraph_block_batch(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> Blo
         nested_tables,
         tab_stops,
         column_break_offsets: data.column_break_offsets,
+        leading_keep_next: Some(data.pagination.keep_next),
     }
 }
 
@@ -6611,6 +6617,7 @@ struct CellRaw {
     width_pct_declared: bool,
     margins: CellMarginSpec,
     style_regions: Option<CellStyleRegionSpec>,
+    leading_keep_next: bool,
 }
 
 struct RowRaw {
@@ -6651,9 +6658,10 @@ impl RowProps {
         }
     }
 
-    fn pagination(self, style_cant_split: Option<bool>) -> TableRowPaginationHint {
+    fn pagination(self, style_cant_split: Option<bool>, keep_next: bool) -> TableRowPaginationHint {
         TableRowPaginationHint {
             cant_split: self.cant_split.or(style_cant_split).unwrap_or(false),
+            keep_next,
         }
     }
 }
@@ -6764,7 +6772,8 @@ fn read_table(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> (Table, TablePagina
             let style_cant_split = ctx
                 .styles
                 .table_row_cant_split_for_regions(props.style_id.as_deref(), regions);
-            row.props.pagination(style_cant_split)
+            let keep_next = row.cells.first().is_some_and(|cell| cell.leading_keep_next);
+            row.props.pagination(style_cant_split, keep_next)
         })
         .collect();
     let style_cell_props = ctx.styles.table_cell_props(props.style_id.as_deref());
@@ -8050,6 +8059,7 @@ fn read_cell(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> CellRaw {
             width_pct_declared: false,
             margins: CellMarginSpec::default(),
             style_regions: None,
+            leading_keep_next: false,
         };
     }
     let mut blocks = Vec::new();
@@ -8058,13 +8068,16 @@ fn read_cell(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> CellRaw {
     let mut nested_tables = Vec::new();
     let mut tab_stops = Vec::new();
     let mut column_break_offsets = Vec::new();
+    let mut leading_keep_next = None;
     let mut tc: Option<TcPr> = None;
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"tcPr" => tc = Some(read_tcpr(r)),
                 b"p" => {
-                    read_paragraph_block_batch(r, ctx, depth + 1).append_to(
+                    let batch = read_paragraph_block_batch(r, ctx, depth + 1);
+                    leading_keep_next = leading_keep_next.or(batch.leading_keep_next);
+                    batch.append_to(
                         &mut blocks,
                         &mut pagination,
                         &mut line_spacing,
@@ -8074,6 +8087,7 @@ fn read_cell(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> CellRaw {
                     );
                 }
                 b"tbl" => {
+                    leading_keep_next.get_or_insert(false);
                     if let Some((table, table_pagination)) = read_table_block(r, ctx, depth + 1) {
                         pagination.push(None);
                         line_spacing.push(None);
@@ -8084,7 +8098,9 @@ fn read_cell(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> CellRaw {
                     }
                 }
                 b"sdt" | b"sdtContent" | b"customXml" | b"smartTag" | b"ins" | b"moveTo" => {
-                    read_blocks_with_pagination(r, ctx, depth + 1).append_to(
+                    let batch = read_blocks_with_pagination(r, ctx, depth + 1);
+                    leading_keep_next = leading_keep_next.or(batch.leading_keep_next);
+                    batch.append_to(
                         &mut blocks,
                         &mut pagination,
                         &mut line_spacing,
@@ -8093,17 +8109,23 @@ fn read_cell(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> CellRaw {
                         &mut column_break_offsets,
                     );
                 }
-                b"AlternateContent" => read_cell_alternate_content(r, ctx, depth + 1, &mut tc)
-                    .append_to(
+                b"AlternateContent" => {
+                    let batch = read_cell_alternate_content(r, ctx, depth + 1, &mut tc);
+                    leading_keep_next = leading_keep_next.or(batch.leading_keep_next);
+                    batch.append_to(
                         &mut blocks,
                         &mut pagination,
                         &mut line_spacing,
                         &mut nested_tables,
                         &mut tab_stops,
                         &mut column_break_offsets,
-                    ),
+                    );
+                }
                 _ => skip_subtree(r),
             },
+            Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"p" => {
+                leading_keep_next.get_or_insert(false);
+            }
             Ok(Event::End(_)) | Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
@@ -8137,6 +8159,7 @@ fn read_cell(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> CellRaw {
         width_pct_declared: tc.width_pct_declared,
         margins: tc.margins,
         style_regions: tc.style_regions,
+        leading_keep_next: leading_keep_next.unwrap_or(false),
     }
 }
 
@@ -9027,12 +9050,12 @@ mod tests {
         assert_eq!(
             table_rows[1],
             vec![
-                TableRowPaginationHint { cant_split: false },
-                TableRowPaginationHint { cant_split: true },
-                TableRowPaginationHint { cant_split: false },
-                TableRowPaginationHint { cant_split: false },
-                TableRowPaginationHint { cant_split: false },
-                TableRowPaginationHint { cant_split: true },
+                TableRowPaginationHint::cant_split(false),
+                TableRowPaginationHint::cant_split(true),
+                TableRowPaginationHint::cant_split(false),
+                TableRowPaginationHint::cant_split(false),
+                TableRowPaginationHint::cant_split(false),
+                TableRowPaginationHint::cant_split(true),
             ]
         );
         assert!(table_rows[2].is_empty());
@@ -9086,15 +9109,15 @@ mod tests {
             table_rows,
             vec![
                 vec![
-                    TableRowPaginationHint { cant_split: true },
-                    TableRowPaginationHint { cant_split: false },
+                    TableRowPaginationHint::cant_split(true),
+                    TableRowPaginationHint::cant_split(false),
                 ],
                 vec![
-                    TableRowPaginationHint { cant_split: false },
-                    TableRowPaginationHint { cant_split: true },
+                    TableRowPaginationHint::cant_split(false),
+                    TableRowPaginationHint::cant_split(true),
                 ],
-                vec![TableRowPaginationHint { cant_split: true }],
-                vec![TableRowPaginationHint { cant_split: false }],
+                vec![TableRowPaginationHint::cant_split(true)],
+                vec![TableRowPaginationHint::cant_split(false)],
             ]
         );
     }
@@ -9127,8 +9150,8 @@ mod tests {
         assert_eq!(
             table_rows,
             vec![vec![
-                TableRowPaginationHint { cant_split: true },
-                TableRowPaginationHint { cant_split: false },
+                TableRowPaginationHint::cant_split(true),
+                TableRowPaginationHint::cant_split(false),
             ]]
         );
     }
@@ -9164,10 +9187,10 @@ mod tests {
         assert_eq!(
             table_rows,
             vec![vec![
-                TableRowPaginationHint { cant_split: true },
-                TableRowPaginationHint { cant_split: false },
-                TableRowPaginationHint { cant_split: true },
-                TableRowPaginationHint { cant_split: false },
+                TableRowPaginationHint::cant_split(true),
+                TableRowPaginationHint::cant_split(false),
+                TableRowPaginationHint::cant_split(true),
+                TableRowPaginationHint::cant_split(false),
             ]]
         );
     }
@@ -9273,39 +9296,39 @@ mod tests {
             table_rows,
             vec![
                 vec![
-                    TableRowPaginationHint { cant_split: false },
-                    TableRowPaginationHint { cant_split: true },
-                    TableRowPaginationHint { cant_split: false },
-                    TableRowPaginationHint { cant_split: false },
-                    TableRowPaginationHint { cant_split: true },
-                    TableRowPaginationHint { cant_split: true },
+                    TableRowPaginationHint::cant_split(false),
+                    TableRowPaginationHint::cant_split(true),
+                    TableRowPaginationHint::cant_split(false),
+                    TableRowPaginationHint::cant_split(false),
+                    TableRowPaginationHint::cant_split(true),
+                    TableRowPaginationHint::cant_split(true),
                 ],
                 vec![
-                    TableRowPaginationHint { cant_split: true },
-                    TableRowPaginationHint { cant_split: true },
-                    TableRowPaginationHint { cant_split: true },
-                    TableRowPaginationHint { cant_split: false },
-                    TableRowPaginationHint { cant_split: false },
-                    TableRowPaginationHint { cant_split: false },
+                    TableRowPaginationHint::cant_split(true),
+                    TableRowPaginationHint::cant_split(true),
+                    TableRowPaginationHint::cant_split(true),
+                    TableRowPaginationHint::cant_split(false),
+                    TableRowPaginationHint::cant_split(false),
+                    TableRowPaginationHint::cant_split(false),
                 ],
                 vec![
-                    TableRowPaginationHint { cant_split: false },
-                    TableRowPaginationHint { cant_split: false },
+                    TableRowPaginationHint::cant_split(false),
+                    TableRowPaginationHint::cant_split(false),
                 ],
                 vec![
-                    TableRowPaginationHint { cant_split: true },
-                    TableRowPaginationHint { cant_split: true },
-                    TableRowPaginationHint { cant_split: false },
-                    TableRowPaginationHint { cant_split: false },
+                    TableRowPaginationHint::cant_split(true),
+                    TableRowPaginationHint::cant_split(true),
+                    TableRowPaginationHint::cant_split(false),
+                    TableRowPaginationHint::cant_split(false),
                 ],
-                vec![TableRowPaginationHint { cant_split: false }],
+                vec![TableRowPaginationHint::cant_split(false)],
                 vec![
-                    TableRowPaginationHint { cant_split: false },
-                    TableRowPaginationHint { cant_split: true },
+                    TableRowPaginationHint::cant_split(false),
+                    TableRowPaginationHint::cant_split(true),
                 ],
                 vec![
-                    TableRowPaginationHint { cant_split: true },
-                    TableRowPaginationHint { cant_split: false },
+                    TableRowPaginationHint::cant_split(true),
+                    TableRowPaginationHint::cant_split(false),
                 ],
             ]
         );
@@ -9371,22 +9394,22 @@ mod tests {
             table_rows,
             vec![
                 vec![
-                    TableRowPaginationHint { cant_split: true },
-                    TableRowPaginationHint { cant_split: false },
+                    TableRowPaginationHint::cant_split(true),
+                    TableRowPaginationHint::cant_split(false),
                 ],
-                vec![TableRowPaginationHint { cant_split: false }],
-                vec![TableRowPaginationHint { cant_split: false }],
-                vec![TableRowPaginationHint { cant_split: true }],
+                vec![TableRowPaginationHint::cant_split(false)],
+                vec![TableRowPaginationHint::cant_split(false)],
+                vec![TableRowPaginationHint::cant_split(true)],
                 vec![
-                    TableRowPaginationHint { cant_split: true },
-                    TableRowPaginationHint { cant_split: false },
+                    TableRowPaginationHint::cant_split(true),
+                    TableRowPaginationHint::cant_split(false),
                 ],
                 vec![
-                    TableRowPaginationHint { cant_split: true },
-                    TableRowPaginationHint { cant_split: false },
+                    TableRowPaginationHint::cant_split(true),
+                    TableRowPaginationHint::cant_split(false),
                 ],
-                vec![TableRowPaginationHint { cant_split: false }],
-                vec![TableRowPaginationHint { cant_split: true }],
+                vec![TableRowPaginationHint::cant_split(false)],
+                vec![TableRowPaginationHint::cant_split(true)],
             ]
         );
     }
@@ -9434,15 +9457,15 @@ mod tests {
         assert_eq!(
             table_rows,
             vec![vec![
-                TableRowPaginationHint { cant_split: true },
-                TableRowPaginationHint { cant_split: true },
-                TableRowPaginationHint { cant_split: true },
-                TableRowPaginationHint { cant_split: true },
-                TableRowPaginationHint { cant_split: true },
-                TableRowPaginationHint { cant_split: true },
-                TableRowPaginationHint { cant_split: true },
-                TableRowPaginationHint { cant_split: true },
-                TableRowPaginationHint { cant_split: true },
+                TableRowPaginationHint::cant_split(true),
+                TableRowPaginationHint::cant_split(true),
+                TableRowPaginationHint::cant_split(true),
+                TableRowPaginationHint::cant_split(true),
+                TableRowPaginationHint::cant_split(true),
+                TableRowPaginationHint::cant_split(true),
+                TableRowPaginationHint::cant_split(true),
+                TableRowPaginationHint::cant_split(true),
+                TableRowPaginationHint::cant_split(true),
             ]]
         );
     }
@@ -9500,15 +9523,15 @@ mod tests {
         assert_eq!(
             table_rows,
             vec![
-                vec![TableRowPaginationHint { cant_split: true }],
-                vec![TableRowPaginationHint { cant_split: true }],
-                vec![TableRowPaginationHint { cant_split: true }],
-                vec![TableRowPaginationHint { cant_split: true }],
-                vec![TableRowPaginationHint { cant_split: true }],
-                vec![TableRowPaginationHint { cant_split: true }],
-                vec![TableRowPaginationHint { cant_split: true }],
-                vec![TableRowPaginationHint { cant_split: true }],
-                vec![TableRowPaginationHint { cant_split: false }],
+                vec![TableRowPaginationHint::cant_split(true)],
+                vec![TableRowPaginationHint::cant_split(true)],
+                vec![TableRowPaginationHint::cant_split(true)],
+                vec![TableRowPaginationHint::cant_split(true)],
+                vec![TableRowPaginationHint::cant_split(true)],
+                vec![TableRowPaginationHint::cant_split(true)],
+                vec![TableRowPaginationHint::cant_split(true)],
+                vec![TableRowPaginationHint::cant_split(true)],
+                vec![TableRowPaginationHint::cant_split(false)],
             ]
         );
     }
@@ -9916,27 +9939,27 @@ mod tests {
             table_rows,
             vec![
                 vec![
-                    TableRowPaginationHint { cant_split: false },
-                    TableRowPaginationHint { cant_split: true },
-                    TableRowPaginationHint { cant_split: true },
+                    TableRowPaginationHint::cant_split(false),
+                    TableRowPaginationHint::cant_split(true),
+                    TableRowPaginationHint::cant_split(true),
                 ],
-                vec![TableRowPaginationHint { cant_split: false }],
-                vec![TableRowPaginationHint { cant_split: true }],
+                vec![TableRowPaginationHint::cant_split(false)],
+                vec![TableRowPaginationHint::cant_split(true)],
                 vec![
-                    TableRowPaginationHint { cant_split: true },
-                    TableRowPaginationHint { cant_split: false },
+                    TableRowPaginationHint::cant_split(true),
+                    TableRowPaginationHint::cant_split(false),
                 ],
                 vec![
-                    TableRowPaginationHint { cant_split: false },
-                    TableRowPaginationHint { cant_split: true },
+                    TableRowPaginationHint::cant_split(false),
+                    TableRowPaginationHint::cant_split(true),
                 ],
-                vec![TableRowPaginationHint { cant_split: false }],
-                vec![TableRowPaginationHint { cant_split: true }],
-                vec![TableRowPaginationHint { cant_split: true }],
-                vec![TableRowPaginationHint { cant_split: false }],
-                vec![TableRowPaginationHint { cant_split: false }],
-                vec![TableRowPaginationHint { cant_split: true }],
-                vec![TableRowPaginationHint { cant_split: true }],
+                vec![TableRowPaginationHint::cant_split(false)],
+                vec![TableRowPaginationHint::cant_split(true)],
+                vec![TableRowPaginationHint::cant_split(true)],
+                vec![TableRowPaginationHint::cant_split(false)],
+                vec![TableRowPaginationHint::cant_split(false)],
+                vec![TableRowPaginationHint::cant_split(true)],
+                vec![TableRowPaginationHint::cant_split(true)],
             ]
         );
     }
@@ -10118,10 +10141,7 @@ mod tests {
         let nested = nested_tables[0][0][0][0]
             .as_ref()
             .expect("nested table block carries recursive pagination state");
-        assert_eq!(
-            nested.rows,
-            vec![TableRowPaginationHint { cant_split: false }]
-        );
+        assert_eq!(nested.rows, vec![TableRowPaginationHint::cant_split(false)]);
         assert_eq!(
             nested.cells,
             vec![vec![vec![Some(PaginationHint {
@@ -10498,6 +10518,7 @@ mod tests {
             width_pct_declared: false,
             margins: CellMarginSpec::default(),
             style_regions: None,
+            leading_keep_next: false,
         }
     }
 

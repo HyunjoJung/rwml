@@ -1,0 +1,351 @@
+//! Page breaks around tables whose caption, repeated header, or rows are kept
+//! with what follows. Unless noted, Word 16 breaks the same documents the same way.
+
+use std::io::Write;
+
+use super::*;
+use crate::Document;
+
+const KEEP: &str = "<w:keepNext/>";
+const CANT_SPLIT: &str = "<w:cantSplit/>";
+const HEADER: &str = "<w:cantSplit/><w:tblHeader/>";
+const TWO_COLUMNS: &str = r#"<w:cols w:num="2" w:space="360"/>"#;
+
+/// One 12pt line of text.
+fn line(text: &str, properties: &str) -> String {
+    format!(
+        r#"<w:p><w:pPr>{properties}<w:widowControl w:val="0"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:rPr><w:sz w:val="16"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#
+    )
+}
+
+/// Lines named `gap` that leave `left` points of the 348pt body.
+fn filler(left: u32) -> String {
+    let twips = (348 - left) * 20 / 4;
+    line("gap", "")
+        .replace(r#"w:line="240""#, &format!(r#"w:line="{twips}""#))
+        .repeat(4)
+}
+
+fn row(properties: &str, cells: &[String]) -> String {
+    let cells = cells
+        .iter()
+        .map(|cell| format!("<w:tc>{cell}</w:tc>"))
+        .collect::<String>();
+    format!("<w:tr><w:trPr>{properties}</w:trPr>{cells}</w:tr>")
+}
+
+/// A one-cell row whose lines are `name` followed by a letter.
+fn text_row(name: &str, properties: &str, lines: usize, paragraph: &str) -> String {
+    let lines = ('a'..)
+        .take(lines)
+        .map(|letter| line(&format!("{name}{letter}"), paragraph))
+        .collect();
+    row(properties, &[lines])
+}
+
+fn table(rows: &[String]) -> String {
+    format!(
+        r#"<w:tbl><w:tblPr><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr>{}</w:tbl>"#,
+        rows.concat()
+    )
+}
+
+fn header() -> String {
+    row(HEADER, &[line("H", "")])
+}
+
+/// Two-line rows named from 1.
+fn body_rows(count: usize, properties: &str, paragraph: &str) -> Vec<String> {
+    (1..=count)
+        .map(|index| text_row(&index.to_string(), properties, 2, paragraph))
+        .collect()
+}
+
+/// One header line and three two-line body rows.
+fn header_table(body_properties: &str) -> String {
+    let mut rows = vec![header()];
+    rows.extend(body_rows(3, body_properties, ""));
+    table(&rows)
+}
+
+fn docx(body: &str, columns: &str, compatibility_mode: Option<u32>) -> Vec<u8> {
+    const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+    const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006";
+    const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const PART: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml";
+    let mode = compatibility_mode.map_or(String::new(), |mode| {
+        format!(
+            r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>"#
+        )
+    });
+    let parts = [
+        (
+            "[Content_Types].xml",
+            format!(
+                r#"<Types xmlns="{PACKAGE}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{PART}.document.main+xml"/><Override PartName="/word/settings.xml" ContentType="{PART}.settings+xml"/></Types>"#
+            ),
+        ),
+        (
+            "_rels/.rels",
+            format!(
+                r#"<Relationships xmlns="{PACKAGE}/relationships"><Relationship Id="rId1" Type="{OFFICE}/officeDocument" Target="word/document.xml"/></Relationships>"#
+            ),
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            format!(
+                r#"<Relationships xmlns="{PACKAGE}/relationships"><Relationship Id="rId1" Type="{OFFICE}/settings" Target="settings.xml"/></Relationships>"#
+            ),
+        ),
+        (
+            "word/settings.xml",
+            format!("<w:settings {W}>{mode}</w:settings>"),
+        ),
+        (
+            "word/document.xml",
+            format!(
+                r#"<w:document {W}><w:body>{body}<w:sectPr><w:pgSz w:w="8400" w:h="8400"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>{columns}</w:sectPr></w:body></w:document>"#
+            ),
+        ),
+    ];
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, body) in parts {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn push_line_text(line: &LineLayout, words: &mut Vec<String>) {
+    if let Some(CellVisual::NestedRow { row }) = &line.cell_visual {
+        push_row_text(row, words);
+    }
+    if let Some(run) = line.runs.first().filter(|run| &*run.text != "gap") {
+        words.push(run.text.to_string());
+    }
+}
+
+fn push_row_text(row: &RowLayout, words: &mut Vec<String>) {
+    for line in row.cells.iter().flat_map(|cell| &cell.lines) {
+        push_line_text(line, words);
+    }
+}
+
+/// The lines on each page, with columns run together and pages split by `|`.
+fn layout_in(body: &str, columns: &str, compatibility_mode: Option<u32>) -> String {
+    let document = Document::open(&docx(body, columns, compatibility_mode)).unwrap();
+    let mut font_cx =
+        strict_font_context(&[rwml_fonts::noto_sans_kr_subset().to_vec()], false).unwrap();
+    let mut tcx = TextCx {
+        font_cx: &mut font_cx,
+        layout_cx: &mut LayoutContext::new(),
+        font_cache: &mut HashMap::new(),
+    };
+    document.with_render_model_and_hints(|model, hints| {
+        let geom = Geom::from_setup(&model.setup.page);
+        let mut capture = LayoutCapture::default();
+        let pagination =
+            collect_and_paginate_pdf_flow(model, geom, &mut tcx, &mut capture, hints, &[], None);
+        let pages = pagination.pages.iter().map(|page| {
+            let mut words = Vec::new();
+            for placed in page {
+                match &placed.item {
+                    FlowItem::Line(line) => push_line_text(line, &mut words),
+                    FlowItem::Row(row) => push_row_text(row, &mut words),
+                    _ => {}
+                }
+            }
+            words.join(" ")
+        });
+        pages.collect::<Vec<_>>().join(" | ")
+    })
+}
+
+fn layout(body: &str) -> String {
+    layout_in(body, "", Some(15))
+}
+
+#[test]
+fn a_kept_caption_moves_with_the_header_and_first_body_row() {
+    let caption = line("C", KEEP);
+    let splittable = header_table("");
+    let whole = header_table(CANT_SPLIT);
+    let plain = table(&body_rows(3, "", ""));
+    let plain_whole = table(&body_rows(3, CANT_SPLIT, ""));
+    for (left, table, expected) in [
+        (32, &splittable, " | C H 1a 1b 2a 2b 3a 3b"),
+        (45, &splittable, "C H 1a | H 1b 2a 2b 3a 3b"),
+        (45, &whole, " | C H 1a 1b 2a 2b 3a 3b"),
+        (58, &whole, "C H 1a 1b | H 2a 2b 3a 3b"),
+        // Without a repeated header the caption still needs the first row.
+        (18, &plain, " | C 1a 1b 2a 2b 3a 3b"),
+        (32, &plain, "C 1a | 1b 2a 2b 3a 3b"),
+        (32, &plain_whole, " | C 1a 1b 2a 2b 3a 3b"),
+        (45, &plain_whole, "C 1a 1b | 2a 2b 3a 3b"),
+    ] {
+        let body = format!("{}{caption}{table}", filler(left));
+        assert_eq!(layout(&body), expected, "{left}pt left");
+    }
+    // A caption that is not kept stays behind.
+    let body = format!("{}{}{splittable}", filler(32), line("C", ""));
+    assert_eq!(layout(&body), "C | H 1a 1b 2a 2b 3a 3b");
+}
+
+#[test]
+fn consecutive_kept_paragraphs_move_with_the_table() {
+    let table = header_table("");
+    let kept = |name| line(name, KEEP);
+    let captions = kept("A") + &kept("B") + &kept("C");
+    let body = format!("{}{captions}{table}", filler(45));
+    assert_eq!(layout(&body), " | A B C H 1a 1b 2a 2b 3a 3b");
+    let body = format!("{}{captions}{table}", filler(70));
+    assert_eq!(layout(&body), "A B C H 1a | H 1b 2a 2b 3a 3b");
+    // A paragraph that is not kept ends the group before it.
+    let captions = kept("A") + &line("B", "") + &kept("C");
+    let body = format!("{}{captions}{table}", filler(45));
+    assert_eq!(layout(&body), "A B | C H 1a 1b 2a 2b 3a 3b");
+}
+
+/// Word starts these groups on a fresh page and leaves the caption alone there.
+/// Breaking them where they fall avoids that nearly empty page.
+#[test]
+fn a_group_too_tall_for_a_page_breaks_where_it_falls() {
+    let caption = line("C", KEEP);
+    let tall = row(CANT_SPLIT, &[line("t", "").repeat(40)]);
+    let tall = table(&[header(), tall]);
+    let result = layout(&format!("{}{caption}{tall}", filler(60)));
+    let pages = result.split(" | ").collect::<Vec<_>>();
+    assert_eq!((pages.len(), pages[0]), (3, "C H"));
+    let rows = table(&body_rows(20, "", KEEP));
+    let result = layout(&format!("{}{rows}", filler(60)));
+    let pages = result.split(" | ").collect::<Vec<_>>();
+    assert_eq!((pages.len(), pages[0]), (3, "1a 1b 2a 2b"));
+}
+
+#[test]
+fn a_table_longer_than_a_page_only_keeps_its_start_with_the_caption() {
+    let mut rows = vec![header()];
+    rows.extend(body_rows(30, CANT_SPLIT, ""));
+    let long = table(&rows);
+    let first_page = |left| {
+        let result = layout(&format!("{}{}{long}", filler(left), line("C", KEEP)));
+        let pages = result.split(" | ").collect::<Vec<_>>();
+        assert!(pages[1..].iter().all(|page| page.contains("H ")));
+        pages[0].to_string()
+    };
+    assert_eq!(first_page(40), "");
+    assert_eq!(first_page(50), "C H 1a 1b");
+}
+
+#[test]
+fn the_first_paragraph_of_the_first_cell_keeps_a_row_with_the_next_one() {
+    let cell = |first: &str, second: &str| line("a", first) + &line("b", second);
+    let next = row(CANT_SPLIT, &[cell("", ""), cell("", "")]);
+    let moves = |cells: &[String]| {
+        let body = format!("{}{}", filler(32), table(&[row("", cells), next.clone()]));
+        layout(&body).starts_with(" | ")
+    };
+    assert!(moves(&[cell(KEEP, KEEP), cell("", "")]));
+    assert!(moves(&[cell(KEEP, ""), cell("", "")]));
+    assert!(!moves(&[cell("", KEEP), cell("", "")]));
+    assert!(!moves(&[cell("", ""), cell(KEEP, KEEP)]));
+    // An empty paragraph leaves no block in the model but still decides.
+    let empty = |properties: &str| format!("<w:p><w:pPr>{properties}</w:pPr></w:p>");
+    assert!(moves(&[empty(KEEP), cell("", "")]));
+    assert!(!moves(&[empty(""), cell(KEEP, KEEP)]));
+    assert!(!moves(&["<w:p/>".to_string(), cell(KEEP, KEEP)]));
+
+    // So does the empty paragraph of a vertically merged continuation.
+    let merged = |state: &str, content: String| {
+        format!(r#"<w:tcPr><w:vMerge w:val="{state}"/></w:tcPr>{content}"#)
+    };
+    let first_page = |first: &str, second: &str| {
+        let rows = [
+            row("", &[merged("restart", line("M", "")), cell("", "")]),
+            row(
+                "",
+                &[merged("continue", empty(first)), cell(second, second)],
+            ),
+            next.clone(),
+        ];
+        let result = layout(&format!("{}{}", filler(56), table(&rows)));
+        result.split(" | ").next().unwrap().to_string()
+    };
+    assert_eq!(first_page(KEEP, ""), "M a b");
+    assert_eq!(first_page("", KEEP), "M a b a b");
+}
+
+#[test]
+fn kept_rows_group_from_the_middle_and_the_end_of_a_table() {
+    let [first, second] = [1, 2].map(|name| text_row(&name.to_string(), "", 2, ""));
+    let kept = text_row("K", "", 2, KEEP);
+    let last = text_row("L", CANT_SPLIT, 2, "");
+    let rows = [header(), first.clone(), second.clone(), kept.clone(), last];
+    let body = format!("{}{}", filler(92), table(&rows));
+    assert_eq!(layout(&body), "H 1a 1b 2a 2b | H Ka Kb La Lb");
+
+    // A kept last row holds on to the paragraph below the table.
+    let below = line("P", "");
+    let body = format!("{}{}{below}", filler(50), table(&[first.clone(), kept]));
+    assert_eq!(layout(&body), "1a 1b | Ka Kb P");
+    let body = format!("{}{}{below}", filler(50), table(&[first, second]));
+    assert_eq!(layout(&body), "1a 1b 2a 2b | P");
+}
+
+#[test]
+fn groups_move_to_the_next_column_but_not_across_a_section_break() {
+    let table = header_table("");
+    let caption = line("C", KEEP);
+    // The second column of the same page holds the whole group.
+    let body = format!("{}{caption}{table}", filler(30));
+    assert_eq!(
+        layout_in(&body, TWO_COLUMNS, Some(15)),
+        "C H 1a 1b 2a 2b 3a 3b"
+    );
+    // From the last column the group moves to the next page.
+    let body = format!("{}{}{caption}{table}", filler(0), filler(30));
+    let expected = " | C H 1a 1b 2a 2b 3a 3b";
+    assert_eq!(layout_in(&body, TWO_COLUMNS, Some(15)), expected);
+
+    let section = r#"<w:sectPr><w:pgSz w:w="8400" w:h="8400"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/></w:sectPr>"#;
+    let caption = line("C", &format!("{KEEP}{section}"));
+    let body = format!("{}{caption}{table}", filler(45));
+    assert_eq!(layout(&body), "C | H 1a 1b 2a 2b 3a 3b");
+}
+
+#[test]
+fn nested_headers_and_captions_stay_with_the_nested_body() {
+    let place = |content: String, mode| {
+        let cell = line("O", "") + &content + &line("E", "");
+        layout_in(
+            &format!("{}{}", filler(45), table(&[row("", &[cell])])),
+            "",
+            Some(mode),
+        )
+    };
+    let nested = header_table(CANT_SPLIT);
+    assert_eq!(place(nested.clone(), 15), "O | H 1a 1b 2a 2b 3a 3b E");
+    assert_eq!(place(nested.clone(), 14), "O H | 1a 1b 2a 2b 3a 3b E");
+    let captioned = line("C", KEEP) + &nested;
+    assert_eq!(place(captioned.clone(), 15), "O | C H 1a 1b 2a 2b 3a 3b E");
+    assert_eq!(place(captioned, 14), "O C H | 1a 1b 2a 2b 3a 3b E");
+    // The rows of a nested table are not kept with each other.
+    let rows = table(&body_rows(3, "", KEEP));
+    assert_eq!(place(rows, 15), "O 1a 1b | 2a 2b 3a 3b E");
+}
+
+#[test]
+fn older_compatibility_modes_leave_the_header_but_keep_the_caption() {
+    let caption = line("C", KEEP);
+    let table = header_table(CANT_SPLIT);
+    let body = format!("{}{caption}{table}", filler(45));
+    for mode in [None, Some(11), Some(12), Some(14)] {
+        let result = layout_in(&body, "", mode);
+        assert_eq!(result, "C H | H 1a 1b 2a 2b 3a 3b", "mode {mode:?}");
+    }
+    let together = " | C H 1a 1b 2a 2b 3a 3b";
+    assert_eq!(layout_in(&body, "", Some(16)), together);
+    let body = format!("{}{caption}{table}", filler(18));
+    assert_eq!(layout_in(&body, "", Some(12)), together);
+}
