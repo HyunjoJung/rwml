@@ -59,7 +59,8 @@ const incomplete = warnings.find(({ kind }) => kind === "IncompleteBody");
 ```
 
 `IncompleteBody` means the main document XML stops or is malformed at
-`byte_offset`; content after that point is missing.
+`byte_offset`; content after that point is missing. `UnmappedSymbolCharacters`
+counts characters from fonts such as Webdings that have no known Unicode form.
 
 ## Errors and synchronous limits
 

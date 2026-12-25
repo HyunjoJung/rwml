@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
+use crate::symbols;
+
 use super::xml_text::{skip_alternate_content_branch, skip_subtree, AlternateContentBranchState};
 use super::{attr_local, attr_local_trimmed, attr_u32, attr_u8, local};
 
@@ -22,6 +24,8 @@ struct Level {
     num_fmt: String,
     lvl_text: String,
     start: u32,
+    /// Font of the level's own run properties, which encodes a bullet glyph.
+    font: Option<String>,
 }
 
 impl Default for Level {
@@ -31,6 +35,7 @@ impl Default for Level {
             num_fmt: "decimal".into(),
             lvl_text: String::new(),
             start: 1,
+            font: None,
         }
     }
 }
@@ -81,7 +86,7 @@ impl Numbering {
             if glyph.is_empty() || glyph.contains('%') {
                 return None;
             }
-            return Some(glyph.to_string());
+            return Some(bullet_text(lvl.font.as_deref(), glyph));
         }
         let pattern = if lvl.lvl_text.is_empty() {
             format!("%{}.", i + 1)
@@ -119,6 +124,22 @@ impl Numbering {
 
 /// Expand an `lvlText` pattern, replacing `%1`..`%9` with the corresponding
 /// level's counter formatted in that level's `numFmt`.
+/// A bullet glyph as Unicode text. The list label carries no font, so a glyph in a
+/// symbol font's encoding is decoded here. A private-use glyph without a declared
+/// font uses Symbol, as Word's default bullet does.
+fn bullet_text(font: Option<&str>, glyph: &str) -> String {
+    let font = font.unwrap_or("Symbol");
+    glyph
+        .chars()
+        .map(|ch| {
+            if !symbols::is_unmapped(Some(font), ch) {
+                return symbols::to_unicode(font, ch).unwrap_or(ch);
+            }
+            symbols::private_use(u32::from(ch)).unwrap_or(ch)
+        })
+        .collect()
+}
+
 fn expand(pattern: &str, levels: &HashMap<u8, Level>, counters: &[u32; 9]) -> String {
     let mut out = String::new();
     let mut chars = pattern.chars().peekable();
@@ -297,6 +318,21 @@ pub(crate) fn parse(xml: &str) -> Numbering {
                         if let Some(v) = attr_local_trimmed(e, b"val") {
                             l.lvl_text = v;
                         }
+                    };
+                    if in_override_level {
+                        if let Some(l) =
+                            override_level_mut(&mut overrides, &cur_num, cur_override_ilvl)
+                        {
+                            apply(l, &e);
+                        }
+                    } else {
+                        set_level(&mut nb, &cur_abstract, cur_ilvl, &e, apply);
+                    }
+                }
+                b"rFonts" => {
+                    let apply = |l: &mut Level, e: &BytesStart<'_>| {
+                        l.font = attr_local_trimmed(e, b"ascii")
+                            .or_else(|| attr_local_trimmed(e, b"hAnsi"));
                     };
                     if in_override_level {
                         if let Some(l) =

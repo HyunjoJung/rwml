@@ -223,3 +223,95 @@ fn main_part_errors_name_the_actual_cause() {
         "{message}"
     );
 }
+
+fn bullet_document(levels: &[(&str, &str)], body_after: &str) -> Vec<u8> {
+    let definitions: String = levels
+        .iter()
+        .enumerate()
+        .map(|(index, (font, text))| {
+            let fonts = if font.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<w:rPr><w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:hint="default"/></w:rPr>"#)
+            };
+            format!(r#"<w:lvl w:ilvl="{index}"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="{text}"/>{fonts}</w:lvl>"#)
+        })
+        .collect();
+    let items: String = (0..levels.len())
+        .map(|index| {
+            format!(r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="{index}"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Item</w:t></w:r></w:p>"#)
+        })
+        .collect();
+    package(&[
+        (
+            "word/document.xml",
+            document(&format!("{items}{body_after}")),
+        ),
+        (
+            "word/numbering.xml",
+            format!(
+                r#"<w:numbering {W}><w:abstractNum w:abstractNumId="0">{definitions}</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+            ),
+        ),
+    ])
+}
+
+fn list_labels(doc: &Document) -> Vec<String> {
+    doc.model()
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            rwml::Block::Paragraph(paragraph) => paragraph.props.list.as_ref(),
+            _ => None,
+        })
+        .map(|list| list.label.clone())
+        .collect()
+}
+
+#[test]
+fn symbol_font_bullets_become_unicode() {
+    let bytes = bullet_document(
+        &[
+            ("Symbol", "\u{F0B7}"),
+            ("Courier New", "o"),
+            ("Wingdings", "\u{F0A7}"),
+            ("Wingdings", "v"),
+            ("", "\u{F0B7}"),
+        ],
+        "",
+    );
+    let doc = Document::open(&bytes).unwrap();
+    assert_eq!(list_labels(&doc), ["•", "o", "▪", "❖", "•"]);
+    assert_eq!(doc.content_warnings(), []);
+}
+
+#[test]
+fn unmapped_symbol_characters_are_counted_once_each() {
+    let run = |font: &str, text: &str| {
+        format!(
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="{font}" w:hAnsi="{font}"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#
+        )
+    };
+    let body = [
+        run("Wingdings", "\u{F0FC}"),   // mapped
+        run("Wingdings 2", "\u{F050}"), // no table
+        r#"<w:p><w:r><w:sym w:font="Webdings" w:char="F061"/></w:r></w:p>"#.to_string(),
+        r#"<w:p><w:r><w:sym w:font="Wingdings" w:char="F0FE"/></w:r></w:p>"#.to_string(),
+    ]
+    .concat();
+    let doc = Document::open(&bullet_document(&[("Wingdings 3", "}")], &body)).unwrap();
+    assert_eq!(list_labels(&doc), ["\u{F07D}"]);
+    assert!(doc.text().contains('☑'));
+    let warnings = doc.content_warnings();
+    assert!(
+        matches!(
+            warnings[..],
+            [ContentWarning::UnmappedSymbolCharacters { count: 3 }]
+        ),
+        "{warnings:?}"
+    );
+    assert!(doc
+        .report()
+        .to_json_with_content_warnings(&warnings)
+        .ends_with(r#"{"kind":"UnmappedSymbolCharacters","count":3}]}"#));
+}

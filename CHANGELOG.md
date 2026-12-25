@@ -41,6 +41,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `word/document.xml` that is present but damaged, not UTF-8, or larger than
   64 MiB uncompressed is reported with that cause instead of
   `missing word/document.xml`.
+- Word's default bullet and other Symbol and Wingdings characters stored as
+  private-use codes (U+F020-U+F0FF) are drawn as their Unicode equivalents in
+  PDF output instead of an empty box. This covers list bullets, `w:sym`,
+  `SYMBOL` fields, and styled text when its font is not installed.
+  `ListInfo::label` holds the Unicode bullet.
+- The Wingdings table is complete and five wrong entries are fixed: U+F0FB is ✗
+  (was ☑), U+F0FE is ☑ (was ☒), U+F0A8 is ◻ (was ◊), U+F0E0 is → (was ➔) and
+  U+F0E8 is ➔ (was ➣). Text in fonts such as Segoe UI Symbol is no longer
+  converted to Greek letters.
+- `w:sym` characters without a known equivalent, such as Webdings, no longer
+  disappear or turn into letters. They are kept as stored and counted by an
+  `UnmappedSymbolCharacters` content warning.
 
 ## [0.1.6] - 2026-12-25
 

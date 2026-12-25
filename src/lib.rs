@@ -73,6 +73,7 @@ mod papx;
 mod render;
 mod report;
 mod stsh;
+mod symbols;
 mod table;
 mod text;
 mod util;
@@ -892,15 +893,19 @@ impl Document {
     /// read as far as possible instead of being refused, so check this before
     /// treating the text, exports or rendered pages as complete.
     pub fn content_warnings(&self) -> Vec<ContentWarning> {
-        match &self.backend {
-            Backend::Doc(_) => Vec::new(),
-            #[cfg(feature = "docx")]
-            Backend::Docx(d) => d
-                .incomplete_body_offset
-                .map(|byte_offset| ContentWarning::IncompleteBody { byte_offset })
-                .into_iter()
-                .collect(),
+        let mut warnings = Vec::new();
+        #[cfg(feature = "docx")]
+        if let Backend::Docx(d) = &self.backend {
+            warnings.extend(
+                d.incomplete_body_offset
+                    .map(|byte_offset| ContentWarning::IncompleteBody { byte_offset }),
+            );
         }
+        let count = report::unmapped_symbol_characters(&self.model());
+        if count > 0 {
+            warnings.push(ContentWarning::UnmappedSymbolCharacters { count });
+        }
+        warnings
     }
 
     /// Extract core document metadata.

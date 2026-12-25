@@ -41,7 +41,10 @@ use crate::annotation::{
 };
 #[cfg(feature = "docx")]
 use crate::docx::local;
-use crate::model::{Block, FieldRole, FieldUnsupportedReason, Stats, Table};
+use crate::model::{
+    Block, DocModel, FieldRole, FieldUnsupportedReason, SectionSetup, Stats, Table,
+};
+use crate::symbols;
 use crate::CoreProperties;
 #[cfg(feature = "docx")]
 use crate::RevisionKind;
@@ -341,6 +344,13 @@ pub enum ContentWarning {
         /// Byte offset in the uncompressed `word/document.xml` where reading stopped.
         byte_offset: usize,
     },
+    /// Characters stored in a symbol font's own encoding, such as Wingdings 2 or
+    /// Webdings, that have no known Unicode equivalent. Text output contains them
+    /// as they are stored, and a PDF shows the picture only if the font is installed.
+    UnmappedSymbolCharacters {
+        /// Number of affected characters.
+        count: usize,
+    },
 }
 
 impl std::fmt::Display for ContentWarning {
@@ -350,6 +360,11 @@ impl std::fmt::Display for ContentWarning {
                 f,
                 "word/document.xml is cut off or malformed at byte {byte_offset}; \
                  content after that point is missing"
+            ),
+            ContentWarning::UnmappedSymbolCharacters { count } => write!(
+                f,
+                "{count} symbol-font character(s) have no known Unicode equivalent \
+                 and may appear as a wrong or empty glyph"
             ),
         }
     }
@@ -539,6 +554,72 @@ impl RenderReport {
         out.push_str("]}");
         out
     }
+}
+
+/// Count symbol-font characters without a Unicode equivalent in the body, notes
+/// and running surfaces. A header or footer shared by sections counts once.
+pub(crate) fn unmapped_symbol_characters(model: &DocModel) -> usize {
+    fn surfaces(section: &SectionSetup) -> [&[Block]; 6] {
+        [
+            &section.header,
+            &section.first_header,
+            &section.even_header,
+            &section.footer,
+            &section.first_footer,
+            &section.even_footer,
+        ]
+    }
+    fn count(blocks: &[Block]) -> usize {
+        blocks
+            .iter()
+            .map(|block| match block {
+                Block::Paragraph(paragraph) => {
+                    let label = paragraph.props.list.iter().flat_map(|list| {
+                        list.label
+                            .chars()
+                            .filter(|ch| symbols::is_unmapped(None, *ch))
+                    });
+                    let text = paragraph
+                        .runs
+                        .iter()
+                        .filter(|run| !run.props.hidden)
+                        .flat_map(|run| {
+                            run.text
+                                .chars()
+                                .filter(|ch| symbols::is_unmapped(run.props.font.as_deref(), *ch))
+                        });
+                    label.count() + text.count()
+                }
+                Block::Table(table) => table
+                    .rows
+                    .iter()
+                    .flat_map(|row| &row.cells)
+                    .map(|cell| count(&cell.blocks))
+                    .sum(),
+                Block::Image(_) | Block::Chart(_) | Block::PageBreak | Block::SectionBreak(_) => 0,
+            })
+            .sum()
+    }
+
+    let setup = &model.setup;
+    let mut running: Vec<&[Block]> = vec![
+        &setup.header,
+        &setup.first_header,
+        &setup.even_header,
+        &setup.footer,
+        &setup.first_footer,
+        &setup.even_footer,
+    ];
+    for block in &model.blocks {
+        if let Block::SectionBreak(section) = block {
+            for surface in surfaces(section) {
+                if !running.contains(&surface) {
+                    running.push(surface);
+                }
+            }
+        }
+    }
+    count(&model.blocks) + running.into_iter().map(count).sum::<usize>()
 }
 
 pub(crate) fn warnings_for(
@@ -1365,6 +1446,11 @@ fn content_warning_json(out: &mut String, warning: &ContentWarning) {
             json_field_str(out, "kind", "IncompleteBody");
             out.push(',');
             json_field_num(out, "byte_offset", byte_offset);
+        }
+        ContentWarning::UnmappedSymbolCharacters { count } => {
+            json_field_str(out, "kind", "UnmappedSymbolCharacters");
+            out.push(',');
+            json_field_num(out, "count", count);
         }
     }
     out.push('}');
