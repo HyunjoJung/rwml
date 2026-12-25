@@ -82,7 +82,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(64);
             };
             match open_document(&input)
-                .map(|doc| doc.to_docx())
+                .map(|doc| doc.to_docx_with_notes_in_body())
                 .and_then(|bytes| write_file(&output, &bytes))
             {
                 Ok(()) => ExitCode::SUCCESS,

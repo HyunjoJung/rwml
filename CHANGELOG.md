@@ -24,16 +24,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   were not affected. When consecutive sections show the same DOCX header or
   footer part, its text still appears once; separate parts are kept even when
   their words are equal.
-- Saving a document as DOCX no longer repeats headers and footers.
-  `rwml to-docx` and `Document::to_docx` wrote a copy of an inherited or shared
-  header or footer for every section, so reading the saved file back listed its
-  text once per section. The part is now written once and every section refers to
-  it, with its fields intact. Separate parts with equal text stay separate.
-- `rwml to-docx` uses `Document::to_docx`. For a legacy `.doc`, header and footer
-  text no longer also appears at the end of the body. Supported footnotes and
-  endnotes stay real notes instead of becoming body paragraphs, and tab stops,
-  keep-with-next settings, column gaps and header and footer distances are kept.
-  `write_docx(&document.model())` is unchanged and still has these limits.
+- Saving a document as DOCX stores a header or footer shared by several sections
+  once. `rwml to-docx` and `Document::to_docx` wrote a copy for every section, so
+  reading the saved file back listed the same header again for each of them. Now
+  every section refers to the one part, with its fields intact. Separate parts
+  with equal text stay separate. Text views still list a header and footer pair
+  again for each section that shows both.
+- `rwml to-docx` no longer repeats the headers and footers of a legacy `.doc` at
+  the end of the body when a section already shows them. Footnotes, endnotes,
+  comments, text boxes and header text that no section uses stay at the end of
+  the body with their formatting, links and pictures, as in 0.1.6.
+- `rwml to-docx` keeps more layout settings of the source: column gaps and
+  separators, header and footer distances and, for `.doc` files and for `.docx`
+  files without footnotes or endnotes, tab stops, keep-with-next and
+  keep-lines-together, widow control and exact or minimum line spacing in the
+  body. `write_docx(&document.model())` is unchanged and has none of this.
 - Legacy `.doc` text views no longer glue paragraphs and table cells together.
   `Document::main_text`, the note, header, comment and text-box text, and
   `DocModel::source_region_text` now put each paragraph and table row on its own

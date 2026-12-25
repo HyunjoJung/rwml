@@ -1285,11 +1285,29 @@ impl Document {
     /// Available with the default `docx` feature.
     #[cfg(feature = "docx")]
     pub fn to_docx(&self) -> Vec<u8> {
+        self.to_fresh_docx(true)
+    }
+
+    /// [`Document::to_docx`], except that footnotes and endnotes stay at the end
+    /// of the body with their formatting, links, images and tables, as
+    /// [`write_docx`] leaves them. Used by `rwml to-docx`. Not part of the
+    /// supported API: it goes away once notes written by [`Document::to_docx`]
+    /// keep all of that content.
+    #[cfg(feature = "docx")]
+    #[doc(hidden)]
+    pub fn to_docx_with_notes_in_body(&self) -> Vec<u8> {
+        self.to_fresh_docx(false)
+    }
+
+    #[cfg(feature = "docx")]
+    fn to_fresh_docx(&self, promote_notes: bool) -> Vec<u8> {
         match &self.backend {
             Backend::Doc(state) => {
                 let mut assembled = legacy_build_output_from_doc_state(state);
                 legacy_project_promoted_running_surfaces(&mut assembled);
-                legacy_promote_exact_notes_for_fresh_conversion(state, &mut assembled);
+                if promote_notes {
+                    legacy_promote_exact_notes_for_fresh_conversion(state, &mut assembled);
+                }
                 write::to_docx_with_source_hints(
                     &assembled.model,
                     write::SourceWriteHints {
@@ -1325,7 +1343,11 @@ impl Document {
             }
             Backend::Docx(state) => {
                 let mut model = state.model.clone();
-                let note_payloads = if let Some(notes) = &state.fresh_conversion_notes {
+                let promoted_notes = state
+                    .fresh_conversion_notes
+                    .as_ref()
+                    .filter(|_| promote_notes);
+                let note_payloads = if let Some(notes) = promoted_notes {
                     model.blocks = notes.body_blocks.clone();
                     notes.payloads.as_slice()
                 } else {
