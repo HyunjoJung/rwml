@@ -4279,7 +4279,7 @@ mod tests {
             r#"SYMBOL 183 \f Symbol"#
         ));
         assert!(!supports_computed_symbol_field_syntax(
-            r#"SYMBOL 66 \f Wingdings"#
+            r#"SYMBOL 255 \f Wingdings"#
         ));
         assert!(!supports_computed_symbol_field_syntax(r#"EQ \f(1,2)"#));
         assert_eq!(

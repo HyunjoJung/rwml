@@ -5897,7 +5897,7 @@ mod tests {
             marker(r#"TA \l "Broken Case" \c"#),
             marker(r#"TC \f m \l 2"#),
             marker(r#"SYMBOL 65 \f "Wingdings"#),
-            marker(r#"SYMBOL 66 \f Wingdings"#),
+            marker(r#"SYMBOL 255 \f Wingdings"#),
             marker(r#"QUOTE "broken note"#),
             marker(r#"IF Gate = "Ready" "yes" "no""#),
             marker(r#"IF 2 > 1 "yes" "no"#),

@@ -1134,25 +1134,46 @@ fn named_stack(name: &str) -> FontFamily<'static> {
     ]))
 }
 
-/// Common-script fallback can miss these ballot boxes even when a system
-/// symbol font covers them. Keep authored and normal fallback faces first.
-fn add_ballot_box_fallbacks(
+/// Check boxes and Symbol/Wingdings equivalents that text fonts often lack.
+/// Characters with an emoji form are left to the normal emoji fallback.
+const SYMBOL_FALLBACK_CHARS: &str = "\
+    ☐☑☒✓✗➢➔❖❍❑❒◆◻⧫⬥⬧✦✶✪☞✍∗⏐⎯↵ℑℜ℘⋅⇑⇓⟨⎛⎜⎝⎡⎢⎣⎧⎨\
+    ⎩⎪⟩⎮⎞⎟⎠⎤⎥⎦⎫⎬⎭🖉✁🕭🕮✆🖃🗀🗁🗎🗏🗐🖮🖰🖳🖴🖫🖬✇🖎🏱🕆✞🕈✠🙰🙵⌧\
+    ⮹🏶❝❞🙢🙠🙡🙣🙞🙜🙝🙟⬝🟂✷✹✵⯐⌖⟡⌑⯑✰⮰⮱⮲⮳⮴⮵⮶⮷🙪🙫🙕🙔🙗🙖🙐🙑🙒\
+    🙓⌫⌦⮘⮙⮛⮈⮊⮉⮋⬉⬈⬋⬊⬄⇳⬁⬀⬃⬂\
+";
+
+fn needs_symbol_fallback(ch: char) -> bool {
+    // The range test keeps ordinary text from searching the list.
+    matches!(ch, '\u{2010}'..='\u{2BFF}' | '\u{1F300}'..='\u{1F8FF}')
+        && SYMBOL_FALLBACK_CHARS.contains(ch)
+}
+
+/// Common-script fallback can miss these glyphs even when a system symbol font
+/// covers them. Keep authored and normal fallback faces first.
+fn add_symbol_fallbacks(
     builder: &mut parley::RangedBuilder<'_, rgb::Color>,
     text: &str,
     ranges: &[(usize, usize, CharProps)],
 ) {
-    for (start, glyph) in text.match_indices(['☐', '☒']) {
-        let mut stack = props_at(ranges, start)
+    for (start, ch) in text.char_indices().filter(|(_, ch)| !ch.is_ascii()) {
+        let font = props_at(ranges, start)
             .and_then(|props| props.font.as_deref())
-            .filter(|name| !name.is_empty())
-            .map_or_else(font_stack, named_stack);
+            .filter(|name| !name.is_empty());
+        if !needs_symbol_fallback(ch) && !font.is_some_and(crate::symbols::is_symbol_font) {
+            continue;
+        }
+        let mut stack = font.map_or_else(font_stack, named_stack);
         if let FontFamily::List(families) = &mut stack {
             families.to_mut().extend([
                 FontFamilyName::Named(Cow::Borrowed("Segoe UI Symbol")),
                 FontFamilyName::Named(Cow::Borrowed("Noto Sans Symbols 2")),
             ]);
         }
-        builder.push(StyleProperty::FontFamily(stack), start..start + glyph.len());
+        builder.push(
+            StyleProperty::FontFamily(stack),
+            start..start + ch.len_utf8(),
+        );
     }
 }
 
@@ -1261,26 +1282,23 @@ fn cased(props: &CharProps, text: &str) -> String {
     }
 }
 
-fn font_mapped_text(props: &CharProps, text: &str) -> String {
+/// Decode symbol-font codes to Unicode. With `font_installed`, private-use codes
+/// stay as stored: the authored font draws exactly those, and only those.
+fn font_mapped_text(props: &CharProps, text: &str, font_installed: bool) -> String {
     let Some(font) = props.font.as_deref() else {
         return text.to_string();
     };
-    let normalized = font
-        .chars()
-        .filter(|ch| !ch.is_whitespace() && *ch != '-' && *ch != '_')
-        .flat_map(char::to_lowercase)
-        .collect::<String>();
-    if normalized.contains("wingdings") {
-        map_chars(text, wingdings_char)
-    } else if normalized == "symbol" || normalized.ends_with("symbol") {
-        map_chars(text, symbol_char)
-    } else {
-        text.to_string()
-    }
+    text.chars()
+        .map(|ch| match crate::symbols::to_unicode(font, ch) {
+            Some(mapped) if !(font_installed && crate::symbols::is_private_use(ch)) => mapped,
+            _ => ch,
+        })
+        .collect()
 }
 
+#[cfg(test)]
 fn display_text(props: &CharProps, text: &str) -> String {
-    font_mapped_text(props, &cased(props, text))
+    font_mapped_text(props, &cased(props, text), false)
 }
 
 struct StyledDisplaySegment {
@@ -1290,7 +1308,11 @@ struct StyledDisplaySegment {
     source_end: usize,
 }
 
-fn styled_display_segments(props: &CharProps, text: &str) -> Vec<StyledDisplaySegment> {
+fn styled_display_segments(
+    props: &CharProps,
+    text: &str,
+    font_installed: bool,
+) -> Vec<StyledDisplaySegment> {
     let source_len = text.chars().count();
     if text.is_empty() {
         return Vec::new();
@@ -1304,7 +1326,7 @@ fn styled_display_segments(props: &CharProps, text: &str) -> Vec<StyledDisplaySe
             shaped_props.small_caps = false;
         }
         return vec![StyledDisplaySegment {
-            text: display_text(props, text),
+            text: font_mapped_text(props, &cased(props, text), font_installed),
             props: shaped_props,
             source_start: 0,
             source_end: source_len,
@@ -1322,7 +1344,7 @@ fn styled_display_segments(props: &CharProps, text: &str) -> Vec<StyledDisplaySe
         let mut shaped_props = props.clone();
         shaped_props.caps = false;
         shaped_props.small_caps = synthetic_small_cap;
-        let visible = font_mapped_text(&shaped_props, &visible);
+        let visible = font_mapped_text(&shaped_props, &visible, font_installed);
         if let Some(last) = segments.last_mut() {
             if last.props == shaped_props && last.source_end == source_start {
                 last.text.push_str(&visible);
@@ -2037,100 +2059,6 @@ fn dynamic_page_number_text(
     Some(apply_field_text_format(text, dynamic.text_format))
 }
 
-fn map_chars(text: &str, map: fn(char) -> Option<char>) -> String {
-    let mut changed = false;
-    let mapped = text
-        .chars()
-        .map(|ch| {
-            if let Some(mapped) = map(ch) {
-                changed = true;
-                mapped
-            } else {
-                ch
-            }
-        })
-        .collect::<String>();
-    if changed {
-        mapped
-    } else {
-        text.to_string()
-    }
-}
-
-fn symbol_char(ch: char) -> Option<char> {
-    Some(match ch {
-        'A' => 'Α',
-        'B' => 'Β',
-        'C' => 'Χ',
-        'D' => 'Δ',
-        'E' => 'Ε',
-        'F' => 'Φ',
-        'G' => 'Γ',
-        'H' => 'Η',
-        'I' => 'Ι',
-        'K' => 'Κ',
-        'L' => 'Λ',
-        'M' => 'Μ',
-        'N' => 'Ν',
-        'O' => 'Ο',
-        'P' => 'Π',
-        'Q' => 'Θ',
-        'R' => 'Ρ',
-        'S' => 'Σ',
-        'T' => 'Τ',
-        'U' => 'Υ',
-        'W' => 'Ω',
-        'X' => 'Ξ',
-        'Y' => 'Ψ',
-        'Z' => 'Ζ',
-        'a' => 'α',
-        'b' => 'β',
-        'c' => 'χ',
-        'd' => 'δ',
-        'e' => 'ε',
-        'f' => 'φ',
-        'g' => 'γ',
-        'h' => 'η',
-        'i' => 'ι',
-        'k' => 'κ',
-        'l' => 'λ',
-        'm' => 'μ',
-        'n' => 'ν',
-        'o' => 'ο',
-        'p' => 'π',
-        'q' => 'θ',
-        'r' => 'ρ',
-        's' => 'σ',
-        't' => 'τ',
-        'u' => 'υ',
-        'w' => 'ω',
-        'x' => 'ξ',
-        'y' => 'ψ',
-        'z' => 'ζ',
-        '\u{00B7}' => '•',
-        '\u{00D3}' => '©',
-        _ => return None,
-    })
-}
-
-fn wingdings_char(ch: char) -> Option<char> {
-    Some(match ch {
-        'A' => '✌',
-        'J' => '☺',
-        '\u{00FC}' => '✓',
-        '\u{00FB}' => '☑',
-        '\u{00FE}' => '☒',
-        '\u{00A8}' => '◊',
-        '\u{00D8}' => '➢',
-        '\u{00E0}' => '➔',
-        '\u{00E8}' => '➣',
-        'l' => '●',
-        'n' => '■',
-        'u' => '◆',
-        _ => return None,
-    })
-}
-
 /// The hyperlink URL covering byte `pos`, if any. Like color, a link is not a
 /// shaping property, so we look it up per cluster and split draw segments on it.
 fn link_at(links: &[(usize, usize, Rc<str>)], pos: usize) -> Option<Rc<str>> {
@@ -2222,7 +2150,10 @@ impl ListState {
             }
             self.counters[lvl] += 1;
         }
-        if !list.label.trim().is_empty() {
+        // An unmapped symbol-font bullet has no glyph outside its own font, so the
+        // synthesized bullet stands in; `content_warnings` reports the character.
+        let unmapped = |ch| crate::symbols::is_unmapped(None, ch);
+        if !list.label.trim().is_empty() && !list.label.trim().chars().all(unmapped) {
             return list.label.trim().to_string();
         }
         if list.ordered {
@@ -2359,7 +2290,11 @@ fn shape_paragraph_content_with_page_fields<'a>(
             );
         }
         let s = text.len();
-        for segment in styled_display_segments(&r.props, &r.text) {
+        let font_installed = r.props.font.as_deref().is_some_and(|font| {
+            r.text.chars().any(crate::symbols::is_private_use)
+                && cx.font_cx.collection.family_id(font).is_some()
+        });
+        for segment in styled_display_segments(&r.props, &r.text, font_installed) {
             let segment_start = text.len();
             text.push_str(&segment.text);
             ranges.push((segment_start, text.len(), segment.props));
@@ -7679,15 +7614,16 @@ mod tests {
     use super::{
         assign_section_to_render_pages, cell_insets, cell_line_origin, count_missing_image_bytes,
         display_page_numbers, display_text, dynamic_page_number_text, dynamic_text_for_field,
-        first_row_fragment_height, fit_chart_layout_to_box, fit_image_layout_to_box, image_layout,
-        image_paint_transform, layout_page_number_line, layout_paragraph, layout_table,
-        layout_table_with_row_pagination, page_field_text, paginate, paginate_with_column_gap,
-        render_pdf, rgb, running_footer_vertical_bounds, running_header_footer_blocks_for_page,
-        running_header_vertical_bounds, running_surface_tab_stops, shape, shape_cell, split_row,
-        unsupported_placeholder_texts, ColumnLayout, FlowItem, Geom, LayoutCapture, LineLayout,
-        PageDisplayNumber, ParagraphFlowRequest, RunningSurfaceDistanceHints,
-        RunningSurfaceTabStopHints, RunningSurfaceVariant, SourceRenderHints, StyledText,
-        TablePaginationView, TextCx, DEFAULT_TAB_STOP_PT,
+        first_row_fragment_height, fit_chart_layout_to_box, fit_image_layout_to_box,
+        font_mapped_text, image_layout, image_paint_transform, layout_page_number_line,
+        layout_paragraph, layout_table, layout_table_with_row_pagination, page_field_text,
+        paginate, paginate_with_column_gap, render_pdf, rgb, running_footer_vertical_bounds,
+        running_header_footer_blocks_for_page, running_header_vertical_bounds,
+        running_surface_tab_stops, shape, shape_cell, split_row, unsupported_placeholder_texts,
+        ColumnLayout, FlowItem, Geom, LayoutCapture, LineLayout, PageDisplayNumber,
+        ParagraphFlowRequest, RunningSurfaceDistanceHints, RunningSurfaceTabStopHints,
+        RunningSurfaceVariant, SourceRenderHints, StyledText, TablePaginationView, TextCx,
+        DEFAULT_TAB_STOP_PT,
     };
     use crate::model::{
         Align, Block, Cell, CellMargins, CharProps, Chart, ChartSeries, ChartShape, Color,
@@ -15689,6 +15625,12 @@ mod tests {
             ..CharProps::default()
         };
         assert_eq!(display_text(&wingdings, "AJ\u{00FC}"), "✌☺✓");
+        assert_eq!(display_text(&wingdings, "\u{F0A7}\u{F0FE}"), "▪☑");
+        assert_eq!(
+            font_mapped_text(&wingdings, "\u{F0A7}A", true),
+            "\u{F0A7}✌",
+            "an installed font draws its own private-use codes"
+        );
     }
 
     #[test]
@@ -20106,6 +20048,15 @@ mod tests {
                 label: "가.".to_string()
             }),
             "가."
+        );
+        // A symbol-font glyph nobody can draw falls back to the level's bullet.
+        assert_eq!(
+            s.marker(&ListInfo {
+                level: 0,
+                ordered: false,
+                label: "\u{F07D}".to_string()
+            }),
+            "•"
         );
     }
 

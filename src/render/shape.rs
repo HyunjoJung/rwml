@@ -130,7 +130,7 @@ pub(super) fn shape_with_options(
         }
     }
 
-    add_ballot_box_fallbacks(&mut builder, text, ranges);
+    add_symbol_fallbacks(&mut builder, text, ranges);
     let mut layout = builder.build(text);
     if options.text_indent.is_finite() && options.text_indent != 0.0 {
         layout.set_text_indent(

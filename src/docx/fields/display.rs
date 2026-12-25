@@ -1,4 +1,5 @@
 use super::*;
+use crate::symbols;
 
 pub(super) fn unquote_field_text(text: &str) -> String {
     let bytes = text.as_bytes();
@@ -549,39 +550,26 @@ fn unescape_eq_literal_operand(operand: &str) -> Option<String> {
 fn computed_symbol_result(instruction: &str) -> Option<String> {
     let spec = symbol_field_syntax(instruction)?;
     let font = spec.font.as_deref();
-    let font_code = legacy_symbol_font_code(font, spec.code);
     let text = if spec.unicode {
         char::from_u32(spec.code)?.to_string()
-    } else if symbol_font_matches(font, "symbol") {
-        symbol_font_char(font_code)?.to_string()
-    } else if symbol_font_matches(font, "wingdings") {
-        wingdings_font_char(font_code)?.to_string()
+    } else if let Some(font) = font.filter(|font| symbols::has_table(font)) {
+        symbols::to_unicode(font, symbols::private_use(spec.code)?)?.to_string()
     } else {
         ansi_char(spec.code)?.to_string()
     };
     Some(apply_field_text_format(text, spec.text_format))
 }
 
+/// The character shown by `w:sym`. A symbol-font code without a known Unicode
+/// equivalent stays in the private-use range, where it is reported as unmapped,
+/// instead of vanishing or turning into an unrelated letter.
 pub(crate) fn computed_run_symbol_char(font: Option<&str>, value: &str) -> Option<char> {
     let code = run_symbol_code(value)?;
-    let font_code = legacy_symbol_font_code(font, code);
-
-    if symbol_font_matches(font, "symbol") {
-        symbol_font_char(font_code)
-    } else if symbol_font_matches(font, "wingdings") {
-        wingdings_font_char(font_code)
-    } else {
-        char::from_u32(code)
-    }
-}
-
-fn legacy_symbol_font_code(font: Option<&str>, code: u32) -> u32 {
-    let legacy_font = symbol_font_matches(font, "symbol") || symbol_font_matches(font, "wingdings");
-    if legacy_font && code > 0xFF {
-        code & 0xFF
-    } else {
-        code
-    }
+    let Some(font) = font.filter(|font| symbols::is_symbol_font(font)) else {
+        return char::from_u32(code);
+    };
+    let ch = symbols::private_use(code)?;
+    Some(symbols::to_unicode(font, ch).unwrap_or(ch))
 }
 
 fn run_symbol_code(value: &str) -> Option<u32> {
@@ -626,89 +614,4 @@ fn ansi_char(code: u32) -> Option<char> {
         0x9F => Some('\u{0178}'),
         _ => char::from_u32(code),
     }
-}
-
-fn symbol_font_matches(font: Option<&str>, expected: &str) -> bool {
-    let Some(font) = font else {
-        return false;
-    };
-    font.chars()
-        .filter(|ch| !ch.is_whitespace() && *ch != '-' && *ch != '_')
-        .flat_map(char::to_lowercase)
-        .collect::<String>()
-        == expected
-}
-
-fn symbol_font_char(code: u32) -> Option<char> {
-    Some(match code {
-        0x41 => '\u{0391}',
-        0x42 => '\u{0392}',
-        0x43 => '\u{03A7}',
-        0x44 => '\u{0394}',
-        0x45 => '\u{0395}',
-        0x46 => '\u{03A6}',
-        0x47 => '\u{0393}',
-        0x48 => '\u{0397}',
-        0x49 => '\u{0399}',
-        0x4B => '\u{039A}',
-        0x4C => '\u{039B}',
-        0x4D => '\u{039C}',
-        0x4E => '\u{039D}',
-        0x4F => '\u{039F}',
-        0x50 => '\u{03A0}',
-        0x51 => '\u{0398}',
-        0x52 => '\u{03A1}',
-        0x53 => '\u{03A3}',
-        0x54 => '\u{03A4}',
-        0x55 => '\u{03A5}',
-        0x57 => '\u{03A9}',
-        0x58 => '\u{039E}',
-        0x59 => '\u{03A8}',
-        0x5A => '\u{0396}',
-        0x61 => '\u{03B1}',
-        0x62 => '\u{03B2}',
-        0x63 => '\u{03C7}',
-        0x64 => '\u{03B4}',
-        0x65 => '\u{03B5}',
-        0x66 => '\u{03C6}',
-        0x67 => '\u{03B3}',
-        0x68 => '\u{03B7}',
-        0x69 => '\u{03B9}',
-        0x6B => '\u{03BA}',
-        0x6C => '\u{03BB}',
-        0x6D => '\u{03BC}',
-        0x6E => '\u{03BD}',
-        0x6F => '\u{03BF}',
-        0x70 => '\u{03C0}',
-        0x71 => '\u{03B8}',
-        0x72 => '\u{03C1}',
-        0x73 => '\u{03C3}',
-        0x74 => '\u{03C4}',
-        0x75 => '\u{03C5}',
-        0x77 => '\u{03C9}',
-        0x78 => '\u{03BE}',
-        0x79 => '\u{03C8}',
-        0x7A => '\u{03B6}',
-        0xB7 => '\u{2022}',
-        0xD3 => '\u{00A9}',
-        _ => return None,
-    })
-}
-
-fn wingdings_font_char(code: u32) -> Option<char> {
-    Some(match code {
-        0x41 => '\u{270C}',
-        0x4A => '\u{263A}',
-        0xFC => '\u{2713}',
-        0xFB => '\u{2611}',
-        0xFE => '\u{2612}',
-        0xA8 => '\u{25CA}',
-        0xD8 => '\u{27A2}',
-        0xE0 => '\u{2794}',
-        0xE8 => '\u{27A3}',
-        0x6C => '\u{25CF}',
-        0x6E => '\u{25A0}',
-        0x75 => '\u{25C6}',
-        _ => return None,
-    })
 }

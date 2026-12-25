@@ -121,7 +121,7 @@ fn natural_width(text: &str, cx: &mut TextCx<'_>) -> f32 {
     b.push_default(StyleProperty::Brush(rgb::Color::new(0, 0, 0)));
     b.push_default(StyleProperty::FontFamily(font_stack()));
     b.push_default(StyleProperty::FontSize(11.0));
-    add_ballot_box_fallbacks(&mut b, text, &[]);
+    add_symbol_fallbacks(&mut b, text, &[]);
     let mut layout = b.build(text);
     layout.break_all_lines(None);
     layout
