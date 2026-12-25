@@ -17,7 +17,7 @@ subprocess. It handles legacy codepages, including Korean cp949, in-process and
 uses bounded parsers with typed errors for malformed or unsupported input.
 
 ```sh
-cargo add rwml@0.1.5
+cargo add rwml@0.1.6
 ```
 
 ## Why rwml
@@ -138,7 +138,7 @@ println!("updated package parts: {touched:?}");
 ### CLI and PDF preview
 
 ```sh
-cargo install rwml --version =0.1.5 --locked
+cargo install rwml --version =0.1.6 --locked
 
 rwml extract file.docx
 rwml convert legacy.doc md
@@ -151,7 +151,7 @@ PDF support is opt-in because it adds the shaping and PDF stack. The
 hanja, Arabic, and Hebrew:
 
 ```sh
-cargo install rwml --version =0.1.5 --locked --features bundled-fonts
+cargo install rwml --version =0.1.6 --locked --features bundled-fonts
 rwml to-pdf file.docx preview.pdf --report-json render.json
 ```
 
@@ -207,16 +207,16 @@ Fresh DOCX generation is a separate path: `write_docx` serializes the supported
 
 ## Validation
 
-Version `0.1.5` is published on
-[crates.io](https://crates.io/crates/rwml/0.1.5) and
-[docs.rs](https://docs.rs/rwml/0.1.5/rwml/). Its exact crates, checksums,
+Version `0.1.6` is published on
+[crates.io](https://crates.io/crates/rwml/0.1.6) and
+[docs.rs](https://docs.rs/rwml/0.1.6/rwml/). Its exact crates, checksums,
 public-hygiene result, extraction benchmark, render validation, and strict
 revision-bound manifest are attached to the
-[`v0.1.5` release](https://github.com/HyunjoJung/rwml/releases/tag/v0.1.5).
+[`v0.1.6` release](https://github.com/HyunjoJung/rwml/releases/tag/v0.1.6).
 
 | Release | Safety and toolchain | Public release evidence |
 |---|---|---|
-| `0.1.5` / MIT | no `unsafe`; core MSRV 1.88; render MSRV 1.92 | 21 DOCX fixtures, 26 rendered pages, 3 generated DOC oracle fixtures, tag-bound package manifest |
+| `0.1.6` / MIT | no `unsafe`; core MSRV 1.88; render MSRV 1.92 | 21 DOCX fixtures, 27 rendered pages, 3 generated DOC oracle fixtures, tag-bound package manifest |
 
 The release contract uses only redistributable public inputs:
 
@@ -224,7 +224,7 @@ The release contract uses only redistributable public inputs:
 |---|---|---|
 | DOCX parsing and preservation | 21 generated or permissively licensed documents | expected diagnostics, open/save part stability, bounded edit validation |
 | Legacy DOC extraction | 3 generated Word 97-2003 documents | exact Apache POI 5.2.3 and LibreOffice 26.2.3.2 text oracles |
-| PDF preview | the same 21-document manifest, 26 pages | text recall, page counts, visual summaries, zero skipped inputs |
+| PDF preview | the same 21-document manifest, 27 pages | text recall, page counts, visual summaries, zero skipped inputs |
 | Public hygiene | source tree plus bounded Office-package inspection | filenames, metadata, text parts, corpus provenance, and license-clean inputs |
 
 Inputs and provenance live under [`corpus/public/`](corpus/public). Run the fast
@@ -289,7 +289,7 @@ from the lossy common model.
 Use `default-features = false` for the dependency-light legacy DOC reader:
 
 ```toml
-rwml = { version = "0.1.5", default-features = false }
+rwml = { version = "0.1.6", default-features = false }
 ```
 
 On Rust 1.88, resolve dependencies with Cargo's MSRV-aware resolver, for

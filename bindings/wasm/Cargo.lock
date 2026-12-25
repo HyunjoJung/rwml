@@ -221,7 +221,7 @@ checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
 
 [[package]]
 name = "rwml"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "cfb",
  "encoding_rs",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "rwml-wasm"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "cfb",
  "encoding_rs",
