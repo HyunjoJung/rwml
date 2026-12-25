@@ -133,43 +133,78 @@ impl DocModel {
         }
     }
 
-    /// Concatenate visible text from the blocks covered by a source-region span.
+    /// Visible text of the blocks covered by a source-region span: one line per
+    /// non-empty paragraph and table row, with a tab between table cells.
     pub fn source_region_text(&self, region: &SourceRegion) -> String {
         let mut out = String::new();
         append_blocks_text(self.source_region_blocks(region), &mut out);
         out
     }
 
-    /// Concatenate visible text from all source regions of one kind, in model
-    /// order. Returns an empty string when the model has no matching regions.
+    /// Visible text from all source regions of one kind, in model order, laid
+    /// out like [`DocModel::source_region_text`] with each non-empty region on
+    /// its own line. Returns an empty string when the model has no matching
+    /// regions.
     pub fn source_region_kind_text(&self, kind: SourceRegionKind) -> String {
         let mut out = String::new();
         for region in self.source_regions(kind) {
-            append_blocks_text(self.source_region_blocks(region), &mut out);
+            append_line(&mut out, 0, |out| {
+                append_blocks_text(self.source_region_blocks(region), out);
+            });
         }
         out
     }
 }
 
+/// Append what `write` produces, on a new line when text already follows
+/// `container_start`. Nothing is added when `write` produces no text.
+fn append_line(out: &mut String, container_start: usize, write: impl FnOnce(&mut String)) {
+    let before = out.len();
+    if before > container_start {
+        out.push('\n');
+    }
+    let line_start = out.len();
+    write(out);
+    if out.len() == line_start {
+        out.truncate(before);
+    }
+}
+
 fn append_blocks_text(blocks: &[Block], out: &mut String) {
+    let container_start = out.len();
     for block in blocks {
         match block {
-            Block::Paragraph(paragraph) => {
+            Block::Paragraph(paragraph) => append_line(out, container_start, |out| {
                 for run in &paragraph.runs {
                     out.push_str(&run.text);
                 }
-            }
+            }),
             Block::Table(table) => {
                 for row in &table.rows {
-                    for cell in &row.cells {
-                        append_blocks_text(&cell.blocks, out);
-                    }
+                    append_line(out, container_start, |out| append_row_text(row, out));
                 }
             }
-            Block::Image(_) | Block::Chart(_) | Block::SectionBreak(_) => {}
-            Block::PageBreak => out.push('\n'),
+            // Blocks already start on their own line, so a page break adds nothing.
+            Block::Image(_) | Block::Chart(_) | Block::SectionBreak(_) | Block::PageBreak => {}
         }
     }
+}
+
+fn append_row_text(row: &Row, out: &mut String) {
+    let row_start = out.len();
+    let mut text_end = row_start;
+    for (index, cell) in row.cells.iter().enumerate() {
+        if index > 0 {
+            out.push('\t');
+        }
+        let cell_start = out.len();
+        append_blocks_text(&cell.blocks, out);
+        if out.len() > cell_start {
+            text_end = out.len();
+        }
+    }
+    // Drop the separators of trailing empty cells, and of a wholly empty row.
+    out.truncate(text_end);
 }
 
 /// Document-level metadata.
@@ -1675,5 +1710,74 @@ mod tests {
             DocGridType::from_wml_value(" linesAndChars "),
             Some(DocGridType::LinesAndChars)
         );
+    }
+}
+
+#[cfg(test)]
+mod region_text_tests {
+    use super::*;
+
+    fn paragraph(text: &str) -> Block {
+        Block::Paragraph(Paragraph {
+            runs: vec![Run {
+                text: text.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    }
+
+    fn table(rows: Vec<Vec<Vec<Block>>>) -> Block {
+        let cell = |blocks| Cell {
+            blocks,
+            ..Default::default()
+        };
+        Block::Table(Table {
+            rows: rows
+                .into_iter()
+                .map(|cells| Row {
+                    cells: cells.into_iter().map(cell).collect(),
+                })
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    fn text(blocks: Vec<Block>) -> String {
+        let mut out = String::new();
+        append_blocks_text(&blocks, &mut out);
+        out
+    }
+
+    #[test]
+    fn paragraphs_rows_and_cells_are_separated() {
+        let nested = table(vec![vec![vec![paragraph("in1")], vec![paragraph("in2")]]]);
+        assert_eq!(
+            text(vec![
+                paragraph("a"),
+                paragraph(""),
+                Block::PageBreak,
+                paragraph("b"),
+                table(vec![
+                    vec![vec![paragraph("c1"), paragraph("c2")], vec![paragraph("d")]],
+                    vec![vec![], vec![paragraph("e")], vec![paragraph("")]],
+                    vec![vec![], vec![]],
+                    vec![vec![paragraph("outer"), nested]],
+                ]),
+                paragraph("f"),
+            ]),
+            "a\nb\nc1\nc2\td\n\te\nouter\nin1\tin2\nf"
+        );
+    }
+
+    #[test]
+    fn blocks_without_text_stay_empty() {
+        let blocks = vec![
+            paragraph(""),
+            Block::PageBreak,
+            table(vec![vec![vec![paragraph("")], vec![]]]),
+            paragraph(""),
+        ];
+        assert_eq!(text(blocks), "");
     }
 }

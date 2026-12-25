@@ -94,3 +94,34 @@ fn inherited_header_part_is_read_once_but_equal_parts_are_kept() {
     assert_eq!(doc.header_text(), "Confidential\nConfidential");
     assert_eq!(doc.text(), "Body\nBody\nBody\nConfidential\nConfidential");
 }
+
+#[test]
+fn legacy_doc_main_text_separates_paragraphs_and_cells() {
+    let doc = Document::open(include_bytes!(
+        "../corpus/public/benchmark/sample/nested_tables.doc"
+    ))
+    .unwrap();
+    let main = doc.main_text();
+    assert!(
+        !main.contains("Outer cell textInner cell text"),
+        "cells are glued together: {main:?}"
+    );
+    let words = |text: &str| {
+        text.split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(words(&main), words(&doc.text()));
+}
+
+#[test]
+fn unrecognized_input_error_names_both_word_formats() {
+    for bytes in [&b""[..], b"just some plain text"] {
+        let message = Document::open(bytes).unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "not a Word document: the input is empty or is neither a .doc (OLE2/CFB) \
+             nor a .docx (ZIP) file"
+        );
+    }
+}

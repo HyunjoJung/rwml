@@ -17,6 +17,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   were not affected. When consecutive sections show the same DOCX header or
   footer part, its text still appears once; separate parts are kept even when
   their words are equal.
+- Legacy `.doc` text views no longer glue paragraphs and table cells together.
+  `Document::main_text`, the note, header, comment and text-box text, and
+  `DocModel::source_region_text` now put each paragraph and table row on its own
+  line with a tab between cells, as `Document::text` already did. Before,
+  `Outer cell text` and `Inner cell text` came out as one word-joined string.
+- Opening an empty file, plain text or another format as a Word document now
+  says the input is neither a `.doc` nor a `.docx` file. The old message spoke
+  only of `.doc`, even for a file named `.docx`. The error variant and the npm
+  error kind (`not_ole2`) are unchanged.
 
 ## [0.1.6] - 2026-12-25
 
