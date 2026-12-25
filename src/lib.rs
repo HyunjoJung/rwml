@@ -13686,6 +13686,7 @@ mod tests {
                         keep_next: true,
                         keep_lines: true,
                         widow_control: false,
+                        after_blank: false,
                     },
                     crate::model::PaginationHint {
                         widow_control: true,
@@ -16958,11 +16959,13 @@ mod tests {
                         keep_next: true,
                         keep_lines: true,
                         widow_control: false,
+                        after_blank: false,
                     }),
                     Some(crate::model::PaginationHint {
                         keep_next: true,
                         keep_lines: true,
                         widow_control: false,
+                        after_blank: false,
                     }),
                     Some(widow_on),
                 ]
@@ -17044,6 +17047,7 @@ mod tests {
                 keep_next: true,
                 keep_lines: true,
                 widow_control: false,
+                after_blank: false,
             }
         );
         assert_eq!(
@@ -17063,6 +17067,7 @@ mod tests {
                 keep_next: true,
                 keep_lines: true,
                 widow_control: false,
+                after_blank: false,
             })
         );
         assert_eq!(
@@ -17567,50 +17572,107 @@ mod tests {
         }
     }
 
-    /// `seeds` paragraphs, a caption, then a repeated header row and an unsplittable
-    /// body row of three lines.
+    /// Paragraphs and one-cell table rows of a synthetic legacy document.
     #[cfg(feature = "render")]
-    fn legacy_captioned_table_doc(seeds: usize, keep_caption: bool) -> Vec<u8> {
-        let mut text = String::new();
-        let mut runs = Vec::new();
-        let mut push = |content: &str, properties: &[u8], in_table: bool| {
-            text.push_str(content);
+    #[derive(Default)]
+    struct LegacyFlowFixture {
+        text: String,
+        runs: Vec<SyntheticPapxRun>,
+    }
+
+    #[cfg(feature = "render")]
+    impl LegacyFlowFixture {
+        const KEEP: &'static [u8] = &[0x06, 0x24, 0x01]; // sprmPFKeepFollow
+        const HEADER: &'static [u8] = &[0x04, 0x34, 0x01]; // sprmTTableHeader
+        const CANT_SPLIT: &'static [u8] = &[0x66, 0x34, 0x01]; // sprmTFCantSplit
+
+        fn push(&mut self, content: &str, properties: &[u8], in_table: bool) {
+            self.text.push_str(content);
             let mut grpprl = Vec::new();
             if in_table {
                 grpprl.extend_from_slice(&[0x16, 0x24, 0x01]); // sprmPFInTable
             }
             push_legacy_pagination_fixture_spacing(&mut grpprl);
             grpprl.extend_from_slice(properties);
-            runs.push(SyntheticPapxRun {
-                cp_lim: text.encode_utf16().count() as u32,
+            self.runs.push(SyntheticPapxRun {
+                cp_lim: self.text.encode_utf16().count() as u32,
                 grpprl,
             });
+        }
+
+        fn paragraph(&mut self, text: &str, properties: &[u8]) {
+            self.push(&format!("{text}\r"), properties, false);
+        }
+
+        fn row(&mut self, cell: &str, paragraph: &[u8], row: &[u8]) {
+            self.push(&format!("{cell}\u{7}"), paragraph, true);
+            let mut row_end = vec![0x17, 0x24, 0x01]; // sprmPFTtp
+            row_end.extend_from_slice(&[0x08, 0xD6, 0x1A, 0x00, 0x01, 0x00, 0x00, 0xD0, 0x07]);
+            row_end.extend_from_slice(&[0; 20]); // sprmTDefTable: one 2000-twip cell
+            row_end.extend_from_slice(row);
+            self.push("\u{7}", &row_end, true);
+        }
+
+        fn finish(self) -> Vec<u8> {
+            let text_end = self.text.encode_utf16().count() as u32;
+            synth_doc_with_ccp_and_tables(
+                &self.text,
+                "",
+                0x00C1,
+                0,
+                0,
+                [text_end, 0, 0, 0, 0, 0],
+                SyntheticDocTables {
+                    papx_runs: Some(&self.runs),
+                    ..SyntheticDocTables::default()
+                },
+            )
+        }
+    }
+
+    /// `seeds` paragraphs, a caption, then a repeated header row and a body row
+    /// that cannot split.
+    #[cfg(feature = "render")]
+    fn legacy_captioned_table_doc(seeds: usize, keep_caption: bool) -> Vec<u8> {
+        let mut doc = LegacyFlowFixture::default();
+        doc.push(&"seed\r".repeat(seeds), &[], false);
+        let keep: &[u8] = if keep_caption {
+            LegacyFlowFixture::KEEP
+        } else {
+            &[]
         };
-        let mut row_end = vec![0x17, 0x24, 0x01]; // sprmPFTtp
-        row_end.extend_from_slice(&[0x08, 0xD6, 0x1A, 0x00, 0x01, 0x00, 0x00, 0xD0, 0x07]);
-        row_end.extend_from_slice(&[0; 20]); // sprmTDefTable: one 2000-twip cell
-        let header_end = [row_end.as_slice(), &[0x04, 0x34, 0x01]].concat(); // sprmTTableHeader
-        let body_end = [row_end.as_slice(), &[0x66, 0x34, 0x01]].concat(); // sprmTFCantSplit
-        push(&"seed\r".repeat(seeds), &[], false);
-        push("caption\r", &[0x06, 0x24, u8::from(keep_caption)], false); // sprmPFKeepFollow
-        push("head\u{7}", &[], true);
-        push("\u{7}", &header_end, true);
-        push("one\rtwo\rthree\u{7}", &[], true);
-        push("\u{7}", &body_end, true);
-        push("after\r", &[], false);
-        let text_end = text.encode_utf16().count() as u32;
-        synth_doc_with_ccp_and_tables(
-            &text,
-            "",
-            0x00C1,
-            0,
-            0,
-            [text_end, 0, 0, 0, 0, 0],
-            SyntheticDocTables {
-                papx_runs: Some(&runs),
-                ..SyntheticDocTables::default()
-            },
-        )
+        doc.paragraph("caption", keep);
+        doc.row("head", &[], LegacyFlowFixture::HEADER);
+        doc.row("one\rtwo\rthree", &[], LegacyFlowFixture::CANT_SPLIT);
+        doc.paragraph("after", &[]);
+        doc.finish()
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn legacy_doc_ends_a_kept_group_at_an_empty_paragraph() {
+        let fonts = vec![rwml_fonts::noto_sans_kr_subset().to_vec()];
+        // How often a page break separates two tables whose rows are all kept.
+        let separated = |blank: &[u8]| {
+            let lengths = 20..45;
+            lengths
+                .filter(|seeds| {
+                    let mut doc = LegacyFlowFixture::default();
+                    doc.push(&"seed\r".repeat(*seeds), &[], false);
+                    doc.row("first", LegacyFlowFixture::KEEP, &[]);
+                    doc.row("first", LegacyFlowFixture::KEEP, &[]);
+                    doc.paragraph("", blank);
+                    doc.row("second", LegacyFlowFixture::KEEP, &[]);
+                    doc.paragraph("after", &[]);
+                    let doc = Document::open(&doc.finish()).unwrap();
+                    assert_eq!(doc.model().blocks.len(), seeds + 3);
+                    let pages = doc.layout_pages_with_fonts(&fonts).unwrap().block_pages;
+                    pages[*seeds].unwrap() < pages[seeds + 1].unwrap()
+                })
+                .count()
+        };
+        assert!(separated(&[]) > 0);
+        assert_eq!(separated(LegacyFlowFixture::KEEP), 0);
     }
 
     #[cfg(feature = "render")]

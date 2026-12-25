@@ -212,6 +212,10 @@ fn nested_row_visual_lines(
 ) -> Vec<LineLayout> {
     let mut lines = Vec::new();
     let mut header_group = None;
+    let headers = kept_row_count(&rows);
+    let headers_height = rows[..headers].iter().map(|row| row.height).sum::<f32>();
+    let headers_fit =
+        headers_height + rows.get(headers).map_or(0.0, row_start_height) <= state.fresh_height;
     for mut row in rows {
         if lines.len() >= MAX_CELL_LINES {
             break;
@@ -220,11 +224,12 @@ fn nested_row_visual_lines(
         // A repeated header shares one unsplittable group with the start of the
         // first body row, as in a top-level table.
         let mut group = header_group.take();
-        if group.is_none() && (row.cant_split || row.keep_next) {
+        let keep_next = row.keep_next && headers_fit;
+        if group.is_none() && (row.cant_split || keep_next) {
             group = state.allocate_cant_split_group();
         }
-        let keeps_group = row.cant_split || row.keep_next;
-        if row.keep_next {
+        let keeps_group = row.cant_split || keep_next;
+        if keep_next {
             header_group = group;
         }
         // Every fragment repeats all cells of the row, so a long cell beside many others
@@ -304,6 +309,7 @@ fn shape_nested_table(
             cell_tabs: hints.map(|hints| &hints.cell_tabs),
             default_tab_stop_pt,
             headers_break_alone,
+            fresh_height: Some(state.fresh_height),
             depth,
         },
         lists,
@@ -353,6 +359,7 @@ pub(super) fn shape_cell_with_pagination(
         headers_break_alone,
         inner_w,
         (PAGE_H - 2.0 * MARGIN).max(1.0),
+        (PAGE_H - 2.0 * MARGIN).max(1.0),
         depth,
         cx,
         capture,
@@ -371,12 +378,14 @@ fn shape_cell_with_pagination_and_lists(
     headers_break_alone: bool,
     inner_w: f32,
     max_visual_height: f32,
+    fresh_height: f32,
     depth: u32,
     cx: &mut TextCx<'_>,
     capture: &mut LayoutCapture,
     lists: &mut ListState,
 ) -> Vec<LineLayout> {
     let mut state = CellShapeState {
+        fresh_height,
         next_paragraph_id: 0,
         next_cant_split_group_id: 1,
     };
@@ -400,6 +409,8 @@ fn shape_cell_with_pagination_and_lists(
 }
 
 struct CellShapeState {
+    /// What a fresh page can hold of this cell, below any repeated headers.
+    fresh_height: f32,
     next_paragraph_id: usize,
     next_cant_split_group_id: usize,
 }
@@ -463,7 +474,13 @@ fn shape_cell_in_scope(
     if depth > MAX_CELL_DEPTH {
         return lines;
     }
+    // An empty paragraph without w:keepNext stands above the next block.
+    let mut after_blank = false;
     for (block_index, b) in cell.blocks.iter().enumerate() {
+        let hint = pagination
+            .and_then(|hints| hints.get(block_index))
+            .copied()
+            .flatten();
         // Bound a pathologically tall cell so the page-split paginator stays linear.
         if lines.len() >= MAX_CELL_LINES {
             break;
@@ -494,16 +511,14 @@ fn shape_cell_in_scope(
                     false,
                 );
                 if paragraph_lines.is_empty() && paragraph_images.is_empty() {
+                    after_blank |= hint.is_some_and(|hint| !hint.keep_next);
                     continue;
                 }
+                after_blank = false;
                 let remaining = MAX_CELL_LINES.saturating_sub(lines.len());
                 truncate_cell_paragraph_lines(&mut paragraph_lines, remaining, p.props.spacing);
                 if !paragraph_lines.is_empty() {
-                    if let Some(hint) = pagination
-                        .and_then(|hints| hints.get(block_index))
-                        .copied()
-                        .flatten()
-                    {
+                    if let Some(hint) = hint {
                         let paragraph_id = state.allocate_paragraph();
                         let line_count = paragraph_lines.len();
                         for (line_index, line) in paragraph_lines.iter_mut().enumerate() {
@@ -533,6 +548,7 @@ fn shape_cell_in_scope(
                 let table_pagination = nested_pagination
                     .and_then(|tables| tables.get(block_index))
                     .and_then(Option::as_ref);
+                let start = lines.len();
                 lines.extend(shape_nested_table(
                     t,
                     table_pagination,
@@ -546,6 +562,12 @@ fn shape_cell_in_scope(
                     state,
                     lists,
                 ));
+                release_paragraph_above_table(
+                    &mut lines,
+                    start,
+                    std::mem::take(&mut after_blank) || hint.is_some_and(|hint| hint.after_blank),
+                    state.fresh_height,
+                );
             }
             Block::Image(image) => {
                 if let Some(line) = cell_picture_line(image, inner_w, max_visual_height, 0.0) {
@@ -589,6 +611,8 @@ pub(super) struct TablePaginationView<'a> {
     pub(super) default_tab_stop_pt: Option<f32>,
     /// Allow a page break between the repeated header and the first body row.
     pub(super) headers_break_alone: bool,
+    /// What a fresh page can hold of a nested table; `None` for a body table.
+    pub(super) fresh_height: Option<f32>,
     pub(super) depth: u32,
 }
 
@@ -770,6 +794,15 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
     for (row_index, placed_row) in grid.into_iter().enumerate() {
         let mut cells = Vec::with_capacity(placed_row.len());
         let mut row_h = 0.0_f32;
+        let mut fresh_height = pagination
+            .fresh_height
+            .unwrap_or(geom.bottom() - geom.top());
+        if pagination.depth == 0 && row_index >= header_rows {
+            fresh_height -= rows[..header_rows]
+                .iter()
+                .map(|row| row.height)
+                .sum::<f32>();
+        }
         let row_cell_pagination = pagination.cells.and_then(|rows| rows.get(row_index));
         let row_cell_line_spacing = pagination
             .cell_line_spacing
@@ -865,6 +898,7 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
                         pagination.headers_break_alone,
                         (width - insets.left - insets.right).max(1.0),
                         (geom.bottom() - geom.top() - insets.top - insets.bottom).max(1.0),
+                        fresh_height - insets.top - insets.bottom,
                         pagination.depth,
                         cx,
                         capture,
@@ -913,6 +947,36 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
         row.border = border;
     }
     out.push(FlowItem::Table { rows, header_rows });
+}
+
+/// Let a page break between a kept paragraph and the nested table at `start` when
+/// an empty paragraph separates them, or when they are too tall for a page. The
+/// group would otherwise leave a page with little more than the paragraph on it.
+fn release_paragraph_above_table(
+    lines: &mut [LineLayout],
+    start: usize,
+    after_blank: bool,
+    fresh_height: f32,
+) {
+    if start == 0 || start >= lines.len() || legal_cell_split(lines, start) {
+        return;
+    }
+    let first = (1..start)
+        .rev()
+        .find(|cut| legal_cell_split(lines, *cut))
+        .unwrap_or(0);
+    let end = (start + 1..=lines.len())
+        .find(|cut| legal_cell_split(lines, *cut))
+        .unwrap_or(lines.len());
+    let height = lines[first..end]
+        .iter()
+        .map(LineLayout::cell_extent)
+        .sum::<f32>();
+    if after_blank || height > fresh_height {
+        if let Some(paragraph) = &mut lines[start - 1].cell_paragraph {
+            paragraph.pagination.keep_next = false;
+        }
+    }
 }
 
 /// Split a row into a fragment that fits `avail` points of height and the leftover

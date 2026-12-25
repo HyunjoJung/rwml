@@ -207,7 +207,7 @@ fn consecutive_kept_paragraphs_move_with_the_table() {
     assert_eq!(layout(&body), "A B | C H 1a 1b 2a 2b 3a 3b");
 }
 
-/// Word starts these groups on a fresh page and leaves the caption alone there.
+/// Word starts these groups on a fresh page and can leave the caption alone there.
 /// Breaking them where they fall avoids that nearly empty page.
 #[test]
 fn a_group_too_tall_for_a_page_breaks_where_it_falls() {
@@ -221,6 +221,152 @@ fn a_group_too_tall_for_a_page_breaks_where_it_falls() {
     let result = layout(&format!("{}{rows}", filler(60)));
     let pages = result.split(" | ").collect::<Vec<_>>();
     assert_eq!((pages.len(), pages[0]), (3, "1a 1b 2a 2b"));
+}
+
+/// A repeated header and one-line rows, all kept with the next row.
+fn kept_table(rows: std::ops::RangeInclusive<usize>) -> String {
+    let rows = rows.map(|name| row("", &[line(&name.to_string(), KEEP)]));
+    table(
+        &std::iter::once(row(HEADER, &[line("H", KEEP)]))
+            .chain(rows)
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn a_kept_group_too_tall_for_a_page_still_keeps_its_start() {
+    let caption = line("C", KEEP);
+    let first_pages = |body: String| {
+        let result = layout(&body);
+        let mut pages = result.split(" | ").map(str::to_string);
+        (pages.next().unwrap(), pages.next().unwrap())
+    };
+    // The table alone fits a page of 29 lines, or not even that.
+    for rows in [28, 40] {
+        let rows = kept_table(1..=rows);
+        let (first, second) = first_pages(format!("{}{caption}{rows}", filler(32)));
+        assert_eq!(first, "");
+        assert!(second.starts_with("C H 1 2 "), "{second}");
+        let (first, second) = first_pages(format!("{}{caption}{rows}", filler(44)));
+        assert_eq!(first, "C H 1");
+        assert!(second.starts_with("H 2 3 "), "{second}");
+    }
+    let rows = kept_table(1..=40);
+    let (first, second) = first_pages(format!("{}{rows}", filler(20)));
+    assert_eq!(first, "");
+    assert!(second.starts_with("H 1 2 "), "{second}");
+}
+
+#[test]
+fn a_kept_run_taller_than_a_page_leaves_only_its_last_paragraph_with_the_table() {
+    let run = |count: usize| line("k", KEEP).repeat(count - 1) + &line("C", KEEP);
+    // The run fills the first page and two lines short of the second.
+    let result = layout(&format!("{}{}", run(56), kept_table(1..=3)));
+    let pages = result.split(" | ").collect::<Vec<_>>();
+    assert_eq!(pages.len(), 3);
+    assert_eq!(pages[1], ["k"; 26].join(" "));
+    assert_eq!(pages[2], "C H 1 2 3");
+}
+
+/// The first line of each page after the first.
+fn page_starts(body: &str) -> String {
+    let result = layout(body);
+    let starts = result
+        .split(" | ")
+        .skip(1)
+        .map(|page| page.split(' ').next().unwrap());
+    starts.collect::<Vec<_>>().join(" ")
+}
+
+/// Moves each layout down the page one line at a time and compares every page
+/// break with Word 16. A 6pt gap that rwml adds below a table explains the
+/// positions listed as different.
+#[test]
+fn page_breaks_match_word_at_every_position() {
+    let blank = |properties: &str| {
+        format!(
+            r#"<w:p><w:pPr>{properties}<w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr></w:p>"#
+        )
+    };
+    let [caption, second, heading] = ["C", "D", "T"].map(|name| line(name, KEEP));
+    let end = line("E", "");
+    let page_break = line("P", "<w:pageBreakBefore/>");
+    let (first, other) = (kept_table(1..=3), kept_table(4..=6));
+    let plain = {
+        let rows = (1..=3).map(|name: usize| row("", &[line(&name.to_string(), "")]));
+        table(&std::iter::once(header()).chain(rows).collect::<Vec<_>>())
+    };
+    // Page starts in Word with 1 to 13 lines left, and those that differ in rwml.
+    type Sweep = (
+        &'static str,
+        String,
+        [&'static str; 13],
+        &'static [(usize, &'static str)],
+    );
+    let sweeps: [Sweep; 7] = [
+        (
+            "kept heading at the end",
+            format!("{caption}{first}{heading}"),
+            ["C", "C", "C", "C", "C", "", "", "", "", "", "", "", ""],
+            &[(6, "C")],
+        ),
+        (
+            "blank, then a kept heading before a page break",
+            format!("{caption}{first}{}{heading}{page_break}", blank("")),
+            [
+                "C P", "C P", "C P", "C P", "T P", "P", "P", "P", "P", "P", "P", "P", "P",
+            ],
+            &[(6, "T P")],
+        ),
+        (
+            "two kept tables with a blank between them",
+            format!(
+                "{caption}{first}{}{second}{other}{}{end}",
+                blank(""),
+                blank("")
+            ),
+            ["C", "C", "C", "C", "D", "D", "D", "D", "D", "E", "", "", ""],
+            &[(10, "D"), (11, "D"), (12, "E")],
+        ),
+        (
+            "two kept tables with a kept blank between them",
+            format!(
+                "{caption}{first}{}{second}{other}{}{end}",
+                blank(KEEP),
+                blank("")
+            ),
+            ["C", "C", "C", "C", "C", "C", "C", "C", "C", "E", "", "", ""],
+            &[(10, "C"), (11, "C"), (12, "E")],
+        ),
+        (
+            "two kept tables without captions",
+            format!("{first}{}{other}{}{end}", blank(""), blank("")),
+            ["H", "H", "H", "H", "H", "H", "H", "E", "", "", "", "", ""],
+            &[(8, "H"), (9, "H"), (10, "E")],
+        ),
+        (
+            "caption above a table without kept rows",
+            format!("{caption}{plain}{}{end}", blank("")),
+            ["C", "C", "H", "H", "E", "", "", "", "", "", "", "", ""],
+            &[(6, "E")],
+        ),
+        (
+            "caption, blank, table",
+            format!("{caption}{}{plain}{end}", blank("")),
+            ["H", "H", "H", "H", "E", "", "", "", "", "", "", "", ""],
+            &[(6, "E")],
+        ),
+    ];
+    for (name, body, word, different) in sweeps {
+        for (lines, word) in (1..).zip(word) {
+            let expected = different
+                .iter()
+                .find(|(position, _)| *position == lines as usize)
+                .map_or(word, |(_, starts)| starts);
+            let starts = page_starts(&format!("{}{body}", filler(lines * 12 + 8)));
+            assert_eq!(starts, expected, "{name}, {lines} lines left");
+        }
+    }
 }
 
 #[test]
@@ -330,9 +476,41 @@ fn nested_headers_and_captions_stay_with_the_nested_body() {
     let captioned = line("C", KEEP) + &nested;
     assert_eq!(place(captioned.clone(), 15), "O | C H 1a 1b 2a 2b 3a 3b E");
     assert_eq!(place(captioned, 14), "O C H | 1a 1b 2a 2b 3a 3b E");
+    // An empty paragraph that is not kept lets the caption stay behind.
+    let whole = table(&body_rows(1, CANT_SPLIT, ""));
+    let separated = |blank: &str| place(line("C", KEEP) + blank + &whole, 15);
+    assert_eq!(separated(""), "O | C 1a 1b E");
+    assert_eq!(separated("<w:p/>"), "O C | 1a 1b E");
     // The rows of a nested table are not kept with each other.
     let rows = table(&body_rows(3, "", KEEP));
     assert_eq!(place(rows, 15), "O 1a 1b | 2a 2b 3a 3b E");
+}
+
+/// Word splits the body row below the header instead. Neither leaves a page that
+/// holds only the header or the caption.
+#[test]
+fn a_nested_group_too_tall_for_a_page_breaks_where_it_falls() {
+    let place = |above: &str, lines: usize, repeated_header: &str| {
+        let tall = row(CANT_SPLIT, &[line("t", "").repeat(lines)]);
+        let nested = if above == "H" {
+            table(&[header(), tall])
+        } else {
+            line(above, KEEP) + &table(&[tall])
+        };
+        let outer = row("", &[nested + &line("E", "")]);
+        let rows = match repeated_header {
+            "" => table(&[outer]),
+            name => table(&[row(HEADER, &[line(name, "")]), outer]),
+        };
+        let result = layout(&format!("{}{rows}", filler(56)));
+        result.split(" | ").next().unwrap().to_string()
+    };
+    for above in ["H", "C"] {
+        assert_eq!(place(above, 29, ""), above);
+        // A shorter group fits a page, unless an outer header repeats there.
+        assert_eq!(place(above, 27, ""), "");
+        assert_eq!(place(above, 27, "O"), format!("O {above}"));
+    }
 }
 
 #[test]

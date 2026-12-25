@@ -436,6 +436,9 @@ pub(crate) struct PaginationHint {
     pub(crate) keep_next: bool,
     pub(crate) keep_lines: bool,
     pub(crate) widow_control: bool,
+    /// An empty source paragraph without `w:keepNext` stood directly above this
+    /// block and left no block of its own. It ends a kept group.
+    pub(crate) after_blank: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

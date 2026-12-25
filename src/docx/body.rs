@@ -96,6 +96,8 @@ pub(super) struct PaginationCapture {
     table_nested_pagination: Vec<TableCellNestedPaginationHints>,
     table_cell_tab_stops: Vec<TableCellTabStopHints>,
     source_block_anchors: Vec<Option<usize>>,
+    /// An empty paragraph without `w:keepNext` was dropped after the last block.
+    unkept_blank: bool,
     suspended: usize,
 }
 
@@ -331,7 +333,10 @@ impl Ctx<'_> {
         }
         if let Some(capture) = self.pagination_capture.borrow_mut().as_mut() {
             if capture.suspended == 0 {
-                capture.hints.push(hint);
+                capture.hints.push(PaginationHint {
+                    after_blank: std::mem::take(&mut capture.unkept_blank),
+                    ..hint
+                });
                 capture.line_spacing.push(line_spacing);
                 capture.table_row_pagination.push(Vec::new());
                 capture.table_cell_pagination.push(Vec::new());
@@ -359,7 +364,10 @@ impl Ctx<'_> {
         if let Some(capture) = self.pagination_capture.borrow_mut().as_mut() {
             if capture.suspended == 0 {
                 capture.source_block_anchors.push(Some(capture.hints.len()));
-                capture.hints.push(PaginationHint::default());
+                capture.hints.push(PaginationHint {
+                    after_blank: std::mem::take(&mut capture.unkept_blank),
+                    ..PaginationHint::default()
+                });
                 capture.line_spacing.push(None);
                 capture.table_row_pagination.push(table.rows.clone());
                 capture.table_cell_pagination.push(table.cells.clone());
@@ -385,6 +393,12 @@ impl Ctx<'_> {
         }
     }
 
+    fn capture_unkept_blank(&self) {
+        if let Some(capture) = self.pagination_capture.borrow_mut().as_mut() {
+            capture.unkept_blank |= capture.suspended == 0;
+        }
+    }
+
     fn capture_source_paragraph_anchor(&self, blocks: &[Block]) {
         if let Some(capture) = self.pagination_capture.borrow_mut().as_mut() {
             if capture.suspended != 0 {
@@ -407,6 +421,9 @@ impl Ctx<'_> {
 
     fn capture_paragraph_blocks(&self, data: &ParagraphBlockData) {
         self.capture_source_paragraph_anchor(&data.blocks);
+        if data.blocks.is_empty() && !data.pagination.keep_next {
+            self.capture_unkept_blank();
+        }
         for (index, block) in data.blocks.iter().enumerate() {
             let break_offsets = data
                 .column_break_offsets
@@ -2463,20 +2480,43 @@ struct BlockBatch {
     /// `w:keepNext` of the first source paragraph, kept even when that paragraph
     /// is empty and leaves no block.
     leading_keep_next: Option<bool>,
+    /// An empty paragraph without `w:keepNext` was dropped after the last block.
+    unkept_blank: bool,
 }
 
 impl BlockBatch {
+    /// Record a source paragraph that leaves no block.
+    fn push_empty_paragraph(&mut self) {
+        self.leading_keep_next.get_or_insert(false);
+        self.unkept_blank = true;
+    }
+
     fn push_table(&mut self, block: Block, pagination: TablePaginationHints) {
         self.leading_keep_next.get_or_insert(false);
         self.blocks.push(block);
-        self.pagination.push(None);
+        self.pagination.push(
+            std::mem::take(&mut self.unkept_blank).then(|| PaginationHint {
+                after_blank: true,
+                ..PaginationHint::default()
+            }),
+        );
         self.line_spacing.push(None);
         self.nested_tables.push(Some(pagination));
         self.tab_stops.push(Vec::new());
         self.column_break_offsets.push(Vec::new());
     }
 
-    fn extend(&mut self, other: Self) {
+    fn extend(&mut self, mut other: Self) {
+        if other.blocks.is_empty() {
+            self.unkept_blank |= other.unkept_blank;
+        } else {
+            if self.unkept_blank {
+                if let Some(first) = other.pagination.first_mut() {
+                    first.get_or_insert_default().after_blank = true;
+                }
+            }
+            self.unkept_blank = other.unkept_blank;
+        }
         self.blocks.extend(other.blocks);
         self.pagination.extend(other.pagination);
         self.line_spacing.extend(other.line_spacing);
@@ -2484,23 +2524,6 @@ impl BlockBatch {
         self.tab_stops.extend(other.tab_stops);
         self.column_break_offsets.extend(other.column_break_offsets);
         self.leading_keep_next = self.leading_keep_next.or(other.leading_keep_next);
-    }
-
-    fn append_to(
-        self,
-        blocks: &mut Vec<Block>,
-        pagination: &mut Vec<Option<PaginationHint>>,
-        line_spacing: &mut Vec<Option<LineSpacingHint>>,
-        nested_tables: &mut Vec<Option<TablePaginationHints>>,
-        tab_stops: &mut Vec<Vec<TabStop>>,
-        column_break_offsets: &mut Vec<Vec<usize>>,
-    ) {
-        blocks.extend(self.blocks);
-        pagination.extend(self.pagination);
-        line_spacing.extend(self.line_spacing);
-        nested_tables.extend(self.nested_tables);
-        tab_stops.extend(self.tab_stops);
-        column_break_offsets.extend(self.column_break_offsets);
     }
 }
 
@@ -2538,6 +2561,10 @@ fn read_blocks_with_pagination(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> Bl
             }
             Ok(Event::Empty(e)) if matches!(local(e.name().as_ref()), b"p" | b"tbl") => {
                 ctx.capture_empty_source_block();
+                if local(e.name().as_ref()) == b"p" {
+                    ctx.capture_unkept_blank();
+                    batch.push_empty_paragraph();
+                }
             }
             Ok(Event::End(_)) | Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -2618,6 +2645,10 @@ fn read_content_control_blocks_with_pagination(
             },
             Ok(Event::Empty(e)) if matches!(local(e.name().as_ref()), b"p" | b"tbl") => {
                 ctx.capture_empty_source_block();
+                if local(e.name().as_ref()) == b"p" {
+                    ctx.capture_unkept_blank();
+                    batch.push_empty_paragraph();
+                }
             }
             Ok(Event::End(_)) | Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -2702,6 +2733,10 @@ fn read_content_control_blocks_alternate_content_branch(
             },
             Ok(Event::Empty(e)) if matches!(local(e.name().as_ref()), b"p" | b"tbl") => {
                 ctx.capture_empty_source_block();
+                if local(e.name().as_ref()) == b"p" {
+                    ctx.capture_unkept_blank();
+                    batch.push_empty_paragraph();
+                }
             }
             Ok(Event::End(e)) if local(e.name().as_ref()) == branch => break,
             Ok(Event::Eof) | Err(_) => break,
@@ -2978,6 +3013,7 @@ fn read_paragraph_blocks_data(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> Par
 fn read_paragraph_block_batch(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> BlockBatch {
     let data = read_paragraph_blocks_data(r, ctx, depth);
     ctx.capture_paragraph_blocks(&data);
+    let unkept_blank = data.blocks.is_empty() && !data.pagination.keep_next;
     let pagination = data
         .blocks
         .iter()
@@ -3020,6 +3056,7 @@ fn read_paragraph_block_batch(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> Blo
         tab_stops,
         column_break_offsets: data.column_break_offsets,
         leading_keep_next: Some(data.pagination.keep_next),
+        unkept_blank,
     }
 }
 
@@ -6327,6 +6364,7 @@ fn finalize_paragraph(
         keep_next: keep_next.or(inherited.keep_next).unwrap_or(false),
         keep_lines: keep_lines.or(inherited.keep_lines).unwrap_or(false),
         widow_control: widow_control.or(inherited.widow_control).unwrap_or(true),
+        after_blank: false,
     };
     // A paragraph style may declare list membership; the paragraph's own
     // `w:numPr` wins when it has one.
@@ -8062,69 +8100,28 @@ fn read_cell(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> CellRaw {
             leading_keep_next: false,
         };
     }
-    let mut blocks = Vec::new();
-    let mut pagination = Vec::new();
-    let mut line_spacing = Vec::new();
-    let mut nested_tables = Vec::new();
-    let mut tab_stops = Vec::new();
-    let mut column_break_offsets = Vec::new();
-    let mut leading_keep_next = None;
+    let mut batch = BlockBatch::default();
     let mut tc: Option<TcPr> = None;
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"tcPr" => tc = Some(read_tcpr(r)),
-                b"p" => {
-                    let batch = read_paragraph_block_batch(r, ctx, depth + 1);
-                    leading_keep_next = leading_keep_next.or(batch.leading_keep_next);
-                    batch.append_to(
-                        &mut blocks,
-                        &mut pagination,
-                        &mut line_spacing,
-                        &mut nested_tables,
-                        &mut tab_stops,
-                        &mut column_break_offsets,
-                    );
-                }
+                b"p" => batch.extend(read_paragraph_block_batch(r, ctx, depth + 1)),
                 b"tbl" => {
-                    leading_keep_next.get_or_insert(false);
-                    if let Some((table, table_pagination)) = read_table_block(r, ctx, depth + 1) {
-                        pagination.push(None);
-                        line_spacing.push(None);
-                        nested_tables.push(Some(table_pagination));
-                        tab_stops.push(Vec::new());
-                        column_break_offsets.push(Vec::new());
-                        blocks.push(table);
+                    if let Some((table, pagination)) = read_table_block(r, ctx, depth + 1) {
+                        batch.push_table(table, pagination);
                     }
                 }
                 b"sdt" | b"sdtContent" | b"customXml" | b"smartTag" | b"ins" | b"moveTo" => {
-                    let batch = read_blocks_with_pagination(r, ctx, depth + 1);
-                    leading_keep_next = leading_keep_next.or(batch.leading_keep_next);
-                    batch.append_to(
-                        &mut blocks,
-                        &mut pagination,
-                        &mut line_spacing,
-                        &mut nested_tables,
-                        &mut tab_stops,
-                        &mut column_break_offsets,
-                    );
+                    batch.extend(read_blocks_with_pagination(r, ctx, depth + 1));
                 }
                 b"AlternateContent" => {
-                    let batch = read_cell_alternate_content(r, ctx, depth + 1, &mut tc);
-                    leading_keep_next = leading_keep_next.or(batch.leading_keep_next);
-                    batch.append_to(
-                        &mut blocks,
-                        &mut pagination,
-                        &mut line_spacing,
-                        &mut nested_tables,
-                        &mut tab_stops,
-                        &mut column_break_offsets,
-                    );
+                    batch.extend(read_cell_alternate_content(r, ctx, depth + 1, &mut tc));
                 }
                 _ => skip_subtree(r),
             },
             Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"p" => {
-                leading_keep_next.get_or_insert(false);
+                batch.push_empty_paragraph();
             }
             Ok(Event::End(_)) | Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -8143,12 +8140,12 @@ fn read_cell(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> CellRaw {
         style_regions: None,
     });
     CellRaw {
-        blocks,
-        pagination,
-        line_spacing,
-        nested_tables,
-        tab_stops,
-        column_break_offsets,
+        blocks: batch.blocks,
+        pagination: batch.pagination,
+        line_spacing: batch.line_spacing,
+        nested_tables: batch.nested_tables,
+        tab_stops: batch.tab_stops,
+        column_break_offsets: batch.column_break_offsets,
         col_span: tc.gs,
         vmerge: tc.vm,
         shading: tc.shading,
@@ -8159,7 +8156,7 @@ fn read_cell(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> CellRaw {
         width_pct_declared: tc.width_pct_declared,
         margins: tc.margins,
         style_regions: tc.style_regions,
-        leading_keep_next: leading_keep_next.unwrap_or(false),
+        leading_keep_next: batch.leading_keep_next.unwrap_or(false),
     }
 }
 
@@ -8951,6 +8948,7 @@ mod tests {
                     keep_next: false,
                     keep_lines: true,
                     widow_control: false,
+                    after_blank: false,
                 },
                 PaginationHint::default(),
                 PaginationHint {
@@ -10004,12 +10002,14 @@ mod tests {
                             keep_next: false,
                             keep_lines: true,
                             widow_control: false,
+                            after_blank: false,
                         }),
                         None,
                         Some(PaginationHint {
                             keep_next: false,
                             keep_lines: true,
                             widow_control: false,
+                            after_blank: false,
                         }),
                     ],
                     vec![Some(PaginationHint {

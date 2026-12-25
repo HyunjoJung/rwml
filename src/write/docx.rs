@@ -6992,6 +6992,7 @@ mod tests {
             keep_next: true,
             keep_lines: true,
             widow_control: false,
+            after_blank: false,
         };
         let neutral = PaginationHint {
             widow_control: true,
@@ -8758,6 +8759,7 @@ mod tests {
             keep_next: true,
             keep_lines: true,
             widow_control: false,
+            after_blank: false,
         };
         let misaligned = [pagination, pagination];
         let render = |paragraph_pagination: &[PaginationHint]| {
@@ -9076,6 +9078,7 @@ mod tests {
             keep_next: true,
             keep_lines: true,
             widow_control: false,
+            after_blank: false,
         });
         let valid_pagination = [vec![vec![vec![pagination, None]]]];
         let exact = Some(LineSpacingHint::Exact(12.0));

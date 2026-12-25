@@ -1018,6 +1018,7 @@ mod tests {
                 cell_tabs: Some(&tab_stop_hints),
                 default_tab_stop_pt: Some(36.0),
                 headers_break_alone: false,
+                fresh_height: None,
                 depth: 0,
             },
             geom,

@@ -3306,6 +3306,7 @@ fn collect_blocks_inner<'source, 'options, S: BlockFlowSink<'source>>(
                     cell_tabs: cell_tab_stops,
                     default_tab_stop_pt: options.default_tab_stop_pt,
                     headers_break_alone: options.table_headers_break_alone,
+                    fresh_height: None,
                     depth: 0,
                 };
                 let lists_before = lists.clone();

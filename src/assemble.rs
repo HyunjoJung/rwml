@@ -2079,6 +2079,8 @@ struct Asm<'a, 'l> {
 
     blocks: Vec<Block>,
     pagination_hints: Vec<PaginationHint>,
+    /// An empty paragraph without keep-with-next was dropped after the last block.
+    unkept_blank: bool,
     line_spacing_hints: Vec<Option<LineSpacingHint>>,
     #[cfg(any(feature = "docx", feature = "render"))]
     tab_stops: Vec<Vec<TabStop>>,
@@ -2284,6 +2286,7 @@ impl<'a, 'l> Asm<'a, 'l> {
             numberer,
             blocks: Vec::new(),
             pagination_hints: Vec::new(),
+            unkept_blank: false,
             line_spacing_hints: Vec::new(),
             #[cfg(any(feature = "docx", feature = "render"))]
             tab_stops: Vec::new(),
@@ -2731,6 +2734,7 @@ impl<'a, 'l> Asm<'a, 'l> {
             keep_next: source_pagination.keep_next,
             keep_lines: source_pagination.keep_lines,
             widow_control: source_pagination.widow_control,
+            after_blank: false,
         };
         CompletedLegacyParagraph {
             paragraph,
@@ -2743,6 +2747,13 @@ impl<'a, 'l> Asm<'a, 'l> {
             column_break_offsets,
             page_break_offsets,
         }
+    }
+
+    fn push_pagination_hint(&mut self, hint: PaginationHint) {
+        self.pagination_hints.push(PaginationHint {
+            after_blank: std::mem::take(&mut self.unkept_blank),
+            ..hint
+        });
     }
 
     /// Handle a paragraph (`0x0D`) or cell (`0x07`) mark: finalize the paragraph
@@ -2768,7 +2779,7 @@ impl<'a, 'l> Asm<'a, 'l> {
                 || !page_break_offsets.is_empty()
             {
                 self.blocks.push(Block::Paragraph(para));
-                self.pagination_hints.push(pagination);
+                self.push_pagination_hint(pagination);
                 self.line_spacing_hints.push(line_spacing_hint);
                 #[cfg(any(feature = "docx", feature = "render"))]
                 self.tab_stops.push(tab_stops);
@@ -2783,6 +2794,8 @@ impl<'a, 'l> Asm<'a, 'l> {
                 self.table_cell_line_spacing.push(Vec::new());
                 #[cfg(any(feature = "docx", feature = "render"))]
                 self.table_cell_tab_stops.push(Vec::new());
+            } else if !pagination.keep_next {
+                self.unkept_blank = true;
             }
             return;
         }
@@ -2891,7 +2904,7 @@ impl<'a, 'l> Asm<'a, 'l> {
                 #[cfg(any(feature = "docx", feature = "render"))]
                 debug_assert_eq!(built.cell_tab_stops.len(), built.table.rows.len());
                 self.blocks.push(Block::Table(built.table));
-                self.pagination_hints.push(PaginationHint::default());
+                self.push_pagination_hint(PaginationHint::default());
                 self.line_spacing_hints.push(None);
                 #[cfg(any(feature = "docx", feature = "render"))]
                 self.tab_stops.push(Vec::new());
@@ -2931,7 +2944,7 @@ impl<'a, 'l> Asm<'a, 'l> {
                 || !page_break_offsets.is_empty()
             {
                 self.blocks.push(Block::Paragraph(para));
-                self.pagination_hints.push(pagination);
+                self.push_pagination_hint(pagination);
                 self.line_spacing_hints.push(line_spacing_hint);
                 #[cfg(any(feature = "docx", feature = "render"))]
                 self.tab_stops.push(tab_stops);
@@ -3652,6 +3665,7 @@ mod tests {
                     keep_next: true,
                     keep_lines: true,
                     widow_control: false,
+                    after_blank: false,
                 },
                 PaginationHint {
                     widow_control: true,
@@ -3845,11 +3859,13 @@ mod tests {
                     keep_next: false,
                     keep_lines: true,
                     widow_control: false,
+                    after_blank: false,
                 }),
                 Some(PaginationHint {
                     keep_next: true,
                     keep_lines: true,
                     widow_control: false,
+                    after_blank: false,
                 }),
             ]]]]
         );
