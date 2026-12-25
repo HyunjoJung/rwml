@@ -1,6 +1,6 @@
 [package]
 name = "rwml"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 # `zip` 9 sets the core floor at Rust 1.88; the `render` feature (currently
 # `krilla`) raises it to 1.92. `uuid` 1.27+ (via `cfb`) requires 1.89, so Rust
@@ -39,7 +39,7 @@ krilla = { version = "0.8", optional = true }
 parley = { version = "0.11", optional = true }
 # Reuse krilla's font parser for strict glyph-resource validation.
 skrifa = { version = "0.42", optional = true }
-rwml-fonts = { version = "0.1.5", path = "rwml-fonts", optional = true }
+rwml-fonts = { version = "0.1.6", path = "rwml-fonts", optional = true }
 
 [features]
 default = ["docx"]
@@ -50,7 +50,7 @@ bundled-fonts = ["render", "dep:rwml-fonts"]
 external-wasm-bindings = []
 
 [dev-dependencies]
-rwml-fonts = { version = "0.1.5", path = "rwml-fonts" }
+rwml-fonts = { version = "0.1.6", path = "rwml-fonts" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"

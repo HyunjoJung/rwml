@@ -6,14 +6,37 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-25
+
 ### Added
 
 - `rwml-wasm` packages Word read, Markdown/HTML export, and diagnostics for
   Node.js and browsers. Both entry points ship compiled WASM and TypeScript
-  declarations, with structured errors and a 32 MiB input limit.
+  declarations, with structured errors and a 32 MiB input limit. The npm
+  package first appeared as `rwml-wasm` 0.1.5, built before the legacy checkbox
+  fix below; 0.1.6 includes it.
+- Diagnostic Microsoft Word capture profiles record pagination and note
+  numbering from fixed synthetic inputs. They are maintainer tooling and do not
+  set rendering expectations.
+
+### Changed
+
+- Public-API compatibility checks compare against the released 0.1.5 baseline.
+- Word capture tooling launches Windows PowerShell without an inherited
+  `PSModulePath`, and the diagnostic render workflow pins its actions to
+  reviewed commits.
 
 ### Fixed
 
+- Legacy DOC `FORMCHECKBOX` fields no longer disappear from rendered output.
+  Their current state is read from the binary form-field data and shown as ☒ or
+  ☐ in the document model, so Markdown, HTML, DOCX conversion and PDF output
+  now include it, replacing any cached result. `extract_text` and
+  `Document::text` still return the field name `FORMCHECKBOX` without its
+  state. A field whose state cannot be read keeps its cached text and is
+  reported as an unsupported field in the feature and render reports. PDF
+  rendering tries Segoe UI Symbol and Noto Sans Symbols 2 when other fonts lack
+  these two glyphs, in DOC and DOCX input alike.
 - Require `zip` 9.0.5 or later for RUSTSEC-2026-0548 and update the root and
   fuzz lockfiles to 9.0.5, retaining the Rust 1.88 minimum.
 - Markdown exports embed extracted raster images as data URIs instead of empty
@@ -32,7 +55,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Native corpus validation isolates the bundled Noto subsets, so installed
   system fonts cannot change its expected page counts. Explicit system-font
   validation and the historical `to_pdf --fixed-fonts` fallback remain available.
-
 - Opened DOCX tables now resolve omitted cell margins to the format defaults
   (zero top/bottom, 115 twips left/right), including tables with no margin
   declarations. Preview layout uses those margins while package-preserving saves
@@ -1928,7 +1950,8 @@ with no JVM, no Apache POI, no other `.docx` crate, and no subprocess.
   preserve body-coordinated constructs, so package-preserving editing is
   element-tree only.
 
-[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/HyunjoJung/rwml/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/HyunjoJung/rwml/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/HyunjoJung/rwml/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/HyunjoJung/rwml/compare/v0.1.1...v0.1.3

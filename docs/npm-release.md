@@ -27,7 +27,9 @@ npm pack ./target/wasm-package --offline --ignore-scripts --json
 
 The build requires a fresh output directory; for another attempt, pass a new
 `target/wasm-package-<suffix>` path. The npm and both Rust package versions must
-agree. Compilation is offline after bootstrap; this does not assert identical
+agree. After any change to `bindings/wasm/Cargo.lock`, including a version bump,
+run `python3 scripts/generate_wasm_notices.py` and commit the regenerated notices.
+Compilation is offline after bootstrap; this does not assert identical
 WASM bytes across different host toolchains.
 
 Install the resulting `.tgz` into a fresh directory with a private `package.json`,
