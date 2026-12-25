@@ -26,7 +26,7 @@ use crate::model::{
 #[cfg(feature = "docx")]
 use crate::model::{
     RunningBlockPaginationHints, RunningSurfaceColumnBreakHints, RunningSurfacePaginationHints,
-    TableCellColumnBreakHints,
+    RunningSurfaceParts, TableCellColumnBreakHints,
 };
 #[cfg(any(feature = "docx", feature = "render"))]
 use crate::model::{
@@ -123,6 +123,8 @@ pub(crate) struct LegacyBuildOutput {
     pub(crate) running_tab_stops: Vec<RunningSurfaceTabStopHints>,
     #[cfg(any(feature = "docx", feature = "render"))]
     pub(crate) running_table_cell_tab_stops: Vec<RunningSurfaceTableCellTabStopHints>,
+    #[cfg(feature = "docx")]
+    pub(crate) running_surface_parts: Vec<RunningSurfaceParts>,
     pub(crate) running_surface_distances: Vec<RunningSurfaceDistanceHints>,
 }
 
@@ -208,6 +210,8 @@ pub(crate) fn build_model_with_render_hints(
     #[cfg(feature = "docx")]
     let running_column_break_offsets =
         legacy_running_column_breaks_from_regions(&blocks, &running_column_break_regions);
+    #[cfg(feature = "docx")]
+    let running_surface_parts = legacy_running_surface_parts_from_regions(&blocks, &regions);
     clear_legacy_running_layout_hints(
         &blocks,
         &regions,
@@ -291,6 +295,8 @@ pub(crate) fn build_model_with_render_hints(
         running_tab_stops,
         #[cfg(any(feature = "docx", feature = "render"))]
         running_table_cell_tab_stops,
+        #[cfg(feature = "docx")]
+        running_surface_parts,
         running_surface_distances,
     }
 }
@@ -1114,6 +1120,43 @@ fn legacy_running_column_breaks_from_regions(
         }
     }
 
+    sections
+}
+
+/// Identify the header story each section shows. A header story without a section
+/// index is copied into every section that has no default header of its own, so
+/// those sections share one stored header. Indexed stories belong to one section
+/// and are never shared.
+#[cfg(feature = "docx")]
+fn legacy_running_surface_parts_from_regions(
+    blocks: &[Block],
+    regions: &[SourceRegion],
+) -> Vec<RunningSurfaceParts> {
+    const DEFAULT_HEADER: usize = 0;
+    let section_count = blocks
+        .iter()
+        .filter(|block| matches!(block, Block::SectionBreak(_)))
+        .count()
+        .saturating_add(1);
+    let mut sections = vec![RunningSurfaceParts::default(); section_count];
+    for region in regions.iter().filter(|region| {
+        region.kind == SourceRegionKind::HeaderFooter && region.block_start < region.block_end
+    }) {
+        let id = format!("story:{}", region.block_start);
+        if region.source_story_index.is_none() {
+            for section in &mut sections {
+                if section[DEFAULT_HEADER].is_empty() {
+                    section[DEFAULT_HEADER].push(id.clone());
+                }
+            }
+        } else if legacy_header_footer_story_position(region.source_story_index) == Some(1) {
+            let section = legacy_header_footer_section_index(region.source_story_index)
+                .and_then(|index| sections.get_mut(index));
+            if let Some(section) = section.filter(|section| section[DEFAULT_HEADER].is_empty()) {
+                section[DEFAULT_HEADER].push(id);
+            }
+        }
+    }
     sections
 }
 

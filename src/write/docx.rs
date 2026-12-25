@@ -37,7 +37,7 @@ use crate::model::{
     Indent, LineSpacingHint, NoteWritePayload, PaginationHint, ParaProps, Paragraph,
     ParagraphStyle, RunningBlockPaginationHints, RunningSurfaceColumnBreakHints,
     RunningSurfaceDistanceHints, RunningSurfaceLineSpacingHints, RunningSurfacePaginationHints,
-    RunningSurfaceTabStopHints, RunningSurfaceTableCellTabStopHints,
+    RunningSurfaceParts, RunningSurfaceTabStopHints, RunningSurfaceTableCellTabStopHints,
     RunningSurfaceTableLayoutHints, RunningTableLayoutHints, SectionBreakKind,
     SectionColumnLayoutHints, SectionSetup, Spacing, TabAlignment, TabLeader, TabStop, Table,
     TableBorderSide, TableBorderStyle, TableCellColumnBreakHints, TableCellLineSpacingHints,
@@ -116,6 +116,7 @@ struct SectionColumnWriteHint<'a> {
 struct SectionWriteHint<'a> {
     columns: SectionColumnWriteHint<'a>,
     running_surface_distances: RunningSurfaceDistanceHints,
+    running_parts: Option<&'a RunningSurfaceParts>,
     running_line_spacing: Option<&'a RunningSurfaceLineSpacingHints>,
     running_pagination: Option<&'a RunningSurfacePaginationHints>,
     running_tab_stops: Option<&'a RunningSurfaceTabStopHints>,
@@ -127,6 +128,7 @@ struct SectionWriteHint<'a> {
 #[derive(Clone, Copy, Default)]
 struct AlignedRunningSectionHints<'a> {
     distances: Option<&'a [RunningSurfaceDistanceHints]>,
+    parts: Option<&'a [RunningSurfaceParts]>,
     line_spacing: Option<&'a [RunningSurfaceLineSpacingHints]>,
     pagination: Option<&'a [RunningSurfacePaginationHints]>,
     tab_stops: Option<&'a [RunningSurfaceTabStopHints]>,
@@ -198,6 +200,7 @@ pub(crate) struct SourceWriteHints<'a> {
     pub(crate) final_layout: Option<&'a SectionColumnLayoutHints>,
     pub(crate) final_separator: bool,
     pub(crate) final_rtl: bool,
+    pub(crate) running_surface_parts: &'a [RunningSurfaceParts],
     pub(crate) running_surface_distances: &'a [RunningSurfaceDistanceHints],
     pub(crate) running_line_spacing: &'a [RunningSurfaceLineSpacingHints],
     pub(crate) running_pagination: &'a [RunningSurfacePaginationHints],
@@ -222,6 +225,10 @@ impl<'a> SourceWriteHints<'a> {
     fn aligned_distances(self, section_count: usize) -> Option<&'a [RunningSurfaceDistanceHints]> {
         (self.running_surface_distances.len() == section_count)
             .then_some(self.running_surface_distances)
+    }
+
+    fn aligned_running_parts(self, section_count: usize) -> Option<&'a [RunningSurfaceParts]> {
+        (self.running_surface_parts.len() == section_count).then_some(self.running_surface_parts)
     }
 
     fn aligned_running_line_spacing(
@@ -372,6 +379,7 @@ impl<'a> SourceWriteHints<'a> {
                 .and_then(|values| values.get(section_index))
                 .copied()
                 .unwrap_or_default(),
+            running_parts: running.parts.and_then(|values| values.get(section_index)),
             running_line_spacing: running
                 .line_spacing
                 .and_then(|values| values.get(section_index)),
@@ -406,6 +414,7 @@ impl<'a> SourceWriteHints<'a> {
                 .and_then(|values| values.last())
                 .copied()
                 .unwrap_or_default(),
+            running_parts: running.parts.and_then(|values| values.last()),
             running_line_spacing: running.line_spacing.and_then(|values| values.last()),
             running_pagination: running.pagination.and_then(|values| values.last()),
             running_tab_stops: running.tab_stops.and_then(|values| values.last()),
@@ -1279,6 +1288,10 @@ struct Ctx {
     header_id: u32,
     /// Next generated footer part number.
     footer_id: u32,
+    /// Relationship ids of written header/footer parts, by relationship type and
+    /// source parts. Sections that show the same source part reference one
+    /// generated part, as the source did, instead of a copy each.
+    shared_hf_rids: HashMap<(&'static str, Vec<String>), String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1327,6 +1340,7 @@ impl Ctx {
             endnote_rels: Vec::new(),
             header_id: 0,
             footer_id: 0,
+            shared_hf_rids: HashMap::new(),
         }
     }
 
@@ -1465,20 +1479,45 @@ impl Ctx {
         out.push_str("</w:pPr></w:p>");
     }
 
+    /// The generated part already written for these source parts, if any.
+    fn shared_hf_rid(&self, rel_type: &'static str, source_parts: &[String]) -> Option<String> {
+        if source_parts.is_empty() {
+            return None;
+        }
+        self.shared_hf_rids
+            .get(&(rel_type, source_parts.to_vec()))
+            .cloned()
+    }
+
+    fn share_hf_rid(&mut self, rel_type: &'static str, source_parts: &[String], rid: &str) {
+        if !source_parts.is_empty() {
+            self.shared_hf_rids
+                .insert((rel_type, source_parts.to_vec()), rid.to_string());
+        }
+    }
+
     fn write_header_ref(
         &mut self,
         refs: &mut String,
         type_name: &str,
         blocks: &[Block],
+        source_parts: &[String],
         hints: RunningBlockWriteHints<'_>,
     ) {
         if blocks.is_empty() {
+            return;
+        }
+        if let Some(rid) = self.shared_hf_rid(REL_HEADER, source_parts) {
+            refs.push_str(&format!(
+                r#"<w:headerReference w:type="{type_name}" r:id="{rid}"/>"#
+            ));
             return;
         }
         self.header_id += 1;
         let path = format!("word/header{}.xml", self.header_id);
         let target = format!("header{}.xml", self.header_id);
         let rid = self.add_rel(REL_HEADER, &target, false);
+        self.share_hf_rid(REL_HEADER, source_parts, &rid);
         let mut rels = Vec::new();
         let body = render_hf_body(self, blocks, hints, false, &mut rels);
         if !rels.is_empty() {
@@ -1495,16 +1534,26 @@ impl Ctx {
         refs: &mut String,
         type_name: &str,
         blocks: &[Block],
+        source_parts: &[String],
         hints: RunningBlockWriteHints<'_>,
         page_numbers: bool,
     ) {
         if blocks.is_empty() && !page_numbers {
             return;
         }
+        // A generated page number is not part of the source footer.
+        let source_parts = if page_numbers { &[] } else { source_parts };
+        if let Some(rid) = self.shared_hf_rid(REL_FOOTER, source_parts) {
+            refs.push_str(&format!(
+                r#"<w:footerReference w:type="{type_name}" r:id="{rid}"/>"#
+            ));
+            return;
+        }
         self.footer_id += 1;
         let path = format!("word/footer{}.xml", self.footer_id);
         let target = format!("footer{}.xml", self.footer_id);
         let rid = self.add_rel(REL_FOOTER, &target, false);
+        self.share_hf_rid(REL_FOOTER, source_parts, &rid);
         let mut rels = Vec::new();
         let body = render_hf_body(self, blocks, hints, page_numbers, &mut rels);
         if !rels.is_empty() {
@@ -1524,6 +1573,11 @@ impl Ctx {
         section_hints: SectionWriteHint<'_>,
     ) {
         let mut refs = String::new();
+        let parts = |surface: usize| {
+            section_hints
+                .running_parts
+                .map_or(&[][..], |parts| parts[surface].as_slice())
+        };
         let running_spacing = section_hints.running_line_spacing;
         let running_pagination = section_hints.running_pagination;
         let running_tabs = section_hints.running_tab_stops;
@@ -1534,6 +1588,7 @@ impl Ctx {
             &mut refs,
             "default",
             &setup.header,
+            parts(0),
             RunningBlockWriteHints {
                 line_spacing: running_spacing.map(|hints| hints.header.as_slice()),
                 pagination: running_pagination.map(|hints| &hints.header),
@@ -1549,6 +1604,7 @@ impl Ctx {
             &mut refs,
             "first",
             &setup.first_header,
+            parts(1),
             RunningBlockWriteHints {
                 line_spacing: running_spacing.map(|hints| hints.first_header.as_slice()),
                 pagination: running_pagination.map(|hints| &hints.first_header),
@@ -1565,6 +1621,7 @@ impl Ctx {
             &mut refs,
             "even",
             &setup.even_header,
+            parts(2),
             RunningBlockWriteHints {
                 line_spacing: running_spacing.map(|hints| hints.even_header.as_slice()),
                 pagination: running_pagination.map(|hints| &hints.even_header),
@@ -1581,6 +1638,7 @@ impl Ctx {
             &mut refs,
             "default",
             &setup.footer,
+            parts(3),
             RunningBlockWriteHints {
                 line_spacing: running_spacing.map(|hints| hints.footer.as_slice()),
                 pagination: running_pagination.map(|hints| &hints.footer),
@@ -1597,6 +1655,7 @@ impl Ctx {
             &mut refs,
             "first",
             &setup.first_footer,
+            parts(4),
             RunningBlockWriteHints {
                 line_spacing: running_spacing.map(|hints| hints.first_footer.as_slice()),
                 pagination: running_pagination.map(|hints| &hints.first_footer),
@@ -1614,6 +1673,7 @@ impl Ctx {
             &mut refs,
             "even",
             &setup.even_footer,
+            parts(5),
             RunningBlockWriteHints {
                 line_spacing: running_spacing.map(|hints| hints.even_footer.as_slice()),
                 pagination: running_pagination.map(|hints| &hints.even_footer),
@@ -5350,6 +5410,7 @@ fn render_body(model: &crate::DocModel, source_hints: Option<SourceWriteHints<'_
         + 1;
     let running_surface_distances =
         source_hints.and_then(|hints| hints.aligned_distances(section_count));
+    let running_parts = source_hints.and_then(|hints| hints.aligned_running_parts(section_count));
     let running_line_spacing =
         source_hints.and_then(|hints| hints.aligned_running_line_spacing(section_count));
     let running_pagination =
@@ -5364,6 +5425,7 @@ fn render_body(model: &crate::DocModel, source_hints: Option<SourceWriteHints<'_
         source_hints.and_then(|hints| hints.aligned_running_column_breaks(section_count));
     let running_section_hints = AlignedRunningSectionHints {
         distances: running_surface_distances,
+        parts: running_parts,
         line_spacing: running_line_spacing,
         pagination: running_pagination,
         tab_stops: running_tab_stops,
@@ -6477,6 +6539,7 @@ mod tests {
                 final_layout: None,
                 final_separator: false,
                 final_rtl: false,
+                running_surface_parts: &[],
                 running_surface_distances: &distances,
                 running_line_spacing: &[],
                 running_pagination: &[],
@@ -6534,6 +6597,7 @@ mod tests {
                 final_layout: None,
                 final_separator: false,
                 final_rtl: false,
+                running_surface_parts: &[],
                 running_surface_distances: &distances,
                 running_line_spacing: &[],
                 running_pagination: &[],
@@ -6652,6 +6716,7 @@ mod tests {
                         final_layout: None,
                         final_separator: false,
                         final_rtl: false,
+                        running_surface_parts: &[],
                         running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                         running_line_spacing: &[],
                         running_pagination: &[],
@@ -6807,6 +6872,7 @@ mod tests {
                     final_layout: None,
                     final_separator: false,
                     final_rtl: false,
+                    running_surface_parts: &[],
                     running_surface_distances: &distances,
                     running_line_spacing: running_spacing,
                     running_pagination: &[],
@@ -6955,6 +7021,7 @@ mod tests {
                     final_layout: None,
                     final_separator: false,
                     final_rtl: false,
+                    running_surface_parts: &[],
                     running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                     running_line_spacing: &[],
                     running_pagination: hints,
@@ -7085,6 +7152,7 @@ mod tests {
                     final_layout: None,
                     final_separator: false,
                     final_rtl: false,
+                    running_surface_parts: &[],
                     running_surface_distances: &distances,
                     running_line_spacing: &[],
                     running_pagination: &[],
@@ -7412,6 +7480,7 @@ mod tests {
                     final_layout: None,
                     final_separator: false,
                     final_rtl: false,
+                    running_surface_parts: &[],
                     running_surface_distances: &distances,
                     running_line_spacing: running_spacing,
                     running_pagination: &[],
@@ -7775,6 +7844,7 @@ mod tests {
                     final_layout: None,
                     final_separator: false,
                     final_rtl: false,
+                    running_surface_parts: &[],
                     running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                     running_line_spacing: &[],
                     running_pagination: &[],
@@ -8209,6 +8279,7 @@ mod tests {
                     final_layout: None,
                     final_separator: false,
                     final_rtl: false,
+                    running_surface_parts: &[],
                     running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                     running_line_spacing: &[],
                     running_pagination: &[],
@@ -8433,6 +8504,7 @@ mod tests {
                         final_layout: None,
                         final_separator: false,
                         final_rtl: false,
+                        running_surface_parts: &[],
                         running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                         running_line_spacing: &[],
                         running_pagination: &[],
@@ -8594,6 +8666,7 @@ mod tests {
                         final_layout: None,
                         final_separator: false,
                         final_rtl: false,
+                        running_surface_parts: &[],
                         running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                         running_line_spacing: &[],
                         running_pagination: &[],
@@ -8697,6 +8770,7 @@ mod tests {
                         final_layout: None,
                         final_separator: false,
                         final_rtl: false,
+                        running_surface_parts: &[],
                         running_surface_distances: &distances,
                         running_line_spacing: &[],
                         running_pagination: &[],
@@ -8761,6 +8835,7 @@ mod tests {
                 final_layout: None,
                 final_separator: false,
                 final_rtl: false,
+                running_surface_parts: &[],
                 running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                 running_line_spacing: &[],
                 running_pagination: &[],
@@ -8843,6 +8918,7 @@ mod tests {
                         final_layout: None,
                         final_separator: false,
                         final_rtl: false,
+                        running_surface_parts: &[],
                         running_surface_distances: &distances,
                         running_line_spacing: &[],
                         running_pagination: &[],
@@ -8923,6 +8999,7 @@ mod tests {
                         final_layout: None,
                         final_separator: false,
                         final_rtl: false,
+                        running_surface_parts: &[],
                         running_surface_distances: &distances,
                         running_line_spacing: &[],
                         running_pagination: &[],
@@ -9014,6 +9091,7 @@ mod tests {
                         final_layout: None,
                         final_separator: false,
                         final_rtl: false,
+                        running_surface_parts: &[],
                         running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                         running_line_spacing: &[],
                         running_pagination: &[],
@@ -9140,6 +9218,7 @@ mod tests {
                         final_layout: None,
                         final_separator: false,
                         final_rtl: false,
+                        running_surface_parts: &[],
                         running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                         running_line_spacing: &[],
                         running_pagination: &[],
@@ -9255,6 +9334,7 @@ mod tests {
                     final_layout: None,
                     final_separator: false,
                     final_rtl: false,
+                    running_surface_parts: &[],
                     running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                     running_line_spacing: &[],
                     running_pagination: &[],
@@ -9339,6 +9419,7 @@ mod tests {
                     final_layout: None,
                     final_separator: false,
                     final_rtl: false,
+                    running_surface_parts: &[],
                     running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                     running_line_spacing: &[],
                     running_pagination: &[],
@@ -9425,6 +9506,7 @@ mod tests {
                     final_layout: None,
                     final_separator: false,
                     final_rtl: false,
+                    running_surface_parts: &[],
                     running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                     running_line_spacing: &[],
                     running_pagination: &[],
@@ -9551,6 +9633,7 @@ mod tests {
                 final_layout: None,
                 final_separator: false,
                 final_rtl: false,
+                running_surface_parts: &[],
                 running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                 running_line_spacing: &[],
                 running_pagination: &[],
@@ -9657,6 +9740,7 @@ mod tests {
                     final_layout: None,
                     final_separator: false,
                     final_rtl: false,
+                    running_surface_parts: &[],
                     running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                     running_line_spacing: &[],
                     running_pagination: &[],
@@ -9783,6 +9867,7 @@ mod tests {
                     final_layout: None,
                     final_separator: false,
                     final_rtl: false,
+                    running_surface_parts: &[],
                     running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                     running_line_spacing: &[],
                     running_pagination: &[],
@@ -9920,6 +10005,7 @@ mod tests {
                         final_layout: None,
                         final_separator: false,
                         final_rtl: false,
+                        running_surface_parts: &[],
                         running_surface_distances: &[RunningSurfaceDistanceHints::default()],
                         running_line_spacing: &[],
                         running_pagination: &[],

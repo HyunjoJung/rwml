@@ -107,6 +107,179 @@ fn inherited_header_part_is_read_once_but_equal_parts_are_kept() {
     assert_eq!(doc.text(), "Body\nBody\nBody\nConfidential\nConfidential");
 }
 
+/// `(header|footer, type, part)` references of one section.
+type SectionRefs<'a> = &'a [(&'a str, &'a str, &'a str)];
+
+/// A document with one section per entry.
+/// Parts named `header*`/`footer*` hold their name and a `PAGE` field, except
+/// that `headerX` and `headerY` hold the same words.
+fn sectioned_package(sections: &[SectionRefs<'_>]) -> Vec<u8> {
+    let mut parts = std::collections::BTreeMap::new();
+    let mut body = String::new();
+    for (index, refs) in sections.iter().enumerate() {
+        let refs: String = refs
+            .iter()
+            .map(|(kind, variant, part)| {
+                parts.insert(part.to_string(), kind.to_string());
+                format!(r#"<w:{kind}Reference w:type="{variant}" r:id="{part}"/>"#)
+            })
+            .collect();
+        let sect_pr = format!("<w:sectPr>{refs}<w:titlePg/></w:sectPr>");
+        body.push_str(&paragraph(&format!("Body {index}")));
+        if index + 1 == sections.len() {
+            body.push_str(&sect_pr);
+        } else {
+            body.push_str(&format!("<w:p><w:pPr>{sect_pr}</w:pPr></w:p>"));
+        }
+    }
+    let rels: String = parts
+        .iter()
+        .map(|(part, kind)| {
+            format!(
+                r#"<Relationship Id="{part}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{part}.xml"/>"#
+            )
+        })
+        .collect();
+    let mut files = vec![
+        ("word/document.xml".to_string(), document(&body)),
+        (
+            "word/_rels/document.xml.rels".to_string(),
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels}</Relationships>"#
+            ),
+        ),
+    ];
+    for (part, kind) in &parts {
+        let root = if kind == "header" { "hdr" } else { "ftr" };
+        let words = part.trim_end_matches(['X', 'Y']);
+        files.push((
+            format!("word/{part}.xml"),
+            format!(
+                r#"<w:{root} {W}><w:p><w:r><w:t xml:space="preserve">{words} </w:t></w:r><w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p></w:{root}>"#
+            ),
+        ));
+    }
+    let files: Vec<(&str, String)> = files
+        .iter()
+        .map(|(name, xml)| (name.as_str(), xml.clone()))
+        .collect();
+    package(&files)
+}
+
+fn running_part_count(bytes: &[u8]) -> usize {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    (0..zip.len())
+        .filter(|&index| {
+            let file = zip.by_index(index).unwrap();
+            let name = file.name().unwrap();
+            name.starts_with("word/header") || name.starts_with("word/footer")
+        })
+        .count()
+}
+
+#[test]
+fn saved_docx_reads_back_the_same_header_and_footer_text() {
+    let h = |variant, part| ("header", variant, part);
+    let f = |variant, part| ("footer", variant, part);
+    // Section references and the number of distinct parts they name.
+    let cases: &[(&[SectionRefs<'_>], usize)] = &[
+        // Inherited by the next sections.
+        (&[&[h("default", "headerA")], &[], &[]], 1),
+        (&[&[f("default", "footerA")], &[]], 1),
+        // Referenced again, also after another part and as another variant.
+        (
+            &[
+                &[h("default", "headerA")],
+                &[h("default", "headerB")],
+                &[h("default", "headerA")],
+            ],
+            2,
+        ),
+        (&[&[h("default", "headerA"), h("first", "headerA")]], 1),
+        // Separate parts stay separate even when their text is equal.
+        (&[&[h("default", "headerX")], &[h("default", "headerY")]], 2),
+        // Every variant, with the default surfaces inherited.
+        (
+            &[
+                &[
+                    h("default", "headerA"),
+                    h("first", "headerB"),
+                    h("even", "headerC"),
+                    f("default", "footerA"),
+                    f("first", "footerB"),
+                    f("even", "footerC"),
+                ],
+                &[],
+            ],
+            6,
+        ),
+    ];
+    for (sections, parts) in cases {
+        let doc = Document::open(&sectioned_package(sections)).unwrap();
+        let saved = doc.to_docx();
+        let reopened = Document::open(&saved).unwrap();
+        assert_eq!(reopened.text(), doc.text(), "{sections:?}");
+        assert_eq!(reopened.header_text(), doc.header_text(), "{sections:?}");
+        assert_eq!(running_part_count(&saved), *parts, "{sections:?}");
+        // The writer spells out the default margins; everything else is unchanged.
+        let (mut setup, saved_setup) = (doc.model().setup, reopened.model().setup);
+        setup.page = saved_setup.page;
+        assert_eq!(saved_setup, setup, "{sections:?}");
+        let page_fields = |doc: &Document| {
+            doc.fields()
+                .iter()
+                .filter(|field| field.instruction.trim() == "PAGE")
+                .count()
+        };
+        assert!(page_fields(&reopened) >= *parts, "{sections:?}");
+        assert_eq!(
+            Document::open(&doc.save().unwrap()).unwrap().text(),
+            doc.text()
+        );
+    }
+}
+
+#[test]
+fn edited_docx_saves_an_inherited_header_once() {
+    let bytes = sectioned_package(&[&[("header", "default", "headerA")], &[]]);
+    let mut doc = Document::open(&bytes).unwrap();
+    assert_eq!(
+        doc.replace_header_footer_text("headerA ", "Edited ")
+            .unwrap(),
+        1
+    );
+    let expected = "Body 0\nBody 1\nEdited 1";
+    assert_eq!(
+        Document::open(&doc.save().unwrap()).unwrap().text(),
+        expected
+    );
+    doc.refresh_read_view().unwrap();
+    assert_eq!(Document::open(&doc.to_docx()).unwrap().text(), expected);
+}
+
+#[test]
+fn public_documents_read_back_the_same_text_after_saving() {
+    fn collect(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect(&path, files);
+            } else if path.extension().is_some_and(|e| e == "doc" || e == "docx") {
+                files.push(path);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/public");
+    let mut files = Vec::new();
+    collect(&root, &mut files);
+    assert!(files.len() >= 24, "{files:?}");
+    for path in files {
+        let doc = Document::open(&std::fs::read(&path).unwrap()).unwrap();
+        let reopened = Document::open(&doc.to_docx()).unwrap();
+        assert_eq!(reopened.text(), doc.text(), "{}", path.display());
+    }
+}
+
 #[test]
 fn legacy_doc_main_text_separates_paragraphs_and_cells() {
     let doc = Document::open(include_bytes!(

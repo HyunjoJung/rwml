@@ -506,6 +506,13 @@ pub(crate) struct RunningSurfaceTableCellTabStopHints {
     pub(crate) even_footer: Vec<TableCellTabStopHints>,
 }
 
+/// Source stories behind each running surface of one section, in the order
+/// default/first/even header, default/first/even footer. Surfaces with equal,
+/// nonempty lists show the same stored header or footer; an empty list means the
+/// source is unknown.
+#[cfg(feature = "docx")]
+pub(crate) type RunningSurfaceParts = [Vec<String>; 6];
+
 #[cfg(feature = "docx")]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct RunningSurfaceColumnBreakHints {
