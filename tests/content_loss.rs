@@ -3,7 +3,7 @@
 
 use std::io::Write;
 
-use rwml::{ContentWarning, Document};
+use rwml::{ContentWarning, Document, HeaderFooterKind};
 
 const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
 const R: &str = r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
@@ -138,8 +138,26 @@ fn unrecognized_input_error_names_both_word_formats() {
     }
 }
 
+fn warnings(doc: &Document) -> Vec<String> {
+    doc.content_warnings()
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn truncated(part: &str, offset: usize) -> String {
+    format!("{part} cannot be read past byte {offset}; anything after that point is missing")
+}
+
+fn malformed(part: &str, offset: usize) -> String {
+    format!(
+        "{part} has a markup error at byte {offset}; \
+         content after that point may be missing or out of place"
+    )
+}
+
 #[test]
-fn a_cut_or_malformed_body_is_read_as_far_as_possible_and_reported() {
+fn a_cut_body_is_read_as_far_as_possible_and_reported() {
     let complete = document(&["첫째", "둘째", "셋째"].map(paragraph).concat());
     let open = |xml: &[u8]| Document::open(&package_bytes(&[("word/document.xml", xml)]));
 
@@ -153,28 +171,205 @@ fn a_cut_or_malformed_body_is_read_as_far_as_possible_and_reported() {
     ] {
         let doc = open(&complete.as_bytes()[..cut]).unwrap();
         assert_eq!(doc.text(), text, "cut at {cut}");
-        let warnings = doc.content_warnings();
-        let [ContentWarning::IncompleteBody { byte_offset }] = warnings[..] else {
-            panic!("cut at {cut}: {warnings:?}");
-        };
-        assert_eq!(byte_offset, offset, "cut at {cut}");
+        assert_eq!(warnings(&doc), [truncated("word/document.xml", offset)]);
         assert!(doc
             .report()
-            .to_json_with_content_warnings(&warnings)
+            .to_json_with_content_warnings(&doc.content_warnings())
             .ends_with(&format!(
-                r#"{{"kind":"IncompleteBody","byte_offset":{offset}}}]}}"#
+                r#"{{"kind":"TruncatedPart","part":"word/document.xml","byte_offset":{offset}}}]}}"#
             )));
     }
-
-    let mismatched = complete.replacen("</w:r>", "</w:x>", 1);
     assert_eq!(
-        open(mismatched.as_bytes())
-            .unwrap()
-            .content_warnings()
-            .len(),
-        1
+        warnings(&open(b"").unwrap()),
+        [truncated("word/document.xml", 0)]
     );
-    assert_eq!(open(b"").unwrap().content_warnings().len(), 1);
+}
+
+#[test]
+fn a_mismatched_tag_does_not_claim_that_the_rest_is_missing() {
+    let complete = document(&["A", "B", "C", "D"].map(paragraph).concat());
+    let open = |xml: &str| Document::open(&package(&[("word/document.xml", xml.into())])).unwrap();
+    let error = complete.find("B</w:t>").unwrap() + "B</w:t>".len();
+    let mismatched = format!(
+        "{}</w:x>{}",
+        &complete[..error],
+        &complete[error + "</w:r>".len()..]
+    );
+    let doc = open(&mismatched);
+    assert_eq!(doc.text(), "A\nB\nC\nD");
+    assert_eq!(warnings(&doc), [malformed("word/document.xml", error)]);
+    assert!(doc
+        .report()
+        .to_json_with_content_warnings(&doc.content_warnings())
+        .ends_with(&format!(
+            r#"{{"kind":"MalformedPart","part":"word/document.xml","byte_offset":{error}}}]}}"#
+        )));
+
+    // An end tag left out makes every later end tag mismatch; it is one error.
+    let unclosed = format!(
+        "{}{}",
+        &complete[..error],
+        &complete[error + "</w:r>".len()..]
+    );
+    assert_eq!(
+        warnings(&open(&unclosed)),
+        [malformed("word/document.xml", error)]
+    );
+
+    // Cut later on as well: both facts are reported, each with its own place.
+    let cut = mismatched.find("D</w:t>").unwrap();
+    let doc = open(&mismatched[..cut]);
+    assert_eq!(doc.text(), "A\nB\nC");
+    assert_eq!(
+        warnings(&doc),
+        [
+            malformed("word/document.xml", error),
+            truncated("word/document.xml", cut)
+        ]
+    );
+}
+
+const SIDE_PARTS: [(&str, &str, &str); 5] = [
+    ("word/header1.xml", "hdr", ""),
+    ("word/footer1.xml", "ftr", ""),
+    ("word/footnotes.xml", "footnotes", "footnote"),
+    ("word/endnotes.xml", "endnotes", "endnote"),
+    ("word/comments.xml", "comments", "comment"),
+];
+
+/// Two paragraphs, or two notes, in a header, footer, note or comment part.
+fn side_part(root: &str, entry: &str) -> String {
+    let content: String = ["첫째", "둘째"]
+        .iter()
+        .enumerate()
+        .map(|(id, text)| match entry {
+            "" => paragraph(text),
+            _ => format!(r#"<w:{entry} w:id="{id}">{}</w:{entry}>"#, paragraph(text)),
+        })
+        .collect();
+    format!("<w:{root} {W}>{content}</w:{root}>")
+}
+
+fn with_side_parts(sections: usize, damage: impl Fn(&str, Vec<u8>) -> Option<Vec<u8>>) -> Document {
+    const REFERENCES: &str = r#"<w:sectPr><w:headerReference w:type="default" r:id="h"/><w:footerReference w:type="default" r:id="f"/></w:sectPr>"#;
+    let section = format!("<w:p><w:pPr>{REFERENCES}</w:pPr></w:p>");
+    let body = format!(
+        "{}{}{REFERENCES}",
+        paragraph("Body"),
+        section.repeat(sections - 1)
+    );
+    let relationship = |id: &str, kind: &str| {
+        format!(
+            r#"<Relationship Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{kind}1.xml"/>"#
+        )
+    };
+    let mut parts = vec![
+        ("word/document.xml", document(&body).into_bytes()),
+        (
+            "word/_rels/document.xml.rels",
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}{}</Relationships>"#,
+                relationship("h", "header"),
+                relationship("f", "footer")
+            )
+            .into_bytes(),
+        ),
+    ];
+    for (name, root, entry) in SIDE_PARTS {
+        if let Some(bytes) = damage(name, side_part(root, entry).into_bytes()) {
+            parts.push((name, bytes));
+        }
+    }
+    let parts: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(name, bytes)| (*name, bytes.as_slice()))
+        .collect();
+    Document::open(&package_bytes(&parts)).unwrap()
+}
+
+fn side_text(doc: &Document, name: &str) -> String {
+    let running = |kind| {
+        let parts = doc.header_footers();
+        parts
+            .into_iter()
+            .find(|part| part.kind == kind)
+            .unwrap()
+            .text
+    };
+    match name {
+        "word/header1.xml" => running(HeaderFooterKind::Header),
+        "word/footer1.xml" => running(HeaderFooterKind::Footer),
+        "word/footnotes.xml" => doc.footnote_text(),
+        "word/endnotes.xml" => doc.endnote_text(),
+        _ => doc
+            .comments()
+            .iter()
+            .map(|comment| comment.text.trim())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+#[test]
+fn damaged_header_footer_note_and_comment_parts_are_reported() {
+    assert_eq!(warnings(&with_side_parts(3, |_, xml| Some(xml))), [""; 0]);
+
+    for (damaged, root, entry) in SIDE_PARTS {
+        let xml = side_part(root, entry);
+        let replaced = |bytes: &[u8]| {
+            with_side_parts(3, |name, xml| {
+                Some(if name == damaged { bytes.to_vec() } else { xml })
+            })
+        };
+
+        let second = xml.find("둘째").unwrap();
+        for cut in [second, second + 1] {
+            let doc = replaced(&xml.as_bytes()[..cut]);
+            assert_eq!(side_text(&doc, damaged), "첫째", "{damaged} cut at {cut}");
+            assert!(doc.text().contains("Body"));
+            assert_eq!(warnings(&doc), [truncated(damaged, second)]);
+        }
+
+        let error = xml.find("</w:r>").unwrap();
+        let doc = replaced(xml.replacen("</w:r>", "</w:x>", 1).as_bytes());
+        assert_eq!(side_text(&doc, damaged), "첫째\n둘째", "{damaged}");
+        assert_eq!(warnings(&doc), [malformed(damaged, error)]);
+
+        assert_eq!(
+            warnings(&replaced(b"\xFF\xFE<\0")),
+            [format!(
+                "{damaged} could not be read and its content is missing: invalid UTF-8 at byte 0"
+            )]
+        );
+    }
+}
+
+#[test]
+fn an_absent_part_is_reported_only_when_the_document_refers_to_it() {
+    let doc = with_side_parts(2, |_, _| None);
+    let absent = |part: &str| {
+        format!(
+            "{part} could not be read and its content is missing: \
+             the part is missing from the file"
+        )
+    };
+    assert_eq!(
+        warnings(&doc),
+        [absent("word/header1.xml"), absent("word/footer1.xml")]
+    );
+    assert!(doc
+        .report()
+        .to_json_with_content_warnings(&doc.content_warnings())
+        .ends_with(r#"{"kind":"UnreadablePart","part":"word/footer1.xml","reason":"the part is missing from the file"}]}"#));
+
+    // A damaged header that no section uses changes no output.
+    let doc = Document::open(&package(&[
+        ("word/document.xml", document(&paragraph("Body"))),
+        ("word/header1.xml", format!("<w:hdr {W}><w:p>")),
+    ]))
+    .unwrap();
+    assert_eq!(warnings(&doc), [""; 0]);
 }
 
 #[test]
@@ -202,7 +397,7 @@ fn main_part_errors_name_the_actual_cause() {
 
     let large = vec![b' '; (64 << 20) + 1];
     let message = error(&package_bytes(&[("word/document.xml", &large)]));
-    assert!(message.contains("word/document.xml is too large: 67108865 bytes"));
+    assert!(message.contains("cannot read word/document.xml: too large: 67108865 bytes"));
 
     // A stored entry whose bytes no longer match its checksum.
     let mut damaged = package_with(

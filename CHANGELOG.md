@@ -33,11 +33,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   says the input is neither a `.doc` nor a `.docx` file. The old message spoke
   only of `.doc`, even for a file named `.docx`. The error variant and the npm
   error kind (`not_ole2`) are unchanged.
-- A DOCX whose `word/document.xml` is cut off or malformed no longer converts as
-  if it were complete. The readable part is still returned with exit code 0, and
-  an `IncompleteBody` warning gives the byte offset where reading stopped. A
-  file cut inside a multi-byte character is now read the same way instead of
-  being refused.
+- A DOCX whose body, header, footer, footnote, endnote or comment part is
+  damaged no longer converts as if it were complete. The readable content is
+  still returned with exit code 0, and a warning names the part:
+  `TruncatedPart` gives the byte offset after which everything is missing,
+  `MalformedPart` gives the offset of a markup error such as a mismatched end
+  tag, after which content may be missing or out of place, and `UnreadablePart`
+  means none of a header, footer, note or comment part could be read. Header and
+  footer parts that no section uses are not reported. A part cut inside a
+  multi-byte character is now read up to that point; before, such a body was
+  refused and such a header, footer, note or comment part was dropped whole.
 - A `word/document.xml` that is present but damaged, not UTF-8, or larger than
   64 MiB uncompressed is reported with that cause instead of
   `missing word/document.xml`.

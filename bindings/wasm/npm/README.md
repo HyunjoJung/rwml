@@ -55,12 +55,17 @@ Markdown and HTML can be partial without an error. Check the `warnings` array of
 
 ```js
 const { warnings } = JSON.parse(reportJson(bytes));
-const incomplete = warnings.find(({ kind }) => kind === "IncompleteBody");
+const incomplete = warnings.filter(({ kind }) =>
+  ["TruncatedPart", "MalformedPart", "UnreadablePart"].includes(kind));
 ```
 
-`IncompleteBody` means the main document XML stops or is malformed at
-`byte_offset`; content after that point is missing. `UnmappedSymbolCharacters`
-counts characters from fonts such as Webdings that have no known Unicode form.
+Each entry names the damaged `part`: the body, a header or footer in use, the
+footnotes, endnotes or comments. `TruncatedPart` means everything after
+`byte_offset` is missing. `MalformedPart` means there is a markup error at
+`byte_offset`, and content after it may be missing or out of place.
+`UnreadablePart` means none of the part could be read; `reason` says why.
+`UnmappedSymbolCharacters` counts characters from fonts such as Webdings that
+have no known Unicode form.
 
 ## Errors and synchronous limits
 
