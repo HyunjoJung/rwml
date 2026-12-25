@@ -3468,7 +3468,7 @@ impl Document {
                 .model()
                 .source_region_kind_text(SourceRegionKind::HeaderFooter),
             #[cfg(feature = "docx")]
-            Backend::Docx(d) => crate::docx::header_footer_text(&d.model),
+            Backend::Docx(d) => d.header_footer_text.clone(),
         }
     }
 
@@ -6576,6 +6576,12 @@ mod tests {
         }
         comp.flush().unwrap();
         comp.into_inner().into_inner()
+    }
+
+    #[test]
+    fn legacy_doc_text_keeps_repeated_paragraphs() {
+        let bytes = synth_doc("Yes\rYes\rNo\rNo\r", "");
+        assert_eq!(extract_text(&bytes).unwrap(), "Yes\nYes\nNo\nNo");
     }
 
     // NilPICFAndBinData containing a checkbox FFData with empty Xstz strings.
