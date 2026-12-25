@@ -18039,6 +18039,42 @@ mod tests {
     }
 
     #[test]
+    fn repeated_header_moves_with_the_first_body_row() {
+        // The body box is 60pt tall, so 20pt remain below a 40pt line.
+        let geom = Geom::from_setup(&PageSetup {
+            width_pt: 220.0,
+            height_pt: 100.0,
+            margin_pt: 20.0,
+            ..PageSetup::default()
+        });
+        let counts = |before: f32, header_rows: usize, body: super::RowLayout| {
+            let mut rows = vec![pagination_table_row(true, 1); header_rows.max(1)];
+            rows.push(body);
+            page_row_counts(&paginate(
+                vec![
+                    pagination_line(before),
+                    FlowItem::Table { rows, header_rows },
+                ],
+                geom,
+                &SectionSetup::default(),
+            ))
+        };
+
+        // A row that must stay whole, or whose first line does not fit, takes
+        // the repeated header along instead of leaving it alone.
+        assert_eq!(counts(40.0, 1, pagination_table_row(true, 2)), [0, 2]);
+        assert_eq!(counts(45.0, 1, pagination_table_row(false, 4)), [0, 2]);
+        assert_eq!(counts(35.0, 2, pagination_table_row(true, 1)), [0, 3]);
+        // The header stays when a body fragment (at least 14pt) fits below it.
+        assert_eq!(counts(35.0, 1, pagination_table_row(false, 2)), [2, 2]);
+        assert_eq!(counts(40.0, 1, pagination_table_row(true, 1)), [2]);
+        // Rows that are not marked to repeat keep breaking independently.
+        assert_eq!(counts(40.0, 0, pagination_table_row(true, 2)), [1, 1]);
+        // A fresh page cannot hold this group either, so moving would not help.
+        assert_eq!(counts(40.0, 1, pagination_table_row(true, 6)), [1, 2, 2]);
+    }
+
+    #[test]
     fn split_table_row_repeats_headers_once_per_new_page() {
         let geom = Geom::from_setup(&PageSetup {
             width_pt: 220.0,

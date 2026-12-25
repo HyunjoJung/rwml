@@ -264,7 +264,8 @@ fn place_row(
 }
 
 struct TableContinuationCursor {
-    rows: std::iter::Enumerate<std::vec::IntoIter<RowLayout>>,
+    rows: std::vec::IntoIter<RowLayout>,
+    next_row: usize,
     repeated_headers: Vec<RowLayout>,
     header_rows: usize,
     first_page: Option<usize>,
@@ -280,17 +281,53 @@ impl TableContinuationCursor {
             repeated_headers.clear();
         }
         Self {
-            rows: rows.into_iter().enumerate(),
+            rows: rows.into_iter(),
+            next_row: 0,
             repeated_headers,
             header_rows,
             first_page: None,
         }
     }
 
+    /// Start the table on a fresh track when its repeated header fits the
+    /// remaining space but the first body row does not. Otherwise the header
+    /// would be stranded there and then repeated above that row. The w:tblHeader
+    /// definition in ECMA-376 leaves this case open; Word moves both.
+    fn keep_headers_with_first_body_row(
+        &self,
+        pages: &mut Pages,
+        cursor: &mut FlowCursor,
+        geom: Geom,
+    ) {
+        let Some(body) = self.rows.as_slice().get(self.repeated_headers.len()) else {
+            return;
+        };
+        if self.repeated_headers.is_empty() || !cursor.column_nonempty {
+            return;
+        }
+        let body_height = if body.cant_split {
+            body.height
+        } else {
+            first_row_fragment_height(body)
+        };
+        let fits_from = |top: f32| {
+            let below_headers = self
+                .repeated_headers
+                .iter()
+                .fold(top, |y, header| y + header.height);
+            body_height <= geom.bottom() - below_headers
+        };
+        if !fits_from(cursor.y) && fits_from(geom.top()) {
+            cursor.advance(pages, geom);
+        }
+    }
+
     fn place_next(&mut self, pages: &mut Pages, cursor: &mut FlowCursor, geom: Geom) -> bool {
-        let Some((index, row)) = self.rows.next() else {
+        let Some(row) = self.rows.next() else {
             return false;
         };
+        let index = self.next_row;
+        self.next_row += 1;
         let page = place_row(
             pages,
             cursor,
@@ -317,6 +354,7 @@ fn place_table(
     geom: Geom,
 ) -> Option<usize> {
     let mut table = TableContinuationCursor::new(rows, header_rows, geom);
+    table.keep_headers_with_first_body_row(pages, cursor, geom);
     while table.place_next(pages, cursor, geom) {}
     table.first_page()
 }

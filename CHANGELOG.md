@@ -124,6 +124,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a picture in the last row was the most visible case, and became common in
   0.1.6, which reads omitted top and bottom cell margins as zero. Page layout is
   unchanged.
+- PDF tables no longer leave a repeating header row alone at the bottom of a page.
+  When the first body row does not fit below it, the header moves with that row,
+  as in Word.
 
 ### Security
 
