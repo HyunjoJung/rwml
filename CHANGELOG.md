@@ -53,6 +53,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `w:sym` characters without a known equivalent, such as Webdings, no longer
   disappear or turn into letters. They are kept as stored and counted by an
   `UnmappedSymbolCharacters` content warning.
+- PDF table borders are no longer covered by pictures, charts, or paragraph
+  shading that reach the edge of a cell without padding. The bottom border under
+  a picture in the last row was the most visible case, and became common in
+  0.1.6, which reads omitted top and bottom cell margins as zero. Page layout is
+  unchanged.
 
 ## [0.1.6] - 2026-12-25
 

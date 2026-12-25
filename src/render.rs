@@ -3608,18 +3608,31 @@ struct TableCellPaintPlacement {
     row_height: f32,
 }
 
-fn project_table_cell_paint(
+fn project_table_cell_shading(
+    scene: &mut PageScene,
+    cell: &CellBox,
+    placement: TableCellPaintPlacement,
+) -> Result<()> {
+    let Some(fill) = cell.shading else {
+        return Ok(());
+    };
+    scene.push_fill_rect(
+        placement.x_offset + cell.x,
+        placement.top,
+        cell.width,
+        placement.row_height,
+        fill,
+    )
+}
+
+fn project_table_cell_borders(
     scene: &mut PageScene,
     cell: &CellBox,
     placement: TableCellPaintPlacement,
     border: TableBorderPaints,
-) -> Result<std::ops::Range<usize>> {
-    let start = scene.operations.len();
+) -> Result<()> {
     let left = placement.x_offset + cell.x;
     let right = placement.x_offset + cell.right;
-    if let Some(fill) = cell.shading {
-        scene.push_fill_rect(left, placement.top, cell.width, placement.row_height, fill)?;
-    }
     let paints = CellBorderPaints::resolve(cell.border_edges, border);
     if let Some(rects) = cell_border_rects(left, placement.top, right, placement.bottom, paints) {
         for (rect, paint) in [
@@ -3634,7 +3647,7 @@ fn project_table_cell_paint(
             scene.push_fill_rect(rect.x, rect.y, rect.w, rect.h, paint.color)?;
         }
     }
-    Ok(start..scene.operations.len())
+    Ok(())
 }
 
 fn project_page_scene_fill_rect(
@@ -3740,16 +3753,6 @@ fn draw_terminal_vertical_junction(
     )
 }
 
-fn draw_table_cell_background_and_borders(
-    scene: &mut PageScene,
-    cell: &CellBox,
-    placement: TableCellPaintPlacement,
-    border: TableBorderPaints,
-) -> Result<()> {
-    project_table_cell_paint(scene, cell, placement, border)?;
-    Ok(())
-}
-
 fn cell_line_origin(cell_x: f32, insets: CellInsets, line: &LineLayout) -> f32 {
     cell_x + insets.left + line.x_indent
 }
@@ -3791,6 +3794,81 @@ fn cell_vertical_offset(cell: &CellBox, row_height: f32) -> f32 {
     }
 }
 
+/// Paint the parts of a cell that table borders must stay on top of: paragraph
+/// backgrounds, pictures, and chart frames, including those of nested tables.
+fn draw_table_cell_underlay(
+    scene: &mut PageScene,
+    cell: &CellBox,
+    x: f32,
+    top: f32,
+    row_height: f32,
+) -> Result<()> {
+    let offset = cell_vertical_offset(cell, row_height);
+    let mut line_top = top + cell.insets.top + offset;
+    for line in &cell.lines {
+        line_top += line.cell_spacing.before;
+        let line_x = cell_line_origin(x, cell.insets, line);
+        if line.background.is_some() {
+            let clip = line.clip_to_height
+                && push_page_scene_clip(scene, x, line_top, line.height, cell.width)?;
+            project_page_scene_line_background(scene, line, line_x, line_top)?;
+            if clip {
+                pop_page_scene_clip(scene)?;
+            }
+        }
+        match &line.cell_visual {
+            Some(CellVisual::Picture { image, layout }) => {
+                let inner_width =
+                    (cell.width - cell.insets.left - cell.insets.right).max(layout.bounds_w);
+                let visual_x =
+                    x + cell.insets.left + ((inner_width - layout.bounds_w) * 0.5).max(0.0);
+                project_page_scene_image(scene, image.clone(), *layout, visual_x, line_top)?;
+            }
+            Some(CellVisual::Chart {
+                width,
+                height,
+                layout,
+                ..
+            }) => {
+                let inner_width =
+                    (cell.width - cell.insets.left - cell.insets.right).max(layout.bounds_w);
+                let visual_x =
+                    x + cell.insets.left + ((inner_width - layout.bounds_w) * 0.5).max(0.0);
+                if push_page_scene_clip(
+                    scene,
+                    visual_x,
+                    line_top,
+                    layout.bounds_h,
+                    layout.bounds_w,
+                )? {
+                    let transform = SceneTransform::from_row(
+                        layout.scale,
+                        0.0,
+                        0.0,
+                        layout.scale,
+                        visual_x,
+                        line_top,
+                    );
+                    if push_page_scene_transform(scene, transform)? {
+                        project_chart_frame(scene, 0.0, 0.0, *width, *height)?;
+                        pop_page_scene_transform(scene)?;
+                    }
+                    pop_page_scene_clip(scene)?;
+                }
+            }
+            Some(CellVisual::NestedRow { row }) => {
+                draw_row_underlay(scene, row, line_x, line_top)?;
+            }
+            None => {}
+        }
+        line_top += line.height + line.cell_spacing.after;
+    }
+    Ok(())
+}
+
+/// Paint the cell content that belongs above table borders: text, tab leaders,
+/// chart contents, and the borders and text of nested tables. Text stays in
+/// source order so extraction from the PDF is unaffected.
 fn draw_table_cell_content(
     scene: &mut PageScene,
     cell: CellBox,
@@ -3814,16 +3892,10 @@ fn draw_table_cell_content(
         } else {
             false
         };
-        project_page_scene_line_paint(scene, &line, line_x, line_top, baseline)?;
+        project_page_scene_line_leaders(scene, &line, line_x, line_top, baseline)?;
         match line.cell_visual {
-            Some(CellVisual::Picture { image, layout }) => {
+            Some(CellVisual::Picture { .. }) => {
                 previous_nested_borders = None;
-                let inner_width =
-                    (cell.width - cell.insets.left - cell.insets.right).max(layout.bounds_w);
-                let x = placement.x
-                    + cell.insets.left
-                    + ((inner_width - layout.bounds_w) * 0.5).max(0.0);
-                project_page_scene_image(scene, image, layout, x, line_top)?;
             }
             Some(CellVisual::Chart {
                 chart,
@@ -3841,7 +3913,7 @@ fn draw_table_cell_content(
                     let transform =
                         SceneTransform::from_row(layout.scale, 0.0, 0.0, layout.scale, x, line_top);
                     if push_page_scene_transform(scene, transform)? {
-                        draw_authored_chart(
+                        draw_authored_chart_contents(
                             scene,
                             &chart,
                             ChartRect {
@@ -3858,7 +3930,7 @@ fn draw_table_cell_content(
                 }
             }
             Some(CellVisual::NestedRow { row }) => {
-                let next = draw_row_layout(
+                let next = draw_row_overlay(
                     scene,
                     *row,
                     RowPaintPlacement {
@@ -3902,7 +3974,45 @@ fn draw_table_cell_content(
     Ok(())
 }
 
+/// Paint a row in two layers. Borders are centered on cell edges, so half of each
+/// rule lies inside the cell; opaque content that reaches an unpadded edge would
+/// hide it. Everything opaque therefore goes below the borders, and text above.
 fn draw_row_layout(
+    scene: &mut PageScene,
+    row: RowLayout,
+    placement: RowPaintPlacement,
+    cx: &mut TextCx<'_>,
+    previous: Option<&RenderedRowBorders>,
+) -> Result<Option<RenderedRowBorders>> {
+    draw_row_underlay(scene, &row, placement.x_offset, placement.top)?;
+    draw_row_overlay(scene, row, placement, cx, previous)
+}
+
+fn draw_row_underlay(
+    scene: &mut PageScene,
+    row: &RowLayout,
+    x_offset: f32,
+    top: f32,
+) -> Result<()> {
+    for cell in &row.cells {
+        project_table_cell_shading(
+            scene,
+            cell,
+            TableCellPaintPlacement {
+                x_offset,
+                top,
+                bottom: top + row.height,
+                row_height: row.height,
+            },
+        )?;
+    }
+    for cell in &row.cells {
+        draw_table_cell_underlay(scene, cell, x_offset + cell.x, top, row.height)?;
+    }
+    Ok(())
+}
+
+fn draw_row_overlay(
     scene: &mut PageScene,
     row: RowLayout,
     placement: RowPaintPlacement,
@@ -3928,65 +4038,36 @@ fn draw_row_layout(
         _ => Vec::new(),
     };
     let cells = row.cells;
-    if junctions.is_empty() {
-        for cell in cells {
-            draw_table_cell_background_and_borders(
-                scene,
-                &cell,
-                TableCellPaintPlacement {
-                    x_offset: placement.x_offset,
-                    top: placement.top,
-                    bottom,
-                    row_height,
-                },
-                border,
-            )?;
-            let cell_x = placement.x_offset + cell.x;
-            draw_table_cell_content(
-                scene,
-                cell,
-                CellContentPlacement {
-                    x: cell_x,
-                    top: placement.top,
-                    row_height,
-                    link_clip: placement.link_clip,
-                },
-                placement.page_number,
-                cx,
-            )?;
-        }
-    } else {
-        for cell in &cells {
-            draw_table_cell_background_and_borders(
-                scene,
-                cell,
-                TableCellPaintPlacement {
-                    x_offset: placement.x_offset,
-                    top: placement.top,
-                    bottom,
-                    row_height,
-                },
-                border,
-            )?;
-        }
-        for (line, horizontal_width) in junctions {
-            draw_terminal_vertical_junction(scene, placement.top, line, horizontal_width)?;
-        }
-        for cell in cells {
-            let cell_x = placement.x_offset + cell.x;
-            draw_table_cell_content(
-                scene,
-                cell,
-                CellContentPlacement {
-                    x: cell_x,
-                    top: placement.top,
-                    row_height,
-                    link_clip: placement.link_clip,
-                },
-                placement.page_number,
-                cx,
-            )?;
-        }
+    for cell in &cells {
+        project_table_cell_borders(
+            scene,
+            cell,
+            TableCellPaintPlacement {
+                x_offset: placement.x_offset,
+                top: placement.top,
+                bottom,
+                row_height,
+            },
+            border,
+        )?;
+    }
+    for (line, horizontal_width) in junctions {
+        draw_terminal_vertical_junction(scene, placement.top, line, horizontal_width)?;
+    }
+    for cell in cells {
+        let cell_x = placement.x_offset + cell.x;
+        draw_table_cell_content(
+            scene,
+            cell,
+            CellContentPlacement {
+                x: cell_x,
+                top: placement.top,
+                row_height,
+                link_clip: placement.link_clip,
+            },
+            placement.page_number,
+            cx,
+        )?;
     }
     Ok(table_id.map(|table_id| RenderedRowBorders {
         table_id,
@@ -4002,9 +4083,29 @@ fn project_page_scene_line_paint(
     top: f32,
     baseline: f32,
 ) -> Result<()> {
+    project_page_scene_line_background(scene, line, x_abs, top)?;
+    project_page_scene_line_leaders(scene, line, x_abs, top, baseline)
+}
+
+fn project_page_scene_line_background(
+    scene: &mut PageScene,
+    line: &LineLayout,
+    x_abs: f32,
+    top: f32,
+) -> Result<()> {
     if let Some(background) = line.background {
         scene.push_fill_rect(x_abs, top, background.width, line.height, background.color)?;
     }
+    Ok(())
+}
+
+fn project_page_scene_line_leaders(
+    scene: &mut PageScene,
+    line: &LineLayout,
+    x_abs: f32,
+    top: f32,
+    baseline: f32,
+) -> Result<()> {
     for leader in &line.leaders {
         let start = x_abs + leader.start.min(leader.end);
         let end = x_abs + leader.start.max(leader.end);
@@ -5033,10 +5134,20 @@ fn draw_authored_chart(
     rect: ChartRect,
     tcx: &mut TextCx<'_>,
 ) -> Result<()> {
+    project_chart_frame(scene, rect.x, rect.y, rect.w, rect.h)?;
+    draw_authored_chart_contents(scene, chart, rect, tcx)
+}
+
+/// Paint a chart's title, plot, and labels without its opaque frame.
+fn draw_authored_chart_contents(
+    scene: &mut PageScene,
+    chart: &Chart,
+    rect: ChartRect,
+    tcx: &mut TextCx<'_>,
+) -> Result<()> {
     let ChartRect { x, y, w, h } = rect;
     let axis = rgb::Color::new(0x5D, 0x66, 0x70);
     let grid = rgb::Color::new(0xE1, 0xE5, 0xEA);
-    project_chart_frame(scene, x, y, w, h)?;
 
     let mut content_top = y + 8.0;
     if let Some(title) = chart.title.as_deref() {
@@ -13241,20 +13352,17 @@ mod tests {
         };
         let mut scene = super::PageScene::default();
 
-        let appended = super::project_table_cell_paint(
-            &mut scene,
-            &cell,
-            super::TableCellPaintPlacement {
-                x_offset: 7.0,
-                top: 20.0,
-                bottom: 50.0,
-                row_height: 30.0,
-            },
-            borders,
-        )
-        .expect("bounded cell paint projects");
+        let placement = super::TableCellPaintPlacement {
+            x_offset: 7.0,
+            top: 20.0,
+            bottom: 50.0,
+            row_height: 30.0,
+        };
+        super::project_table_cell_shading(&mut scene, &cell, placement)
+            .expect("bounded cell shading projects");
+        super::project_table_cell_borders(&mut scene, &cell, placement, borders)
+            .expect("bounded cell borders project");
 
-        assert_eq!(appended, 0..5);
         assert_eq!(
             scene.operations,
             vec![
@@ -19486,6 +19594,306 @@ mod tests {
         assert_eq!(running_image, render(&running_image_model));
         assert_eq!(running_inline, render(&running_inline_model));
         assert_eq!(running_chart, render(&running_chart_model));
+    }
+
+    fn painted_table_scene(table: &Table, geom: Geom) -> (super::PageScene, Vec<(f32, f32)>) {
+        let rows = laid_out_table_rows(table, geom);
+        let fonts = vec![rwml_fonts::noto_sans_kr_subset().to_vec()];
+        let mut font_cx = strict_font_context(&fonts);
+        let mut layout_cx: LayoutContext<rgb::Color> = LayoutContext::new();
+        let mut font_cache = HashMap::new();
+        let mut tcx = TextCx {
+            font_cx: &mut font_cx,
+            layout_cx: &mut layout_cx,
+            font_cache: &mut font_cache,
+        };
+        let mut scene = super::PageScene::default();
+        let mut bounds = Vec::new();
+        let mut previous = None;
+        let mut top = geom.top();
+        for row in rows {
+            let height = row.height;
+            previous = super::draw_row_layout(
+                &mut scene,
+                row,
+                super::RowPaintPlacement {
+                    x_offset: geom.left,
+                    top,
+                    page_number: super::PageDisplayNumber::decimal(1),
+                    link_clip: super::LinkClip::Unbounded,
+                },
+                &mut tcx,
+                previous.as_ref(),
+            )
+            .expect("row paints");
+            bounds.push((top, top + height));
+            top += height;
+        }
+        (scene, bounds)
+    }
+
+    /// The fill color on top at a point, or `None` when a picture is on top.
+    fn topmost_fill_at(scene: &super::PageScene, x: f32, y: f32) -> Option<rgb::Color> {
+        scene
+            .operations
+            .iter()
+            .rev()
+            .find_map(|operation| match operation {
+                super::PageSceneOp::FillRect { rect, color } => (x > rect.x
+                    && x < rect.x + rect.width
+                    && y > rect.y
+                    && y < rect.y + rect.height)
+                    .then_some(Some(*color)),
+                super::PageSceneOp::Image {
+                    width,
+                    height,
+                    transform,
+                    ..
+                } => (x > transform.tx()
+                    && x < transform.tx() + width
+                    && y > transform.ty()
+                    && y < transform.ty() + height)
+                    .then_some(None),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    fn unpadded_cell(blocks: Vec<Block>) -> Cell {
+        Cell {
+            blocks,
+            margins: Some(CellMargins {
+                top: 0,
+                right: 0,
+                bottom: 0,
+                left: 0,
+            }),
+            ..Cell::default()
+        }
+    }
+
+    fn opaque_picture(width_px: u32, height_px: u32) -> Block {
+        Block::Image(Image {
+            bytes: Some([250, 220, 120, 255].repeat((width_px * height_px) as usize)),
+            mime: Some(crate::image::MIME_RAW_RGBA.to_string()),
+            width_px: Some(width_px),
+            height_px: Some(height_px),
+            ..Image::default()
+        })
+    }
+
+    fn table_paint_geom() -> Geom {
+        Geom::from_setup(&PageSetup {
+            width_pt: 240.0,
+            height_pt: 400.0,
+            margin_pt: 20.0,
+            ..PageSetup::default()
+        })
+    }
+
+    const TEST_BORDER: Color = Color {
+        r: 0x12,
+        g: 0x34,
+        b: 0x56,
+    };
+
+    #[test]
+    fn table_borders_stay_visible_over_unpadded_cell_pictures() {
+        let border = rgb::Color::new(TEST_BORDER.r, TEST_BORDER.g, TEST_BORDER.b);
+        // Pictures wider than their cells are fitted, so they reach every edge.
+        let picture_row = || Row {
+            cells: vec![
+                unpadded_cell(vec![opaque_picture(400, 100)]),
+                Cell {
+                    shading: Some(Color {
+                        r: 0xCC,
+                        g: 0xFF,
+                        b: 0xCC,
+                    }),
+                    ..unpadded_cell(vec![opaque_picture(400, 100)])
+                },
+            ],
+        };
+        for size in [4, 48] {
+            let table = Table {
+                rows: vec![picture_row(), picture_row(), picture_row()],
+                col_widths_pct: vec![0.5, 0.5],
+                border_color: Some(TEST_BORDER),
+                border_size_eighths: Some(size),
+                ..Table::default()
+            };
+            let (scene, rows) = painted_table_scene(&table, table_paint_geom());
+            assert_eq!(rows.len(), 3);
+            // Probe both halves of each rule, including the half inside the cell.
+            let probe = f32::from(size) / 8.0 * 0.25;
+            for (index, (top, bottom)) in rows.iter().copied().enumerate() {
+                let middle = (top + bottom) * 0.5;
+                assert_eq!(topmost_fill_at(&scene, 70.0, middle), None, "picture shows");
+                for x in [70.0, 170.0] {
+                    for y in [top - probe, top + probe, bottom - probe, bottom + probe] {
+                        assert_eq!(
+                            topmost_fill_at(&scene, x, y),
+                            Some(border),
+                            "size {size}, row {index}, horizontal rule at ({x}, {y})"
+                        );
+                    }
+                }
+                for edge in [20.0, 120.0, 220.0] {
+                    for x in [edge - probe, edge + probe] {
+                        assert_eq!(
+                            topmost_fill_at(&scene, x, middle),
+                            Some(border),
+                            "size {size}, row {index}, vertical rule at {x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn table_borders_stay_visible_over_unpadded_cell_charts_in_text_order() {
+        let border = rgb::Color::new(TEST_BORDER.r, TEST_BORDER.g, TEST_BORDER.b);
+        let table = Table {
+            rows: vec![Row {
+                cells: vec![unpadded_cell(vec![
+                    para("before", None),
+                    Block::Chart(Chart {
+                        title: Some("title".to_string()),
+                        categories: vec!["A".to_string()],
+                        series: vec![ChartSeries {
+                            name: "Series".to_string(),
+                            values: vec![2.0],
+                            ..ChartSeries::default()
+                        }],
+                        width_px: Some(800),
+                        height_px: Some(400),
+                        ..Chart::default()
+                    }),
+                ])],
+            }],
+            border_color: Some(TEST_BORDER),
+            border_size_eighths: Some(32),
+            ..Table::default()
+        };
+        let (scene, rows) = painted_table_scene(&table, table_paint_geom());
+        let bottom = rows[0].1;
+        assert_eq!(topmost_fill_at(&scene, 120.0, bottom - 1.0), Some(border));
+        let text = scene
+            .operations
+            .iter()
+            .filter_map(|operation| match operation {
+                super::PageSceneOp::GlyphRun(run) => Some(run.text.as_ref()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(text[..2], ["before", "title"]);
+    }
+
+    #[test]
+    fn merged_and_nested_table_borders_stay_visible_over_pictures() {
+        let border = rgb::Color::new(TEST_BORDER.r, TEST_BORDER.g, TEST_BORDER.b);
+        let merged = Table {
+            rows: vec![
+                Row {
+                    cells: vec![
+                        Cell {
+                            row_span: 2,
+                            ..unpadded_cell(vec![opaque_picture(100, 40)])
+                        },
+                        unpadded_cell(vec![opaque_picture(100, 40)]),
+                    ],
+                },
+                Row {
+                    cells: vec![unpadded_cell(vec![opaque_picture(100, 40)])],
+                },
+                Row {
+                    cells: vec![Cell {
+                        col_span: 2,
+                        ..unpadded_cell(vec![opaque_picture(400, 80)])
+                    }],
+                },
+            ],
+            col_widths_pct: vec![0.5, 0.5],
+            border_color: Some(TEST_BORDER),
+            border_size_eighths: Some(16),
+            ..Table::default()
+        };
+        let (scene, rows) = painted_table_scene(&merged, table_paint_geom());
+        // No rule crosses the vertical merge, but its neighbor and end are ruled.
+        assert_ne!(topmost_fill_at(&scene, 70.0, rows[0].1 - 0.5), Some(border));
+        for (x, y) in [
+            (170.0, rows[0].1 - 0.5),
+            (170.0, rows[0].1 + 0.5),
+            (70.0, rows[1].1 + 0.5),
+            (120.0, rows[2].1 - 0.5),
+        ] {
+            assert_eq!(topmost_fill_at(&scene, x, y), Some(border), "({x}, {y})");
+        }
+
+        // A nested picture must not cover the thicker rule of the outer table.
+        let nested = Table {
+            rows: vec![Row {
+                cells: vec![unpadded_cell(vec![Block::Table(Table {
+                    rows: vec![Row {
+                        cells: vec![unpadded_cell(vec![opaque_picture(400, 100)])],
+                    }],
+                    border_size_eighths: Some(2),
+                    ..Table::default()
+                })])],
+            }],
+            border_color: Some(TEST_BORDER),
+            border_size_eighths: Some(48),
+            ..Table::default()
+        };
+        let (scene, rows) = painted_table_scene(&nested, table_paint_geom());
+        assert_eq!(
+            topmost_fill_at(&scene, 120.0, rows[0].1 - 1.5),
+            Some(border)
+        );
+        assert_eq!(
+            topmost_fill_at(&scene, 21.5, (rows[0].0 + rows[0].1) * 0.5),
+            Some(border)
+        );
+    }
+
+    #[test]
+    fn table_borders_paint_between_paragraph_backgrounds_and_text() {
+        let border = rgb::Color::new(TEST_BORDER.r, TEST_BORDER.g, TEST_BORDER.b);
+        let mut paragraph = Paragraph {
+            runs: vec![Run {
+                text: "text".to_string(),
+                ..Run::default()
+            }],
+            ..Paragraph::default()
+        };
+        paragraph.props.shading = Some(Color {
+            r: 0xFF,
+            g: 0xEE,
+            b: 0xDD,
+        });
+        let table = Table {
+            rows: vec![Row {
+                cells: vec![unpadded_cell(vec![Block::Paragraph(paragraph)])],
+            }],
+            border_color: Some(TEST_BORDER),
+            border_size_eighths: Some(48),
+            ..Table::default()
+        };
+        let (scene, rows) = painted_table_scene(&table, table_paint_geom());
+        assert_eq!(
+            topmost_fill_at(&scene, 180.0, rows[0].0 + 1.0),
+            Some(border)
+        );
+        let last_fill = scene
+            .operations
+            .iter()
+            .rposition(|operation| matches!(operation, super::PageSceneOp::FillRect { .. }));
+        let first_text = scene
+            .operations
+            .iter()
+            .position(|operation| matches!(operation, super::PageSceneOp::GlyphRun(_)));
+        assert!(last_fill < first_text, "text must stay above table rules");
     }
 
     #[test]
