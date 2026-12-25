@@ -383,6 +383,8 @@ pub(crate) struct DocxState {
     pub text: String,
     /// Just the main body (excludes notes and headers/footers).
     pub main_text: String,
+    /// Normalized flat text of the running headers and footers.
+    pub header_footer_text: String,
     /// The retained OPC package (every part verbatim) — the source of truth for
     /// package-preserving `save()`. Element-tree edits mutate its `document.xml` in
     /// place; the lossy `model` above is the read/render view.
@@ -773,6 +775,18 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     let running_surface_distances =
         running_surface_distances_by_model_section(&blocks, &section_header_footers);
     apply_section_header_footers(&mut blocks, &section_header_footers);
+    let running_raw = {
+        let section_breaks = blocks
+            .iter()
+            .filter(|block| matches!(block, Block::SectionBreak(_)))
+            .count();
+        running_surfaces_text(
+            section_header_footers
+                .iter()
+                .take(section_breaks)
+                .chain(std::iter::once(&final_header_footer)),
+        )
+    };
     let comments_xml = part(&mut zip, "word/comments.xml");
     let comments_ext_xml = part(&mut zip, "word/commentsExtended.xml");
     let mut comments = if let Some(xml) = comments_xml.as_deref() {
@@ -956,7 +970,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         let mut raw = String::new();
         flatten(&model.blocks, &mut raw);
         flatten(&note_part.blocks, &mut raw);
-        flatten_header_footer_surfaces(&model, &mut raw);
+        raw.push_str(&running_raw);
         text::finalize(&raw)
     };
     // Retain the whole package verbatim for package-preserving editing/save. The
@@ -973,6 +987,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         fresh_conversion_notes,
         text,
         main_text,
+        header_footer_text: text::finalize(&running_raw),
         package,
         source_size_bytes: bytes.len(),
         comments,
@@ -1055,6 +1070,8 @@ struct SectionHeaderFooter {
     footer: Vec<Block>,
     first_footer: Vec<Block>,
     even_footer: Vec<Block>,
+    /// Package parts behind each surface, in [`SectionHeaderFooter::surfaces`] order.
+    parts: [Vec<String>; 6],
     line_spacing: crate::model::RunningSurfaceLineSpacingHints,
     pagination: crate::model::RunningSurfacePaginationHints,
     tab_stops: crate::model::RunningSurfaceTabStopHints,
@@ -1064,11 +1081,27 @@ struct SectionHeaderFooter {
     distances: crate::model::RunningSurfaceDistanceHints,
 }
 
+impl SectionHeaderFooter {
+    fn surfaces(&self) -> [&[Block]; 6] {
+        [
+            &self.header,
+            &self.first_header,
+            &self.even_header,
+            &self.footer,
+            &self.first_footer,
+            &self.even_footer,
+        ]
+    }
+}
+
 #[derive(Default)]
 struct HeaderFooterBlocks {
     default: Vec<Block>,
     first: Vec<Block>,
     even: Vec<Block>,
+    default_parts: Vec<String>,
+    first_parts: Vec<String>,
+    even_parts: Vec<String>,
 }
 
 #[derive(Default)]
@@ -1191,6 +1224,8 @@ fn read_headers_footers(
     let mut seen_text_boxes = std::collections::HashSet::new();
     let mut inherited_header = Vec::new();
     let mut inherited_footer = Vec::new();
+    let mut inherited_header_parts = Vec::new();
+    let mut inherited_footer_parts = Vec::new();
     let mut inherited_header_line_spacing = Vec::new();
     let mut inherited_header_pagination = crate::model::RunningBlockPaginationHints::default();
     let mut inherited_header_tab_stops = Vec::new();
@@ -1245,6 +1280,7 @@ fn read_headers_footers(
         extend_unique_floating_shape_records(&mut floating_shapes, header_floating_shapes);
         field_entries.extend(header_fields);
         let mut header = header_blocks.default;
+        let mut header_parts = header_blocks.default_parts;
         let mut header_spacing = header_line_spacing.default;
         let mut header_pagination = header_pagination_parts.default;
         let mut header_tabs = header_tab_stops.default;
@@ -1256,6 +1292,7 @@ fn read_headers_footers(
         // default ref, even when blank/unresolved, resets the inherited surface.
         if !header_has_default && !inherited_header.is_empty() {
             header = inherited_header.clone();
+            header_parts = inherited_header_parts.clone();
             header_spacing = inherited_header_line_spacing.clone();
             header_pagination = inherited_header_pagination.clone();
             header_tabs = inherited_header_tab_stops.clone();
@@ -1266,6 +1303,7 @@ fn read_headers_footers(
         }
         if header_has_default || !header.is_empty() {
             inherited_header = header.clone();
+            inherited_header_parts = header_parts.clone();
             inherited_header_line_spacing = header_spacing.clone();
             inherited_header_pagination = header_pagination.clone();
             inherited_header_tab_stops = header_tabs.clone();
@@ -1303,6 +1341,7 @@ fn read_headers_footers(
         extend_unique_floating_shape_records(&mut floating_shapes, footer_floating_shapes);
         field_entries.extend(footer_fields);
         let mut footer = footer_blocks.default;
+        let mut footer_parts = footer_blocks.default_parts;
         let mut footer_spacing = footer_line_spacing.default;
         let mut footer_pagination = footer_pagination_parts.default;
         let mut footer_tabs = footer_tab_stops.default;
@@ -1313,6 +1352,7 @@ fn read_headers_footers(
         // Same inheritance rule as headers.
         if !footer_has_default && !inherited_footer.is_empty() {
             footer = inherited_footer.clone();
+            footer_parts = inherited_footer_parts.clone();
             footer_spacing = inherited_footer_line_spacing.clone();
             footer_pagination = inherited_footer_pagination.clone();
             footer_tabs = inherited_footer_tab_stops.clone();
@@ -1323,6 +1363,7 @@ fn read_headers_footers(
         }
         if footer_has_default || !footer.is_empty() {
             inherited_footer = footer.clone();
+            inherited_footer_parts = footer_parts.clone();
             inherited_footer_line_spacing = footer_spacing.clone();
             inherited_footer_pagination = footer_pagination.clone();
             inherited_footer_tab_stops = footer_tabs.clone();
@@ -1338,6 +1379,14 @@ fn read_headers_footers(
             footer,
             first_footer: footer_blocks.first,
             even_footer: footer_blocks.even,
+            parts: [
+                header_parts,
+                header_blocks.first_parts,
+                header_blocks.even_parts,
+                footer_parts,
+                footer_blocks.first_parts,
+                footer_blocks.even_parts,
+            ],
             line_spacing: crate::model::RunningSurfaceLineSpacingHints {
                 header: header_spacing,
                 header_table_cells: header_table_cell_spacing,
@@ -1891,6 +1940,7 @@ fn read_hf_parts(
             match type_name {
                 "first" => {
                     blocks.first.extend(part_blocks.clone());
+                    blocks.first_parts.push(path.clone());
                     pagination
                         .first
                         .paragraphs
@@ -1925,6 +1975,7 @@ fn read_hf_parts(
                 }
                 "even" => {
                     blocks.even.extend(part_blocks.clone());
+                    blocks.even_parts.push(path.clone());
                     pagination
                         .even
                         .paragraphs
@@ -1959,6 +2010,7 @@ fn read_hf_parts(
                 }
                 _ => {
                     blocks.default.extend(part_blocks.clone());
+                    blocks.default_parts.push(path.clone());
                     pagination
                         .default
                         .paragraphs
@@ -5312,30 +5364,26 @@ fn attach_note_reference_anchors(
     }
 }
 
-/// Flat text of the running headers and footers only.
-pub(crate) fn header_footer_text(model: &DocModel) -> String {
-    let mut raw = String::new();
-    flatten_header_footer_surfaces(model, &mut raw);
-    text::finalize(&raw)
-}
-
-fn flatten_header_footer_surfaces(model: &DocModel, out: &mut String) {
-    for block in &model.blocks {
-        if let Block::SectionBreak(section) = block {
-            flatten(&section.header, out);
-            flatten(&section.first_header, out);
-            flatten(&section.even_header, out);
-            flatten(&section.footer, out);
-            flatten(&section.first_footer, out);
-            flatten(&section.even_footer, out);
+/// Raw text of the running headers and footers in section order. A section that
+/// inherits or re-references the part printed immediately before it shows the
+/// same stored content again, so that part is not repeated. Distinct parts are
+/// kept even when their text is equal.
+fn running_surfaces_text<'a>(sections: impl Iterator<Item = &'a SectionHeaderFooter>) -> String {
+    let mut out = String::new();
+    let mut previous: &[String] = &[];
+    for section in sections {
+        for (blocks, parts) in section.surfaces().into_iter().zip(&section.parts) {
+            if !parts.is_empty() && parts.as_slice() == previous {
+                continue;
+            }
+            let start = out.len();
+            flatten(blocks, &mut out);
+            if !out[start..].trim().is_empty() {
+                previous = parts;
+            }
         }
     }
-    flatten(&model.setup.header, out);
-    flatten(&model.setup.first_header, out);
-    flatten(&model.setup.even_header, out);
-    flatten(&model.setup.footer, out);
-    flatten(&model.setup.first_footer, out);
-    flatten(&model.setup.even_footer, out);
+    out
 }
 
 fn package_text_part(package: &crate::opc::Package, name: &str) -> Option<String> {

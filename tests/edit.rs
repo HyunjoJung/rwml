@@ -3769,7 +3769,8 @@ fn replace_header_footer_text_edits_referenced_parts_only() {
     );
 
     let reopened = Document::open(&saved).expect("reopen edited docx");
-    assert_eq!(reopened.header_text(), "NEW");
+    // The header and the footer are separate parts that now hold the same word.
+    assert_eq!(reopened.header_text(), "NEW\nNEW");
 }
 
 #[test]
@@ -4737,7 +4738,7 @@ fn docx_note_reference_anchors_use_computed_style_ref_field_text() {
 
     assert_eq!(
         doc.main_text(),
-        "Intro Heading\nAnchor Heading\nAnchor Heading before foot after\nAnchor Heading before end after"
+        "Intro Heading\nIntro Heading\nAnchor Heading\nAnchor Heading before foot after\nAnchor Heading before end after"
     );
     let notes = doc.notes();
     assert_eq!(notes.len(), 2);

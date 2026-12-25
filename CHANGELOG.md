@@ -6,6 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Text extraction no longer drops a line that repeats the line before it.
+  `extract_text`, `Document::text`, `Document::main_text`, the note, header and
+  text-box text views, revision text, `rwml extract`, `rwml convert ... txt` and
+  the npm `extractText` used to keep only one of several equal consecutive
+  paragraphs or single-column table rows, so `Yes, Yes, No, No` came out as
+  `Yes, No`. Expect more lines than 0.1.6 for such documents. Markdown and HTML
+  were not affected. When consecutive sections show the same DOCX header or
+  footer part, its text still appears once; separate parts are kept even when
+  their words are equal.
+
 ## [0.1.6] - 2026-12-25
 
 ### Added
