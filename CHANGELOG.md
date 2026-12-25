@@ -28,13 +28,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Legacy DOC `FORMCHECKBOX` fields no longer disappear. Their current state is
-  read from the binary form-field data and shown as ☒ or ☐ in the document
-  model, so text, Markdown, HTML, DOCX conversion and PDF output now include it,
-  replacing any cached result. A field whose state cannot be read keeps its
-  cached text and is reported as an unsupported field in the feature and render
-  reports. PDF rendering tries Segoe UI Symbol and Noto Sans Symbols 2 when
-  other fonts lack these two glyphs, in DOC and DOCX input alike.
+- Legacy DOC `FORMCHECKBOX` fields no longer disappear from rendered output.
+  Their current state is read from the binary form-field data and shown as ☒ or
+  ☐ in the document model, so Markdown, HTML, DOCX conversion and PDF output
+  now include it, replacing any cached result. `extract_text` and
+  `Document::text` still return the field name `FORMCHECKBOX` without its
+  state. A field whose state cannot be read keeps its cached text and is
+  reported as an unsupported field in the feature and render reports. PDF
+  rendering tries Segoe UI Symbol and Noto Sans Symbols 2 when other fonts lack
+  these two glyphs, in DOC and DOCX input alike.
 - Require `zip` 9.0.5 or later for RUSTSEC-2026-0548 and update the root and
   fuzz lockfiles to 9.0.5, retaining the Rust 1.88 minimum.
 - Markdown exports embed extracted raster images as data URIs instead of empty
