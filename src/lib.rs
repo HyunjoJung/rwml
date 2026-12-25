@@ -3418,7 +3418,8 @@ impl Document {
         }
     }
 
-    /// Normalized text of just the main document body. For `.doc` this is
+    /// Normalized text of just the main document body, one line per paragraph or
+    /// table row with tabs between cells. For `.doc` this is
     /// derived from the model's `Main` source region; for `.docx` it is the body
     /// part, excluding the running headers/footers that [`Document::text`] also
     /// includes.
@@ -3439,7 +3440,11 @@ impl Document {
             Backend::Doc(_) => {
                 let model = self.model();
                 let mut text = model.source_region_kind_text(SourceRegionKind::Footnote);
-                text.push_str(&model.source_region_kind_text(SourceRegionKind::Endnote));
+                let endnotes = model.source_region_kind_text(SourceRegionKind::Endnote);
+                if !text.is_empty() && !endnotes.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&endnotes);
                 text
             }
             #[cfg(feature = "docx")]
@@ -7853,7 +7858,7 @@ mod tests {
         let doc = Document::open(&bytes).unwrap();
 
         assert_eq!(doc.main_text(), "BODY");
-        assert_eq!(doc.footnote_text(), "FTNEND");
+        assert_eq!(doc.footnote_text(), "FTN\nEND");
         assert_eq!(doc.header_text(), "HEAD");
         assert_eq!(doc.annotation_text(), "ANN");
         assert_eq!(doc.endnote_text(), "END");
@@ -8124,7 +8129,7 @@ mod tests {
         assert_eq!(
             doc.footnote_text(),
             format!(
-                "{}{}",
+                "{}\n{}",
                 model.source_region_kind_text(SourceRegionKind::Footnote),
                 model.source_region_kind_text(SourceRegionKind::Endnote)
             )
@@ -8236,7 +8241,7 @@ mod tests {
         let doc = Document::open(&bytes).unwrap();
 
         assert_eq!(doc.main_text(), "BODY");
-        assert_eq!(doc.footnote_text(), "FTNEND");
+        assert_eq!(doc.footnote_text(), "FTN\nEND");
         assert_eq!(doc.endnote_text(), "END");
         let notes = doc.notes();
         assert_eq!(notes.len(), 2);
@@ -8324,7 +8329,7 @@ mod tests {
         );
         let doc = Document::open(&bytes).unwrap();
 
-        assert_eq!(doc.main_text(), "AABB");
+        assert_eq!(doc.main_text(), "AA\nBB");
         let notes = doc.notes();
         assert_eq!(notes.len(), 2);
         assert_eq!(notes[0].id, "legacy-doc-footnote-0");
@@ -8363,7 +8368,7 @@ mod tests {
         );
         let doc = Document::open(&bytes).unwrap();
 
-        assert_eq!(doc.main_text(), "AABB");
+        assert_eq!(doc.main_text(), "AA\nBB");
         let notes = doc.notes();
         assert_eq!(notes.len(), 2);
         assert_eq!(notes[0].id, "legacy-doc-endnote-0");
@@ -8456,7 +8461,7 @@ mod tests {
         );
         let document = Document::open(&bytes).unwrap();
         let public_model = document.model();
-        assert_eq!(document.main_text(), "AABBCCDD");
+        assert_eq!(document.main_text(), "AABB\nCCDD");
         let state = match &document.backend {
             Backend::Doc(state) => state,
             Backend::Docx(_) => panic!("synthetic legacy document must use the DOC backend"),
@@ -8856,7 +8861,7 @@ mod tests {
         );
         let doc = Document::open(&bytes).unwrap();
 
-        assert_eq!(doc.main_text(), "AABB");
+        assert_eq!(doc.main_text(), "AA\nBB");
         let text_boxes = doc.text_boxes();
         assert_eq!(text_boxes.len(), 2);
         assert_eq!(text_boxes[0].id, "legacy-doc-text-box-0");

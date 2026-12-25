@@ -3,8 +3,10 @@
 /// Errors produced while opening or decoding a `.doc` file.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The input is not an OLE2 / CFB compound file (`.doc` is OLE2-based).
-    #[error("not an OLE2/CFB file (.doc must start with the D0CF11E0 magic)")]
+    /// The input is neither an OLE2/CFB compound file (`.doc`) nor a ZIP package
+    /// (`.docx`): an empty file, plain text, or another format, whatever its
+    /// file extension says.
+    #[error("not a Word document: the input is empty or is neither a .doc (OLE2/CFB) nor a .docx (ZIP) file")]
     NotOle2,
 
     /// The OLE2 container could not be opened.
