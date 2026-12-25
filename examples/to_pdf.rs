@@ -199,6 +199,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let content_warnings = doc.content_warnings();
+    for warning in &content_warnings {
+        eprintln!("warning: {input}: {warning}");
+    }
     let rendered = match render_document(&doc, fixed_fonts.as_deref(), &options) {
         Ok(rendered) => rendered,
         Err(e) => {
@@ -213,7 +217,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if let Some(path) = options.report_json {
-        if let Err(e) = std::fs::write(&path, rendered.report.to_json()) {
+        let json = rendered
+            .report
+            .to_json_with_content_warnings(&content_warnings);
+        if let Err(e) = std::fs::write(&path, json) {
             eprintln!("write {}: {e}", path.display());
             return ExitCode::FAILURE;
         }

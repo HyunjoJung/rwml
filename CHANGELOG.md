@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `Document::content_warnings` lists document content that could not be read,
+  and `to_json_with_content_warnings` on `DocumentReport` and `RenderReport`
+  adds it to the JSON `warnings`. `rwml diagnose`, `rwml to-pdf --report-json`
+  and the npm `reportJson` include it; the other commands print it to stderr.
+
 ### Fixed
 
 - Text extraction no longer drops a line that repeats the line before it.
@@ -26,6 +33,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   says the input is neither a `.doc` nor a `.docx` file. The old message spoke
   only of `.doc`, even for a file named `.docx`. The error variant and the npm
   error kind (`not_ole2`) are unchanged.
+- A DOCX whose `word/document.xml` is cut off or malformed no longer converts as
+  if it were complete. The readable part is still returned with exit code 0, and
+  an `IncompleteBody` warning gives the byte offset where reading stopped. A
+  file cut inside a multi-byte character is now read the same way instead of
+  being refused.
+- A `word/document.xml` that is present but damaged, not UTF-8, or larger than
+  64 MiB uncompressed is reported with that cause instead of
+  `missing word/document.xml`.
 
 ## [0.1.6] - 2026-12-25
 

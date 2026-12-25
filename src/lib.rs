@@ -104,9 +104,9 @@ pub use model::{
 #[cfg(feature = "render")]
 pub use render::LayoutPages;
 pub use report::{
-    DocumentFormat, DocumentReport, DocumentWarning, EditCapability, EditReadOnlyReason,
-    FeatureInventory, FieldEvaluationReason, FieldEvaluationReasonCount, FieldKindCount,
-    MetafileFormat, MetafileInfo, RenderReport, RenderWarning, RenderedPdf,
+    ContentWarning, DocumentFormat, DocumentReport, DocumentWarning, EditCapability,
+    EditReadOnlyReason, FeatureInventory, FieldEvaluationReason, FieldEvaluationReasonCount,
+    FieldKindCount, MetafileFormat, MetafileInfo, RenderReport, RenderWarning, RenderedPdf,
 };
 
 use fib::Fib;
@@ -114,6 +114,9 @@ use fib::Fib;
 /// Convenience: decode `.doc` bytes into normalized plain text (all
 /// sub-documents — main body, then footnotes/endnotes/headers). Errors with
 /// [`Error::NoText`] if nothing indexable was found.
+///
+/// A damaged document may yield only part of its text. Open it with
+/// [`Document::open`] and check [`Document::content_warnings`] to find out.
 pub fn extract_text(bytes: &[u8]) -> Result<String> {
     let doc = Document::open(bytes)?;
     let t = doc.text();
@@ -880,6 +883,23 @@ impl Document {
                     warnings,
                 }
             }
+        }
+    }
+
+    /// List document content that rwml could not read or represent faithfully.
+    ///
+    /// Empty when nothing is known to be missing. A damaged main document part is
+    /// read as far as possible instead of being refused, so check this before
+    /// treating the text, exports or rendered pages as complete.
+    pub fn content_warnings(&self) -> Vec<ContentWarning> {
+        match &self.backend {
+            Backend::Doc(_) => Vec::new(),
+            #[cfg(feature = "docx")]
+            Backend::Docx(d) => d
+                .incomplete_body_offset
+                .map(|byte_offset| ContentWarning::IncompleteBody { byte_offset })
+                .into_iter()
+                .collect(),
         }
     }
 

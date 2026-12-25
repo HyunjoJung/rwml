@@ -54,19 +54,25 @@ pub fn html(bytes: &[u8]) -> Result<String> {
     Document::open(bytes).map(|document| document.to_html())
 }
 
-/// Return compact diagnostics JSON for Word bytes.
+/// Return compact diagnostics JSON for Word bytes, including content warnings.
 #[cfg(all(target_arch = "wasm32", not(feature = "external-wasm-bindings")))]
 #[wasm_bindgen(js_name = reportJson)]
 pub fn report_json(bytes: &[u8]) -> std::result::Result<String, JsValue> {
     Document::open(bytes)
-        .map(|document| document.report().to_json())
+        .map(|document| report_with_content_warnings(&document))
         .map_err(js_error)
 }
 
-/// Return compact diagnostics JSON for Word bytes.
+/// Return compact diagnostics JSON for Word bytes, including content warnings.
 #[cfg(any(not(target_arch = "wasm32"), feature = "external-wasm-bindings"))]
 pub fn report_json(bytes: &[u8]) -> Result<String> {
-    Document::open(bytes).map(|document| document.report().to_json())
+    Document::open(bytes).map(|document| report_with_content_warnings(&document))
+}
+
+fn report_with_content_warnings(document: &Document) -> String {
+    document
+        .report()
+        .to_json_with_content_warnings(&document.content_warnings())
 }
 
 /// Return the typed report for native Rust callers and host-side tests.

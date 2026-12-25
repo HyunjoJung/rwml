@@ -390,6 +390,9 @@ pub(crate) struct DocxState {
     /// place; the lossy `model` above is the read/render view.
     pub package: crate::opc::Package,
     source_size_bytes: usize,
+    /// Byte offset in `word/document.xml` where reading stopped before the body
+    /// ended, or `None` when the whole body was read.
+    pub incomplete_body_offset: Option<usize>,
     /// Comments parsed from `word/comments.xml` and optional commentsExtended links.
     pub comments: Vec<Comment>,
     /// Fields parsed from body/note/header/footer content.
@@ -430,8 +433,8 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     let charts = read_charts(&mut zip, &rels);
 
     // The body is the one required part.
-    let doc_xml = part(&mut zip, "word/document.xml")
-        .ok_or_else(|| Error::Docx("missing word/document.xml".into()))?;
+    let doc_xml = main_document_part(&mut zip)?;
+    let incomplete_body_offset = incomplete_body_offset(&doc_xml);
     let core_properties = part(&mut zip, "docProps/core.xml")
         .map(|s| parse_core_properties(&s))
         .unwrap_or_default();
@@ -990,6 +993,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         header_footer_text: text::finalize(&running_raw),
         package,
         source_size_bytes: bytes.len(),
+        incomplete_body_offset,
         comments,
         note_records: note_part.records,
         text_boxes,
@@ -4988,6 +4992,62 @@ fn part(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option
     let mut s = String::new();
     f.take(MAX_XML_PART).read_to_string(&mut s).ok()?;
     Some(s)
+}
+
+/// Read `word/document.xml`, the one required part. Unlike [`part`], a failure
+/// names its actual cause instead of looking like an absent part.
+fn main_document_part(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>) -> Result<String> {
+    const NAME: &str = "word/document.xml";
+    let index = entry_index(zip, NAME).ok_or_else(|| Error::Docx(format!("missing {NAME}")))?;
+    let unreadable = |cause: String| Error::Docx(format!("cannot read {NAME}: {cause}"));
+    let file = zip
+        .by_index(index)
+        .map_err(|error| unreadable(error.to_string()))?;
+    if file.size() > MAX_XML_PART {
+        return Err(Error::Docx(format!(
+            "{NAME} is too large: {} bytes uncompressed, limit {MAX_XML_PART}",
+            file.size()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_XML_PART)
+        .read_to_end(&mut bytes)
+        .map_err(|error| unreadable(error.to_string()))?;
+    String::from_utf8(bytes).or_else(|error| {
+        let utf8 = error.utf8_error();
+        let valid = utf8.valid_up_to();
+        if utf8.error_len().is_some() {
+            return Err(unreadable(format!("invalid UTF-8 at byte {valid}")));
+        }
+        // The part was cut inside its last character. Read what precedes it, as
+        // for a cut between characters; `incomplete_body_offset` reports it.
+        let mut bytes = error.into_bytes();
+        bytes.truncate(valid);
+        String::from_utf8(bytes).map_err(|error| unreadable(error.to_string()))
+    })
+}
+
+/// Where the main part stops being readable before `w:body` closes, if it does.
+/// The body readers stop quietly at that point, so the text after it is absent
+/// from the model. Damage after `</w:body>` loses no body content.
+fn incomplete_body_offset(xml: &str) -> Option<usize> {
+    let mut reader = Reader::from_str(xml);
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(_)) => depth += 1,
+            Ok(Event::End(end)) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 || (depth == 1 && local(end.name().as_ref()) == b"body") {
+                    return None;
+                }
+            }
+            Ok(Event::Empty(_)) if depth == 0 => return None,
+            Ok(Event::Eof) => return Some(xml.len()),
+            Err(_) => return usize::try_from(reader.error_position()).ok(),
+            _ => {}
+        }
+    }
 }
 
 /// Read a ZIP entry to raw bytes (for media), bounded like [`part`].

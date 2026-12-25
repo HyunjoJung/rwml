@@ -47,6 +47,20 @@ to `init({ module_or_path: wasmUrl })`. The web declarations include the async
 initializer; Node declarations do not. Treat exported HTML as document content;
 use an appropriately sandboxed preview or your application's sanitization policy.
 
+## Incomplete documents
+
+A damaged file is read as far as possible instead of being refused, so the text,
+Markdown and HTML can be partial without an error. Check the `warnings` array of
+`reportJson` when completeness matters:
+
+```js
+const { warnings } = JSON.parse(reportJson(bytes));
+const incomplete = warnings.find(({ kind }) => kind === "IncompleteBody");
+```
+
+`IncompleteBody` means the main document XML stops or is malformed at
+`byte_offset`; content after that point is missing.
+
 ## Errors and synchronous limits
 
 The four read functions accept `Uint8Array` and return strings. Failures throw

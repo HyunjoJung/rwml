@@ -13,7 +13,7 @@ fn main() -> ExitCode {
                 eprintln!("usage: rwml extract <file.doc|.docx>");
                 return ExitCode::from(64);
             };
-            match read_file(&path).and_then(|bytes| rwml::extract_text(&bytes)) {
+            match open_document(&path).and_then(|doc| indexable_text(&doc)) {
                 Ok(text) => {
                     print!("{text}");
                     ExitCode::SUCCESS
@@ -31,7 +31,8 @@ fn main() -> ExitCode {
             };
             match read_file(&path).and_then(|bytes| rwml::Document::open(&bytes)) {
                 Ok(doc) => {
-                    println!("{}", doc.report().to_json());
+                    let content = doc.content_warnings();
+                    println!("{}", doc.report().to_json_with_content_warnings(&content));
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -46,7 +47,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(64);
             };
             let format = args.next().unwrap_or_else(|| "md".to_string());
-            match read_file(&path).and_then(|bytes| rwml::Document::open(&bytes)) {
+            match open_document(&path) {
                 Ok(doc) => match format.as_str() {
                     "txt" => {
                         println!("{}", doc.text());
@@ -80,8 +81,7 @@ fn main() -> ExitCode {
                 eprintln!("usage: rwml to-docx <input.doc|.docx> <output.docx>");
                 return ExitCode::from(64);
             };
-            match read_file(&input)
-                .and_then(|bytes| rwml::Document::open(&bytes))
+            match open_document(&input)
                 .map(|doc| rwml::write_docx(&doc.model()))
                 .and_then(|bytes| write_file(&output, &bytes))
             {
@@ -152,13 +152,32 @@ fn read_file(path: &str) -> rwml::Result<Vec<u8>> {
     std::fs::read(path).map_err(|e| rwml::Error::Docx(format!("read {path}: {e}")))
 }
 
+/// Open a document for conversion, naming any content the output will lack.
+fn open_document(path: &str) -> rwml::Result<rwml::Document> {
+    let doc = read_file(path).and_then(|bytes| rwml::Document::open(&bytes))?;
+    for warning in doc.content_warnings() {
+        eprintln!("{path}: warning: {warning}");
+    }
+    Ok(doc)
+}
+
+/// The text of [`rwml::extract_text`] for an already opened document.
+fn indexable_text(doc: &rwml::Document) -> rwml::Result<String> {
+    let text = doc.text();
+    if text.chars().any(char::is_alphanumeric) {
+        Ok(text)
+    } else {
+        Err(rwml::Error::NoText)
+    }
+}
+
 fn write_file(path: &str, bytes: &[u8]) -> rwml::Result<()> {
     std::fs::write(path, bytes).map_err(|e| rwml::Error::Docx(format!("write {path}: {e}")))
 }
 
 #[cfg(feature = "render")]
 fn render_pdf(input: &str, output: &str, report_json: Option<&str>) -> rwml::Result<()> {
-    let doc = read_file(input).and_then(|bytes| rwml::Document::open(&bytes))?;
+    let doc = open_document(input)?;
     #[cfg(feature = "bundled-fonts")]
     let fonts = vec![
         rwml_fonts::noto_sans_kr_subset_with_hanja().to_vec(),
@@ -171,7 +190,9 @@ fn render_pdf(input: &str, output: &str, report_json: Option<&str>) -> rwml::Res
     if let Some(report_path) = report_json {
         let rendered = doc.try_to_pdf_with_fonts_and_report(&fonts)?;
         write_file(output, &rendered.pdf)?;
-        let json = rendered.report.to_json();
+        let json = rendered
+            .report
+            .to_json_with_content_warnings(&doc.content_warnings());
         write_file(report_path, json.as_bytes())?;
     } else {
         let pdf = doc.try_to_pdf_with_fonts(&fonts)?;
