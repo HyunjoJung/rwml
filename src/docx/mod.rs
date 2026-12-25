@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 
+use quick_xml::errors::IllFormedError;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
@@ -27,6 +28,7 @@ use crate::annotation::{
 use crate::assemble;
 use crate::error::{Error, Result};
 use crate::model::{AuthoredNote, Block, Chart, Color, CustomXmlItem, DocMeta, DocModel, Image};
+use crate::report::ContentWarning;
 use crate::text;
 use crate::CoreProperties;
 
@@ -390,9 +392,8 @@ pub(crate) struct DocxState {
     /// place; the lossy `model` above is the read/render view.
     pub package: crate::opc::Package,
     source_size_bytes: usize,
-    /// Byte offset in `word/document.xml` where reading stopped before the body
-    /// ended, or `None` when the whole body was read.
-    pub incomplete_body_offset: Option<usize>,
+    /// Damage found in the parts that hold document content.
+    pub part_warnings: Vec<ContentWarning>,
     /// Comments parsed from `word/comments.xml` and optional commentsExtended links.
     pub comments: Vec<Comment>,
     /// Fields parsed from body/note/header/footer content.
@@ -433,8 +434,8 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     let charts = read_charts(&mut zip, &rels);
 
     // The body is the one required part.
-    let doc_xml = main_document_part(&mut zip)?;
-    let incomplete_body_offset = incomplete_body_offset(&doc_xml);
+    let mut content_parts = ContentParts::default();
+    let doc_xml = content_parts.main(&mut zip)?;
     let core_properties = part(&mut zip, "docProps/core.xml")
         .map(|s| parse_core_properties(&s))
         .unwrap_or_default();
@@ -625,6 +626,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     };
     let mut note_part = read_notes(
         &mut zip,
+        &mut content_parts,
         "word/footnotes.xml",
         b"footnote",
         NoteKind::Footnote,
@@ -634,6 +636,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     );
     let mut endnote_part = read_notes(
         &mut zip,
+        &mut content_parts,
         "word/endnotes.xml",
         b"endnote",
         NoteKind::Endnote,
@@ -753,15 +756,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         revisions: header_footer_revisions,
         floating_shapes: header_footer_floating_shapes,
         fields: header_footer_fields,
-    } = read_headers_footers(
-        &mut zip,
-        &doc_xml,
-        &rels,
-        &styles,
-        &numbering,
-        document_properties,
-        preserve_legacy_form_cache,
-    );
+    } = read_headers_footers(&mut zip, &mut content_parts, &doc_xml, &rels, part_env);
     floating_shapes.extend(header_footer_floating_shapes);
     text_boxes.extend(header_footer_text_boxes);
     let running_line_spacing_hints =
@@ -790,7 +785,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
                 .chain(std::iter::once(&final_header_footer)),
         )
     };
-    let comments_xml = part(&mut zip, "word/comments.xml");
+    let comments_xml = content_parts.optional(&mut zip, "word/comments.xml");
     let comments_ext_xml = part(&mut zip, "word/commentsExtended.xml");
     let mut comments = if let Some(xml) = comments_xml.as_deref() {
         let comments_section_context = fields::section_context_with_properties(
@@ -993,7 +988,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         header_footer_text: text::finalize(&running_raw),
         package,
         source_size_bytes: bytes.len(),
-        incomplete_body_offset,
+        part_warnings: content_parts.warnings,
         comments,
         note_records: note_part.records,
         text_boxes,
@@ -1203,19 +1198,11 @@ struct PartParseEnv<'a> {
 
 fn read_headers_footers(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    content_parts: &mut ContentParts,
     doc_xml: &str,
     rels: &Rels,
-    styles: &styles::Styles,
-    numbering: &numbering::Numbering,
-    properties: DocumentPropertyRefs<'_>,
-    preserve_legacy_form_cache: bool,
+    part_env: PartParseEnv<'_>,
 ) -> HeaderFooterRead {
-    let part_env = PartParseEnv {
-        styles,
-        numbering,
-        properties,
-        preserve_legacy_form_cache,
-    };
     let section_refs = body::scan_hf_ref_sections(doc_xml);
     let mut sections = Vec::with_capacity(section_refs.len());
     let mut records = Vec::new();
@@ -1272,6 +1259,7 @@ fn read_headers_footers(
             fields: header_fields,
         } = read_hf_parts(
             zip,
+            content_parts,
             &refs.headers,
             HeaderFooterPartKind::Header,
             rels,
@@ -1333,6 +1321,7 @@ fn read_headers_footers(
             fields: footer_fields,
         } = read_hf_parts(
             zip,
+            content_parts,
             &refs.footers,
             HeaderFooterPartKind::Footer,
             rels,
@@ -1710,6 +1699,7 @@ enum HeaderFooterPartKind {
 
 fn read_hf_parts(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    content_parts: &mut ContentParts,
     refs: &[body::HeaderFooterRef],
     part_kind: HeaderFooterPartKind,
     rels: &Rels,
@@ -1748,7 +1738,7 @@ fn read_hf_parts(
             continue;
         }
         let path = normalize_part(target);
-        let Some(xml) = part(zip, &path) else {
+        let Some(xml) = content_parts.referenced(zip, &path) else {
             continue;
         };
         let part_rels = part(zip, &part_rels_path(&path))
@@ -2151,6 +2141,7 @@ struct NoteSourceEntry {
 /// the part's own rels/media so links and images inside notes resolve.
 fn read_notes(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    content_parts: &mut ContentParts,
     name: &str,
     tag: &[u8],
     kind: NoteKind,
@@ -2163,7 +2154,7 @@ fn read_notes(
         properties,
         preserve_legacy_form_cache,
     } = env;
-    let Some(xml) = part(zip, name) else {
+    let Some(xml) = content_parts.optional(zip, name) else {
         return NotePartRead::default();
     };
     let part_rels = part(zip, &part_rels_path(name))
@@ -4994,60 +4985,151 @@ fn part(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option
     Some(s)
 }
 
-/// Read `word/document.xml`, the one required part. Unlike [`part`], a failure
-/// names its actual cause instead of looking like an absent part.
-fn main_document_part(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>) -> Result<String> {
-    const NAME: &str = "word/document.xml";
-    let index = entry_index(zip, NAME).ok_or_else(|| Error::Docx(format!("missing {NAME}")))?;
-    let unreadable = |cause: String| Error::Docx(format!("cannot read {NAME}: {cause}"));
-    let file = zip
-        .by_index(index)
-        .map_err(|error| unreadable(error.to_string()))?;
+/// Read a part that holds document content. Unlike [`part`], a failure names its
+/// actual cause, and a part cut inside its last character is read up to there.
+fn content_part(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    index: usize,
+) -> std::result::Result<String, String> {
+    let file = zip.by_index(index).map_err(|error| error.to_string())?;
     if file.size() > MAX_XML_PART {
-        return Err(Error::Docx(format!(
-            "{NAME} is too large: {} bytes uncompressed, limit {MAX_XML_PART}",
+        return Err(format!(
+            "too large: {} bytes uncompressed, limit {MAX_XML_PART}",
             file.size()
-        )));
+        ));
     }
     let mut bytes = Vec::new();
     file.take(MAX_XML_PART)
         .read_to_end(&mut bytes)
-        .map_err(|error| unreadable(error.to_string()))?;
+        .map_err(|error| error.to_string())?;
     String::from_utf8(bytes).or_else(|error| {
         let utf8 = error.utf8_error();
         let valid = utf8.valid_up_to();
         if utf8.error_len().is_some() {
-            return Err(unreadable(format!("invalid UTF-8 at byte {valid}")));
+            return Err(format!("invalid UTF-8 at byte {valid}"));
         }
-        // The part was cut inside its last character. Read what precedes it, as
-        // for a cut between characters; `incomplete_body_offset` reports it.
+        // Read what precedes the cut character, as for a cut between characters;
+        // `markup_warnings` reports it.
         let mut bytes = error.into_bytes();
         bytes.truncate(valid);
-        String::from_utf8(bytes).map_err(|error| unreadable(error.to_string()))
+        String::from_utf8(bytes).map_err(|error| error.to_string())
     })
 }
 
-/// Where the main part stops being readable before `w:body` closes, if it does.
-/// The body readers stop quietly at that point, so the text after it is absent
-/// from the model. Damage after `</w:body>` loses no body content.
-fn incomplete_body_offset(xml: &str) -> Option<usize> {
+/// Reads the parts that hold document content and collects one set of warnings
+/// per damaged part, however many sections refer to it.
+#[derive(Default)]
+struct ContentParts {
+    checked: HashSet<String>,
+    warnings: Vec<ContentWarning>,
+}
+
+impl ContentParts {
+    /// The one required part: without it there is no document to return.
+    fn main(&mut self, zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>) -> Result<String> {
+        const NAME: &str = "word/document.xml";
+        let index = entry_index(zip, NAME).ok_or_else(|| Error::Docx(format!("missing {NAME}")))?;
+        let xml = content_part(zip, index)
+            .map_err(|reason| Error::Docx(format!("cannot read {NAME}: {reason}")))?;
+        self.warnings.extend(markup_warnings(NAME, &xml));
+        Ok(xml)
+    }
+
+    /// A part found by its conventional name; its absence is normal.
+    fn optional(
+        &mut self,
+        zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+        name: &str,
+    ) -> Option<String> {
+        entry_index(zip, name)?;
+        self.referenced(zip, name)
+    }
+
+    /// A part the document points to; its absence is reported.
+    fn referenced(
+        &mut self,
+        zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+        name: &str,
+    ) -> Option<String> {
+        let read = entry_index(zip, name)
+            .ok_or_else(|| "the part is missing from the file".to_string())
+            .and_then(|index| content_part(zip, index));
+        if self.checked.insert(name.to_string()) {
+            match &read {
+                Ok(xml) => self.warnings.extend(markup_warnings(name, xml)),
+                Err(reason) => self.warnings.push(ContentWarning::UnreadablePart {
+                    part: name.to_string(),
+                    reason: reason.clone(),
+                }),
+            }
+        }
+        read.ok()
+    }
+}
+
+/// Damage in a content part's XML. The readers stop quietly at the end of input
+/// and at syntax errors, so later text is absent from the model. They carry on
+/// after ill-formed markup such as a mismatched end tag, where text can still be
+/// lost depending on the nesting. Damage after `w:body` or the root element
+/// closes affects no content.
+fn markup_warnings(part: &str, xml: &str) -> Vec<ContentWarning> {
     let mut reader = Reader::from_str(xml);
+    let mut root: Option<Vec<u8>> = None;
     let mut depth = 0usize;
+    let mut warnings = Vec::new();
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(_)) => depth += 1,
+        let event = reader.read_event();
+        let (byte_offset, closed) = match &event {
+            Ok(Event::Start(start)) => {
+                root.get_or_insert_with(|| start.name().as_ref().to_vec());
+                depth += 1;
+                continue;
+            }
+            Ok(Event::Empty(_)) if root.is_none() => break,
             Ok(Event::End(end)) => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 || (depth == 1 && local(end.name().as_ref()) == b"body") {
-                    return None;
+                    break;
+                }
+                continue;
+            }
+            Ok(Event::Eof) => (xml.len(), None),
+            Ok(_) => continue,
+            Err(quick_xml::Error::IllFormed(error)) => {
+                let name = match error {
+                    IllFormedError::MismatchedEndTag { found, .. } => {
+                        depth = depth.saturating_sub(1);
+                        found.as_bytes()
+                    }
+                    IllFormedError::UnmatchedEndTag(found) => found.as_bytes(),
+                    _ => b"",
+                };
+                let closed = local(name) == b"body" || root.as_deref() == Some(name);
+                (error_offset(&reader), Some(closed))
+            }
+            Err(_) => (error_offset(&reader), None),
+        };
+        let part = part.to_string();
+        match closed {
+            None => {
+                warnings.push(ContentWarning::TruncatedPart { part, byte_offset });
+                break;
+            }
+            Some(closed) => {
+                if warnings.is_empty() {
+                    warnings.push(ContentWarning::MalformedPart { part, byte_offset });
+                }
+                if closed {
+                    break;
                 }
             }
-            Ok(Event::Empty(_)) if depth == 0 => return None,
-            Ok(Event::Eof) => return Some(xml.len()),
-            Err(_) => return usize::try_from(reader.error_position()).ok(),
-            _ => {}
         }
     }
+    warnings
+}
+
+fn error_offset(reader: &Reader<&[u8]>) -> usize {
+    usize::try_from(reader.error_position()).unwrap_or(usize::MAX)
 }
 
 /// Read a ZIP entry to raw bytes (for media), bounded like [`part`].

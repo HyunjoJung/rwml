@@ -273,7 +273,7 @@ fn cli_warns_when_the_document_body_is_cut_off() {
         assert!(out.status.success(), "{args:?}: {stderr}");
         assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
         assert!(
-            stderr.contains("warning: word/document.xml is cut off or malformed at byte"),
+            stderr.contains("warning: word/document.xml cannot be read past byte"),
             "{args:?}: {stderr}"
         );
         if args[0] != "to-docx" {
@@ -284,7 +284,7 @@ fn cli_warns_when_the_document_body_is_cut_off() {
     let out = run_rwml(&["diagnose", path]);
     let json = String::from_utf8(out.stdout).unwrap();
     assert_eq!(
-        json.matches(r#""kind":"IncompleteBody""#).count(),
+        json.matches(r#""kind":"TruncatedPart""#).count(),
         1,
         "{json}"
     );
@@ -314,7 +314,7 @@ fn cli_render_report_includes_content_warnings() {
     );
     let json = std::fs::read_to_string(&report).unwrap();
     assert_eq!(
-        json.matches(r#""kind":"IncompleteBody""#).count(),
+        json.matches(r#""kind":"TruncatedPart""#).count(),
         1,
         "{json}"
     );

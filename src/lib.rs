@@ -889,17 +889,16 @@ impl Document {
 
     /// List document content that rwml could not read or represent faithfully.
     ///
-    /// Empty when nothing is known to be missing. A damaged main document part is
-    /// read as far as possible instead of being refused, so check this before
-    /// treating the text, exports or rendered pages as complete.
+    /// Empty when nothing is known to be missing. A damaged body, header, footer,
+    /// note or comment part is read as far as possible instead of being refused,
+    /// so check this before treating the text, exports or rendered pages as
+    /// complete. Header and footer parts that no section uses are not read and
+    /// not reported.
     pub fn content_warnings(&self) -> Vec<ContentWarning> {
         let mut warnings = Vec::new();
         #[cfg(feature = "docx")]
         if let Backend::Docx(d) = &self.backend {
-            warnings.extend(
-                d.incomplete_body_offset
-                    .map(|byte_offset| ContentWarning::IncompleteBody { byte_offset }),
-            );
+            warnings.extend_from_slice(&d.part_warnings);
         }
         let count = report::unmapped_symbol_characters(&self.model());
         if count > 0 {

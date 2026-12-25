@@ -338,11 +338,31 @@ pub enum DocumentWarning {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ContentWarning {
-    /// The main document XML ends early or is malformed before its body closes.
-    /// Content up to that point was read; anything after it is missing.
-    IncompleteBody {
-        /// Byte offset in the uncompressed `word/document.xml` where reading stopped.
+    /// A part ends, or its XML can no longer be parsed, before its content is
+    /// complete. Content up to that point was read; anything after it is missing.
+    TruncatedPart {
+        /// Package path of the part, such as `word/document.xml`.
+        part: String,
+        /// Byte offset in the uncompressed part where reading stopped.
         byte_offset: usize,
+    },
+    /// A part contains a markup error, such as an end tag that does not match its
+    /// start tag. Reading continued, but content after that point may be missing
+    /// or out of place.
+    MalformedPart {
+        /// Package path of the part, such as `word/header1.xml`.
+        part: String,
+        /// Byte offset of the first such error in the uncompressed part.
+        byte_offset: usize,
+    },
+    /// A header, footer, note or comment part could not be read at all, so none of
+    /// its content is present. A document whose main part is unreadable does not
+    /// open.
+    UnreadablePart {
+        /// Package path of the part, such as `word/footnotes.xml`.
+        part: String,
+        /// Human-readable cause.
+        reason: String,
     },
     /// Characters stored in a symbol font's own encoding, such as Wingdings 2 or
     /// Webdings, that have no known Unicode equivalent. Text output contains them
@@ -356,10 +376,19 @@ pub enum ContentWarning {
 impl std::fmt::Display for ContentWarning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ContentWarning::IncompleteBody { byte_offset } => write!(
+            ContentWarning::TruncatedPart { part, byte_offset } => write!(
                 f,
-                "word/document.xml is cut off or malformed at byte {byte_offset}; \
-                 content after that point is missing"
+                "{part} cannot be read past byte {byte_offset}; \
+                 anything after that point is missing"
+            ),
+            ContentWarning::MalformedPart { part, byte_offset } => write!(
+                f,
+                "{part} has a markup error at byte {byte_offset}; \
+                 content after that point may be missing or out of place"
+            ),
+            ContentWarning::UnreadablePart { part, reason } => write!(
+                f,
+                "{part} could not be read and its content is missing: {reason}"
             ),
             ContentWarning::UnmappedSymbolCharacters { count } => write!(
                 f,
@@ -1442,10 +1471,26 @@ fn metafile_info_json(out: &mut String, item: &MetafileInfo) {
 fn content_warning_json(out: &mut String, warning: &ContentWarning) {
     out.push('{');
     match warning {
-        ContentWarning::IncompleteBody { byte_offset } => {
-            json_field_str(out, "kind", "IncompleteBody");
+        ContentWarning::TruncatedPart { part, byte_offset } => {
+            json_field_str(out, "kind", "TruncatedPart");
+            out.push(',');
+            json_field_str(out, "part", part);
             out.push(',');
             json_field_num(out, "byte_offset", byte_offset);
+        }
+        ContentWarning::MalformedPart { part, byte_offset } => {
+            json_field_str(out, "kind", "MalformedPart");
+            out.push(',');
+            json_field_str(out, "part", part);
+            out.push(',');
+            json_field_num(out, "byte_offset", byte_offset);
+        }
+        ContentWarning::UnreadablePart { part, reason } => {
+            json_field_str(out, "kind", "UnreadablePart");
+            out.push(',');
+            json_field_str(out, "part", part);
+            out.push(',');
+            json_field_str(out, "reason", reason);
         }
         ContentWarning::UnmappedSymbolCharacters { count } => {
             json_field_str(out, "kind", "UnmappedSymbolCharacters");
