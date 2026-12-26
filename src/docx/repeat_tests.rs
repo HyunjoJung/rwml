@@ -1,13 +1,14 @@
 //! Limits on content that the model holds once per use although the package stores it
-//! once: headers and footers shared by sections, and pictures.
+//! once: headers and footers shared by sections, pictures and charts. Also the limit on the
+//! cells that table formulas read.
 
-use std::io::Write;
+use std::io::{Read, Write};
 
 use super::pictures::TEST_MAX_TOTAL_MEDIA;
 use crate::model::{for_each_image_mut, RepeatLimits, SectionSetup, TEST_REPEAT_LIMITS};
 use crate::tests::tiny_png as png;
 use crate::util::work::{during, Work};
-use crate::{Block, ContentWarning, DocModel, Document};
+use crate::{Block, Chart, ChartSeries, ContentWarning, DocModel, Document};
 
 const RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const NAMESPACES: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing""#;
@@ -114,6 +115,7 @@ fn with_limits<T>(header_footer: usize, pictures: usize, run: impl FnOnce() -> T
     let before = TEST_REPEAT_LIMITS.replace(RepeatLimits {
         header_footer,
         pictures,
+        charts: usize::MAX,
     });
     let result = run();
     TEST_REPEAT_LIMITS.set(before);
@@ -135,6 +137,21 @@ fn assert_converts(document: &Document, missing_pictures: usize) {
     assert_eq!(text.replace(note, "").trim(), document.main_text().trim());
     #[cfg(feature = "render")]
     assert!(document.try_to_pdf().unwrap().starts_with(b"%PDF"));
+}
+
+#[test]
+fn a_missing_picture_has_the_same_note_in_a_header_as_in_the_body() {
+    let mut model = Document::open(&letters(1)).unwrap().model();
+    let Block::SectionBreak(setup) = &mut model.blocks[1] else {
+        panic!("a section break follows the letter");
+    };
+    for_each_image_mut(&mut setup.header, &mut |image| image.bytes = None);
+    let shown = setup.header.clone();
+    model.blocks.extend(shown);
+    let converted = Document::open(&crate::write_docx(&model)).unwrap();
+    let note = "[rwml image placeholder: bytes unavailable]";
+    assert_eq!(converted.main_text().matches(note).count(), 1);
+    assert_eq!(converted.header_text().matches(note).count(), 1);
 }
 
 #[test]
@@ -171,12 +188,13 @@ fn sections_over_the_header_limit_are_reported() {
     let headers = section_headers(&model);
     assert_eq!(headers[0], section_headers(&unlimited.model())[0]);
     assert!(headers[1..].iter().all(|header| header.is_empty()));
-    let warning = ContentWarning::OmittedRepeatedHeadersFooters { sections: 5 };
+    // Five more sections that end in a break, and the last one of the document.
+    let warning = ContentWarning::OmittedRepeatedHeadersFooters { sections: 6 };
     assert!(warning
         .to_string()
-        .starts_with("5 section(s) lack a header"));
+        .starts_with("6 section(s) lack a header"));
     assert_eq!(document.content_warnings(), [warning]);
-    assert!(json(&document).contains(r#""kind":"OmittedRepeatedHeadersFooters","sections":5"#));
+    assert!(json(&document).contains(r#""kind":"OmittedRepeatedHeadersFooters","sections":6"#));
     assert_eq!(document.main_text(), unlimited.main_text());
     assert_converts(&document, 0);
 }
@@ -231,6 +249,248 @@ fn pictures_over_the_document_total_are_reported() {
         [ContentWarning::OmittedPictures { count: 1 }]
     );
     assert_converts(&document, 1);
+}
+
+#[test]
+fn pictures_after_the_document_total_are_told_apart() {
+    let targets = ["a.png", "b.png", "c.png", "d.png", "e.wmf"];
+    let targets = targets.map(|name| format!("media/{name}"));
+    let ids = ["rId1", "rId2", "rId3", "rId4", "rId5"];
+    let rels: Vec<_> = (ids.iter().zip(&targets))
+        .map(|(id, target)| (*id, "image", target.as_str()))
+        .collect();
+    // `c.png` is not in the package and `e.wmf` holds no picture rwml can read.
+    let parts = [0, 1, 3, 4].map(|index| {
+        let bytes = if index == 4 { b"none".to_vec() } else { png() };
+        (format!("word/{}", targets[index]), bytes)
+    });
+    let parts = parts
+        .each_ref()
+        .map(|(name, bytes)| (name.as_str(), bytes.clone()));
+    let bytes = package(&ids.map(picture).concat(), &rels, &parts);
+
+    let model = Document::open(&bytes).unwrap().model();
+    assert_eq!(filled_pictures(&model.blocks), [true; 3]);
+
+    let before = TEST_MAX_TOTAL_MEDIA.replace(png().len() as u64);
+    let document = Document::open(&bytes).unwrap();
+    TEST_MAX_TOTAL_MEDIA.set(before);
+    assert_eq!(
+        document.content_warnings(),
+        [ContentWarning::OmittedPictures { count: 2 }]
+    );
+    let mut described = model.blocks.clone();
+    for (index, (block, limited)) in described
+        .iter_mut()
+        .zip(document.model().blocks)
+        .enumerate()
+    {
+        if index > 0 {
+            for_each_image_mut(std::slice::from_mut(block), &mut |image| image.bytes = None);
+        }
+        assert_eq!(*block, limited, "only the bytes are missing");
+    }
+}
+
+/// A body, two footnotes and an endnote that show the same picture, and a header shared by
+/// all sections.
+fn notes_with_pictures() -> Vec<u8> {
+    let run = |id: &str| picture(id).replace("<w:p>", "").replace("</w:p>", "");
+    let reference = |kind: &str, id: usize| {
+        format!(
+            r#"<w:p><w:r><w:t>See</w:t></w:r><w:r><w:{kind}Reference w:id="{id}"/></w:r></w:p>"#
+        )
+    };
+    let notes = |kind: &str, count: usize| {
+        let notes: String = (1..=count)
+            .map(|id| {
+                format!(
+                    r#"<w:{kind} w:id="{id}"><w:p><w:r><w:{kind}Ref/></w:r><w:r><w:t>Note {id}</w:t></w:r>{}</w:p></w:{kind}>"#,
+                    run("rIdN")
+                )
+            })
+            .collect();
+        format!("<w:{kind}s {NAMESPACES}>{notes}</w:{kind}s>").into_bytes()
+    };
+    let shared = r#"<w:headerReference w:type="default" r:id="rIdH"/>"#;
+    let body = [
+        picture("rIdP"),
+        reference("footnote", 1),
+        section(shared),
+        reference("footnote", 2),
+        picture("rIdP"),
+        section(shared),
+        reference("endnote", 1),
+    ]
+    .concat();
+    let logo = |id| relationships(&[(id, "image", "media/logo.png")]);
+    package(
+        &body,
+        &[
+            ("rIdP", "image", "media/logo.png"),
+            ("rIdH", "header", "header1.xml"),
+            ("rIdF", "footnotes", "footnotes.xml"),
+            ("rIdE", "endnotes", "endnotes.xml"),
+        ],
+        &[
+            ("word/header1.xml", header(&picture("rIdL"))),
+            ("word/_rels/header1.xml.rels", logo("rIdL")),
+            ("word/footnotes.xml", notes("footnote", 2)),
+            ("word/_rels/footnotes.xml.rels", logo("rIdN")),
+            ("word/endnotes.xml", notes("endnote", 1)),
+            ("word/_rels/endnotes.xml.rels", logo("rIdN")),
+            ("word/media/logo.png", png()),
+        ],
+    )
+}
+
+#[test]
+fn the_versions_of_a_document_with_notes_share_one_copy_of_each_picture() {
+    let bytes = notes_with_pictures();
+    let size = png().len();
+    let (copied, document) = during(Work::PictureBytes, || Document::open(&bytes).unwrap());
+    // Two in the body, one per note, and one per section, the last one included.
+    assert_eq!(copied, (2 + 3 + 3) * size);
+    assert_eq!(document.content_warnings(), []);
+
+    let media = |bytes: &[u8]| {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut media = 0;
+        for index in 0..zip.len() {
+            let mut file = zip.by_index(index).unwrap();
+            if file.name().unwrap().starts_with("word/media/") {
+                let mut content = Vec::new();
+                file.read_to_end(&mut content).unwrap();
+                assert_eq!(content, png());
+                media += 1;
+            }
+        }
+        media
+    };
+    let converted = document.to_docx();
+    // The converted sections share one header part again.
+    assert_eq!(media(&converted), 2 + 3 + 1);
+    let converted = Document::open(&converted).unwrap();
+    assert_eq!(converted.notes().len(), 3);
+    assert_eq!(converted.main_text(), document.main_text());
+
+    #[cfg(feature = "render")]
+    {
+        let Some((body, notes)) = document.docx_render_blocks() else {
+            panic!("not a .docx");
+        };
+        assert_eq!(filled_pictures(&body), [true; 2]);
+        assert_eq!(filled_pictures(&notes), [true; 3]);
+        let sections = |blocks: &[Block]| {
+            let sections = blocks
+                .iter()
+                .filter(|block| matches!(block, Block::SectionBreak(_)));
+            sections.cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(sections(&body), sections(&document.model().blocks));
+        assert!(document.try_to_pdf().unwrap().starts_with(b"%PDF"));
+    }
+
+    let limited = with_limits(usize::MAX, 3 * size, || Document::open(&bytes).unwrap());
+    assert_eq!(
+        limited.content_warnings(),
+        [ContentWarning::OmittedPictures { count: 4 }]
+    );
+    assert_eq!(media(&limited.to_docx()), 4);
+    #[cfg(feature = "render")]
+    assert!(limited.try_to_pdf().unwrap().starts_with(b"%PDF"));
+}
+
+#[test]
+fn charts_over_the_repeat_limit_are_reported() {
+    let chart = Chart {
+        title: Some("Sales".to_string()),
+        categories: vec!["North".to_string(), "South".to_string()],
+        series: vec![ChartSeries {
+            name: "2026".to_string(),
+            values: vec![1.0, 2.0],
+            ..ChartSeries::default()
+        }],
+        ..Chart::default()
+    };
+    let part = {
+        let model = DocModel {
+            blocks: vec![Block::Chart(chart)],
+            ..DocModel::default()
+        };
+        let mut zip =
+            zip::ZipArchive::new(std::io::Cursor::new(crate::write_docx(&model))).unwrap();
+        let mut part = Vec::new();
+        let mut file = zip.by_name("word/charts/chart1.xml").unwrap();
+        file.read_to_end(&mut part).unwrap();
+        part
+    };
+    let drawing = |alt: usize| {
+        format!(
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="952500" cy="952500"/><wp:docPr id="1" name="c" descr="chart {alt}"/><a:graphic><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rIdC{}"/></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+            alt % 2
+        )
+    };
+    let bytes = package(
+        &((0..5).map(drawing).collect::<String>() + &paragraph("text")),
+        &[
+            ("rIdC0", "chart", "charts/chart1.xml"),
+            ("rIdC1", "chart", "charts/chart1.xml"),
+        ],
+        &[("word/charts/chart1.xml", part)],
+    );
+    let charts = |document: &Document| {
+        let blocks = document.model().blocks;
+        let charts = blocks.into_iter().filter_map(|block| match block {
+            Block::Chart(chart) => Some(chart),
+            _ => None,
+        });
+        charts.collect::<Vec<_>>()
+    };
+
+    let document = Document::open(&bytes).unwrap();
+    assert_eq!(document.content_warnings(), []);
+    let all = charts(&document);
+    assert_eq!(all.len(), 5);
+    for (index, chart) in all.iter().enumerate() {
+        assert_eq!(chart.title.as_deref(), Some("Sales"));
+        assert_eq!(chart.categories, ["North", "South"]);
+        assert_eq!(chart.series, all[0].series);
+        assert_eq!(chart.alt, Some(format!("chart {index}")));
+        assert_eq!(chart.width_px, Some(100));
+    }
+
+    let size = crate::util::debug_size(&Chart {
+        width_px: None,
+        height_px: None,
+        alt: None,
+        ..all[0].clone()
+    });
+    let before = TEST_REPEAT_LIMITS.get();
+    TEST_REPEAT_LIMITS.set(RepeatLimits {
+        charts: 2 * size,
+        ..before
+    });
+    let document = Document::open(&bytes).unwrap();
+    TEST_REPEAT_LIMITS.set(before);
+    let limited = charts(&document);
+    assert_eq!(limited[..3], all[..3]);
+    for (limited, chart) in limited[3..].iter().zip(&all[3..]) {
+        let without_data = Chart {
+            title: None,
+            categories: Vec::new(),
+            series: Vec::new(),
+            ..chart.clone()
+        };
+        assert_eq!(*limited, without_data);
+    }
+    let warning = ContentWarning::OmittedCharts { count: 2 };
+    assert!(warning
+        .to_string()
+        .starts_with("2 chart(s) lack their data"));
+    assert_eq!(document.content_warnings(), [warning]);
+    assert!(json(&document).contains(r#""kind":"OmittedCharts","count":2"#));
+    assert_converts(&document, 0);
 }
 
 #[test]

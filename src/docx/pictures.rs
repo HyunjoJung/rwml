@@ -1,18 +1,27 @@
-//! Picture bytes of a `.docx`.
+//! Picture bytes and chart data of a `.docx`.
 //!
-//! Each picture part is read once per document. Parsed blocks refer to it by key, and
-//! [`PicturePlacer::place`] then copies the bytes in, which is the only place where
-//! they are copied. `Image::bytes` is owned public data, so every reference needs its
-//! own copy; the placer bounds how much that adds up to.
+//! Each picture or chart part is read once per document. Parsed blocks refer to it by key,
+//! and [`PicturePlacer::place`] then copies the content in, which is the only place where
+//! it is copied. The model owns its data, so every reference needs its own copy; the
+//! placer bounds how much that adds up to.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
-use super::{mime_for, normalize_part, part_bytes, Rels};
-use crate::model::{for_each_image_mut, repeat_limits, Block, Image};
+use super::{
+    chart, entry_index, is_authored_chart_part, mime_for, normalize_part, part, part_bytes, Rels,
+};
+use crate::model::{for_each_large_mut, repeat_limits, Block, Chart, Image, LargeContent};
 
 /// Budget for the picture bytes read from one document, each part counted once.
 const MAX_TOTAL_MEDIA: u64 = 256 << 20;
+
+/// Read from the start of a picture that is over the budget, to find its size in pixels.
+const PICTURE_HEADER_LEN: u64 = 64 << 10;
+
+/// Most chart parts one story may refer to.
+const MAX_CHARTS_PER_STORY: usize = 256;
 
 #[cfg(test)]
 thread_local! {
@@ -35,7 +44,13 @@ pub(super) struct PictureStore {
     /// Bytes by key, `None` when [`MAX_TOTAL_MEDIA`] was reached.
     bytes: Vec<Option<Vec<u8>>>,
     total: u64,
-    full: bool,
+    /// Bytes of metafiles read after the budget was reached, to tell those that hold a
+    /// picture from those that never have one in the model.
+    checked: u64,
+    /// Chart parts by path, `None` for one that is missing or not supported.
+    charts_by_path: HashMap<String, Option<usize>>,
+    /// Charts by key, with the size of their data once it is needed.
+    charts: Vec<(Chart, OnceCell<usize>)>,
 }
 
 impl PictureStore {
@@ -72,11 +87,16 @@ impl PictureStore {
     }
 
     fn load(&mut self, zip: &mut zip::ZipArchive<Cursor<&[u8]>>, path: &str) -> Option<Image> {
-        if self.full {
-            return Some(self.keep(Image::default(), None));
-        }
-        let bytes = part_bytes(zip, path)?;
+        let full = self.total >= max_total_media();
         let (image, bytes) = if let Some(mime) = mime_for(path) {
+            let bytes = if full {
+                let mut start = Vec::new();
+                let file = zip.by_index(entry_index(zip, path)?).ok()?;
+                file.take(PICTURE_HEADER_LEN).read_to_end(&mut start).ok()?;
+                start
+            } else {
+                part_bytes(zip, path)?
+            };
             let (width_px, height_px) = crate::image::dims(&bytes, mime).unzip();
             let image = Image {
                 mime: Some(mime.to_string()),
@@ -86,6 +106,13 @@ impl PictureStore {
             };
             (image, bytes)
         } else {
+            if full && self.checked >= max_total_media() {
+                return entry_index(zip, path).map(|_| self.keep(Image::default(), None));
+            }
+            let bytes = part_bytes(zip, path)?;
+            if full {
+                self.checked = self.checked.saturating_add(bytes.len() as u64);
+            }
             let (kind, compressed_by_extension) = crate::metafile::format_for_part(path)?;
             let compressed = compressed_by_extension || crate::metafile::is_gzip_payload(&bytes);
             let raster = crate::metafile::extract_raster(kind, &bytes, compressed)?;
@@ -98,8 +125,9 @@ impl PictureStore {
             (image, raster.rgba)
         };
         let total = self.total.saturating_add(bytes.len() as u64);
-        if total > max_total_media() {
-            self.full = true;
+        if full || total > max_total_media() {
+            // Later pictures are left out too, even if they are small.
+            self.total = u64::MAX;
             return Some(self.keep(image, None));
         }
         self.total = total;
@@ -111,11 +139,55 @@ impl PictureStore {
         self.bytes.push(bytes);
         image
     }
+
+    /// Read every supported chart `rels` points to and return them by relationship id,
+    /// with a key in place of the title, the categories and the series.
+    pub(super) fn read_charts(
+        &mut self,
+        zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
+        rels: &Rels,
+    ) -> HashMap<String, Chart> {
+        let mut targets: Vec<(&String, String)> = rels
+            .iter()
+            .filter(|(_, (_, external))| !external)
+            .map(|(id, (target, _))| (id, normalize_part(target)))
+            .filter(|(_, path)| is_authored_chart_part(path))
+            .collect();
+        targets.sort_unstable();
+        targets.truncate(MAX_CHARTS_PER_STORY);
+        let mut charts = HashMap::new();
+        for (id, path) in targets {
+            let key = match self.charts_by_path.get(&path) {
+                Some(key) => *key,
+                None => {
+                    let chart = part(zip, &path).and_then(|xml| chart::parse(&xml));
+                    let key = chart.map(|chart| {
+                        self.charts.push((chart, OnceCell::new()));
+                        self.charts.len() - 1
+                    });
+                    self.charts_by_path.insert(path, key);
+                    key
+                }
+            };
+            if let Some(key) = key {
+                let (chart, _) = &self.charts[key];
+                let reference = Chart {
+                    kind: chart.kind,
+                    categories: vec![key.to_string()],
+                    width_px: chart.width_px,
+                    height_px: chart.height_px,
+                    wireframe: chart.wireframe,
+                    shape: chart.shape,
+                    ..Chart::default()
+                };
+                charts.insert(id.clone(), reference);
+            }
+        }
+        charts
+    }
 }
 
-/// Copies pictures into parsed blocks. Clone it to fill a second version of the same
-/// blocks with the same outcome.
-#[derive(Clone)]
+/// Copies pictures and chart data into parsed blocks.
 pub(super) struct PicturePlacer {
     placed: HashSet<usize>,
     /// Bytes that repeated references may still copy. The first reference to a picture
@@ -123,6 +195,10 @@ pub(super) struct PicturePlacer {
     repeats_left: usize,
     /// References left without bytes because a limit was reached.
     pub(super) omitted: usize,
+    placed_charts: HashSet<usize>,
+    /// The same for the data of charts.
+    chart_repeats_left: usize,
+    pub(super) omitted_charts: usize,
 }
 
 impl Default for PicturePlacer {
@@ -131,38 +207,66 @@ impl Default for PicturePlacer {
             placed: HashSet::new(),
             repeats_left: repeat_limits().pictures,
             omitted: 0,
+            placed_charts: HashSet::new(),
+            chart_repeats_left: repeat_limits().charts,
+            omitted_charts: 0,
         }
     }
 }
 
 impl PicturePlacer {
-    /// Replace each picture key in `blocks` with a copy of the picture's bytes, or with
-    /// nothing when a limit is reached: the picture stays in the model as a placeholder.
+    /// Replace each key in `blocks` with a copy of the picture's bytes or the chart's data,
+    /// or with nothing when a limit is reached: the picture or chart stays in the model as
+    /// a placeholder.
     pub(super) fn place(&mut self, store: &PictureStore, blocks: &mut [Block]) {
-        for_each_image_mut(blocks, &mut |image| {
-            let Some(key) = image.bytes.take() else {
-                return;
-            };
-            let key = key
-                .try_into()
-                .map(usize::from_le_bytes)
-                .unwrap_or(usize::MAX);
-            let Some(Some(bytes)) = store.bytes.get(key) else {
+        for_each_large_mut(blocks, &mut |content| match content {
+            LargeContent::Image(image) => self.place_picture(store, image),
+            LargeContent::Chart(chart) => self.place_chart(store, chart),
+            LargeContent::Section(_) => {}
+        });
+    }
+
+    fn place_picture(&mut self, store: &PictureStore, image: &mut Image) {
+        let Some(key) = image.bytes.take() else {
+            return;
+        };
+        let key = key
+            .try_into()
+            .map(usize::from_le_bytes)
+            .unwrap_or(usize::MAX);
+        let Some(Some(bytes)) = store.bytes.get(key) else {
+            self.omitted += 1;
+            return;
+        };
+        if !self.placed.insert(key) {
+            let Some(left) = self.repeats_left.checked_sub(bytes.len()) else {
                 self.omitted += 1;
                 return;
             };
-            if self.placed.contains(&key) {
-                let Some(left) = self.repeats_left.checked_sub(bytes.len()) else {
-                    self.omitted += 1;
-                    return;
-                };
-                self.repeats_left = left;
-            } else {
-                self.placed.insert(key);
-            }
-            #[cfg(test)]
-            crate::util::work::add(crate::util::work::Work::PictureBytes, bytes.len());
-            image.bytes = Some(bytes.clone());
-        });
+            self.repeats_left = left;
+        }
+        #[cfg(test)]
+        crate::util::work::add(crate::util::work::Work::PictureBytes, bytes.len());
+        image.bytes = Some(bytes.clone());
+    }
+
+    fn place_chart(&mut self, store: &PictureStore, chart: &mut Chart) {
+        let Some(key) = chart.categories.pop().and_then(|key| key.parse().ok()) else {
+            return;
+        };
+        let Some((data, size)) = store.charts.get::<usize>(key) else {
+            return;
+        };
+        if !self.placed_charts.insert(key) {
+            let size = *size.get_or_init(|| crate::util::debug_size(data));
+            let Some(left) = self.chart_repeats_left.checked_sub(size) else {
+                self.omitted_charts += 1;
+                return;
+            };
+            self.chart_repeats_left = left;
+        }
+        chart.title.clone_from(&data.title);
+        chart.categories.clone_from(&data.categories);
+        chart.series.clone_from(&data.series);
     }
 }

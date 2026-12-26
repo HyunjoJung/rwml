@@ -29,7 +29,9 @@ use crate::annotation::{
 };
 use crate::assemble;
 use crate::error::{Error, Result};
-use crate::model::{AuthoredNote, Block, Chart, Color, CustomXmlItem, DocMeta, DocModel};
+use crate::model::{
+    AuthoredNote, Block, Color, CustomXmlItem, DocMeta, DocModel, NoteWritePayload, TakenContent,
+};
 use crate::report::ContentWarning;
 use crate::text;
 use crate::CoreProperties;
@@ -267,18 +269,74 @@ pub(crate) fn is_zip(bytes: &[u8]) -> bool {
 /// A parsed `.docx`: the rich model (built eagerly — XML parsing is cheap, so
 /// there is no lazy split like the `.doc` path) plus the derived flat text.
 pub(crate) struct FreshConversionNotes {
-    pub(crate) body_blocks: Vec<Block>,
-    pub(crate) payloads: Vec<Vec<Option<crate::model::NoteWritePayload>>>,
+    /// Without their images, charts and section setups, which are those of the body.
+    body_blocks: Vec<Block>,
+    payloads: Vec<Vec<Option<NotePayload>>>,
+}
+
+impl FreshConversionNotes {
+    /// The body blocks with the images, charts and section setups of `body`.
+    pub(crate) fn body_blocks(&self, mut body: Vec<Block>) -> Vec<Block> {
+        let content = TakenContent::take(&mut body);
+        let mut blocks = self.body_blocks.clone();
+        content.put(&mut blocks);
+        blocks
+    }
+
+    /// The payloads with their blocks, taken from all `notes` of the document.
+    pub(crate) fn payloads(&self, notes: &[Block]) -> Vec<Vec<Option<NoteWritePayload>>> {
+        let with_blocks = |payload: &NotePayload| {
+            Some(NoteWritePayload {
+                blocks: notes.get(payload.notes.clone())?.to_vec(),
+                ..payload.content.clone()
+            })
+        };
+        let with_blocks = |payload: &Option<NotePayload>| payload.as_ref().and_then(with_blocks);
+        self.payloads
+            .iter()
+            .map(|run_payloads| run_payloads.iter().map(with_blocks).collect())
+            .collect()
+    }
+}
+
+/// What the writer needs for one note, without the blocks: the document has them already.
+#[derive(Clone)]
+struct NotePayload {
+    /// Where the blocks are among the notes of the document.
+    notes: std::ops::Range<usize>,
+    content: NoteWritePayload,
 }
 
 #[cfg(feature = "render")]
 pub(crate) struct NoteRenderBody {
-    /// Body blocks reparsed with deterministic structural note labels.
-    pub(crate) blocks: Vec<Block>,
+    /// Body blocks reparsed with deterministic structural note labels, without their
+    /// images, charts and section setups, which are those of the body.
+    blocks: Vec<Block>,
     /// Layout sidecars aligned to `blocks` after labels affect text offsets.
     pub(crate) hints: body::BodyLayoutHints,
     pub(crate) columns: body::BodySectionColumnHints,
     pub(crate) floating_shapes: Vec<FloatingShape>,
+}
+
+#[cfg(feature = "render")]
+impl DocxState {
+    /// The body and note blocks to render, with resolved note labels where there are any.
+    pub(crate) fn render_blocks(&self) -> (Vec<Block>, Vec<Block>) {
+        let version = |labeled: Option<&Vec<Block>>, plain: &[Block]| {
+            let mut blocks = plain.to_vec();
+            if let Some(labeled) = labeled {
+                let content = TakenContent::take(&mut blocks);
+                blocks.clone_from(labeled);
+                content.put(&mut blocks);
+            }
+            blocks
+        };
+        let body = self.render_body.as_ref().map(|body| &body.blocks);
+        (
+            version(body, &self.model.blocks),
+            version(self.render_notes.as_ref(), &self.notes),
+        )
+    }
 }
 
 pub(crate) struct DocxState {
@@ -291,7 +349,8 @@ pub(crate) struct DocxState {
     /// Render-only body view containing resolved note-reference labels.
     #[cfg(feature = "render")]
     pub render_body: Option<NoteRenderBody>,
-    /// Render-only note view containing resolved note-entry labels.
+    /// Render-only note view containing resolved note-entry labels, without images and
+    /// charts, which are those of `notes`.
     #[cfg(feature = "render")]
     pub render_notes: Option<Vec<Block>>,
     /// Conversion-only body blocks and exact note-paragraph payloads.
@@ -442,7 +501,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         .unwrap_or_default();
     let mut store = pictures::PictureStore::default();
     let media = store.read(&mut zip, &rels);
-    let charts = read_charts(&mut zip, &rels);
+    let charts = store.read_charts(&mut zip, &rels);
 
     // The body is the one required part.
     let mut content_parts = ContentParts::default();
@@ -670,18 +729,23 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     #[cfg(feature = "render")]
     let render_notes = (note_part.render_blocks.is_some() || endnote_part.render_blocks.is_some())
         .then(|| {
-            let mut blocks = note_part
-                .render_blocks
-                .take()
-                .unwrap_or_else(|| note_part.blocks.clone());
-            blocks.extend(
-                endnote_part
-                    .render_blocks
-                    .take()
-                    .unwrap_or_else(|| endnote_part.blocks.clone()),
-            );
+            let render_blocks = |part: &mut NotePartRead| {
+                let labeled = part.render_blocks.take();
+                labeled.unwrap_or_else(|| copy_without_large_content(&mut part.blocks))
+            };
+            let mut blocks = render_blocks(&mut note_part);
+            blocks.extend(render_blocks(&mut endnote_part));
             blocks
         });
+    let endnote_payload_offset = note_part.blocks.len();
+    for payload in endnote_part
+        .source_entries
+        .iter_mut()
+        .filter_map(|e| e.payload.as_mut())
+    {
+        payload.notes.start += endnote_payload_offset;
+        payload.notes.end += endnote_payload_offset;
+    }
     note_part.blocks.extend(endnote_part.blocks);
     note_part
         .source_entries
@@ -851,7 +915,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         bookmark_names: &bookmark_names,
     };
     let fresh_conversion_notes = exact_fresh_conversion_notes(
-        &blocks,
+        &mut blocks,
         &note_part.records,
         &note_part.source_entries,
         &doc_xml,
@@ -896,18 +960,12 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         ctx.begin_section_column_capture();
         ctx.begin_pagination_capture();
         let mut rendered = body::parse_document(&doc_xml, &ctx);
-        pictures::PicturePlacer::default().place(&store, &mut rendered);
-        // Header/footer relationships are attached after body parsing.
-        let mut source_sections = blocks
-            .iter()
-            .filter(|block| matches!(block, Block::SectionBreak(_)));
-        for target in rendered
-            .iter_mut()
-            .filter(|block| matches!(block, Block::SectionBreak(_)))
-        {
-            if let Some(source) = source_sections.next() {
-                *target = source.clone();
-            }
+        let body_content = TakenContent::take(&mut blocks);
+        let same_content = body_content.matches(&TakenContent::take(&mut rendered));
+        body_content.put(&mut blocks);
+        if !same_content {
+            debug_assert!(false, "the labels changed more than text");
+            return None;
         }
         let hints = ctx.take_layout_hints();
         let mut rendered_shapes = if body_shape_count > 0 {
@@ -1208,17 +1266,17 @@ impl ModelRunningSurfaces {
             ..Self::default()
         };
         let break_count = model.distances.len() - 1;
-        for index in 0..=break_count {
-            let index = if index == break_count {
+        for model_section in 0..=break_count {
+            let index = if model_section == break_count {
                 sections.len().saturating_sub(1)
             } else {
-                index
+                model_section
             };
             model.push(match sections.get(index) {
                 Some(section) => section
                     .surfaces
                     .each_ref()
-                    .map(|surface| surface.copy(index, copies, store, placer)),
+                    .map(|surface| surface.copy(model_section, copies, store, placer)),
                 None => Default::default(),
             });
         }
@@ -1572,7 +1630,7 @@ fn read_header_footer_part(
         .map(|s| parse_rels(&s))
         .unwrap_or_default();
     let part_media = store.read(zip, &part_rels);
-    let part_charts = read_charts(zip, &part_rels);
+    let part_charts = store.read_charts(zip, &part_rels);
     let field_properties = fields::FieldDocumentProperties {
         core: properties.core,
         custom: properties.custom,
@@ -1814,7 +1872,7 @@ struct NotePartRead {
 struct NoteSourceEntry {
     id: String,
     kind: NoteKind,
-    payload: Option<crate::model::NoteWritePayload>,
+    payload: Option<NotePayload>,
 }
 
 /// Read a footnotes/endnotes part (if present) into its real notes' blocks, with
@@ -1846,9 +1904,7 @@ fn read_notes(
         .map(|s| parse_rels(&s))
         .unwrap_or_default();
     let part_media = store.read(zip, &part_rels);
-    #[cfg(feature = "render")]
-    let mut render_placer = placer.clone();
-    let part_charts = read_charts(zip, &part_rels);
+    let part_charts = store.read_charts(zip, &part_rels);
     let field_properties = fields::FieldDocumentProperties {
         core: properties.core,
         custom: properties.custom,
@@ -2089,7 +2145,7 @@ fn read_notes(
         let mut rendered = Vec::new();
         let mut starts = Vec::new();
         for (_, mut entry) in body::parse_note_entries(&xml, &ctx, tag) {
-            render_placer.place(store, &mut entry);
+            TakenContent::take(&mut entry);
             if !entry.is_empty() {
                 starts.push(rendered.len());
             }
@@ -2139,7 +2195,7 @@ fn note_write_payload(
     blocks: &[Block],
     hints: &body::BodyLayoutHints,
     block_offset: usize,
-) -> Option<crate::model::NoteWritePayload> {
+) -> Option<NotePayload> {
     if blocks.is_empty() {
         return None;
     }
@@ -2163,10 +2219,10 @@ fn note_write_payload(
             _ => return None,
         }
     }
-    Some(crate::model::NoteWritePayload {
+    let content = NoteWritePayload {
         kind,
         text: text.to_string(),
-        blocks: blocks.to_vec(),
+        blocks: Vec::new(),
         pagination: hints.pagination.get(block_offset..block_end)?.to_vec(),
         line_spacing: hints.line_spacing.get(block_offset..block_end)?.to_vec(),
         tab_stops: hints.tab_stops.get(block_offset..block_end)?.to_vec(),
@@ -2175,6 +2231,10 @@ fn note_write_payload(
             .get(block_offset..block_end)?
             .to_vec(),
         table_pagination,
+    };
+    Some(NotePayload {
+        notes: block_offset..block_end,
+        content,
     })
 }
 
@@ -4779,6 +4839,11 @@ impl ContentParts {
                 count: placer.omitted,
             });
         }
+        if placer.omitted_charts > 0 {
+            self.warnings.push(ContentWarning::OmittedCharts {
+                count: placer.omitted_charts,
+            });
+        }
     }
 
     /// Warn once about `part` when a reader using `ctx` skipped content in it that
@@ -4915,41 +4980,6 @@ fn parse_rels(xml: &str) -> Rels {
     map
 }
 
-const MAX_MODELED_CHARTS_PER_STORY: usize = 256;
-
-fn read_charts(
-    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
-    rels: &Rels,
-) -> HashMap<String, Chart> {
-    let mut chart_rels = rels
-        .iter()
-        .filter(|(_, (_, external))| !external)
-        .filter_map(|(id, (target, _))| {
-            let path = normalize_part(target);
-            is_authored_chart_part(&path).then_some((id.clone(), path))
-        })
-        .collect::<Vec<_>>();
-    chart_rels.sort_unstable();
-    chart_rels.truncate(MAX_MODELED_CHARTS_PER_STORY);
-    let mut parsed_by_path: HashMap<String, Chart> = HashMap::new();
-    let mut charts = HashMap::new();
-    for (id, path) in chart_rels {
-        let parsed = if let Some(chart) = parsed_by_path.get(&path) {
-            Some(chart.clone())
-        } else {
-            let chart = part(zip, &path).and_then(|xml| chart::parse(&xml));
-            if let Some(chart) = chart.as_ref() {
-                parsed_by_path.insert(path, chart.clone());
-            }
-            chart
-        };
-        if let Some(chart) = parsed {
-            charts.insert(id, chart);
-        }
-    }
-    charts
-}
-
 fn is_authored_chart_part(path: &str) -> bool {
     let Some(file) = path.strip_prefix("word/charts/") else {
         return false;
@@ -5015,8 +5045,16 @@ pub(crate) fn blocks_text(blocks: &[Block]) -> String {
     text::finalize(&raw)
 }
 
+/// A copy of `blocks` without their images, charts and section setups.
+fn copy_without_large_content(blocks: &mut [Block]) -> Vec<Block> {
+    let content = TakenContent::take(blocks);
+    let copy = blocks.to_vec();
+    content.put(blocks);
+    copy
+}
+
 fn exact_fresh_conversion_notes(
-    blocks: &[Block],
+    blocks: &mut [Block],
     notes: &[Note],
     source_entries: &[NoteSourceEntry],
     doc_xml: &str,
@@ -5069,7 +5107,7 @@ fn exact_fresh_conversion_notes(
 
     let mut seen = HashSet::new();
     let mut notes_by_block = (0..blocks.len())
-        .map(|_| Vec::<(usize, AuthoredNote, Option<crate::model::NoteWritePayload>)>::new())
+        .map(|_| Vec::<(usize, AuthoredNote, Option<NotePayload>)>::new())
         .collect::<Vec<_>>();
     for (kind, reference) in references {
         if reference.custom_mark
@@ -5096,7 +5134,7 @@ fn exact_fresh_conversion_notes(
         ));
     }
 
-    let mut promoted = blocks.to_vec();
+    let mut promoted = copy_without_large_content(blocks);
     let mut payloads = Vec::with_capacity(promoted.len());
     for (block_index, mut notes) in notes_by_block.into_iter().enumerate() {
         if notes.is_empty() {

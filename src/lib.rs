@@ -612,6 +612,8 @@ struct DocState {
     unmapped_symbols: std::sync::OnceLock<usize>,
     /// [`assemble::LegacyBuildOutput::omitted_header_sections`], kept for the same reason.
     omitted_header_sections: std::sync::OnceLock<usize>,
+    /// [`assemble::LegacyBuildOutput::omitted_pictures`], kept for the same reason.
+    omitted_pictures: std::sync::OnceLock<usize>,
     /// The first stream of the file that cannot be read in full.
     damaged_stream: Option<String>,
 }
@@ -661,6 +663,7 @@ fn doc_model_from_doc_state(state: &DocState) -> DocModel {
             running_surface_parts: _running_surface_parts,
         running_surface_distances: _running_surface_distances,
         omitted_header_sections: _omitted_header_sections,
+        omitted_pictures: _omitted_pictures,
     } = legacy_build_output_from_doc_state(state);
     model
 }
@@ -693,6 +696,9 @@ fn legacy_build_output_from_doc_state(state: &DocState) -> assemble::LegacyBuild
     let omitted = output.omitted_header_sections;
     debug_assert!(omitted == 0 || sections_may_share_header(state));
     state.omitted_header_sections.get_or_init(|| omitted);
+    let omitted = output.omitted_pictures;
+    debug_assert!(omitted == 0 || may_omit_pictures(state));
+    state.omitted_pictures.get_or_init(|| omitted);
     output
 }
 
@@ -711,6 +717,30 @@ fn omitted_header_sections_from_doc_state(state: &DocState) -> usize {
         drop(legacy_build_output_from_doc_state(state));
     }
     *state.omitted_header_sections.get_or_init(|| 0)
+}
+
+fn may_omit_pictures(state: &DocState) -> bool {
+    sections_may_share_header(state)
+        || assemble::may_omit_pictures(
+            &state.word,
+            &state.pieces,
+            state.enc,
+            &state.chpx,
+            &state.data,
+        )
+}
+
+/// Count places where a picture lacks its bytes because of a limit, building the model
+/// only for a document that can have some.
+fn omitted_pictures_from_doc_state(state: &DocState) -> usize {
+    if let Some(count) = state.omitted_pictures.get() {
+        return *count;
+    }
+    if may_omit_pictures(state) {
+        // Building the model stores the count.
+        drop(legacy_build_output_from_doc_state(state));
+    }
+    *state.omitted_pictures.get_or_init(|| 0)
 }
 
 fn may_have_unmapped_symbols(state: &DocState) -> bool {
@@ -983,6 +1013,10 @@ impl Document {
                 let sections = omitted_header_sections_from_doc_state(d);
                 if sections > 0 {
                     warnings.push(ContentWarning::OmittedRepeatedHeadersFooters { sections });
+                }
+                let count = omitted_pictures_from_doc_state(d);
+                if count > 0 {
+                    warnings.push(ContentWarning::OmittedPictures { count });
                 }
                 unmapped_symbols_from_doc_state(d)
             }
@@ -1438,11 +1472,11 @@ impl Document {
                     .as_ref()
                     .filter(|_| promote_notes);
                 let note_payloads = if let Some(notes) = promoted_notes {
-                    model.blocks = notes.body_blocks.clone();
-                    notes.payloads.as_slice()
+                    model.blocks = notes.body_blocks(model.blocks);
+                    notes.payloads(&state.notes)
                 } else {
                     model.blocks.extend(state.notes.iter().cloned());
-                    &[]
+                    Vec::new()
                 };
                 write::to_docx_with_source_hints(
                     &model,
@@ -1463,7 +1497,7 @@ impl Document {
                         running_table_cell_tab_stops: &state.running_table_cell_tab_stops,
                         running_table_layout: &state.running_table_layout_hints,
                         running_column_break_offsets: &state.running_column_break_offsets,
-                        note_payloads,
+                        note_payloads: &note_payloads,
                         paragraph_line_spacing: &state.line_spacing_hints,
                         paragraph_pagination: &state.pagination_hints,
                         paragraph_tab_stops: &state.tab_stops,
@@ -3221,6 +3255,14 @@ impl Document {
         }
     }
 
+    #[cfg(all(test, feature = "docx", feature = "render"))]
+    fn docx_render_blocks(&self) -> Option<(Vec<Block>, Vec<Block>)> {
+        match &self.backend {
+            Backend::Docx(document) => Some(document.render_blocks()),
+            Backend::Doc(_) => None,
+        }
+    }
+
     #[cfg(feature = "render")]
     fn render_floating_shapes(&self) -> Vec<FloatingShape> {
         #[cfg(feature = "docx")]
@@ -3455,10 +3497,9 @@ impl Document {
             #[cfg(feature = "docx")]
             Backend::Docx(d) => {
                 let note_body = d.render_body.as_ref();
+                let (body_blocks, note_blocks) = d.render_blocks();
                 let mut model = DocModel {
-                    blocks: note_body
-                        .map_or(&d.model.blocks, |body| &body.blocks)
-                        .clone(),
+                    blocks: body_blocks,
                     regions: d.model.regions.clone(),
                     meta: d.model.meta.clone(),
                     custom_properties: d.model.custom_properties.clone(),
@@ -3466,9 +3507,7 @@ impl Document {
                     setup: d.model.setup.clone(),
                 };
                 let body_block_count = model.blocks.len();
-                model
-                    .blocks
-                    .extend(d.render_notes.as_ref().unwrap_or(&d.notes).iter().cloned());
+                model.blocks.extend(note_blocks);
                 let mut pagination_boundaries = d
                     .note_entry_starts
                     .iter()
@@ -6284,6 +6323,7 @@ impl DocState {
             enc,
             unmapped_symbols: std::sync::OnceLock::new(),
             omitted_header_sections: std::sync::OnceLock::new(),
+            omitted_pictures: std::sync::OnceLock::new(),
             damaged_stream,
         })
     }
@@ -11880,6 +11920,8 @@ mod tests {
         let before = TEST_REPEAT_LIMITS.replace(RepeatLimits {
             header_footer: 3 * size,
             pictures: usize::MAX,
+            #[cfg(feature = "docx")]
+            charts: usize::MAX,
         });
         let document = Document::open(&bytes).unwrap();
         let warnings = document.content_warnings();
@@ -11901,6 +11943,118 @@ mod tests {
         #[cfg(feature = "render")]
         assert!(document.to_pdf().starts_with(b"%PDF"));
         TEST_REPEAT_LIMITS.set(before);
+    }
+
+    /// A `.doc` whose text shows the one picture of its `Data` stream for each U+0001. The
+    /// text ends with a header for all sections, `header_len` characters long.
+    fn legacy_doc_with_pictures(
+        text: &str,
+        header_len: u32,
+        sections: Option<&[u32]>,
+        picture_len: usize,
+    ) -> Vec<u8> {
+        let mut picture = tiny_png();
+        picture.resize(picture_len.max(picture.len()), 0);
+        let mut data = ((picture.len() + 8) as u32).to_le_bytes().to_vec();
+        data.extend_from_slice(&[8, 0, 0, 0]);
+        data.extend_from_slice(&picture);
+        let len = text.encode_utf16().count() as u32;
+        let runs = [SyntheticChpxRun {
+            cp_lim: len,
+            grpprl: [&[0x55, 0x08, 1][..], &[0x03, 0x6A, 0, 0, 0, 0]].concat(),
+        }];
+        synth_doc_with_ccp_and_tables(
+            text,
+            "",
+            0x00C1,
+            0,
+            0,
+            [len - header_len, 0, header_len, 0, 0, 0],
+            SyntheticDocTables {
+                chpx_runs: Some(&runs),
+                plcf_sed_cps: sections,
+                data: Some(&data),
+                ..SyntheticDocTables::default()
+            },
+        )
+    }
+
+    /// Whether each picture in `blocks` has its bytes.
+    fn filled(blocks: &[Block]) -> Vec<bool> {
+        let mut filled = Vec::new();
+        crate::model::for_each_image_mut(&mut blocks.to_vec(), &mut |image| {
+            filled.push(image.bytes.is_some());
+        });
+        filled
+    }
+
+    #[test]
+    fn legacy_pictures_over_the_repeat_limit_are_reported() {
+        use crate::assemble::MODEL_BUILDS;
+        use crate::model::{RepeatLimits, TEST_REPEAT_LIMITS};
+
+        // A logo larger than the rest of the file keeps its bytes wherever it is shown.
+        let bytes =
+            legacy_doc_with_pictures("\u{1}\r\u{1}\u{1}\r\u{1}\u{1}\u{1}\r", 0, None, 1 << 20);
+        let document = Document::open(&bytes).unwrap();
+        let (warnings, built) = count_during(&MODEL_BUILDS, || document.content_warnings());
+        assert_eq!(warnings, []);
+        assert_eq!(built, 0);
+        assert_eq!(filled(&document.model().blocks), [true; 6]);
+
+        let before = TEST_REPEAT_LIMITS.get();
+        TEST_REPEAT_LIMITS.set(RepeatLimits {
+            pictures: (2 << 20) + 1,
+            ..before
+        });
+        let document = Document::open(&bytes).unwrap();
+        let warnings = document.content_warnings();
+        let model = document.model();
+        TEST_REPEAT_LIMITS.set(before);
+        assert_eq!(warnings, [ContentWarning::OmittedPictures { count: 3 }]);
+        assert_eq!(
+            filled(&model.blocks),
+            [true, true, true, false, false, false]
+        );
+    }
+
+    #[test]
+    fn legacy_sections_over_the_picture_limit_keep_the_header_text() {
+        use crate::model::{RepeatLimits, TEST_REPEAT_LIMITS};
+
+        let bytes =
+            legacy_doc_with_pictures("a\rb\rc\rd\rLogo\u{1}\r", 6, Some(&[0, 2, 4, 6, 8]), 0);
+        let headers = |document: &Document| {
+            let model = document.model();
+            let sections = model.blocks.into_iter().filter_map(|block| match block {
+                Block::SectionBreak(setup) => Some(setup.header),
+                _ => None,
+            });
+            sections.chain([model.setup.header]).collect::<Vec<_>>()
+        };
+        let all = headers(&Document::open(&bytes).unwrap());
+        assert_eq!(all.len(), 4);
+        assert!(all.iter().all(|header| filled(header) == [true]));
+
+        let before = TEST_REPEAT_LIMITS.get();
+        TEST_REPEAT_LIMITS.set(RepeatLimits {
+            pictures: tiny_png().len(),
+            ..before
+        });
+        let document = Document::open(&bytes).unwrap();
+        let warnings = document.content_warnings();
+        let limited = headers(&document);
+        TEST_REPEAT_LIMITS.set(before);
+        assert_eq!(warnings, [ContentWarning::OmittedPictures { count: 2 }]);
+        assert_eq!(
+            limited.iter().map(|h| filled(h)).collect::<Vec<_>>(),
+            [[true], [true], [false], [false]]
+        );
+        let text = |header: &Vec<Block>| match &header[..] {
+            [Block::Paragraph(paragraph)] => paragraph.text(),
+            other => panic!("{other:?}"),
+        };
+        assert!(limited.iter().all(|header| text(header) == "Logo"));
     }
 
     #[test]
@@ -12377,7 +12531,6 @@ mod tests {
 
     /// A genuinely valid 2×3 RGB PNG (correct chunk CRCs + a real zlib `IDAT`) for
     /// image-insertion tests — passes [`is_png`]'s full CRC-checked validation.
-    #[cfg(feature = "docx")]
     pub(crate) fn tiny_png() -> Vec<u8> {
         vec![
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,

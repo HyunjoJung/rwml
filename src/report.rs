@@ -397,6 +397,13 @@ pub enum ContentWarning {
         /// The first stream that cannot be read in full, such as `ObjectPool/_1/Data`.
         stream: String,
     },
+    /// The document repeats more chart data than rwml copies. The first copy of each
+    /// chart is complete; these later ones are in the model without title, categories and
+    /// series.
+    OmittedCharts {
+        /// Number of affected places where a chart is shown.
+        count: usize,
+    },
 }
 
 impl std::fmt::Display for ContentWarning {
@@ -429,6 +436,11 @@ impl std::fmt::Display for ContentWarning {
                 f,
                 "{count} picture(s) are missing, because the document holds or repeats \
                  more picture data than rwml loads"
+            ),
+            ContentWarning::OmittedCharts { count } => write!(
+                f,
+                "{count} chart(s) lack their data, because the document repeats more chart \
+                 data than rwml copies"
             ),
             ContentWarning::DamagedStream { stream } => write!(
                 f,
@@ -1559,6 +1571,11 @@ fn content_warning_json(out: &mut String, warning: &ContentWarning) {
         }
         ContentWarning::OmittedPictures { count } => {
             json_field_str(out, "kind", "OmittedPictures");
+            out.push(',');
+            json_field_num(out, "count", count);
+        }
+        ContentWarning::OmittedCharts { count } => {
+            json_field_str(out, "kind", "OmittedCharts");
             out.push(',');
             json_field_num(out, "count", count);
         }
