@@ -157,12 +157,16 @@ const MAX_TABLE_BORDER_SIZE_EIGHTHS: u16 = 96;
 /// Left indent added per list nesting level, in points.
 const LIST_INDENT: f32 = 18.0;
 /// Max nesting depth for tables-in-cells laid out by `shape_cell` (panic-free
-/// bound against pathologically nested tables).
-const MAX_CELL_DEPTH: u32 = 32;
+/// bound against pathologically nested tables). The outermost cell is depth 0, so this
+/// draws every table `check_table_nesting` admits; a lower limit would drop text.
+const MAX_CELL_DEPTH: u32 = crate::model::MAX_MODEL_TABLE_DEPTH as u32 - 1;
 /// Max laid-out lines kept for a single table cell. A cell taller than ~78 pages is not a
 /// real document, but an unbounded line count makes the page-split paginator O(L²) (it peels
 /// one page-worth per `split_row` pass). Far above any real cell; bounds the worst case.
 const MAX_CELL_LINES: usize = 4096;
+/// Most cells laid out for the fragments of one row of a nested table, which can break
+/// after every line. Reached only by a cell of thousands of lines beside other cells.
+const MAX_NESTED_ROW_FRAGMENT_CELLS: usize = 1 << 15;
 /// Top of the running-header text band (within the top margin).
 const HEADER_Y: f32 = 24.0;
 /// Gap below the content box before the running-footer band.
@@ -6420,6 +6424,10 @@ struct FlowCursor {
     column_nonempty: bool,
 }
 
+/// More pages than any unit test lays out.
+#[cfg(test)]
+const MAX_TEST_PAGES: usize = 10_000;
+
 impl FlowCursor {
     fn new(
         geom: Geom,
@@ -6459,15 +6467,23 @@ impl FlowCursor {
         } else if !self.rtl && self.column_index + 1 < self.columns.count {
             self.column_index += 1;
         } else {
-            pages.push(Vec::new());
+            Self::push_page(pages);
             self.column_index = Self::initial_column_index(self.columns, self.rtl);
         }
         self.y = geom.top();
         self.column_nonempty = false;
     }
 
-    fn force_page(&mut self, pages: &mut Pages, geom: Geom) {
+    fn push_page(pages: &mut Pages) {
+        // A paginator that stops making progress must fail its test, not use up
+        // the memory of the machine that runs it.
+        #[cfg(test)]
+        assert!(pages.len() < MAX_TEST_PAGES, "pagination does not end");
         pages.push(Vec::new());
+    }
+
+    fn force_page(&mut self, pages: &mut Pages, geom: Geom) {
+        Self::push_page(pages);
         self.column_index = Self::initial_column_index(self.columns, self.rtl);
         self.y = geom.top();
         self.column_nonempty = false;
@@ -7163,6 +7179,7 @@ pub(crate) fn layout_pages_with_fonts_and_pagination(
     source_hints: SourceRenderHints<'_>,
     floating_shapes: &[FloatingShape],
 ) -> Result<LayoutPages> {
+    check_table_nesting(model)?;
     let mut font_cx = strict_font_context(fonts, false)?;
     let mut layout_cx: LayoutContext<rgb::Color> = LayoutContext::new();
     let mut font_cache: HashMap<u64, Font> = HashMap::new();
@@ -7386,6 +7403,17 @@ fn render_pdf(
     )
 }
 
+/// Table layout recurses once per nested table, so refuse a model that is too deep.
+fn check_table_nesting(model: &DocModel) -> Result<()> {
+    if crate::model::table_nesting_is_bounded(model) {
+        return Ok(());
+    }
+    Err(crate::Error::Render(format!(
+        "document model: table nesting exceeds {} levels",
+        crate::model::MAX_MODEL_TABLE_DEPTH
+    )))
+}
+
 fn render_pdf_with_font_context(
     model: &DocModel,
     mut font_cx: FontContext,
@@ -7394,6 +7422,7 @@ fn render_pdf_with_font_context(
     source_hints: SourceRenderHints<'_>,
     fixed_fonts: bool,
 ) -> Result<PdfRender> {
+    check_table_nesting(model)?;
     let mut layout_cx: LayoutContext<rgb::Color> = LayoutContext::new();
     let mut font_cache: HashMap<u64, Font> = HashMap::new();
     let mut tcx = TextCx {
@@ -7730,11 +7759,11 @@ mod tests {
         layout_paragraph, layout_table, layout_table_with_row_pagination, page_field_text,
         paginate, paginate_with_column_gap, render_pdf, rgb, running_footer_vertical_bounds,
         running_header_footer_blocks_for_page, running_header_vertical_bounds,
-        running_surface_tab_stops, shape, shape_cell, split_row, unsupported_placeholder_texts,
-        ColumnLayout, FlowItem, Geom, LayoutCapture, LineLayout, PageDisplayNumber,
-        ParagraphFlowRequest, RunningSurfaceDistanceHints, RunningSurfaceTabStopHints,
-        RunningSurfaceVariant, SourceRenderHints, StyledText, TablePaginationView, TextCx,
-        DEFAULT_TAB_STOP_PT,
+        running_surface_tab_stops, shape, shape_cell, shape_cell_with_pagination, split_row,
+        unsupported_placeholder_texts, ColumnLayout, FlowItem, Geom, LayoutCapture, LineLayout,
+        PageDisplayNumber, ParagraphFlowRequest, RunningSurfaceDistanceHints,
+        RunningSurfaceTabStopHints, RunningSurfaceVariant, SourceRenderHints, StyledText,
+        TablePaginationView, TextCx, DEFAULT_TAB_STOP_PT,
     };
     use crate::model::{
         Align, Block, Cell, CellMargins, CharProps, Chart, ChartSeries, ChartShape, Color,
@@ -15207,6 +15236,116 @@ mod tests {
             panic!("nested row visual")
         };
         row
+    }
+
+    /// Lines reserved in memory, cells, and text lines in `lines` and all rows nested in them.
+    fn nested_layout_size(lines: &[LineLayout]) -> (usize, usize, usize) {
+        let mut total = (0, 0, 0);
+        for line in lines {
+            let Some(super::CellVisual::NestedRow { row }) = line.cell_visual.as_ref() else {
+                total.2 += usize::from(!line.runs.is_empty());
+                continue;
+            };
+            total.1 += row.cells.len();
+            for cell in &row.cells {
+                let inner = nested_layout_size(&cell.lines);
+                total.0 += cell.lines.capacity() + inner.0;
+                total.1 += inner.1;
+                total.2 += inner.2;
+            }
+        }
+        total
+    }
+
+    /// Layout of `count` lines in a cell inside `depth` tables, each `columns` wide.
+    fn long_nested_cell(count: usize, depth: usize, columns: usize) -> (usize, usize, usize) {
+        let fonts = vec![rwml_fonts::noto_sans_kr_subset().to_vec()];
+        let mut font_cx = strict_font_context(&fonts);
+        let mut layout_cx: LayoutContext<rgb::Color> = LayoutContext::new();
+        let mut font_cache = HashMap::new();
+        let mut tcx = TextCx {
+            font_cx: &mut font_cx,
+            layout_cx: &mut layout_cx,
+            font_cache: &mut font_cache,
+        };
+        let mut cell = Cell {
+            blocks: (0..count)
+                .map(|_| {
+                    Block::Paragraph(Paragraph {
+                        runs: vec![Run {
+                            text: "가".to_string(),
+                            ..Run::default()
+                        }],
+                        ..Paragraph::default()
+                    })
+                })
+                .collect(),
+            ..Cell::default()
+        };
+        // As read from a DOCX file, whose rows may break across pages.
+        let mut nested = vec![None];
+        for _ in 0..depth {
+            let hints = TablePaginationHints {
+                rows: vec![TableRowPaginationHint::default()],
+                nested: vec![vec![nested]],
+                ..TablePaginationHints::default()
+            };
+            nested = vec![Some(hints)];
+            let mut cells = vec![cell];
+            cells.resize_with(columns, Cell::default);
+            cell = Cell {
+                blocks: vec![Block::Table(Table {
+                    rows: vec![Row { cells }],
+                    ..Table::default()
+                })],
+                ..Cell::default()
+            };
+        }
+        let mut capture = LayoutCapture::default();
+        nested_layout_size(&shape_cell_with_pagination(
+            &cell,
+            None,
+            None,
+            None,
+            Some(&nested),
+            None,
+            2_000.0,
+            0,
+            &mut tcx,
+            &mut capture,
+        ))
+    }
+
+    #[test]
+    fn long_cells_in_nested_tables_take_memory_in_proportion() {
+        // Each one-line fragment used to keep room for every line of its cell.
+        for (count, depth) in [(200, 2), (800, 2), (200, 8)] {
+            let (reserved, cells, lines) = long_nested_cell(count, depth, 1);
+            assert_eq!(lines, count);
+            assert_eq!(cells, count * depth);
+            // At most one leftover allocation per level besides the lines themselves.
+            assert!(
+                reserved <= 6 * count * depth,
+                "{reserved} lines reserved for {count} lines in {depth} tables"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_nested_cell_beside_many_others_is_cut_less_often() {
+        // Every fragment repeats the row's cells, so one per line would multiply them.
+        let count = 600;
+        for columns in [2, 50, 200] {
+            let (_, cells, lines) = long_nested_cell(count, 1, columns);
+            assert_eq!(lines, count, "{columns} columns");
+            assert!(
+                cells <= super::MAX_NESTED_ROW_FRAGMENT_CELLS + columns,
+                "{cells} cells for {columns} columns"
+            );
+            if count * columns <= super::MAX_NESTED_ROW_FRAGMENT_CELLS {
+                assert_eq!(cells, count * columns, "every line stays a legal break");
+            }
+        }
     }
 
     fn nested_fragment_line_counts(cell: &super::CellBox) -> Vec<Vec<usize>> {

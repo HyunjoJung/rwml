@@ -356,13 +356,20 @@ pub enum ContentWarning {
         byte_offset: usize,
     },
     /// A header, footer, note or comment part could not be read at all, so none of
-    /// its content is present. A document whose main part is unreadable does not
-    /// open.
+    /// its content is present. It is missing from the package, too large, not UTF-8,
+    /// or nested deeper than 512 XML elements. A document whose main part is
+    /// unreadable does not open.
     UnreadablePart {
         /// Package path of the part, such as `word/footnotes.xml`.
         part: String,
         /// Human-readable cause.
         reason: String,
+    },
+    /// A part holds content nested deeper than rwml reads, for example more than 64
+    /// tables inside one another. That content is missing; the rest was read.
+    TooDeepPart {
+        /// Package path of the part, such as `word/document.xml`.
+        part: String,
     },
     /// Characters stored in a symbol font's own encoding, such as Wingdings 2 or
     /// Webdings, that have no known Unicode equivalent. Text output contains them
@@ -389,6 +396,10 @@ impl std::fmt::Display for ContentWarning {
             ContentWarning::UnreadablePart { part, reason } => write!(
                 f,
                 "{part} could not be read and its content is missing: {reason}"
+            ),
+            ContentWarning::TooDeepPart { part } => write!(
+                f,
+                "{part} holds content nested too deep to read; that content is missing"
             ),
             ContentWarning::UnmappedSymbolCharacters { count } => write!(
                 f,
@@ -1492,6 +1503,11 @@ fn content_warning_json(out: &mut String, warning: &ContentWarning) {
             out.push(',');
             json_field_str(out, "reason", reason);
         }
+        ContentWarning::TooDeepPart { part } => {
+            json_field_str(out, "kind", "TooDeepPart");
+            out.push(',');
+            json_field_str(out, "part", part);
+        }
         ContentWarning::UnmappedSymbolCharacters { count } => {
             json_field_str(out, "kind", "UnmappedSymbolCharacters");
             out.push(',');
@@ -2593,16 +2609,16 @@ fn display_uncomputed_reason(instruction: &str) -> FieldEvaluationReason {
     {
         if supported_advance_syntax(instruction)
             || supported_symbol_syntax(instruction)
-            || supported_eq_displacement_syntax(instruction)
-            || supported_eq_script_syntax(instruction)
-            || supported_eq_fraction_syntax(instruction)
-            || supported_eq_radical_syntax(instruction)
-            || supported_eq_list_syntax(instruction)
-            || supported_eq_array_syntax(instruction)
-            || supported_eq_integral_syntax(instruction)
-            || supported_eq_overstrike_syntax(instruction)
-            || supported_eq_box_syntax(instruction)
-            || supported_eq_bracket_syntax(instruction)
+            || supported_eq_displacement_syntax(instruction, 1)
+            || supported_eq_script_syntax(instruction, 1)
+            || supported_eq_fraction_syntax(instruction, 1)
+            || supported_eq_radical_syntax(instruction, 1)
+            || supported_eq_list_syntax(instruction, 1)
+            || supported_eq_array_syntax(instruction, 1)
+            || supported_eq_integral_syntax(instruction, 1)
+            || supported_eq_overstrike_syntax(instruction, 1)
+            || supported_eq_box_syntax(instruction, 1)
+            || supported_eq_bracket_syntax(instruction, 1)
         {
             return FieldEvaluationReason::NoComputedResult;
         }
@@ -2621,7 +2637,7 @@ fn supported_symbol_syntax(instruction: &str) -> bool {
 }
 
 #[cfg(not(feature = "docx"))]
-fn supported_eq_displacement_syntax(instruction: &str) -> bool {
+fn supported_eq_displacement_syntax(instruction: &str, depth: usize) -> bool {
     let Some(expression) = eq_expression_for_report(instruction) else {
         return false;
     };
@@ -2651,7 +2667,7 @@ fn supported_eq_displacement_syntax(instruction: &str) -> bool {
     else {
         return false;
     };
-    has_option && (inner.trim().is_empty() || eq_operand_for_report(inner))
+    has_option && (inner.trim().is_empty() || eq_operand_for_report(inner, depth))
 }
 
 #[cfg(not(feature = "docx"))]
@@ -2660,7 +2676,7 @@ fn eq_numeric_prefix_tail_for_report<'a>(value: &'a str, option: &str) -> Option
 }
 
 #[cfg(not(feature = "docx"))]
-fn supported_eq_script_syntax(instruction: &str) -> bool {
+fn supported_eq_script_syntax(instruction: &str, depth: usize) -> bool {
     let Some(expression) = eq_expression_for_report(instruction) else {
         return false;
     };
@@ -2669,7 +2685,7 @@ fn supported_eq_script_syntax(instruction: &str) -> bool {
         let Some(rest) = strip_ascii_switch_prefix(body, "\\s") else {
             return false;
         };
-        let Some(remaining) = eq_script_syntax_segment_for_report(rest.trim_start()) else {
+        let Some(remaining) = eq_script_syntax_segment_for_report(rest.trim_start(), depth) else {
             return false;
         };
         body = remaining.trim_start();
@@ -2699,16 +2715,16 @@ fn eq_expression_for_report(instruction: &str) -> Option<String> {
 }
 
 #[cfg(not(feature = "docx"))]
-fn eq_script_syntax_segment_for_report(mut body: &str) -> Option<&str> {
+fn eq_script_syntax_segment_for_report(mut body: &str, depth: usize) -> Option<&str> {
     let mut saw_option = false;
     loop {
         if body.is_empty() || eq_prefix_switch_tail(body, "\\s").is_some() {
             return saw_option.then_some(body);
         }
-        if let Some(rest) = consume_eq_script_option_for_report(body, "\\up", false)
-            .or_else(|| consume_eq_script_option_for_report(body, "\\do", false))
-            .or_else(|| consume_eq_script_option_for_report(body, "\\ai", true))
-            .or_else(|| consume_eq_script_option_for_report(body, "\\di", true))
+        if let Some(rest) = consume_eq_script_option_for_report(body, "\\up", false, depth)
+            .or_else(|| consume_eq_script_option_for_report(body, "\\do", false, depth))
+            .or_else(|| consume_eq_script_option_for_report(body, "\\ai", true, depth))
+            .or_else(|| consume_eq_script_option_for_report(body, "\\di", true, depth))
         {
             body = rest.trim_start();
             saw_option = true;
@@ -2723,17 +2739,18 @@ fn consume_eq_script_option_for_report<'a>(
     value: &'a str,
     option: &str,
     allow_empty: bool,
+    depth: usize,
 ) -> Option<&'a str> {
     let rest = eq_numeric_prefix_tail_for_report(value, option)?;
     let (operand, rest) = eq_parenthesized_operand(rest)?;
     if operand.trim().is_empty() {
         return allow_empty.then_some(rest);
     }
-    eq_operand_for_report(operand).then_some(rest)
+    eq_operand_for_report(operand, depth).then_some(rest)
 }
 
 #[cfg(not(feature = "docx"))]
-fn supported_eq_fraction_syntax(instruction: &str) -> bool {
+fn supported_eq_fraction_syntax(instruction: &str, depth: usize) -> bool {
     let Some(expression) = eq_expression_for_report(instruction) else {
         return false;
     };
@@ -2749,11 +2766,11 @@ fn supported_eq_fraction_syntax(instruction: &str) -> bool {
     let Some((numerator, denominator)) = eq_fraction_operands(inner) else {
         return false;
     };
-    eq_operand_for_report(numerator) && eq_operand_for_report(denominator)
+    eq_operand_for_report(numerator, depth) && eq_operand_for_report(denominator, depth)
 }
 
 #[cfg(not(feature = "docx"))]
-fn eq_operand_for_report(operand: &str) -> bool {
+fn eq_operand_for_report(operand: &str, depth: usize) -> bool {
     let operand = operand.trim();
     if operand.is_empty() {
         return false;
@@ -2761,7 +2778,11 @@ fn eq_operand_for_report(operand: &str) -> bool {
     let Some(text) = diagnostic_literal_token(operand) else {
         return false;
     };
-    if supported_eq_operand_expression_for_report(text) {
+    // `depth` counts the nested layouts being checked, as in the DOCX `EQ` evaluator. A
+    // layout past the limit is not a valid literal either, so the field is unsupported.
+    if depth < crate::annotation::MAX_FIELD_EXPRESSION_DEPTH
+        && supported_eq_operand_expression_for_report(text, depth + 1)
+    {
         return true;
     }
     let mut chars = text.chars();
@@ -2777,22 +2798,22 @@ fn eq_operand_for_report(operand: &str) -> bool {
 }
 
 #[cfg(not(feature = "docx"))]
-fn supported_eq_operand_expression_for_report(expression: &str) -> bool {
+fn supported_eq_operand_expression_for_report(expression: &str, depth: usize) -> bool {
     let instruction = format!("EQ {expression}");
-    supported_eq_displacement_syntax(&instruction)
-        || supported_eq_script_syntax(&instruction)
-        || supported_eq_fraction_syntax(&instruction)
-        || supported_eq_radical_syntax(&instruction)
-        || supported_eq_list_syntax(&instruction)
-        || supported_eq_array_syntax(&instruction)
-        || supported_eq_integral_syntax(&instruction)
-        || supported_eq_overstrike_syntax(&instruction)
-        || supported_eq_box_syntax(&instruction)
-        || supported_eq_bracket_syntax(&instruction)
+    supported_eq_displacement_syntax(&instruction, depth)
+        || supported_eq_script_syntax(&instruction, depth)
+        || supported_eq_fraction_syntax(&instruction, depth)
+        || supported_eq_radical_syntax(&instruction, depth)
+        || supported_eq_list_syntax(&instruction, depth)
+        || supported_eq_array_syntax(&instruction, depth)
+        || supported_eq_integral_syntax(&instruction, depth)
+        || supported_eq_overstrike_syntax(&instruction, depth)
+        || supported_eq_box_syntax(&instruction, depth)
+        || supported_eq_bracket_syntax(&instruction, depth)
 }
 
 #[cfg(not(feature = "docx"))]
-fn supported_eq_radical_syntax(instruction: &str) -> bool {
+fn supported_eq_radical_syntax(instruction: &str, depth: usize) -> bool {
     let Some(expression) = eq_expression_for_report(instruction) else {
         return false;
     };
@@ -2808,15 +2829,15 @@ fn supported_eq_radical_syntax(instruction: &str) -> bool {
     let Some((degree, radicand)) = eq_radical_operands(inner) else {
         return false;
     };
-    eq_operand_for_report(degree)
+    eq_operand_for_report(degree, depth)
         && match radicand {
-            Some(radicand) => eq_operand_for_report(radicand),
+            Some(radicand) => eq_operand_for_report(radicand, depth),
             None => true,
         }
 }
 
 #[cfg(not(feature = "docx"))]
-fn supported_eq_list_syntax(instruction: &str) -> bool {
+fn supported_eq_list_syntax(instruction: &str, depth: usize) -> bool {
     let Some(expression) = eq_expression_for_report(instruction) else {
         return false;
     };
@@ -2832,12 +2853,12 @@ fn supported_eq_list_syntax(instruction: &str) -> bool {
     eq_list_operands(inner).is_some_and(|operands| {
         operands
             .iter()
-            .all(|operand| eq_operand_for_report(operand))
+            .all(|operand| eq_operand_for_report(operand, depth))
     })
 }
 
 #[cfg(not(feature = "docx"))]
-fn supported_eq_array_syntax(instruction: &str) -> bool {
+fn supported_eq_array_syntax(instruction: &str, depth: usize) -> bool {
     let Some(expression) = eq_expression_for_report(instruction) else {
         return false;
     };
@@ -2877,12 +2898,12 @@ fn supported_eq_array_syntax(instruction: &str) -> bool {
     eq_list_operands(inner).is_some_and(|operands| {
         operands
             .iter()
-            .all(|operand| eq_operand_for_report(operand))
+            .all(|operand| eq_operand_for_report(operand, depth))
     })
 }
 
 #[cfg(not(feature = "docx"))]
-fn supported_eq_integral_syntax(instruction: &str) -> bool {
+fn supported_eq_integral_syntax(instruction: &str, depth: usize) -> bool {
     let Some(expression) = eq_expression_for_report(instruction) else {
         return false;
     };
@@ -2918,11 +2939,11 @@ fn supported_eq_integral_syntax(instruction: &str) -> bool {
     operands.len() == 3
         && operands
             .iter()
-            .all(|operand| eq_operand_for_report(operand))
+            .all(|operand| eq_operand_for_report(operand, depth))
 }
 
 #[cfg(not(feature = "docx"))]
-fn supported_eq_overstrike_syntax(instruction: &str) -> bool {
+fn supported_eq_overstrike_syntax(instruction: &str, depth: usize) -> bool {
     let Some(expression) = eq_expression_for_report(instruction) else {
         return false;
     };
@@ -2945,12 +2966,12 @@ fn supported_eq_overstrike_syntax(instruction: &str) -> bool {
     eq_list_operands(inner).is_some_and(|operands| {
         operands
             .iter()
-            .all(|operand| eq_operand_for_report(operand))
+            .all(|operand| eq_operand_for_report(operand, depth))
     })
 }
 
 #[cfg(not(feature = "docx"))]
-fn supported_eq_box_syntax(instruction: &str) -> bool {
+fn supported_eq_box_syntax(instruction: &str, depth: usize) -> bool {
     let Some(expression) = eq_expression_for_report(instruction) else {
         return false;
     };
@@ -2961,7 +2982,7 @@ fn supported_eq_box_syntax(instruction: &str) -> bool {
     ) else {
         return false;
     };
-    eq_operand_for_report(inner)
+    eq_operand_for_report(inner, depth)
 }
 
 #[cfg(not(feature = "docx"))]
@@ -2988,7 +3009,7 @@ fn eq_enclosed_operand_with_prefixes_for_report<'a>(
 }
 
 #[cfg(not(feature = "docx"))]
-fn supported_eq_bracket_syntax(instruction: &str) -> bool {
+fn supported_eq_bracket_syntax(instruction: &str, depth: usize) -> bool {
     let Some(expression) = eq_expression_for_report(instruction) else {
         return false;
     };
@@ -3010,7 +3031,7 @@ fn supported_eq_bracket_syntax(instruction: &str) -> bool {
         Some(value) => value,
         None => return false,
     };
-    rest.trim().is_empty() && eq_operand_for_report(inner)
+    rest.trim().is_empty() && eq_operand_for_report(inner, depth)
 }
 
 #[cfg(not(feature = "docx"))]

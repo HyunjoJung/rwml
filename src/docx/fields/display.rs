@@ -1,3 +1,5 @@
+use crate::annotation::MAX_FIELD_EXPRESSION_DEPTH;
+
 use super::*;
 use crate::symbols;
 
@@ -26,7 +28,8 @@ pub(crate) fn supports_display_field_syntax(instruction: &str) -> bool {
     let Some(spec) = eq_instruction(instruction) else {
         return false;
     };
-    supports_eq_displace_syntax(&spec.expression) || supports_eq_script_syntax(&spec.expression)
+    supports_eq_displace_syntax(&spec.expression, 1)
+        || supports_eq_script_syntax(&spec.expression, 1)
 }
 
 pub(crate) fn supports_computed_symbol_field_syntax(instruction: &str) -> bool {
@@ -57,7 +60,7 @@ struct EqInstruction {
 fn computed_eq_result(instruction: &str) -> Option<String> {
     let spec = eq_instruction(instruction)?;
     Some(apply_field_text_format(
-        eq_display_text(&spec.expression)?,
+        eq_display_text(&spec.expression, 1)?,
         spec.text_format,
     ))
 }
@@ -86,20 +89,22 @@ fn eq_instruction(instruction: &str) -> Option<EqInstruction> {
     })
 }
 
-fn eq_display_text(expression: &str) -> Option<String> {
-    eq_displace_text(expression)
-        .or_else(|| eq_array_text(expression))
-        .or_else(|| eq_fraction_text(expression))
-        .or_else(|| eq_radical_text(expression))
-        .or_else(|| eq_script_text(expression))
-        .or_else(|| eq_integral_text(expression))
-        .or_else(|| eq_overstrike_text(expression))
-        .or_else(|| eq_bracket_text(expression))
-        .or_else(|| eq_box_text(expression))
-        .or_else(|| eq_list_text(expression))
+/// Evaluate one `EQ` layout. `depth` counts the nested layouts being evaluated, starting
+/// at 1, so it grows exactly when this function calls itself through an operand.
+fn eq_display_text(expression: &str, depth: usize) -> Option<String> {
+    eq_displace_text(expression, depth)
+        .or_else(|| eq_array_text(expression, depth))
+        .or_else(|| eq_fraction_text(expression, depth))
+        .or_else(|| eq_radical_text(expression, depth))
+        .or_else(|| eq_script_text(expression, depth))
+        .or_else(|| eq_integral_text(expression, depth))
+        .or_else(|| eq_overstrike_text(expression, depth))
+        .or_else(|| eq_bracket_text(expression, depth))
+        .or_else(|| eq_box_text(expression, depth))
+        .or_else(|| eq_list_text(expression, depth))
 }
 
-fn eq_displace_text(expression: &str) -> Option<String> {
+fn eq_displace_text(expression: &str, depth: usize) -> Option<String> {
     let mut body = strip_ascii_switch_prefix(expression, "\\d")?.trim_start();
     let mut has_option = false;
     loop {
@@ -122,11 +127,11 @@ fn eq_displace_text(expression: &str) -> Option<String> {
     if inner.trim().is_empty() {
         Some(String::new())
     } else {
-        eq_operand_text(inner)
+        eq_operand_text(inner, depth)
     }
 }
 
-fn supports_eq_displace_syntax(expression: &str) -> bool {
+fn supports_eq_displace_syntax(expression: &str, depth: usize) -> bool {
     let Some(mut body) = strip_ascii_switch_prefix(expression, "\\d") else {
         return false;
     };
@@ -148,10 +153,10 @@ fn supports_eq_displace_syntax(expression: &str) -> bool {
     let Some(inner) = take_eq_enclosed_operand(body) else {
         return false;
     };
-    has_option && (inner.trim().is_empty() || eq_operand_text(inner).is_some())
+    has_option && (inner.trim().is_empty() || eq_operand_text(inner, depth).is_some())
 }
 
-fn eq_array_text(expression: &str) -> Option<String> {
+fn eq_array_text(expression: &str, depth: usize) -> Option<String> {
     let mut body = strip_ascii_switch_prefix(expression, "\\a")?.trim_start();
     let mut columns = 1usize;
     loop {
@@ -175,7 +180,7 @@ fn eq_array_text(expression: &str) -> Option<String> {
     let operands = split_eq_list_operands(inner)?;
     let mut cells = Vec::with_capacity(operands.len());
     for operand in operands {
-        cells.push(eq_operand_text(operand)?);
+        cells.push(eq_operand_text(operand, depth)?);
     }
     Some(
         cells
@@ -186,40 +191,40 @@ fn eq_array_text(expression: &str) -> Option<String> {
     )
 }
 
-fn eq_fraction_text(expression: &str) -> Option<String> {
+fn eq_fraction_text(expression: &str, depth: usize) -> Option<String> {
     let body = strip_ascii_switch_prefix(expression, "\\f")?;
     let inner = body.strip_prefix('(')?.strip_suffix(')')?;
     let (numerator, denominator) = split_eq_fraction_operands(inner)?;
     Some(format!(
         "{}/{}",
-        eq_operand_text(numerator)?,
-        eq_operand_text(denominator)?
+        eq_operand_text(numerator, depth)?,
+        eq_operand_text(denominator, depth)?
     ))
 }
 
-fn eq_radical_text(expression: &str) -> Option<String> {
+fn eq_radical_text(expression: &str, depth: usize) -> Option<String> {
     let body = strip_ascii_switch_prefix(expression, "\\r")?;
     let inner = body.strip_prefix('(')?.strip_suffix(')')?;
     let operands = split_eq_radical_operands(inner)?;
     let text = match operands {
-        (radicand, None) => format!("√{}", eq_operand_text(radicand)?),
+        (radicand, None) => format!("√{}", eq_operand_text(radicand, depth)?),
         (degree, Some(radicand)) => {
             format!(
                 "{}√{}",
-                eq_operand_text(degree)?,
-                eq_operand_text(radicand)?
+                eq_operand_text(degree, depth)?,
+                eq_operand_text(radicand, depth)?
             )
         }
     };
     Some(text)
 }
 
-fn eq_script_text(expression: &str) -> Option<String> {
+fn eq_script_text(expression: &str, depth: usize) -> Option<String> {
     let mut body = expression.trim_start();
     let mut text = String::new();
     loop {
         let rest = strip_ascii_switch_prefix(body, "\\s")?;
-        let (segment, remaining) = eq_script_segment(rest.trim_start())?;
+        let (segment, remaining) = eq_script_segment(rest.trim_start(), depth)?;
         text.push_str(&segment);
         body = remaining.trim_start();
         if body.is_empty() {
@@ -228,13 +233,13 @@ fn eq_script_text(expression: &str) -> Option<String> {
     }
 }
 
-fn supports_eq_script_syntax(expression: &str) -> bool {
+fn supports_eq_script_syntax(expression: &str, depth: usize) -> bool {
     let mut body = expression.trim_start();
     loop {
         let Some(rest) = strip_ascii_switch_prefix(body, "\\s") else {
             return false;
         };
-        let Some(remaining) = eq_script_syntax_segment(rest.trim_start()) else {
+        let Some(remaining) = eq_script_syntax_segment(rest.trim_start(), depth) else {
             return false;
         };
         body = remaining.trim_start();
@@ -244,16 +249,16 @@ fn supports_eq_script_syntax(expression: &str) -> bool {
     }
 }
 
-fn eq_script_syntax_segment(mut body: &str) -> Option<&str> {
+fn eq_script_syntax_segment(mut body: &str, depth: usize) -> Option<&str> {
     let mut saw_option = false;
     loop {
         if body.is_empty() || consume_eq_prefix_switch(body, "\\s").is_some() {
             return saw_option.then_some(body);
         }
-        if let Some(rest) = consume_eq_script_syntax_option(body, "\\up", false)
-            .or_else(|| consume_eq_script_syntax_option(body, "\\do", false))
-            .or_else(|| consume_eq_script_syntax_option(body, "\\ai", true))
-            .or_else(|| consume_eq_script_syntax_option(body, "\\di", true))
+        if let Some(rest) = consume_eq_script_syntax_option(body, "\\up", false, depth)
+            .or_else(|| consume_eq_script_syntax_option(body, "\\do", false, depth))
+            .or_else(|| consume_eq_script_syntax_option(body, "\\ai", true, depth))
+            .or_else(|| consume_eq_script_syntax_option(body, "\\di", true, depth))
         {
             body = rest.trim_start();
             saw_option = true;
@@ -267,17 +272,18 @@ fn consume_eq_script_syntax_option<'a>(
     value: &'a str,
     option: &str,
     allow_empty: bool,
+    depth: usize,
 ) -> Option<&'a str> {
     let (_points, rest) = consume_eq_numeric_prefix_option(value, option)?;
     let (operand, rest) = take_eq_parenthesized_operand(rest)?;
     if operand.trim().is_empty() {
         return allow_empty.then_some(rest);
     }
-    eq_operand_text(operand)?;
+    eq_operand_text(operand, depth)?;
     Some(rest)
 }
 
-fn eq_script_segment(mut body: &str) -> Option<(String, &str)> {
+fn eq_script_segment(mut body: &str, depth: usize) -> Option<(String, &str)> {
     let mut text = String::new();
     let mut saw_option = false;
     loop {
@@ -287,7 +293,7 @@ fn eq_script_segment(mut body: &str) -> Option<(String, &str)> {
         if let Some((marker, segment, rest)) = consume_eq_script_visible_option(body, "\\up", '^')
             .or_else(|| consume_eq_script_visible_option(body, "\\do", '_'))
         {
-            text.push_str(&eq_script_marker(marker, eq_operand_text(segment)?));
+            text.push_str(&eq_script_marker(marker, eq_operand_text(segment, depth)?));
             body = rest.trim_start();
             saw_option = true;
             continue;
@@ -296,7 +302,7 @@ fn eq_script_segment(mut body: &str) -> Option<(String, &str)> {
             .or_else(|| consume_eq_script_layout_option(body, "\\di"))
         {
             if !segment.trim().is_empty() {
-                text.push_str(&eq_operand_text(segment)?);
+                text.push_str(&eq_operand_text(segment, depth)?);
             }
             saw_option = true;
             body = rest.trim_start();
@@ -330,7 +336,7 @@ fn eq_script_marker(marker: char, text: String) -> String {
     }
 }
 
-fn eq_integral_text(expression: &str) -> Option<String> {
+fn eq_integral_text(expression: &str, depth: usize) -> Option<String> {
     let mut body = strip_ascii_switch_prefix(expression, "\\i")?.trim_start();
     let mut symbol = '∫';
     loop {
@@ -356,9 +362,9 @@ fn eq_integral_text(expression: &str) -> Option<String> {
     if operands.len() != 3 {
         return None;
     }
-    let lower = eq_operand_text(operands[0])?;
-    let upper = eq_operand_text(operands[1])?;
-    let integrand = eq_operand_text(operands[2])?;
+    let lower = eq_operand_text(operands[0], depth)?;
+    let upper = eq_operand_text(operands[1], depth)?;
+    let integrand = eq_operand_text(operands[2], depth)?;
     Some(format!(
         "{}_{}^{} {}",
         symbol,
@@ -376,7 +382,7 @@ fn eq_limit_text(text: String) -> String {
     }
 }
 
-fn eq_overstrike_text(expression: &str) -> Option<String> {
+fn eq_overstrike_text(expression: &str, depth: usize) -> Option<String> {
     let mut body = strip_ascii_switch_prefix(expression, "\\o")?.trim_start();
     while let Some(rest) = consume_eq_prefix_switch(body, "\\al")
         .or_else(|| consume_eq_prefix_switch(body, "\\ac"))
@@ -388,7 +394,7 @@ fn eq_overstrike_text(expression: &str) -> Option<String> {
     let operands = split_eq_list_operands(inner)?;
     let mut text = String::new();
     for operand in operands {
-        text.push_str(&eq_operand_text(operand)?);
+        text.push_str(&eq_operand_text(operand, depth)?);
     }
     (!text.is_empty()).then_some(text)
 }
@@ -399,7 +405,7 @@ struct EqBracketPair {
     right: char,
 }
 
-fn eq_bracket_text(expression: &str) -> Option<String> {
+fn eq_bracket_text(expression: &str, depth: usize) -> Option<String> {
     let mut body = strip_ascii_switch_prefix(expression, "\\b")?.trim_start();
     let mut brackets = EqBracketPair {
         left: '(',
@@ -423,27 +429,27 @@ fn eq_bracket_text(expression: &str) -> Option<String> {
     Some(format!(
         "{}{}{}",
         brackets.left,
-        eq_operand_text(inner)?,
+        eq_operand_text(inner, depth)?,
         brackets.right
     ))
 }
 
-fn eq_box_text(expression: &str) -> Option<String> {
+fn eq_box_text(expression: &str, depth: usize) -> Option<String> {
     let inner = eq_enclosed_operand_with_prefix_switches(
         expression,
         "\\x",
         &["\\to", "\\bo", "\\le", "\\ri"],
     )?;
-    eq_operand_text(inner)
+    eq_operand_text(inner, depth)
 }
 
-fn eq_list_text(expression: &str) -> Option<String> {
+fn eq_list_text(expression: &str, depth: usize) -> Option<String> {
     let body = strip_ascii_switch_prefix(expression, "\\l")?.trim_start();
     let inner = body.strip_prefix('(')?.strip_suffix(')')?;
     let operands = split_eq_list_operands(inner)?;
     let mut parts = Vec::with_capacity(operands.len());
     for operand in operands {
-        parts.push(eq_operand_text(operand)?);
+        parts.push(eq_operand_text(operand, depth)?);
     }
     (!parts.is_empty()).then_some(parts.join(","))
 }
@@ -514,15 +520,19 @@ fn eq_column_count(value: f32) -> Option<usize> {
     (value.fract() == 0.0 && value >= 1.0 && value <= usize::MAX as f32).then_some(value as usize)
 }
 
-fn eq_operand_text(operand: &str) -> Option<String> {
+fn eq_operand_text(operand: &str, depth: usize) -> Option<String> {
     let operand = operand.trim();
     if operand.is_empty() {
         return None;
     }
     let text = unquote_field_text(operand);
-    if let Some(nested) = eq_display_text(&text) {
-        return Some(format!("({nested})"));
+    if depth < MAX_FIELD_EXPRESSION_DEPTH {
+        if let Some(nested) = eq_display_text(&text, depth + 1) {
+            return Some(format!("({nested})"));
+        }
     }
+    // A nested layout starts with an unescaped switch, which is not a literal. One past
+    // the limit therefore fails here and makes the whole field unsupported.
     let text = unescape_eq_literal_operand(&text)?;
     (!text.is_empty()).then_some(text)
 }

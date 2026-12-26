@@ -68,8 +68,15 @@ type Xml<'a> = Reader<&'a [u8]>;
 /// documents nest a handful of levels; pathological/fuzzed files (e.g. POI's
 /// `deep-table-cell.docx`) nest thousands deep and would overflow the recursive
 /// descent's stack — a process abort that breaks the panic-free contract. Past
-/// this depth the subtree is skipped rather than recursed into.
-const MAX_DEPTH: u32 = 128;
+/// this depth the subtree is skipped rather than recursed into; when it held visible
+/// content the reader records that on [`Ctx`] and the document carries a
+/// `TooDeepPart` content warning, so text is never dropped silently.
+const MAX_DEPTH: u32 = MAX_TABLE_START_DEPTH + 16;
+/// Deepest level at which a table may start. A table costs two levels, so this admits
+/// [`crate::model::MAX_MODEL_TABLE_DEPTH`] nested tables. The levels above it are kept
+/// for the paragraphs, links and content controls inside the innermost one: whatever
+/// the writer accepts can be read back whole.
+const MAX_TABLE_START_DEPTH: u32 = 2 * crate::model::MAX_MODEL_TABLE_DEPTH as u32;
 const MAX_TABLE_GRID_COLS: usize = 1024;
 const MAX_UNEQUAL_SECTION_COLUMNS: usize = 64;
 const MAX_SECTION_COLUMN_TWIPS: u32 = 31_680;
@@ -222,6 +229,8 @@ pub(crate) struct Ctx<'a> {
     /// single-threaded and `finalize_paragraph` runs in reading order).
     pub counters: std::cell::RefCell<HashMap<String, [u32; 9]>>,
     pub paragraph_charts: std::cell::RefCell<Vec<Vec<Chart>>>,
+    /// Set when content beyond [`MAX_DEPTH`] was skipped while reading this part.
+    pub content_too_deep: std::cell::Cell<bool>,
     pub(super) section_column_capture: std::cell::RefCell<Option<SectionColumnCapture>>,
     pub(super) pagination_capture: std::cell::RefCell<Option<PaginationCapture>>,
     #[cfg(feature = "render")]
@@ -1680,13 +1689,13 @@ pub(crate) fn scan_note_ref_positions(
                 }
                 if in_body {
                     if current_block_depth.is_none()
-                        && body_block_candidate_depths.contains(&body_depth)
+                        && body_block_candidate_depths.last() == Some(&body_depth)
                         && is_note_anchor_transparent_body_container(name)
                     {
                         body_block_candidate_depths.push(body_depth + 1);
                     }
                     if current_block_depth.is_none()
-                        && body_block_candidate_depths.contains(&body_depth)
+                        && body_block_candidate_depths.last() == Some(&body_depth)
                         && is_note_anchor_body_block(name)
                     {
                         current_block_depth = Some(body_depth + 1);
@@ -2278,6 +2287,74 @@ fn insert_note_anchor_block(
     }
 }
 
+/// Skip a subtree that lies past [`MAX_DEPTH`], recording on `ctx` when it held
+/// anything visible. Property-only subtrees stay a silent, bounded skip.
+fn skip_over_depth_subtree(r: &mut Xml<'_>, ctx: &Ctx<'_>) {
+    let mut depth = 1usize;
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(e)) if is_property_element(local(e.name().as_ref())) => {
+                skip_subtree(r);
+            }
+            Ok(Event::Start(e)) => {
+                if is_visible_content_element(local(e.name().as_ref())) {
+                    ctx.content_too_deep.set(true);
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(e)) if is_visible_content_element(local(e.name().as_ref())) => {
+                ctx.content_too_deep.set(true);
+            }
+            Ok(Event::End(_)) => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+}
+
+fn is_visible_content_element(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"p" | b"tbl"
+            | b"r"
+            | b"t"
+            | b"sym"
+            | b"fldSimple"
+            | b"blip"
+            | b"imagedata"
+            | b"chart"
+            | b"txbxContent"
+            | b"br"
+            | b"cr"
+            | b"tab"
+            | b"ptab"
+            | b"noBreakHyphen"
+            | b"softHyphen"
+            | b"footnoteReference"
+            | b"endnoteReference"
+            | b"commentReference"
+            | b"fldChar"
+            | b"instrText"
+            | b"delText"
+            | b"drawing"
+            | b"pict"
+            | b"object"
+    )
+}
+
+/// Formatting containers, whose `w:tab` and similar children are not content.
+fn is_property_element(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"pPr" | b"rPr" | b"tblPr" | b"tblPrEx" | b"trPr" | b"tcPr" | b"sdtPr"
+    )
+}
+
 /// Parse visible `w:txbxContent` text boxes from `word/document.xml`, using the
 /// same block parser and `mc:AlternateContent` first-branch policy as the flat
 /// body reader.
@@ -2321,7 +2398,7 @@ fn walk_text_box_drawing(r: &mut Xml<'_>, ctx: &Ctx<'_>, text_boxes: &mut Vec<St
                             text_boxes.push(text);
                         }
                     } else {
-                        skip_subtree(r);
+                        skip_over_depth_subtree(r, ctx);
                     }
                 }
                 b"AlternateContent" => {
@@ -2331,7 +2408,7 @@ fn walk_text_box_drawing(r: &mut Xml<'_>, ctx: &Ctx<'_>, text_boxes: &mut Vec<St
                     if depth < MAX_DEPTH {
                         walk_text_box_drawing(r, ctx, text_boxes, depth + 1);
                     } else {
-                        skip_subtree(r);
+                        skip_over_depth_subtree(r, ctx);
                     }
                 }
             },
@@ -2356,7 +2433,7 @@ fn walk_text_box_alternate_content(
                     if depth < MAX_DEPTH {
                         walk_text_box_drawing(r, ctx, text_boxes, depth + 1);
                     } else {
-                        skip_subtree(r);
+                        skip_over_depth_subtree(r, ctx);
                     }
                 }
                 _ => skip_subtree(r),
@@ -2424,7 +2501,7 @@ impl BlockBatch {
 
 fn read_blocks_with_pagination(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> BlockBatch {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return BlockBatch::default();
     }
     let mut batch = BlockBatch::default();
@@ -2470,7 +2547,7 @@ fn read_alternate_content_blocks_with_pagination(
     depth: u32,
 ) -> BlockBatch {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return BlockBatch::default();
     }
     let mut batch = BlockBatch::default();
@@ -2497,7 +2574,7 @@ fn read_content_control_blocks_with_pagination(
     depth: u32,
 ) -> BlockBatch {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return BlockBatch::default();
     }
     let mut control = None;
@@ -2553,7 +2630,7 @@ fn read_content_control_blocks_alternate_content(
     batch: &mut BlockBatch,
 ) {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return;
     }
     let mut took = false;
@@ -2663,7 +2740,7 @@ fn read_paragraph(
     Option<LineSpacingHint>,
 ) {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return (
             Paragraph::default(),
             Vec::new(),
@@ -3357,7 +3434,7 @@ fn append_runs_container_with_complex(
     complex_field: &mut ComplexFieldTracker,
 ) {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return;
     }
     loop {
@@ -3437,7 +3514,7 @@ fn append_content_control_runs_with_complex(
     complex_field: &mut ComplexFieldTracker,
 ) {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return;
     }
     let start = runs.len();
@@ -3543,7 +3620,7 @@ fn append_content_control_runs_alternate_content_with_complex(
     sink: &mut ContentControlSink<'_>,
 ) {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return;
     }
     let mut took = false;
@@ -3679,7 +3756,7 @@ fn append_alternate_content_runs_with_complex(
     complex_field: &mut ComplexFieldTracker,
 ) {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return;
     }
     let mut took = false;
@@ -4337,7 +4414,7 @@ fn read_run(
     // (drawing → txbxContent → paragraph → run → drawing …); `depth` threads the
     // structural recursion budget across that boundary so MAX_DEPTH bounds it.
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return Vec::new();
     }
     let mut direct_props = DirectRunProps::default();
@@ -4616,7 +4693,7 @@ fn append_run_alternate_content(
     sink: &mut RunSink<'_>,
 ) {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return;
     }
     let mut took = false;
@@ -4653,7 +4730,7 @@ fn append_run_alternate_content_branch(
     sink: &mut RunSink<'_>,
 ) {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return;
     }
     let text = &mut *sink.text;
@@ -5004,7 +5081,7 @@ fn walk_drawing(r: &mut Xml<'_>, ctx: &Ctx<'_>, state: &mut DrawingReadState, de
                     if depth < MAX_DEPTH {
                         walk_drawing(r, ctx, state, depth + 1);
                     } else {
-                        skip_subtree(r);
+                        skip_over_depth_subtree(r, ctx);
                     }
                     if !had_image {
                         apply_floating_anchor_offset(&mut state.image, &state.anchor);
@@ -5024,7 +5101,7 @@ fn walk_drawing(r: &mut Xml<'_>, ctx: &Ctx<'_>, state: &mut DrawingReadState, de
                         ctx.resume_block_captures();
                         append_blocks_text(&mut state.text, &blocks);
                     } else {
-                        skip_subtree(r);
+                        skip_over_depth_subtree(r, ctx);
                     }
                 }
                 b"AlternateContent" => walk_alternate_content(r, ctx, state, depth + 1),
@@ -5045,7 +5122,7 @@ fn walk_drawing(r: &mut Xml<'_>, ctx: &Ctx<'_>, state: &mut DrawingReadState, de
                     if depth < MAX_DEPTH {
                         walk_drawing(r, ctx, state, depth + 1);
                     } else {
-                        skip_subtree(r);
+                        skip_over_depth_subtree(r, ctx);
                     }
                 }
             },
@@ -5191,7 +5268,7 @@ fn walk_alternate_content(
                     if depth < MAX_DEPTH {
                         walk_drawing(r, ctx, state, depth + 1);
                     } else {
-                        skip_subtree(r);
+                        skip_over_depth_subtree(r, ctx);
                     }
                 }
                 _ => skip_subtree(r),
@@ -6607,8 +6684,8 @@ fn read_table_block(
 }
 
 fn read_table(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> (Table, TablePaginationHints) {
-    if depth > MAX_DEPTH {
-        skip_subtree(r);
+    if depth > MAX_TABLE_START_DEPTH {
+        skip_over_depth_subtree(r, ctx);
         return (Table::default(), TablePaginationHints::default());
     }
     let mut rows: Vec<RowRaw> = Vec::new();
@@ -6788,7 +6865,7 @@ fn read_table_alternate_content_rows(
     props: &mut TableProps,
 ) -> Vec<RowRaw> {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return Vec::new();
     }
     let mut rows = Vec::new();
@@ -6833,7 +6910,7 @@ fn read_table_alternate_content_branch_rows(
     props: &mut TableProps,
 ) -> Vec<RowRaw> {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return Vec::new();
     }
     let mut rows = Vec::new();
@@ -7534,7 +7611,7 @@ fn read_row_alternate_content_cells(
     depth: u32,
 ) -> (Vec<CellRaw>, Option<RowProps>) {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return (Vec::new(), None);
     }
     let mut cells = Vec::new();
@@ -7955,7 +8032,7 @@ fn read_trpr_alternate_content_branch(r: &mut Xml<'_>, branch: &[u8]) -> RowProp
 /// Read a `<w:tc>` → its block content + `gridSpan`/`vMerge`.
 fn read_cell(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> CellRaw {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return CellRaw {
             blocks: Vec::new(),
             pagination: Vec::new(),
@@ -8070,7 +8147,7 @@ fn read_cell_alternate_content(
     tc: &mut Option<TcPr>,
 ) -> BlockBatch {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return BlockBatch::default();
     }
     let mut batch = BlockBatch::default();
@@ -8115,7 +8192,7 @@ fn read_cell_alternate_content_branch(
     tc: &mut Option<TcPr>,
 ) -> BlockBatch {
     if depth > MAX_DEPTH {
-        skip_subtree(r);
+        skip_over_depth_subtree(r, ctx);
         return BlockBatch::default();
     }
     let mut batch = BlockBatch::default();
@@ -8781,6 +8858,7 @@ mod tests {
             field_bookmarks: Default::default(),
             counters: Default::default(),
             paragraph_charts: Default::default(),
+            content_too_deep: Default::default(),
             section_column_capture: Default::default(),
             pagination_capture: Default::default(),
             #[cfg(feature = "render")]
@@ -11179,6 +11257,7 @@ mod tests {
             field_bookmarks: Default::default(),
             counters: Default::default(),
             paragraph_charts: Default::default(),
+            content_too_deep: Default::default(),
             section_column_capture: Default::default(),
             pagination_capture: Default::default(),
             #[cfg(feature = "render")]
@@ -11266,6 +11345,7 @@ mod tests {
             field_bookmarks: Default::default(),
             counters: Default::default(),
             paragraph_charts: Default::default(),
+            content_too_deep: Default::default(),
             section_column_capture: Default::default(),
             pagination_capture: Default::default(),
             #[cfg(feature = "render")]
@@ -11366,6 +11446,7 @@ mod tests {
             field_bookmarks: Default::default(),
             counters: Default::default(),
             paragraph_charts: Default::default(),
+            content_too_deep: Default::default(),
             section_column_capture: Default::default(),
             pagination_capture: Default::default(),
             #[cfg(feature = "render")]

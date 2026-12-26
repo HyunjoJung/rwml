@@ -2,8 +2,9 @@ use std::collections::HashMap;
 
 use crate::annotation::{
     accept_field_number_format_switch, accept_field_text_format_switch,
-    accept_general_format_switch, formula_field_expression_syntax, instruction_parts,
-    strip_ascii_switch_prefix, FieldNumberFormat, FieldTextFormat,
+    accept_general_format_switch, formula_field_expression_syntax, formula_parentheses_are_bounded,
+    instruction_parts, strip_ascii_switch_prefix, FieldNumberFormat, FieldTextFormat,
+    MAX_FIELD_EXPRESSION_DEPTH,
 };
 
 use super::{
@@ -57,7 +58,14 @@ struct FormulaFormatTail {
     text_format: Option<FieldTextFormat>,
 }
 
+/// Split an `=` instruction, or `None` when its expression can have no value. Refusing
+/// unbounded parentheses here keeps the evaluators from working through them first.
 pub(super) fn formula_instruction(instruction: &str) -> Option<FormulaInstruction> {
+    split_formula_instruction(instruction)
+        .filter(|spec| formula_parentheses_are_bounded(&spec.expression))
+}
+
+fn split_formula_instruction(instruction: &str) -> Option<FormulaInstruction> {
     let body = instruction.trim().strip_prefix('=')?.trim();
     if body.is_empty() {
         return None;
@@ -222,6 +230,12 @@ pub(super) struct FormulaParser<'a> {
     chars: Vec<char>,
     pos: usize,
     field_bookmarks: Option<&'a HashMap<String, String>>,
+    /// Parentheses open around the operand being parsed.
+    depth: usize,
+    /// The expression nests past [`MAX_FIELD_EXPRESSION_DEPTH`], so it has no value.
+    too_deep: bool,
+    /// Where each parenthesis closes, filled in for the first `DEFINED`.
+    closing: Option<HashMap<usize, usize>>,
 }
 
 impl<'a> FormulaParser<'a> {
@@ -233,6 +247,9 @@ impl<'a> FormulaParser<'a> {
             chars: expression.chars().collect(),
             pos: 0,
             field_bookmarks,
+            depth: 0,
+            too_deep: false,
+            closing: None,
         }
     }
 
@@ -240,6 +257,18 @@ impl<'a> FormulaParser<'a> {
         let value = self.parse_comparison()?;
         self.skip_ws();
         (self.pos == self.chars.len()).then_some(value)
+    }
+
+    /// Consume an opening parenthesis. Every recursion of this parser passes through
+    /// one, so this bounds the recursion itself.
+    fn open_parenthesis(&mut self) -> Option<()> {
+        if self.depth == MAX_FIELD_EXPRESSION_DEPTH {
+            self.too_deep = true;
+            return None;
+        }
+        self.depth += 1;
+        self.pos += 1;
+        Some(())
     }
 
     fn parse_comparison(&mut self) -> Option<f64> {
@@ -293,36 +322,53 @@ impl<'a> FormulaParser<'a> {
     }
 
     fn parse_power(&mut self) -> Option<f64> {
-        let base = self.parse_factor()?;
+        // `^` is right-associative; collect the chain and fold it from the right
+        // instead of recursing once per operator.
+        let mut operands = vec![self.parse_factor()?];
         self.skip_ws();
-        if self.peek() != Some('^') {
-            return Some(base);
+        while self.peek() == Some('^') {
+            self.pos += 1;
+            operands.push(self.parse_factor()?);
+            self.skip_ws();
         }
-        self.pos += 1;
-        let exponent = self.parse_power()?;
-        let value = base.powf(exponent);
-        value.is_finite().then_some(value)
+        let mut value = operands.pop()?;
+        while let Some(base) = operands.pop() {
+            value = base.powf(value);
+            if !value.is_finite() {
+                return None;
+            }
+        }
+        Some(value)
     }
 
     fn parse_factor(&mut self) -> Option<f64> {
-        self.skip_ws();
+        let mut negative = false;
+        loop {
+            self.skip_ws();
+            match self.peek()? {
+                '+' => self.pos += 1,
+                '-' => {
+                    self.pos += 1;
+                    negative = !negative;
+                }
+                _ => break,
+            }
+        }
+        let value = self.parse_unsigned_factor()?;
+        Some(if negative { -value } else { value })
+    }
+
+    fn parse_unsigned_factor(&mut self) -> Option<f64> {
         match self.peek()? {
-            '+' => {
-                self.pos += 1;
-                self.parse_factor()
-            }
-            '-' => {
-                self.pos += 1;
-                self.parse_factor().map(|value| -value)
-            }
             '(' => {
-                self.pos += 1;
+                self.open_parenthesis()?;
                 let value = self.parse_comparison()?;
                 self.skip_ws();
                 if self.peek()? != ')' {
                     return None;
                 }
                 self.pos += 1;
+                self.depth -= 1;
                 Some(value)
             }
             ch if ch.is_ascii_digit() || ch == '.' => self.parse_number(),
@@ -378,15 +424,17 @@ impl<'a> FormulaParser<'a> {
             return eval_formula_function(&upper_name, &[])
                 .or_else(|| self.field_bookmark_formula_value(&name));
         }
-        self.pos += 1;
-        if upper_name == "IF" {
-            return self.parse_if_function();
-        }
-        if upper_name == "DEFINED" {
-            return self.parse_defined_function();
-        }
-        let arguments = self.parse_function_arguments()?;
-        eval_formula_function(&upper_name, &arguments)
+        self.open_parenthesis()?;
+        let value = match upper_name.as_str() {
+            "IF" => self.parse_if_function(),
+            "DEFINED" => self.parse_defined_function(),
+            _ => {
+                let arguments = self.parse_function_arguments()?;
+                eval_formula_function(&upper_name, &arguments)
+            }
+        }?;
+        self.depth -= 1;
+        Some(value)
     }
 
     fn parse_if_function(&mut self) -> Option<f64> {
@@ -411,41 +459,64 @@ impl<'a> FormulaParser<'a> {
         }
     }
 
+    /// `DEFINED(x)` is 0 rather than an error when `x` has no value. The argument is
+    /// parsed in place: reading a copy at each level would make nested calls cost
+    /// their length times their depth.
     fn parse_defined_function(&mut self) -> Option<f64> {
-        let start = self.pos;
-        let mut depth = 0usize;
-        while let Some(ch) = self.peek() {
-            match ch {
-                '(' => {
-                    depth += 1;
-                    self.pos += 1;
-                }
-                ')' if depth == 0 => {
-                    let expression = self.chars[start..self.pos]
-                        .iter()
-                        .collect::<String>()
-                        .trim()
-                        .to_string();
-                    if expression.is_empty() {
-                        return None;
-                    }
-                    self.pos += 1;
-                    if formula_expression_is_single_identifier(&expression)
-                        && self.field_bookmark_exists(&expression)
-                    {
-                        return Some(1.0);
-                    }
-                    let mut parser = FormulaParser::new(&expression, self.field_bookmarks);
-                    return Some(parser.parse().is_some() as u8 as f64);
-                }
-                ')' => {
-                    depth = depth.checked_sub(1)?;
-                    self.pos += 1;
-                }
-                _ => self.pos += 1,
-            }
+        let open = self.pos - 1;
+        let close = self.closing_parenthesis(open)?;
+        self.skip_ws();
+        if self.pos == close {
+            return None;
         }
-        None
+        let depth = self.depth;
+        let defined = self.at_existing_bookmark(close)
+            || (self.parse_comparison().is_some() && {
+                self.skip_ws();
+                self.pos == close
+            });
+        if self.too_deep {
+            return None;
+        }
+        self.depth = depth;
+        self.pos = close + 1;
+        Some(defined as u8 as f64)
+    }
+
+    /// Whether the text up to `close` is only the name of a known bookmark.
+    fn at_existing_bookmark(&self, close: usize) -> bool {
+        let rest = &self.chars[self.pos..close];
+        let length = rest
+            .iter()
+            .take_while(|ch| is_formula_identifier_continue(**ch))
+            .count();
+        let (name, tail) = rest.split_at(length);
+        name.first()
+            .copied()
+            .is_some_and(is_formula_identifier_start)
+            && tail.iter().all(|ch| ch.is_whitespace())
+            && self.field_bookmark_exists(&name.iter().collect::<String>())
+    }
+
+    fn closing_parenthesis(&mut self, open: usize) -> Option<usize> {
+        let chars = &self.chars;
+        let closing = self.closing.get_or_insert_with(|| {
+            let mut unclosed = Vec::new();
+            let mut closing = HashMap::new();
+            for (index, ch) in chars.iter().enumerate() {
+                match ch {
+                    '(' => unclosed.push(index),
+                    ')' => {
+                        if let Some(open) = unclosed.pop() {
+                            closing.insert(open, index);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            closing
+        });
+        closing.get(&open).copied()
     }
 
     fn parse_comparison_operator(&mut self) -> Option<FormulaComparisonOperator> {
@@ -631,14 +702,6 @@ fn is_formula_identifier_start(ch: char) -> bool {
 
 fn is_formula_identifier_continue(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
-}
-
-fn formula_expression_is_single_identifier(expression: &str) -> bool {
-    let mut chars = expression.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    is_formula_identifier_start(first) && chars.all(is_formula_identifier_continue)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

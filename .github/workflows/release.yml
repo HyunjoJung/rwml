@@ -68,6 +68,14 @@ jobs:
           fi
           echo "RWML_VERSION=${crate_version}" >> "$GITHUB_ENV"
 
+      # Runs before anything is published: a missing or undated changelog section
+      # must stop the release, not leave published crates without release notes.
+      - name: Extract release notes from the changelog
+        run: |
+          python3 scripts/release_notes.py --version "$RWML_VERSION" \
+            --output "$RUNNER_TEMP/rwml-release-notes.md"
+          cat "$RUNNER_TEMP/rwml-release-notes.md"
+
       - name: Verify the crate builds, tests, and packages
         run: |
           python3 scripts/public_hygiene_audit.py
@@ -77,7 +85,7 @@ jobs:
             corpus/public "$RUNNER_TEMP/rwml-edit-validation"
           "$RUNNER_TEMP/rwml-release-tools/bin/python" scripts/validate_edit_check.py \
             corpus/public "$RUNNER_TEMP/rwml-edit-validation"
-          python3 scripts/semver_check.py --baseline-rev v0.1.5
+          python3 scripts/semver_check.py
           cargo fmt --all -- --check
           cargo clippy --all-targets -- -D warnings
           cargo clippy --all-targets --all-features -- -D warnings
@@ -254,6 +262,7 @@ jobs:
             gh release create "$GITHUB_REF_NAME" \
               --verify-tag \
               --title "rwml ${RWML_VERSION}" \
+              --notes-file "$RUNNER_TEMP/rwml-release-notes.md" \
               --generate-notes \
               "${assets[@]}"
           fi

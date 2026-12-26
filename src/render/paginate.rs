@@ -22,6 +22,15 @@ fn place_item(pages: &mut Pages, cursor: &mut FlowCursor, item: FlowItem, h: f32
     cursor.column_nonempty = true;
 }
 
+/// Whether `h` fits in the column below `y`. There is no tolerance: content exactly as
+/// tall as the page can still round to one step too tall, and then does not fit.
+///
+/// Decide with this, never with `h <= bottom - top`: the two round differently, and
+/// a caller that trusts one and waits for the other can add pages forever.
+fn fits_below(y: f32, h: f32, geom: Geom) -> bool {
+    y + h <= geom.bottom()
+}
+
 /// Break to a fresh page if `h` won't fit the remaining space on a non-empty page.
 fn ensure(pages: &mut Pages, cursor: &mut FlowCursor, h: f32, geom: Geom) {
     if cursor.y + h > geom.bottom() && cursor.column_nonempty {
@@ -125,20 +134,27 @@ fn repeat_headers(pages: &mut Pages, cursor: &mut FlowCursor, headers: &[RowLayo
     }
 }
 
+/// Height of the shortest fragment that ends at a legal break in every cell.
 pub(super) fn first_row_fragment_height(row: &RowLayout) -> f32 {
+    row_fragment_height(row, 0.0)
+}
+
+/// [`first_row_fragment_height`] for a fragment that holds at least `least` points of
+/// lines from every cell that has as many.
+pub(super) fn row_fragment_height(row: &RowLayout, least: f32) -> f32 {
     row.cells
         .iter()
         .map(|cell| {
+            let mut extent = 0.0_f32;
             let cut = (1..=cell.lines.len())
-                .find(|cut| legal_cell_split(&cell.lines, *cut))
+                .find(|cut| {
+                    extent += cell.lines[cut - 1].cell_extent();
+                    *cut == cell.lines.len()
+                        || (extent >= least && legal_cell_split(&cell.lines, *cut))
+                })
                 .unwrap_or(0);
             cell.insets.top
-                + cell
-                    .lines
-                    .iter()
-                    .take(cut)
-                    .map(LineLayout::cell_extent)
-                    .sum::<f32>()
+                + extent
                 + if cut == cell.lines.len() {
                     cell.insets.bottom
                 } else {
@@ -1142,7 +1158,7 @@ fn admit_block_start(
         let keep_whole_paragraph = input.pagination.keep_lines
             || (input.pagination.widow_control
                 && metric.line_heights.len() <= 3
-                && metric.last_line_extent <= track.geom.bottom() - track.geom.top());
+                && fits_below(track.geom.top(), metric.last_line_extent, track.geom));
         if keep_whole_paragraph {
             move_to_fresh_column_for_required_height(
                 pages,
@@ -1221,7 +1237,7 @@ fn admit_line(
                                 - metric.line_heights.last().copied().unwrap_or_default()
                                 + metric.line_fit_heights.last().copied().unwrap_or_default();
                             if cursor.column_nonempty
-                                && remaining_height <= active_geom.bottom() - active_geom.top()
+                                && fits_below(active_geom.top(), remaining_height, active_geom)
                             {
                                 cursor.advance(pages, active_geom);
                                 continue;
@@ -1833,7 +1849,7 @@ fn fitting_line_count_with_bands(
     let mut count = 0;
     for (&height, &fit_height) in line_heights.iter().zip(line_fit_heights) {
         y = top_bottom_adjusted_y(y, fit_height, page_index, bands, None);
-        if y + fit_height > geom.bottom() + f32::EPSILON {
+        if !fits_below(y, fit_height, geom) {
             break;
         }
         y += height;
@@ -1849,8 +1865,7 @@ fn move_to_fresh_column_for_required_height(
     geom: Geom,
     bands: &[ActiveTopBottomBand],
 ) {
-    let body_height = geom.bottom() - geom.top();
-    if required_height > body_height {
+    if !fits_below(geom.top(), required_height, geom) {
         if cursor.column_nonempty {
             cursor.advance(pages, geom);
         }
@@ -1859,8 +1874,14 @@ fn move_to_fresh_column_for_required_height(
     loop {
         let page_index = pages.len().saturating_sub(1);
         let adjusted_y = top_bottom_adjusted_y(cursor.y, required_height, page_index, bands, None);
-        if adjusted_y + required_height <= geom.bottom() + f32::EPSILON {
+        if fits_below(adjusted_y, required_height, geom) {
             cursor.y = adjusted_y;
+            return;
+        }
+        // Another column offers no more room than an untouched one, so moving on
+        // from it would never end.
+        let untouched = !cursor.column_nonempty && cursor.y <= geom.top();
+        if untouched && adjusted_y <= cursor.y {
             return;
         }
         cursor.advance(pages, geom);
@@ -3225,6 +3246,278 @@ mod tests {
             assert_eq!(pagination.block_pages.get(&1), Some(&first_page));
             assert_eq!(pagination.block_pages.get(&2), Some(&first_page));
             assert_eq!(pagination.block_pages.get(&3), Some(&(first_page + 1)));
+        }
+    }
+
+    #[test]
+    fn content_as_tall_as_the_page_always_ends() {
+        const TWIP: f32 = 0.05;
+        let hint = |keep_next, keep_lines, widow_control| PaginationHint {
+            keep_next,
+            keep_lines,
+            widow_control,
+        };
+        let block = |index, pagination| FlowItem::BlockStart { index, pagination };
+        let anchor = || match line(14.0) {
+            FlowItem::Line(line) => FlowItem::Line(LineLayout {
+                char_range: Some(LineCharRange { start: 0, end: 1 }),
+                ..line
+            }),
+            _ => unreachable!(),
+        };
+        let row = |cant_split, heights: &[f32]| RowLayout {
+            height: heights.iter().sum(),
+            cells: vec![CellBox {
+                x: 0.0,
+                right: 50.0,
+                width: 50.0,
+                lines: heights
+                    .iter()
+                    .map(|height| match line(*height) {
+                        FlowItem::Line(line) => line,
+                        _ => unreachable!(),
+                    })
+                    .collect(),
+                insets: CellInsets::zero(),
+                shading: None,
+                valign: VCell::Top,
+                border_edges: CellBorderEdges::outer(),
+            }],
+            cant_split,
+            border: TableBorderPaints::default(),
+            table_id: None,
+        };
+        // Each flow is `height` tall; the count is how many lines it must place.
+        type Flow<'a> = (&'a str, usize, Box<dyn Fn(f32) -> Vec<FlowItem> + 'a>);
+        let table = |rows, header_rows| FlowItem::Table { rows, header_rows };
+        let flows: Vec<Flow<'_>> = vec![
+            (
+                "kept with next",
+                2,
+                Box::new(|height| {
+                    vec![
+                        block(1, hint(true, false, false)),
+                        line(12.0),
+                        block(2, hint(false, false, false)),
+                        line(height - 12.0),
+                    ]
+                }),
+            ),
+            (
+                "kept lines",
+                4,
+                Box::new(|height| {
+                    let mut items = vec![block(1, hint(false, true, false))];
+                    items.extend((0..4).map(|_| line(height / 4.0)));
+                    items
+                }),
+            ),
+            (
+                "widow control",
+                3,
+                Box::new(|height| {
+                    let mut items = vec![block(1, hint(false, false, true))];
+                    items.extend((0..3).map(|_| line(height / 3.0)));
+                    items
+                }),
+            ),
+            (
+                "one line",
+                1,
+                Box::new(|height| vec![block(1, hint(false, false, true)), line(height)]),
+            ),
+            (
+                "wrapped shape",
+                3,
+                Box::new(|height| {
+                    vec![
+                        block(1, hint(false, false, false)),
+                        FlowItem::TopBottomBand {
+                            top: 0.0,
+                            bottom: 60.0,
+                            anchor_offset: 0,
+                        },
+                        anchor(),
+                        block(2, hint(true, false, false)),
+                        line(12.0),
+                        block(3, hint(false, false, false)),
+                        line(height - 12.0),
+                    ]
+                }),
+            ),
+            (
+                "whole row",
+                1,
+                Box::new(|height| vec![table(vec![row(true, &[height])], 0)]),
+            ),
+            (
+                "split row",
+                3,
+                Box::new(|height| vec![table(vec![row(false, &[height / 3.0; 3])], 0)]),
+            ),
+            (
+                "header as tall as the page",
+                2,
+                Box::new(|height| vec![table(vec![row(true, &[height]), row(true, &[20.0])], 1)]),
+            ),
+        ];
+
+        let mut uneven_pages = 0usize;
+        for page_height in [8400, 11906, 12240, 15840, 16838, 20160] {
+            for top in (360..2900).step_by(97).chain([1304, 2563, 2608]) {
+                for bottom in [top, 720, 794, 1134, 1417, 1440] {
+                    let geom = Geom::from_setup(&PageSetup {
+                        width_pt: 612.0,
+                        height_pt: page_height as f32 / 20.0,
+                        margin_pt: 36.0,
+                        margin_top_pt: Some(top as f32 / 20.0),
+                        margin_bottom_pt: Some(bottom as f32 / 20.0),
+                        ..PageSetup::default()
+                    });
+                    let body = geom.bottom() - geom.top();
+                    uneven_pages += usize::from(!fits_below(geom.top(), body, geom));
+                    for height in [
+                        body - TWIP,
+                        body.next_down(),
+                        body,
+                        body.next_up(),
+                        body + TWIP,
+                    ] {
+                        for (name, lines, flow) in &flows {
+                            for (preceding, columns) in [(0, 1), (1, 1), (1, 2)] {
+                                let mut items = Vec::new();
+                                if preceding == 1 {
+                                    items.extend([block(0, hint(false, false, false)), line(14.0)]);
+                                }
+                                items.extend(flow(height));
+                                let setup = SectionSetup {
+                                    columns: Some(columns),
+                                    ..SectionSetup::default()
+                                };
+                                let pagination = paginate(items, geom, &setup);
+                                let context = format!(
+                                    "{name}, {height} pt on {page_height}/{top}/{bottom}, \
+                                     {columns} columns, {preceding} before"
+                                );
+                                let placed = pagination
+                                    .pages
+                                    .iter()
+                                    .flatten()
+                                    .map(|placed| match &placed.item {
+                                        FlowItem::Row(row) => row.cells[0].lines.len(),
+                                        _ => 1,
+                                    })
+                                    .sum::<usize>();
+                                // A header that leaves any room is drawn again above the rest.
+                                let repeated = usize::from(name.starts_with("header"));
+                                let expected = lines + preceding;
+                                assert!(
+                                    (expected..=expected + repeated).contains(&placed),
+                                    "{placed} lines: {context}"
+                                );
+                                assert!(pagination.pages.len() <= 4, "{context}");
+                                if *name == "kept with next" && height == body - TWIP {
+                                    assert_eq!(
+                                        pagination.block_pages.get(&1),
+                                        pagination.block_pages.get(&2),
+                                        "{context}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(uneven_pages > 0, "no page size exercises the rounding");
+    }
+
+    #[test]
+    fn a_kept_group_as_tall_as_the_page_fits_only_without_rounding_up() {
+        let block = |index, keep_next| FlowItem::BlockStart {
+            index,
+            pagination: PaginationHint {
+                keep_next,
+                ..PaginationHint::default()
+            },
+        };
+        // Page height and margins in twips. The body heights are exact in twips, but the
+        // second page's do not add up in `f32`, so its full-page group is one step too
+        // tall: it starts on a fresh page and breaks there, as an oversized one does.
+        for (page_height, top, bottom, shorter_by, expected) in [
+            (15840, 1440, 1440, 1, vec![1, 2]),
+            (15840, 1440, 1440, 0, vec![1, 2]),
+            (15840, 1440, 1440, -1, vec![1, 1, 1]),
+            (15840, 2563, 1134, 1, vec![1, 2]),
+            (15840, 2563, 1134, 0, vec![1, 1, 1]),
+            (15840, 2563, 1134, -1, vec![1, 1, 1]),
+        ] {
+            let points = |twips: i32| twips as f32 / 20.0;
+            let geom = Geom::from_setup(&PageSetup {
+                width_pt: 612.0,
+                height_pt: points(page_height),
+                margin_pt: 36.0,
+                margin_top_pt: Some(points(top)),
+                margin_bottom_pt: Some(points(bottom)),
+                ..PageSetup::default()
+            });
+            let rest = page_height - top - bottom - 240 - shorter_by;
+            let items = vec![
+                block(0, false),
+                line(14.0),
+                block(1, true),
+                line(points(240)),
+                block(2, false),
+                line(points(rest)),
+            ];
+            let pagination = paginate(items, geom, &SectionSetup::default());
+            assert_eq!(
+                page_line_counts(&pagination),
+                expected,
+                "{page_height}/{top}/{bottom}, {shorter_by} twips shorter"
+            );
+        }
+    }
+
+    #[test]
+    fn an_untouched_column_is_never_left_for_another() {
+        let geom = Geom::from_setup(&PageSetup {
+            width_pt: 200.0,
+            height_pt: 100.0,
+            margin_pt: 20.0,
+            ..PageSetup::default()
+        });
+        for (height, content, bands, pages_after) in [
+            (60.0, false, 0, 1),
+            (60.0, true, 0, 2),
+            (61.0, false, 0, 1),
+            (61.0, true, 0, 2),
+            (f32::NAN, false, 0, 1),
+            (f32::NAN, true, 0, 2),
+            // A band leaves too little room on its own page only.
+            (60.0, false, 1, 2),
+        ] {
+            let mut pages: Pages = vec![Vec::new()];
+            let mut cursor = FlowCursor::new(geom, Some(1), None, None, false);
+            if content {
+                cursor.y += 10.0;
+                cursor.column_nonempty = true;
+            }
+            let band = ActiveTopBottomBand {
+                owner_block: None,
+                page_index: 0,
+                top: geom.top(),
+                bottom: geom.top() + 5.0,
+            };
+            move_to_fresh_column_for_required_height(
+                &mut pages,
+                &mut cursor,
+                height,
+                geom,
+                &[band][..bands],
+            );
+            assert_eq!(pages.len(), pages_after, "{height} {content} {bands}");
+            assert_eq!(cursor.y, geom.top());
         }
     }
 

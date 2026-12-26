@@ -5181,6 +5181,12 @@ fn try_to_docx_with_source_hints(
     model: &crate::DocModel,
     source_hints: Option<SourceWriteHints<'_>>,
 ) -> crate::Result<Vec<u8>> {
+    if !crate::model::table_nesting_is_bounded(model) {
+        return Err(crate::Error::Docx(format!(
+            "document model: table nesting exceeds {} levels",
+            crate::model::MAX_MODEL_TABLE_DEPTH
+        )));
+    }
     let br = render_body(model, source_hints);
 
     let mut pkg = Package::new();

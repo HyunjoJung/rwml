@@ -207,6 +207,59 @@ fn append_row_text(row: &Row, out: &mut String) {
     out.truncate(text_end);
 }
 
+/// Maximum table-in-table nesting the DOCX writer and PDF renderer accept.
+///
+/// Both recurse once per nested table. The DOCX reader stops at the same number and
+/// leaves room for the content of the innermost table, so everything read can be written
+/// and everything written can be read back; legacy `.doc` tables are flat. Only a model
+/// built in code can exceed it.
+#[cfg(any(feature = "docx", feature = "render"))]
+pub(crate) const MAX_MODEL_TABLE_DEPTH: usize = 64;
+
+/// Whether every block list of `model` stays within [`MAX_MODEL_TABLE_DEPTH`]. Walks an
+/// explicit stack, so it is safe on the models it rejects.
+#[cfg(any(feature = "docx", feature = "render"))]
+pub(crate) fn table_nesting_is_bounded(model: &DocModel) -> bool {
+    let setup = &model.setup;
+    let mut pending: Vec<(&[Block], usize)> = vec![
+        (&model.blocks, 0),
+        (&setup.header, 0),
+        (&setup.first_header, 0),
+        (&setup.even_header, 0),
+        (&setup.footer, 0),
+        (&setup.first_footer, 0),
+        (&setup.even_footer, 0),
+    ];
+    while let Some((blocks, depth)) = pending.pop() {
+        for block in blocks {
+            match block {
+                Block::Table(table) => {
+                    if depth >= MAX_MODEL_TABLE_DEPTH {
+                        return false;
+                    }
+                    for cell in table.rows.iter().flat_map(|row| &row.cells) {
+                        pending.push((&cell.blocks, depth + 1));
+                    }
+                }
+                Block::SectionBreak(section) => {
+                    for surface in [
+                        &section.header,
+                        &section.first_header,
+                        &section.even_header,
+                        &section.footer,
+                        &section.first_footer,
+                        &section.even_footer,
+                    ] {
+                        pending.push((surface, depth));
+                    }
+                }
+                Block::Paragraph(_) | Block::Image(_) | Block::Chart(_) | Block::PageBreak => {}
+            }
+        }
+    }
+    true
+}
+
 /// Document-level metadata.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DocMeta {

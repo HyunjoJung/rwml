@@ -6,30 +6,67 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-26
+
 ### Added
 
-- `Document::content_warnings` lists document content that could not be read,
-  and `to_json_with_content_warnings` on `DocumentReport` and `RenderReport`
-  adds it to the JSON `warnings`. `rwml diagnose`, `rwml to-pdf --report-json`
-  and the npm `reportJson` include it; the other commands print it to stderr.
+- `Document::content_warnings` lists document content that could not be read as
+  values of the new `ContentWarning` enum, and `to_json_with_content_warnings` on
+  `DocumentReport` and `RenderReport` adds them to the JSON `warnings`. The
+  `rwml diagnose` and `rwml to-pdf --report-json` commands and the npm `reportJson`
+  include them; every command except `diagnose` prints them to stderr.
+- A `TooDeepPart` content warning names each DOCX part whose content is nested
+  deeper than rwml reads, for example more than 64 tables inside one another. Such
+  content was already left out before, but without notice.
+
+### Changed
+
+- DOCX markup nested deeper than 512 XML elements is no longer read. In the body,
+  styles, numbering, settings or extended comment data the document is refused with
+  `Error::Docx`, for example `word/document.xml: XML nesting exceeds 512 elements`. A
+  header, footer, footnote, endnote or comment part is left out with an
+  `UnreadablePart` warning instead, and the body is still read. Unclosed tags count as
+  nesting, so a damaged file that lacks more than about 500 end tags is affected too.
+- `try_write_docx`, `try_render_pdf` and the other fallible writers return an error
+  for a model with more than 64 nested tables, the deepest nesting the DOCX reader
+  accepts. The infallible variants return an empty buffer, as for other failures.
+- Formulas and `EQ` fields nested more than 64 levels deep keep their stored result
+  and are reported as unsupported. So do formulas that are too complex to evaluate
+  within a fixed amount of work.
+- Public-API compatibility checks compare against the newest released tag instead of
+  a version written into the workflows, and GitHub Releases include the changelog
+  section of their version.
+- On large text-heavy documents the command-line tool uses more CPU time than 0.1.6,
+  because it checks every character for symbol fonts: in our measurements
+  `rwml extract` took about 2 to 4 times as long, for example 0.33 s to 1.22 s for
+  4,000 paragraphs, and `rwml to-pdf` up to 1.7 times. The library's PDF rendering
+  is slower too, and `Document::content_warnings` and the npm `reportJson` include
+  the check. `extract_text` and `Document::text` are not affected.
+- The README states that `zip` 9.8 and later need Rust 1.89, as `uuid` 1.27 and later
+  do, and that `parlance` 0.1.2, used by the `render` feature, needs Rust 1.96. The
+  minimums of Rust 1.88, and 1.92 for `render`, are unchanged.
 
 ### Fixed
 
+- PDF output draws the text of up to 64 nested tables; it stopped at 33 before.
 - Text extraction no longer drops a line that repeats the line before it.
   `extract_text`, `Document::text`, `Document::main_text`, the note, header and
   text-box text views, revision text, `rwml extract`, `rwml convert ... txt` and
   the npm `extractText` used to keep only one of several equal consecutive
   paragraphs or single-column table rows, so `Yes, Yes, No, No` came out as
   `Yes, No`. Expect more lines than 0.1.6 for such documents. Markdown and HTML
-  were not affected. When consecutive sections show the same DOCX header or
-  footer part, its text still appears once; separate parts are kept even when
-  their words are equal.
-- Saving a document as DOCX stores a header or footer shared by several sections
-  once. `rwml to-docx` and `Document::to_docx` wrote a copy for every section, so
-  reading the saved file back listed the same header again for each of them. Now
-  every section refers to the one part, with its fields intact. Separate parts
-  with equal text stay separate. Text views still list a header and footer pair
-  again for each section that shows both.
+  were not affected. When consecutive DOCX sections show the same header part and
+  no footer, or the same footer part and no header, its text appears once; 0.1.6
+  repeated a header or footer of two or more lines, or one with a tab, for every
+  section, so such documents give fewer lines. A header shown together with a
+  footer is still listed for each section. Separate parts are kept even when their
+  words are equal.
+- `rwml to-docx` and `Document::to_docx` store a header or footer shared by several
+  sections once. They wrote a copy for every section, so reading the saved file back
+  listed the same header again for each of them. Now every section refers to the one
+  part, with its fields intact. Separate parts with equal text stay separate.
+  `write_docx(&document.model())` still writes one copy per section. Text views still
+  list a header and footer pair again for each section that shows both.
 - `rwml to-docx` no longer repeats the headers and footers of a legacy `.doc` at
   the end of the body when a section already shows them. Footnotes, endnotes,
   comments, text boxes and header text that no section uses stay at the end of
@@ -54,9 +91,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `TruncatedPart` gives the byte offset after which everything is missing,
   `MalformedPart` gives the offset of a markup error such as a mismatched end
   tag, after which content may be missing or out of place, and `UnreadablePart`
-  means none of a header, footer, note or comment part could be read. Header and
-  footer parts that no section uses are not reported. A part cut inside a
-  multi-byte character is now read up to that point; before, such a body was
+  means none of a header, footer, note or comment part could be read, and
+  says why. Header and footer parts that no section uses are not reported. A part
+  cut inside a multi-byte character is now read up to that point; before, such a body was
   refused and such a header, footer, note or comment part was dropped whole.
 - A `word/document.xml` that is present but damaged, not UTF-8, or larger than
   64 MiB uncompressed is reported with that cause instead of
@@ -65,11 +102,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   private-use codes (U+F020-U+F0FF) are drawn as their Unicode equivalents in
   PDF output instead of an empty box. This covers list bullets, `w:sym`,
   `SYMBOL` fields, and styled text when its font is not installed.
-  `ListInfo::label` holds the Unicode bullet.
+  `ListInfo::label` holds the Unicode bullet. Typed ✓, ➢ and ✗ are also drawn
+  instead of an empty box when Segoe UI Symbol or Noto Sans Symbols 2 is available,
+  and a typed ☑ is a plain symbol instead of a colour emoji. Legacy `.doc` files do
+  not gain the conversion yet: rwml misreads their font names, as in every earlier
+  version, so a Symbol or Wingdings character there stays a private-use code, can
+  still be drawn as an empty box, and is reported as having no known equivalent even
+  when it has one.
 - The Wingdings table is complete and five wrong entries are fixed: U+F0FB is ✗
   (was ☑), U+F0FE is ☑ (was ☒), U+F0A8 is ◻ (was ◊), U+F0E0 is → (was ➔) and
   U+F0E8 is ➔ (was ➣). Text in fonts such as Segoe UI Symbol is no longer
   converted to Greek letters.
+- In 0.1.6 most `w:sym` characters from the Symbol and Wingdings fonts, for example
+  ≥ ≤ × ± → °, were missing from text, Markdown, HTML and PDF output without a
+  warning. They are now kept. Extract affected documents again.
 - `w:sym` characters without a known equivalent, such as Webdings, no longer
   disappear or turn into letters. They are kept as stored and counted by an
   `UnmappedSymbolCharacters` content warning.
@@ -78,6 +124,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a picture in the last row was the most visible case, and became common in
   0.1.6, which reads omitted top and bottom cell margins as zero. Page layout is
   unchanged.
+
+### Security
+
+- Reading a crafted `.docx` or `.doc` file, or converting it to PDF, could abort the
+  process, leave the WASM module unusable, never finish, or use all available memory.
+  All versions of `rwml` and `rwml-wasm` before 0.1.7 are affected. Upgrade if you
+  open files from untrusted sources.
 
 ## [0.1.6] - 2026-12-25
 
@@ -2023,7 +2076,8 @@ with no JVM, no Apache POI, no other `.docx` crate, and no subprocess.
   preserve body-coordinated constructs, so package-preserving editing is
   element-tree only.
 
-[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v0.1.7...HEAD
+[0.1.7]: https://github.com/HyunjoJung/rwml/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/HyunjoJung/rwml/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/HyunjoJung/rwml/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/HyunjoJung/rwml/compare/v0.1.3...v0.1.4

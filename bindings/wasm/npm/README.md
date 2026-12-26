@@ -56,16 +56,23 @@ Markdown and HTML can be partial without an error. Check the `warnings` array of
 ```js
 const { warnings } = JSON.parse(reportJson(bytes));
 const incomplete = warnings.filter(({ kind }) =>
-  ["TruncatedPart", "MalformedPart", "UnreadablePart"].includes(kind));
+  ["TruncatedPart", "MalformedPart", "UnreadablePart", "TooDeepPart"].includes(kind));
 ```
 
 Each entry names the damaged `part`: the body, a header or footer in use, the
 footnotes, endnotes or comments. `TruncatedPart` means everything after
 `byte_offset` is missing. `MalformedPart` means there is a markup error at
 `byte_offset`, and content after it may be missing or out of place.
-`UnreadablePart` means none of the part could be read; `reason` says why.
+`UnreadablePart` means none of the part could be read; `reason` says why, for example
+that its markup nests deeper than 512 XML elements.
+`TooDeepPart` means the part nests content, such as more than 64 tables inside one
+another, deeper than rwml reads; only that content is missing.
 `UnmappedSymbolCharacters` counts characters from fonts such as Webdings that
 have no known Unicode form.
+
+A document whose body, styles, numbering or settings nest deeper than 512 XML
+elements, which includes parts with hundreds of unclosed tags, is refused with an
+error instead.
 
 ## Errors and synchronous limits
 
@@ -73,8 +80,10 @@ The four read functions accept `Uint8Array` and return strings. Failures throw
 JavaScript `Error` objects with `name: "RwmlError"`, `kind`, `location`, and
 nullable string `cause`. The declarations include `RwmlErrorObject` for narrowing.
 For example, invalid container bytes use `kind: "not_ole2"`; inputs larger than
-32 MiB use `kind: "input_too_large"`. Rendering diagnostics are not part of this
-read-only API, and successful extraction does not establish Word layout fidelity.
+32 MiB use `kind: "input_too_large"`. A DOCX body, or its styles, numbering or
+settings, nested deeper than 512 XML elements uses `kind: "docx"` with the part name
+in `cause`. Rendering diagnostics are not part of this read-only API, and successful
+extraction does not establish Word layout fidelity.
 
 `maxInputBytes()` returns 33,554,432. The adapter checks the JavaScript typed
 array's length before copying its contents into WASM memory. Check file size
