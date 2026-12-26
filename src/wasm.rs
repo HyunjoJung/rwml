@@ -40,6 +40,11 @@ pub fn extract_text(bytes: &[u8]) -> std::result::Result<String, JsValue> {
 }
 
 /// Extract normalized plain text from `.doc` or `.docx` bytes.
+///
+/// # Errors
+///
+/// Returns an error if the bytes cannot be parsed as `.doc`/`.docx`, exceed
+/// resource limits, or contain no indexable text.
 #[cfg(any(not(target_arch = "wasm32"), feature = "external-wasm-bindings"))]
 pub fn extract_text(bytes: &[u8]) -> Result<String> {
     crate::extract_text(bytes)
@@ -57,6 +62,11 @@ pub fn markdown(bytes: &[u8]) -> std::result::Result<String, JsValue> {
 
 /// Convert Word bytes to Markdown through the core document model, bounded by
 /// [`MAX_EXPORT_OUTPUT_BYTES`].
+///
+/// # Errors
+///
+/// Returns an error if the document cannot be opened or if the rendered
+/// Markdown exceeds [`MAX_EXPORT_OUTPUT_BYTES`].
 #[cfg(any(not(target_arch = "wasm32"), feature = "external-wasm-bindings"))]
 pub fn markdown(bytes: &[u8]) -> Result<String> {
     Document::open(bytes)
@@ -75,6 +85,11 @@ pub fn html(bytes: &[u8]) -> std::result::Result<String, JsValue> {
 
 /// Convert Word bytes to HTML through the core document model, bounded by
 /// [`MAX_EXPORT_OUTPUT_BYTES`].
+///
+/// # Errors
+///
+/// Returns an error if the document cannot be opened or if the rendered HTML
+/// exceeds [`MAX_EXPORT_OUTPUT_BYTES`].
 #[cfg(any(not(target_arch = "wasm32"), feature = "external-wasm-bindings"))]
 pub fn html(bytes: &[u8]) -> Result<String> {
     Document::open(bytes)
@@ -91,6 +106,11 @@ pub fn report_json(bytes: &[u8]) -> std::result::Result<String, JsValue> {
 }
 
 /// Return compact diagnostics JSON for Word bytes, including content warnings.
+///
+/// # Errors
+///
+/// Returns an error if the bytes cannot be opened as a `.doc` or `.docx`
+/// document.
 #[cfg(any(not(target_arch = "wasm32"), feature = "external-wasm-bindings"))]
 pub fn report_json(bytes: &[u8]) -> Result<String> {
     Document::open(bytes).map(|document| report_with_content_warnings(&document))

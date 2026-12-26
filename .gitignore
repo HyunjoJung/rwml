@@ -1,4 +1,5 @@
 /target
+/local
 /bindings/wasm/target
 fuzz/target
 __pycache__/

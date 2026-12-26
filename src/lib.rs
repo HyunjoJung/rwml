@@ -126,12 +126,30 @@ pub use report::{
 
 use fib::Fib;
 
-/// Convenience: decode `.doc` bytes into normalized plain text (all
+/// Convenience: decode `.doc` or `.docx` bytes into normalized plain text (all
 /// sub-documents — main body, then footnotes/endnotes/headers). Errors with
 /// [`Error::NoText`] if nothing indexable was found.
 ///
 /// A damaged document may yield only part of its text. Open it with
 /// [`Document::open`] and check [`Document::content_warnings`] to find out.
+///
+/// # Errors
+///
+/// Returns [`Error::NotOle2`] if the bytes are neither a legacy `.doc` nor a
+/// `.docx` container, [`Error::NoText`] if the document opens cleanly without
+/// indexable text, or a format/limit [`Error`] for encrypted, malformed, or
+/// over-budget input.
+///
+/// # Examples
+///
+/// ```no_run
+/// # fn main() -> rwml::Result<()> {
+/// let bytes = std::fs::read("report.docx").unwrap();
+/// let text = rwml::extract_text(&bytes)?;
+/// println!("{text}");
+/// # Ok(())
+/// # }
+/// ```
 pub fn extract_text(bytes: &[u8]) -> Result<String> {
     let doc = Document::open(bytes)?;
     let t = doc.text();
@@ -173,6 +191,22 @@ pub fn write_docx(model: &DocModel) -> Vec<u8> {
 /// if packaging fails or the model nests more than 64 tables inside one another.
 /// Prefer this when you need to surface write failures rather than silently emit
 /// nothing.
+///
+/// # Errors
+///
+/// Returns [`Error::Docx`] if ZIP packaging fails or the model exceeds the
+/// maximum supported nested-table depth (64 levels).
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> rwml::Result<()> {
+/// let model = rwml::DocBuilder::new().paragraph("Hello").build();
+/// let bytes = rwml::try_write_docx(&model)?;
+/// assert!(!bytes.is_empty());
+/// # Ok(())
+/// # }
+/// ```
 #[cfg(feature = "docx")]
 pub fn try_write_docx(model: &DocModel) -> Result<Vec<u8>> {
     write::try_to_docx(model)
@@ -319,6 +353,26 @@ pub fn try_render_pdf_with_fixed_fonts_and_report(
 /// Render a [`DocModel`] to PDF under caller-supplied [`RenderOptions`]
 /// (font registration, strict-font mode, and page/output/nesting limits).
 /// Available with the `render` feature.
+///
+/// # Errors
+///
+/// Returns [`Error::Render`] if the model exceeds [`RenderLimits::max_table_depth`],
+/// [`RenderLimits::max_pages`], or [`RenderLimits::max_pdf_bytes`] (checkable with
+/// [`Error::is_limit_exceeded`]), if PDF serialization fails, or if
+/// [`RenderOptions::strict_fonts`] is enabled and a required glyph cannot be
+/// rendered from the supplied fonts.
+///
+/// # Examples
+///
+/// ```no_run
+/// # fn main() -> rwml::Result<()> {
+/// let model = rwml::DocBuilder::new().paragraph("Preview").build();
+/// let options = rwml::RenderOptions::new().with_max_pages(20);
+/// let pdf = rwml::render_pdf_with_options(&model, &options)?;
+/// assert!(pdf.starts_with(b"%PDF"));
+/// # Ok(())
+/// # }
+/// ```
 #[cfg(feature = "render")]
 pub fn render_pdf_with_options(model: &DocModel, options: &RenderOptions) -> Result<Vec<u8>> {
     render_pdf_with_options_and_report(model, options).map(|rendered| rendered.pdf)
@@ -819,6 +873,29 @@ impl Document {
     ///
     /// Uses [`DocumentLimits::default`]. For custom budgets or lightweight
     /// text-only extraction, see [`Document::open_with_limits`] and [`OpenOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotOle2`] if the bytes are neither an OLE2 `.doc` nor a
+    /// ZIP `.docx` file, [`Error::Encrypted`] for encrypted/obfuscated legacy
+    /// `.doc` files, [`Error::UnsupportedVersion`] for Word 6/95 files, or a
+    /// format/limit [`Error`] when parsing fails or exceeds default limits.
+    ///
+    /// # Panics
+    ///
+    /// Never panics on malformed or hostile input; all parsing and bounds checks
+    /// return typed [`Error`] values.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn main() -> rwml::Result<()> {
+    /// let bytes = std::fs::read("report.docx").unwrap();
+    /// let doc = rwml::Document::open(&bytes)?;
+    /// println!("{}", doc.text());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn open(bytes: &[u8]) -> Result<Self> {
         Self::open_with_limits(bytes, &DocumentLimits::for_default_open())
     }
@@ -842,6 +919,24 @@ impl Document {
     ///   `max_total_media_bytes` apply; `max_decompressed_bytes`,
     ///   `max_part_bytes`, and `max_archive_entries` are ZIP/OPC budgets and do
     ///   not alter OLE2 stream reading.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same structural errors as [`Document::open`], plus a
+    /// resource-limit [`Error`] (with [`Error::is_limit_exceeded`] equal to
+    /// `true`) if the input exceeds `limits`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn main() -> rwml::Result<()> {
+    /// let bytes = std::fs::read("report.docx").unwrap();
+    /// let limits = rwml::DocumentLimits::new().with_skip_image_bytes(true);
+    /// let doc = rwml::Document::open_with_limits(&bytes, &limits)?;
+    /// println!("{}", doc.text());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn open_with_limits(bytes: &[u8], limits: &DocumentLimits) -> Result<Self> {
         if ole::is_ole2(bytes) {
             return Ok(Document {
@@ -867,6 +962,23 @@ impl Document {
     }
 
     /// Open and decode a Word document using an [`OpenOptions`] builder.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same format and resource-limit errors as
+    /// [`Document::open_with_limits`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn main() -> rwml::Result<()> {
+    /// let bytes = std::fs::read("report.docx").unwrap();
+    /// let options = rwml::OpenOptions::new().with_max_text_bytes(16 << 20);
+    /// let doc = rwml::Document::open_with_options(&bytes, &options)?;
+    /// println!("{}", doc.text());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn open_with_options(bytes: &[u8], options: &OpenOptions) -> Result<Self> {
         Self::open_with_limits(bytes, options.limits())
     }
@@ -940,6 +1052,24 @@ impl Document {
 
     /// Render the document as GitHub-Flavored **Markdown**, failing before
     /// returning partial output if the UTF-8 result would exceed `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Render`] (with [`Error::is_export_output_limit_exceeded`]
+    /// and [`Error::is_limit_exceeded`] both `true`) when the Markdown output
+    /// would exceed `max_bytes`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn main() -> rwml::Result<()> {
+    /// let bytes = std::fs::read("report.docx").unwrap();
+    /// let doc = rwml::Document::open(&bytes)?;
+    /// let md = doc.to_markdown_with_max_bytes(rwml::DEFAULT_MAX_EXPORT_BYTES)?;
+    /// println!("{md}");
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn to_markdown_with_max_bytes(&self, max_bytes: usize) -> Result<String> {
         export::markdown::render_with_max_bytes(&self.model(), max_bytes)
     }
@@ -952,6 +1082,24 @@ impl Document {
 
     /// Render the document as semantic **HTML**, failing before returning
     /// partial output if the UTF-8 result would exceed `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Render`] (with [`Error::is_export_output_limit_exceeded`]
+    /// and [`Error::is_limit_exceeded`] both `true`) when the HTML output would
+    /// exceed `max_bytes`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn main() -> rwml::Result<()> {
+    /// let bytes = std::fs::read("report.docx").unwrap();
+    /// let doc = rwml::Document::open(&bytes)?;
+    /// let html = doc.to_html_with_max_bytes(rwml::DEFAULT_MAX_EXPORT_BYTES)?;
+    /// println!("{html}");
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn to_html_with_max_bytes(&self, max_bytes: usize) -> Result<String> {
         export::html::render_with_max_bytes(&self.model(), max_bytes)
     }
@@ -1028,6 +1176,18 @@ impl Document {
     /// Feature counts are conservative: they mean rwml observed markers for a
     /// construct, not that every behavior of that construct is fully modeled,
     /// editable, or renderable.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn main() -> rwml::Result<()> {
+    /// let bytes = std::fs::read("report.docx").unwrap();
+    /// let doc = rwml::Document::open(&bytes)?;
+    /// let report = doc.report();
+    /// println!("{}", report.to_json());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn report(&self) -> DocumentReport {
         match &self.backend {
             Backend::Doc(d) => {
@@ -1623,6 +1783,24 @@ impl Document {
     /// document (one from [`Document::open`] on a `.docx`, or [`Document::new`]); a
     /// `.doc`-backed document has no package to preserve and returns an error pointing
     /// to [`Document::to_docx`]. Available with the default `docx` feature.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Docx`] if the document was opened from a legacy `.doc`
+    /// file, if the package was opened with [`DocumentLimits::skip_image_bytes`]
+    /// or unreadable parts that prevented full retention, or if ZIP serialization
+    /// fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> rwml::Result<()> {
+    /// let doc = rwml::Document::try_new()?;
+    /// let saved = doc.save()?;
+    /// assert!(saved.starts_with(b"PK\x03\x04"));
+    /// # Ok(())
+    /// # }
+    /// ```
     #[cfg(feature = "docx")]
     pub fn save(&self) -> Result<Vec<u8>> {
         match &self.backend {
@@ -1669,6 +1847,24 @@ impl Document {
     /// This requires a safely editable `.docx` backend. Legacy `.doc`, incomplete
     /// retained packages, and lossy OPC metadata return the existing editability
     /// error before a session is created.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Docx`] if another edit session is already active on this
+    /// document, if the document is not an editable `.docx` package, or if
+    /// preservation checks fail.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> rwml::Result<()> {
+    /// let mut doc = rwml::Document::try_new()?;
+    /// let mut session = doc.edit_session()?;
+    /// session.set_core_property(rwml::CoreProperty::Title, "Draft")?;
+    /// session.commit()?;
+    /// # Ok(())
+    /// # }
+    /// ```
     #[cfg(feature = "docx")]
     pub fn edit_session(&mut self) -> Result<EditSession<'_>> {
         if self.edit_session_active {
@@ -3558,6 +3754,24 @@ impl Document {
 
     /// Render this document to PDF under caller-supplied [`RenderOptions`].
     /// Available with the `render` feature.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Render`] if rendering exceeds the configured
+    /// [`RenderLimits`], if PDF serialization fails, or if strict font mode
+    /// rejects missing glyphs.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn main() -> rwml::Result<()> {
+    /// let bytes = std::fs::read("report.docx").unwrap();
+    /// let doc = rwml::Document::open(&bytes)?;
+    /// let pdf = doc.to_pdf_with_options(&rwml::RenderOptions::new().with_max_pages(20))?;
+    /// assert!(pdf.starts_with(b"%PDF"));
+    /// # Ok(())
+    /// # }
+    /// ```
     #[cfg(feature = "render")]
     pub fn to_pdf_with_options(&self, options: &RenderOptions) -> Result<Vec<u8>> {
         self.to_pdf_with_options_and_report(options)

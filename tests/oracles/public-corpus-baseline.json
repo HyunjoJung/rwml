@@ -1,0 +1,38 @@
+{
+  "as_of": "2026-12-27",
+  "corpus": {
+    "by_ext": {
+      ".doc": {
+        "failed": 25,
+        "opened": 134,
+        "total": 159
+      },
+      ".docx": {
+        "failed": 16,
+        "opened": 152,
+        "total": 168
+      }
+    },
+    "expected_rejections": 41,
+    "failed": 41,
+    "opened": 286,
+    "total": 327,
+    "unexpected_accepts": 0,
+    "unexpected_failures": 0
+  },
+  "schema": "rwml.public-corpus-baseline.v1",
+  "sources": {
+    "apache-poi": {
+      "license": "Apache-2.0",
+      "path": "test-data/document",
+      "ref": "aa268199243921dd0d9e1dc8d96cc06331280c94",
+      "repo": "apache/poi"
+    },
+    "python-docx": {
+      "license": "MIT",
+      "path": "features/steps/test_files",
+      "ref": "e45454602b53e8e572b179ccf1c91093ec9f4ed7",
+      "repo": "python-openxml/python-docx"
+    }
+  }
+}

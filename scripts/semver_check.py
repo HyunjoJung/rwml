@@ -37,6 +37,7 @@ RUSTDOC_FLAGS = (
 FEATURE_SETS = {
     "default-features": [],
     "all-features": ["--all-features"],
+    "no-default-features": ["--no-default-features"],
 }
 
 

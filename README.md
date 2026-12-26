@@ -238,6 +238,14 @@ cargo test --test public_corpus
 cargo test --features render --test public_corpus
 ```
 
+<!-- public-corpus-summary:en:start -->
+**External public corpus (2026-12-27):** 327 pinned Word files
+(159 `.doc`, 168 `.docx` from Apache POI
+and `python-docx`), 286 opened, 41 explicit
+expected rejections, 0 unexpected failures, and
+0 unexpected accepts (`rwml corpus-report`).
+<!-- public-corpus-summary:en:end -->
+
 Pull-request CI adds the feature/MSRV matrix, formatting, strict Clippy,
 documentation, dependency audit, fuzz-target build, WASM smoke tests, and
 Python release-tooling tests. Tag-only release validation adds release-mode

@@ -41,6 +41,49 @@ and [`corpus/public/ATTRIBUTION.md`](../corpus/public/ATTRIBUTION.md):
 | Package-preserving edit interop | All 21 public `.docx` fixtures run through passthrough `save()` and `add_image_png()` | `cargo run --locked --example validate_edit --features docx -- corpus/public <outdir>` + `python3 scripts/validate_edit_check.py corpus/public <outdir>` (checks byte-identical passthrough parts and opens every output in `python-docx 1.2.0`) |
 | Release-mode performance smoke | Public performance regression suite | `cargo test --release --test performance --locked -- --ignored --nocapture` |
 
+## External pinned public corpus baseline
+
+In addition to the checked-in fixtures under `corpus/public/`, CI (`public-parity`)
+fetches redistributable external Word corpora at immutable upstream commits,
+runs `rwml corpus-report`, and verifies exact counts and documentation sync via
+`scripts/verify_public_baseline.py`:
+
+<!-- public-corpus-baseline:start -->
+**External pinned public corpus (2026-12-27).** The pinned fetch recipe
+(`scripts/fetch-public-corpus.py`) downloads 327 redistributable Word
+files (159 `.doc` and 168 `.docx`) at
+immutable upstream commits into gitignored `local/public-corpus/`.
+`rwml corpus-report` opens 286 files (134 `.doc`,
+152 `.docx`); the remaining 41 are
+explicit expected rejections recorded in `tests/oracles/public-corpus-expectations.json`
+(encrypted/obfuscated files, Word 6/95 inputs, non-Word/corrupt containers, or malformed
+streams). Unexpected failures: 0; unexpected accepts: 0.
+
+| Source | Pinned upstream path | License |
+|---|---|---|
+| `apache-poi` | `apache/poi@aa2681992439` (`test-data/document`) | Apache-2.0 |
+| `python-docx` | `python-openxml/python-docx@e45454602b53` (`features/steps/test_files`) | MIT |
+
+| Extension | Total | Opened | Expected rejections |
+|---|---:|---:|---:|
+| `.doc` | 159 | 134 | 25 |
+| `.docx` | 168 | 152 | 16 |
+| **Total** | **327** | **286** | **41** |
+<!-- public-corpus-baseline:end -->
+
+Reproduce locally:
+
+```sh
+python3 scripts/fetch-public-corpus.py
+cargo run --release --bin rwml --locked -- corpus-report local/public-corpus > target/public-corpus-report.json
+python3 scripts/verify_public_baseline.py \
+  --corpus-report target/public-corpus-report.json \
+  --manifest local/public-corpus/manifest.json \
+  --readme README.md \
+  --readme-ko README.ko.md \
+  --validation-doc docs/validation.md
+```
+
 ## Render Oracle (diagnostic pipeline)
 
 Beyond the 21-document release render manifest, `rwml` maintains a diagnostic

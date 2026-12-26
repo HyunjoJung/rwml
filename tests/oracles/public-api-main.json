@@ -1,0 +1,2308 @@
+{
+  "crate": "rwml",
+  "generator": {
+    "rust_toolchain": "1.92.0",
+    "script": "scripts/check_public_api.py",
+    "surface": "all-features rustdoc public module indexes"
+  },
+  "items": [
+    {
+      "declaration": "pub enum Align { Left, Center, Right, Justify, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::Align",
+      "trait_implementations": [
+        "impl Clone for Align",
+        "impl Copy for Align",
+        "impl Debug for Align",
+        "impl Default for Align",
+        "impl Eq for Align",
+        "impl PartialEq for Align",
+        "impl StructuralPartialEq for Align"
+      ]
+    },
+    {
+      "declaration": "pub struct AuthoredComment { pub text: String, pub author: Option<String>, pub initials: Option<String>, pub date: Option<String>, pub parent_comment_id: Option<String>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::AuthoredComment",
+      "trait_implementations": [
+        "impl Clone for AuthoredComment",
+        "impl Debug for AuthoredComment",
+        "impl Default for AuthoredComment",
+        "impl Eq for AuthoredComment",
+        "impl From<CommentBuilder> for AuthoredComment",
+        "impl PartialEq for AuthoredComment",
+        "impl StructuralPartialEq for AuthoredComment"
+      ]
+    },
+    {
+      "declaration": "pub struct AuthoredContentControl { pub alias: Option<String>, pub tag: Option<String>, pub data_binding_xpath: Option<String>, pub data_binding_store_item_id: Option<String>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::AuthoredContentControl",
+      "trait_implementations": [
+        "impl Clone for AuthoredContentControl",
+        "impl Debug for AuthoredContentControl",
+        "impl Default for AuthoredContentControl",
+        "impl Eq for AuthoredContentControl",
+        "impl From<ContentControlBuilder> for AuthoredContentControl",
+        "impl PartialEq for AuthoredContentControl",
+        "impl StructuralPartialEq for AuthoredContentControl"
+      ]
+    },
+    {
+      "declaration": "pub struct AuthoredNote { pub kind: NoteKind, pub text: String, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::AuthoredNote",
+      "trait_implementations": [
+        "impl Clone for AuthoredNote",
+        "impl Debug for AuthoredNote",
+        "impl Eq for AuthoredNote",
+        "impl PartialEq for AuthoredNote",
+        "impl StructuralPartialEq for AuthoredNote"
+      ]
+    },
+    {
+      "declaration": "pub struct AuthoredRevision { pub kind: RevisionKind, pub author: Option<String>, pub date: Option<String>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::AuthoredRevision",
+      "trait_implementations": [
+        "impl Clone for AuthoredRevision",
+        "impl Debug for AuthoredRevision",
+        "impl Default for AuthoredRevision",
+        "impl Eq for AuthoredRevision",
+        "impl From<RevisionBuilder> for AuthoredRevision",
+        "impl PartialEq for AuthoredRevision",
+        "impl StructuralPartialEq for AuthoredRevision"
+      ]
+    },
+    {
+      "declaration": "pub enum Block { Paragraph(Paragraph), Table(Table), Image(Image), Chart(Chart), PageBreak, SectionBreak(SectionSetup), }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::Block",
+      "trait_implementations": [
+        "impl Clone for Block",
+        "impl Debug for Block",
+        "impl PartialEq for Block",
+        "impl StructuralPartialEq for Block"
+      ]
+    },
+    {
+      "declaration": "#[non_exhaustive]pub struct BodyBlockInfo { pub index: usize, pub kind: BodyBlockKind, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::BodyBlockInfo",
+      "trait_implementations": [
+        "impl Clone for BodyBlockInfo",
+        "impl Copy for BodyBlockInfo",
+        "impl Debug for BodyBlockInfo",
+        "impl Eq for BodyBlockInfo",
+        "impl PartialEq for BodyBlockInfo",
+        "impl StructuralPartialEq for BodyBlockInfo"
+      ]
+    },
+    {
+      "declaration": "#[non_exhaustive]pub enum BodyBlockKind { Paragraph, Table, ContentControl, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::BodyBlockKind",
+      "trait_implementations": [
+        "impl Clone for BodyBlockKind",
+        "impl Copy for BodyBlockKind",
+        "impl Debug for BodyBlockKind",
+        "impl Eq for BodyBlockKind",
+        "impl PartialEq for BodyBlockKind",
+        "impl StructuralPartialEq for BodyBlockKind"
+      ]
+    },
+    {
+      "declaration": "pub struct Cell { pub blocks: Vec<Block>, pub row_span: u16, pub col_span: u16, pub is_header: bool, pub shading: Option<Color>, pub valign: VCell, pub width_pct: Option<f32>, pub margins: Option<CellMargins>, }",
+      "inherent_items": [
+        "pub fn text(&self) -> String"
+      ],
+      "kind": "struct",
+      "path": "rwml::Cell",
+      "trait_implementations": [
+        "impl Clone for Cell",
+        "impl Debug for Cell",
+        "impl Default for Cell",
+        "impl From<CellBuilder> for Cell",
+        "impl PartialEq for Cell",
+        "impl StructuralPartialEq for Cell"
+      ]
+    },
+    {
+      "declaration": "pub struct CellBuilder { /* private fields */ }",
+      "inherent_items": [
+        "pub fn blocks<I>(self, blocks: I) -> Selfwhere I: IntoIterator<Item = Block>,",
+        "pub fn build(self) -> Cell",
+        "pub fn col_span(self, span: u16) -> Self",
+        "pub fn header(self) -> Self",
+        "pub fn margins_twips(self, top: u32, right: u32, bottom: u32, left: u32) -> Self",
+        "pub fn new() -> Self",
+        "pub fn paragraph(self, text: impl Into<String>) -> Self",
+        "pub fn paragraph_runs<I>(self, runs: I) -> Selfwhere I: IntoIterator<Item = Run>,",
+        "pub fn push_block(self, block: Block) -> Self",
+        "pub fn rich_paragraph<P>(self, paragraph: P) -> Selfwhere P: Into<Paragraph>,",
+        "pub fn rich_table<T>(self, table: T) -> Selfwhere T: Into<Table>,",
+        "pub fn row_span(self, span: u16) -> Self",
+        "pub fn shading(self, color: Color) -> Self",
+        "pub fn text(text: impl Into<String>) -> Self",
+        "pub fn valign(self, valign: VCell) -> Self",
+        "pub fn width_pct(self, width_pct: f32) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::CellBuilder",
+      "trait_implementations": [
+        "impl Clone for CellBuilder",
+        "impl Debug for CellBuilder",
+        "impl Default for CellBuilder",
+        "impl From<CellBuilder> for Cell",
+        "impl PartialEq for CellBuilder",
+        "impl StructuralPartialEq for CellBuilder"
+      ]
+    },
+    {
+      "declaration": "pub struct CellMargins { pub top: u32, pub right: u32, pub bottom: u32, pub left: u32, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::CellMargins",
+      "trait_implementations": [
+        "impl Clone for CellMargins",
+        "impl Copy for CellMargins",
+        "impl Debug for CellMargins",
+        "impl Default for CellMargins",
+        "impl Eq for CellMargins",
+        "impl PartialEq for CellMargins",
+        "impl StructuralPartialEq for CellMargins"
+      ]
+    },
+    {
+      "declaration": "pub struct CharProps { pub bold: bool, pub italic: bool, pub underline: bool, pub strike: bool, pub hidden: bool, pub font: Option<String>, pub size_half_pt: Option<u16>, pub color: Option<Color>, pub highlight: Option<String>, pub vert_align: VertAlign, pub small_caps: bool, pub caps: bool, pub rtl: bool, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::CharProps",
+      "trait_implementations": [
+        "impl Clone for CharProps",
+        "impl Debug for CharProps",
+        "impl Default for CharProps",
+        "impl Eq for CharProps",
+        "impl PartialEq for CharProps",
+        "impl StructuralPartialEq for CharProps"
+      ]
+    },
+    {
+      "declaration": "pub struct Chart { pub kind: ChartKind, pub title: Option<String>, pub categories: Vec<String>, pub series: Vec<ChartSeries>, pub width_px: Option<u32>, pub height_px: Option<u32>, pub alt: Option<String>, pub wireframe: bool, pub shape: ChartShape, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::Chart",
+      "trait_implementations": [
+        "impl Clone for Chart",
+        "impl Debug for Chart",
+        "impl Default for Chart",
+        "impl From<ChartBuilder> for Chart",
+        "impl PartialEq for Chart",
+        "impl StructuralPartialEq for Chart"
+      ]
+    },
+    {
+      "declaration": "pub struct ChartBuilder { /* private fields */ }",
+      "inherent_items": [
+        "pub fn alt(self, alt: impl Into<String>) -> Self",
+        "pub fn area() -> Self",
+        "pub fn area_3d() -> Self",
+        "pub fn bar() -> Self",
+        "pub fn bar_3d() -> Self",
+        "pub fn bar_of_pie() -> Self",
+        "pub fn box_whisker() -> Self",
+        "pub fn bubble() -> Self",
+        "pub fn bubble_3d() -> Self",
+        "pub fn bubble_series<I, V, J, S>( self, name: impl Into<String>, values: I, bubble_sizes: J, ) -> Selfwhere I: IntoIterator<Item = V>, V: Into<f64>, J: IntoIterator<Item = S>, S: Into<f64>,",
+        "pub fn build(self) -> Chart",
+        "pub fn categories<I, S>(self, categories: I) -> Selfwhere I: IntoIterator<Item = S>, S: Into<String>,",
+        "pub fn column() -> Self",
+        "pub fn column_3d() -> Self",
+        "pub fn doughnut() -> Self",
+        "pub fn exploded_doughnut() -> Self",
+        "pub fn exploded_pie() -> Self",
+        "pub fn exploded_pie_3d() -> Self",
+        "pub fn filled_radar() -> Self",
+        "pub fn from_chart(chart: Chart) -> Self",
+        "pub fn funnel() -> Self",
+        "pub fn height_px(self, height_px: u32) -> Self",
+        "pub fn histogram() -> Self",
+        "pub fn line() -> Self",
+        "pub fn line_3d() -> Self",
+        "pub fn line_no_markers() -> Self",
+        "pub fn percent_stacked_area() -> Self",
+        "pub fn percent_stacked_area_3d() -> Self",
+        "pub fn percent_stacked_bar() -> Self",
+        "pub fn percent_stacked_bar_3d() -> Self",
+        "pub fn percent_stacked_column() -> Self",
+        "pub fn percent_stacked_column_3d() -> Self",
+        "pub fn percent_stacked_line() -> Self",
+        "pub fn pie() -> Self",
+        "pub fn pie_3d() -> Self",
+        "pub fn pie_of_pie() -> Self",
+        "pub fn radar() -> Self",
+        "pub fn radar_with_markers() -> Self",
+        "pub fn scatter() -> Self",
+        "pub fn scatter_lines() -> Self",
+        "pub fn scatter_markers() -> Self",
+        "pub fn scatter_smooth() -> Self",
+        "pub fn scatter_smooth_no_markers() -> Self",
+        "pub fn series<I, V>(self, name: impl Into<String>, values: I) -> Selfwhere I: IntoIterator<Item = V>, V: Into<f64>,",
+        "pub fn shape(self, shape: ChartShape) -> Self",
+        "pub fn size_px(self, width_px: u32, height_px: u32) -> Self",
+        "pub fn smooth_line() -> Self",
+        "pub fn stacked_area() -> Self",
+        "pub fn stacked_area_3d() -> Self",
+        "pub fn stacked_bar() -> Self",
+        "pub fn stacked_bar_3d() -> Self",
+        "pub fn stacked_column() -> Self",
+        "pub fn stacked_column_3d() -> Self",
+        "pub fn stacked_line() -> Self",
+        "pub fn stock() -> Self",
+        "pub fn stock_high_low_close() -> Self",
+        "pub fn sunburst() -> Self",
+        "pub fn surface() -> Self",
+        "pub fn surface_3d() -> Self",
+        "pub fn title(self, title: impl Into<String>) -> Self",
+        "pub fn treemap() -> Self",
+        "pub fn waterfall() -> Self",
+        "pub fn width_px(self, width_px: u32) -> Self",
+        "pub fn wireframe(self) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::ChartBuilder",
+      "trait_implementations": [
+        "impl Clone for ChartBuilder",
+        "impl Debug for ChartBuilder",
+        "impl Default for ChartBuilder",
+        "impl From<ChartBuilder> for Chart",
+        "impl PartialEq for ChartBuilder",
+        "impl StructuralPartialEq for ChartBuilder"
+      ]
+    },
+    {
+      "declaration": "pub enum ChartKind { Bar, StackedBar, PercentStackedBar, Bar3D, StackedBar3D, PercentStackedBar3D, Column, StackedColumn, PercentStackedColumn, Column3D, StackedColumn3D, PercentStackedColumn3D, Line, LineNoMarkers, SmoothLine, StackedLine, PercentStackedLine, Line3D, Area, StackedArea, PercentStackedArea, Area3D, StackedArea3D, PercentStackedArea3D, Radar, RadarWithMarkers, FilledRadar, Scatter, ScatterMarkers, ScatterLines, ScatterSmooth, ScatterSmoothNoMarkers, Bubble, Bubble3D, Pie, ExplodedPie, Pie3D, ExplodedPie3D, PieOfPie, BarOfPie, Doughnut, ExplodedDoughnut, Surface, Surface3D, StockHighLowClose, Stock, Waterfall, Treemap, Sunburst, Histogram, BoxWhisker, Funnel, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::ChartKind",
+      "trait_implementations": [
+        "impl Clone for ChartKind",
+        "impl Copy for ChartKind",
+        "impl Debug for ChartKind",
+        "impl Default for ChartKind",
+        "impl Eq for ChartKind",
+        "impl PartialEq for ChartKind",
+        "impl StructuralPartialEq for ChartKind"
+      ]
+    },
+    {
+      "declaration": "pub struct ChartSeries { pub name: String, pub values: Vec<f64>, pub bubble_sizes: Vec<f64>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::ChartSeries",
+      "trait_implementations": [
+        "impl Clone for ChartSeries",
+        "impl Debug for ChartSeries",
+        "impl Default for ChartSeries",
+        "impl PartialEq for ChartSeries",
+        "impl StructuralPartialEq for ChartSeries"
+      ]
+    },
+    {
+      "declaration": "pub enum ChartShape { Box, Cylinder, Cone, ConeToMax, Pyramid, PyramidToMax, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::ChartShape",
+      "trait_implementations": [
+        "impl Clone for ChartShape",
+        "impl Copy for ChartShape",
+        "impl Debug for ChartShape",
+        "impl Default for ChartShape",
+        "impl Eq for ChartShape",
+        "impl PartialEq for ChartShape",
+        "impl StructuralPartialEq for ChartShape"
+      ]
+    },
+    {
+      "declaration": "pub struct Color { pub r: u8, pub g: u8, pub b: u8, }",
+      "inherent_items": [
+        "pub fn rgb(r: u8, g: u8, b: u8) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::Color",
+      "trait_implementations": [
+        "impl Clone for Color",
+        "impl Copy for Color",
+        "impl Debug for Color",
+        "impl Default for Color",
+        "impl Eq for Color",
+        "impl Hash for Color",
+        "impl PartialEq for Color",
+        "impl StructuralPartialEq for Color"
+      ]
+    },
+    {
+      "declaration": "pub struct Comment { pub id: String, pub author: Option<String>, pub initials: Option<String>, pub date: Option<String>, pub parent_comment_id: Option<String>, pub text: String, pub anchor: Option<TextAnchor>, pub resolved: Option<bool>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::Comment",
+      "trait_implementations": [
+        "impl Clone for Comment",
+        "impl Debug for Comment",
+        "impl Default for Comment",
+        "impl Eq for Comment",
+        "impl PartialEq for Comment",
+        "impl StructuralPartialEq for Comment"
+      ]
+    },
+    {
+      "declaration": "pub struct CommentBuilder { /* private fields */ }",
+      "inherent_items": [
+        "pub fn author(self, author: impl Into<String>) -> Self",
+        "pub fn build(self) -> AuthoredComment",
+        "pub fn date(self, date: impl Into<String>) -> Self",
+        "pub fn from_comment(comment: AuthoredComment) -> Self",
+        "pub fn initials(self, initials: impl Into<String>) -> Self",
+        "pub fn new(text: impl Into<String>) -> Self",
+        "pub fn parent_comment_id(self, id: impl Into<String>) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::CommentBuilder",
+      "trait_implementations": [
+        "impl Clone for CommentBuilder",
+        "impl Debug for CommentBuilder",
+        "impl Default for CommentBuilder",
+        "impl Eq for CommentBuilder",
+        "impl From<CommentBuilder> for AuthoredComment",
+        "impl PartialEq for CommentBuilder",
+        "impl StructuralPartialEq for CommentBuilder"
+      ]
+    },
+    {
+      "declaration": "pub struct ContentControlBuilder { /* private fields */ }",
+      "inherent_items": [
+        "pub fn alias(self, alias: impl Into<String>) -> Self",
+        "pub fn build(self) -> AuthoredContentControl",
+        "pub fn data_binding( self, xpath: impl Into<String>, store_item_id: impl Into<String>, ) -> Self",
+        "pub fn from_content_control(control: AuthoredContentControl) -> Self",
+        "pub fn new() -> Self",
+        "pub fn tag(self, tag: impl Into<String>) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::ContentControlBuilder",
+      "trait_implementations": [
+        "impl Clone for ContentControlBuilder",
+        "impl Debug for ContentControlBuilder",
+        "impl Default for ContentControlBuilder",
+        "impl Eq for ContentControlBuilder",
+        "impl From<ContentControlBuilder> for AuthoredContentControl",
+        "impl PartialEq for ContentControlBuilder",
+        "impl StructuralPartialEq for ContentControlBuilder"
+      ]
+    },
+    {
+      "declaration": "#[non_exhaustive]pub enum ContentWarning { TruncatedPart { part: String, byte_offset: usize, }, MalformedPart { part: String, byte_offset: usize, }, UnreadablePart { part: String, reason: String, }, TooDeepPart { part: String, }, UnmappedSymbolCharacters { count: usize, }, OmittedRepeatedHeadersFooters { sections: usize, }, OmittedPictures { count: usize, }, DamagedStream { stream: String, }, OmittedCharts { count: usize, }, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::ContentWarning",
+      "trait_implementations": [
+        "impl Clone for ContentWarning",
+        "impl Debug for ContentWarning",
+        "impl Display for ContentWarning",
+        "impl Eq for ContentWarning",
+        "impl PartialEq for ContentWarning",
+        "impl StructuralPartialEq for ContentWarning"
+      ]
+    },
+    {
+      "declaration": "pub struct CoreProperties { pub title: Option<String>, pub subject: Option<String>, pub creator: Option<String>, pub description: Option<String>, pub keywords: Option<String>, pub category: Option<String>, pub content_status: Option<String>, pub last_modified_by: Option<String>, pub created: Option<String>, pub modified: Option<String>, pub last_printed: Option<String>, pub revision: Option<String>, pub version: Option<String>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::CoreProperties",
+      "trait_implementations": [
+        "impl Clone for CoreProperties",
+        "impl Debug for CoreProperties",
+        "impl Default for CoreProperties",
+        "impl Eq for CoreProperties",
+        "impl PartialEq for CoreProperties",
+        "impl StructuralPartialEq for CoreProperties"
+      ]
+    },
+    {
+      "declaration": "pub enum CoreProperty { Title, Subject, Creator, Description, Keywords, LastModifiedBy, Category, ContentStatus, Created, Modified, LastPrinted, Revision, Version, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::CoreProperty",
+      "trait_implementations": [
+        "impl Clone for CoreProperty",
+        "impl Copy for CoreProperty",
+        "impl Debug for CoreProperty",
+        "impl Eq for CoreProperty",
+        "impl PartialEq for CoreProperty",
+        "impl StructuralPartialEq for CoreProperty"
+      ]
+    },
+    {
+      "declaration": "pub const DEFAULT_MAX_ARCHIVE_ENTRIES: usize = _; // 65_536usize",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::DEFAULT_MAX_ARCHIVE_ENTRIES",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = _; // 536_870_912u64",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::DEFAULT_MAX_DECOMPRESSED_BYTES",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub const DEFAULT_MAX_EXPORT_BYTES: usize = _; // 268_435_456usize",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::DEFAULT_MAX_EXPORT_BYTES",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub const DEFAULT_MAX_PART_BYTES: u64 = _; // 67_108_864u64",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::DEFAULT_MAX_PART_BYTES",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub const DEFAULT_MAX_PDF_BYTES: usize = _; // 268_435_456usize",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::DEFAULT_MAX_PDF_BYTES",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub const DEFAULT_MAX_RENDER_PAGES: usize = 10_000;",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::DEFAULT_MAX_RENDER_PAGES",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub const DEFAULT_MAX_RENDER_TABLE_DEPTH: usize = crate::model::MAX_MODEL_TABLE_DEPTH; // 64usize",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::DEFAULT_MAX_RENDER_TABLE_DEPTH",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub const DEFAULT_MAX_REPEATED_CHART_BYTES: usize = _; // 134_217_728usize",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::DEFAULT_MAX_REPEATED_CHART_BYTES",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub const DEFAULT_MAX_REPEATED_HEADER_FOOTER_BYTES: usize = _; // 134_217_728usize",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::DEFAULT_MAX_REPEATED_HEADER_FOOTER_BYTES",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub const DEFAULT_MAX_REPEATED_PICTURE_BYTES: usize = _; // 536_870_912usize",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::DEFAULT_MAX_REPEATED_PICTURE_BYTES",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub const DEFAULT_MAX_TEXT_BYTES: usize = _; // 268_435_456usize",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::DEFAULT_MAX_TEXT_BYTES",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub const DEFAULT_MAX_TOTAL_MEDIA_BYTES: u64 = _; // 268_435_456u64",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::DEFAULT_MAX_TOTAL_MEDIA_BYTES",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub const DEFAULT_MAX_XML_GENERAL_REFS: usize = _; // 1_048_576usize",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::DEFAULT_MAX_XML_GENERAL_REFS",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub const DOCUMENT_REPORT_SCHEMA_VERSION: u32 = 1;",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::DOCUMENT_REPORT_SCHEMA_VERSION",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub struct DocBuilder { /* private fields */ }",
+      "inherent_items": [
+        "pub fn build(self) -> DocModel",
+        "pub fn bullet_list<I, S>(self, items: I) -> Selfwhere I: IntoIterator<Item = S>, S: Into<String>,",
+        "pub fn bullet_list_level<I, S>(self, level: u8, items: I) -> Selfwhere I: IntoIterator<Item = S>, S: Into<String>,",
+        "pub fn category(self, category: impl Into<String>) -> Self",
+        "pub fn chart<C>(self, chart: C) -> Selfwhere C: Into<Chart>,",
+        "pub fn clear_footer(self) -> Self",
+        "pub fn clear_header(self) -> Self",
+        "pub fn clear_header_footer(self) -> Self",
+        "pub fn columns(self, columns: u16) -> Self",
+        "pub fn content_status(self, content_status: impl Into<String>) -> Self",
+        "pub fn created(self, created: impl Into<String>) -> Self",
+        "pub fn creator(self, creator: impl Into<String>) -> Self",
+        "pub fn custom_property( self, name: impl Into<String>, value: impl Into<String>, ) -> Self",
+        "pub fn custom_xml_item( self, store_item_id: impl Into<String>, xml: impl Into<String>, ) -> Self",
+        "pub fn description(self, description: impl Into<String>) -> Self",
+        "pub fn doc_grid_lines(self, line_pitch: u32) -> Self",
+        "pub fn doc_grid_lines_and_chars( self, line_pitch: u32, character_space: u32, ) -> Self",
+        "pub fn doc_grid_snap_to_chars(self, character_space: u32) -> Self",
+        "pub fn document_id(self, id: impl Into<String>) -> Self",
+        "pub fn even_footer(self, text: impl Into<String>) -> Self",
+        "pub fn even_footer_runs<I>(self, runs: I) -> Selfwhere I: IntoIterator<Item = Run>,",
+        "pub fn even_header(self, text: impl Into<String>) -> Self",
+        "pub fn even_header_runs<I>(self, runs: I) -> Selfwhere I: IntoIterator<Item = Run>,",
+        "pub fn field( self, instruction: impl Into<String>, result: impl Into<String>, ) -> Self",
+        "pub fn first_footer(self, text: impl Into<String>) -> Self",
+        "pub fn first_footer_runs<I>(self, runs: I) -> Selfwhere I: IntoIterator<Item = Run>,",
+        "pub fn first_header(self, text: impl Into<String>) -> Self",
+        "pub fn first_header_runs<I>(self, runs: I) -> Selfwhere I: IntoIterator<Item = Run>,",
+        "pub fn footer(self, text: impl Into<String>) -> Self",
+        "pub fn footer_runs<I>(self, runs: I) -> Selfwhere I: IntoIterator<Item = Run>,",
+        "pub fn from_model(model: DocModel) -> Self",
+        "pub fn header(self, text: impl Into<String>) -> Self",
+        "pub fn header_runs<I>(self, runs: I) -> Selfwhere I: IntoIterator<Item = Run>,",
+        "pub fn heading(self, level: u8, text: impl Into<String>) -> Self",
+        "pub fn heading_runs<I>(self, level: u8, runs: I) -> Selfwhere I: IntoIterator<Item = Run>,",
+        "pub fn hyperlink(self, text: impl Into<String>, url: impl Into<String>) -> Self",
+        "pub fn image(self, bytes: Vec<u8>, mime: impl Into<String>) -> Self",
+        "pub fn keywords(self, keywords: impl Into<String>) -> Self",
+        "pub fn landscape(self) -> Self",
+        "pub fn last_modified_by(self, last_modified_by: impl Into<String>) -> Self",
+        "pub fn last_printed(self, last_printed: impl Into<String>) -> Self",
+        "pub fn list<I, S>(self, items: I, ordered: bool) -> Selfwhere I: IntoIterator<Item = S>, S: Into<String>,",
+        "pub fn list_level<I, S>(self, items: I, ordered: bool, level: u8) -> Selfwhere I: IntoIterator<Item = S>, S: Into<String>,",
+        "pub fn margins_each_pt( self, top_pt: f32, right_pt: f32, bottom_pt: f32, left_pt: f32, ) -> Self",
+        "pub fn margins_pt(self, margin_pt: f32) -> Self",
+        "pub fn modified(self, modified: impl Into<String>) -> Self",
+        "pub fn new() -> Self",
+        "pub fn no_page_numbers(self) -> Self",
+        "pub fn numbered_list<I, S>(self, items: I) -> Selfwhere I: IntoIterator<Item = S>, S: Into<String>,",
+        "pub fn numbered_list_level<I, S>(self, level: u8, items: I) -> Selfwhere I: IntoIterator<Item = S>, S: Into<String>,",
+        "pub fn page_break(self) -> Self",
+        "pub fn page_number_format(self, format: PageNumberFormat) -> Self",
+        "pub fn page_number_start(self, start: u32) -> Self",
+        "pub fn page_numbers(self) -> Self",
+        "pub fn page_setup(self, page: PageSetup) -> Self",
+        "pub fn page_size_pt(self, width_pt: f32, height_pt: f32) -> Self",
+        "pub fn paragraph(self, text: impl Into<String>) -> Self",
+        "pub fn paragraph_runs<I>(self, runs: I) -> Selfwhere I: IntoIterator<Item = Run>,",
+        "pub fn paragraph_style<S>(self, style: S) -> Selfwhere S: Into<ParagraphStyle>,",
+        "pub fn push_block(self, block: Block) -> Self",
+        "pub fn push_even_footer_block(self, block: Block) -> Self",
+        "pub fn push_even_header_block(self, block: Block) -> Self",
+        "pub fn push_first_footer_block(self, block: Block) -> Self",
+        "pub fn push_first_header_block(self, block: Block) -> Self",
+        "pub fn push_footer_block(self, block: Block) -> Self",
+        "pub fn push_header_block(self, block: Block) -> Self",
+        "pub fn revision(self, revision: impl Into<String>) -> Self",
+        "pub fn rich_image<I>(self, image: I) -> Selfwhere I: Into<Image>,",
+        "pub fn rich_paragraph<P>(self, paragraph: P) -> Selfwhere P: Into<Paragraph>,",
+        "pub fn rich_table<T>(self, table: T) -> Selfwhere T: Into<Table>,",
+        "pub fn section_break(self) -> Self",
+        "pub fn section_break_even_page(self) -> Self",
+        "pub fn section_break_odd_page(self) -> Self",
+        "pub fn subject(self, subject: impl Into<String>) -> Self",
+        "pub fn table<R, C, S>(self, rows: R) -> Selfwhere R: IntoIterator<Item = C>, C: IntoIterator<Item = S>, S: Into<String>,",
+        "pub fn table_with_header<R, C, S>(self, rows: R) -> Selfwhere R: IntoIterator<Item = C>, C: IntoIterator<Item = S>, S: Into<String>,",
+        "pub fn table_with_header_rows<R, C, S>( self, rows: R, header_rows: usize, ) -> Selfwhere R: IntoIterator<Item = C>, C: IntoIterator<Item = S>, S: Into<String>,",
+        "pub fn text_direction(self, direction: TextDirection) -> Self",
+        "pub fn title(self, title: impl Into<String>) -> Self",
+        "pub fn title_page(self) -> Self",
+        "pub fn toc_heading_range(self, start: u8, end: u8) -> Self",
+        "pub fn version(self, version: impl Into<String>) -> Self",
+        "pub fn web_extension_task_pane( self, extension_id: impl Into<String>, reference_id: impl Into<String>, version: impl Into<String>, store: impl Into<String>, store_type: impl Into<String>, ) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::DocBuilder",
+      "trait_implementations": [
+        "impl Clone for DocBuilder",
+        "impl Debug for DocBuilder",
+        "impl Default for DocBuilder",
+        "impl From<DocBuilder> for DocModel",
+        "impl PartialEq for DocBuilder",
+        "impl StructuralPartialEq for DocBuilder"
+      ]
+    },
+    {
+      "declaration": "pub struct DocGrid { pub grid_type: DocGridType, pub line_pitch: Option<u32>, pub character_space: Option<u32>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::DocGrid",
+      "trait_implementations": [
+        "impl Clone for DocGrid",
+        "impl Copy for DocGrid",
+        "impl Debug for DocGrid",
+        "impl Eq for DocGrid",
+        "impl PartialEq for DocGrid",
+        "impl StructuralPartialEq for DocGrid"
+      ]
+    },
+    {
+      "declaration": "pub enum DocGridType { Default, Lines, LinesAndChars, SnapToChars, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::DocGridType",
+      "trait_implementations": [
+        "impl Clone for DocGridType",
+        "impl Copy for DocGridType",
+        "impl Debug for DocGridType",
+        "impl Eq for DocGridType",
+        "impl PartialEq for DocGridType",
+        "impl StructuralPartialEq for DocGridType"
+      ]
+    },
+    {
+      "declaration": "pub struct DocMeta { pub codepage: u16, pub lid: u16, pub stats: Stats, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::DocMeta",
+      "trait_implementations": [
+        "impl Clone for DocMeta",
+        "impl Debug for DocMeta",
+        "impl Default for DocMeta",
+        "impl PartialEq for DocMeta",
+        "impl StructuralPartialEq for DocMeta"
+      ]
+    },
+    {
+      "declaration": "pub struct DocModel { pub blocks: Vec<Block>, pub regions: Vec<SourceRegion>, pub meta: DocMeta, pub custom_properties: BTreeMap<String, String>, pub custom_xml_items: Vec<CustomXmlItem>, pub setup: DocSetup, }",
+      "inherent_items": [
+        "pub fn source_region_blocks(&self, region: &SourceRegion) -> &[Block]",
+        "pub fn source_region_kind_text(&self, kind: SourceRegionKind) -> String",
+        "pub fn source_region_text(&self, region: &SourceRegion) -> String",
+        "pub fn source_regions( &self, kind: SourceRegionKind, ) -> impl Iterator<Item = &SourceRegion>"
+      ],
+      "kind": "struct",
+      "path": "rwml::DocModel",
+      "trait_implementations": [
+        "impl Clone for DocModel",
+        "impl Debug for DocModel",
+        "impl Default for DocModel",
+        "impl From<DocBuilder> for DocModel",
+        "impl PartialEq for DocModel",
+        "impl StructuralPartialEq for DocModel"
+      ]
+    },
+    {
+      "declaration": "pub struct DocSetup { pub page: PageSetup, pub styles: Vec<ParagraphStyle>, pub header: Vec<Block>, pub first_header: Vec<Block>, pub even_header: Vec<Block>, pub footer: Vec<Block>, pub first_footer: Vec<Block>, pub even_footer: Vec<Block>, pub title_page: bool, pub page_numbers: bool, pub page_number_start: Option<u32>, pub page_number_format: Option<PageNumberFormat>, pub columns: Option<u16>, pub text_direction: Option<TextDirection>, pub doc_grid: Option<DocGrid>, pub document_id: Option<String>, pub web_extension_task_panes: Vec<WebExtensionTaskPane>, pub title: Option<String>, pub subject: Option<String>, pub creator: Option<String>, pub description: Option<String>, pub keywords: Option<String>, pub category: Option<String>, pub content_status: Option<String>, pub last_modified_by: Option<String>, pub created: Option<String>, pub modified: Option<String>, pub last_printed: Option<String>, pub revision: Option<String>, pub version: Option<String>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::DocSetup",
+      "trait_implementations": [
+        "impl Clone for DocSetup",
+        "impl Debug for DocSetup",
+        "impl Default for DocSetup",
+        "impl From<&DocSetup> for SectionSetup",
+        "impl PartialEq for DocSetup",
+        "impl StructuralPartialEq for DocSetup"
+      ]
+    },
+    {
+      "declaration": "pub struct Document { /* private fields */ }",
+      "inherent_items": [
+        "pub fn accept_all_revisions(&mut self) -> Result<usize>",
+        "pub fn add_comment_on_text( &mut self, anchor_text: &str, comment_text: &str, author: &str, ) -> Result<String>",
+        "pub fn add_endnote_on_text( &mut self, anchor_text: &str, note_text: &str, ) -> Result<String>",
+        "pub fn add_footnote_on_text( &mut self, anchor_text: &str, note_text: &str, ) -> Result<String>",
+        "pub fn add_image_bmp(&mut self, bmp: &[u8], name: &str) -> Result<()>",
+        "pub fn add_image_gif(&mut self, gif: &[u8], name: &str) -> Result<()>",
+        "pub fn add_image_jpeg(&mut self, jpeg: &[u8], name: &str) -> Result<()>",
+        "pub fn add_image_png(&mut self, png: &[u8], name: &str) -> Result<()>",
+        "pub fn add_image_tiff(&mut self, tiff: &[u8], name: &str) -> Result<()>",
+        "pub fn add_image_webp(&mut self, webp: &[u8], name: &str) -> Result<()>",
+        "pub fn annotation_text(&self) -> String",
+        "pub fn body_blocks(&self) -> Result<Vec<BodyBlockInfo>>",
+        "pub fn char_count(&self) -> usize",
+        "pub fn comments(&self) -> Vec<Comment>",
+        "pub fn content_warnings(&self) -> Vec<ContentWarning>",
+        "pub fn core_properties(&self) -> CoreProperties",
+        "pub fn edit_capability(&self) -> EditCapability",
+        "pub fn edit_session(&mut self) -> Result<EditSession<'_>>",
+        "pub fn edited_parts(&self) -> Vec<String>",
+        "pub fn endnote_text(&self) -> String",
+        "pub fn fields(&self) -> Vec<Field>",
+        "pub fn fields_in_part(&self, part_name: &str) -> Result<Vec<Field>>",
+        "pub fn fields_with_context(&self, context: &FieldContext) -> Vec<Field>",
+        "pub fn fill_content_control_by_tag( &mut self, tag: &str, text: &str, ) -> Result<usize>",
+        "pub fn fill_content_controls_by_tag<I, K, V>( &mut self, values: I, ) -> Result<usize>where I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>,",
+        "pub fn fill_template_fields<I, K, V>(&mut self, values: I) -> Result<usize>where I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>,",
+        "pub fn floating_shapes(&self) -> Vec<FloatingShape>",
+        "pub fn footnote_text(&self) -> String",
+        "pub fn header_footers(&self) -> Vec<HeaderFooter>",
+        "pub fn header_text(&self) -> String",
+        "pub fn images(&self) -> Vec<Image>",
+        "pub fn insert_body_paragraph( &mut self, block_index: usize, text: &str, ) -> Result<()>",
+        "pub fn is_complex(&self) -> bool",
+        "pub fn layout_pages_with_fonts(&self, fonts: &[Vec<u8>]) -> Result<LayoutPages>",
+        "pub fn main_text(&self) -> String",
+        "pub fn main_text_with_revision_view(&self, view: RevisionView) -> String",
+        "pub fn model(&self) -> DocModel",
+        "pub fn move_body_block( &mut self, from_index: usize, to_index: usize, ) -> Result<()>",
+        "pub fn new() -> Self",
+        "pub fn notes(&self) -> Vec<Note>",
+        "pub fn open(bytes: &[u8]) -> Result<Self>",
+        "pub fn open_with_limits(bytes: &[u8], limits: &DocumentLimits) -> Result<Self>",
+        "pub fn open_with_options(bytes: &[u8], options: &OpenOptions) -> Result<Self>",
+        "pub fn refresh_read_view(&mut self) -> Result<()>",
+        "pub fn reject_all_revisions(&mut self) -> Result<usize>",
+        "pub fn remove_body_block(&mut self, block_index: usize) -> Result<()>",
+        "pub fn replace_body_text(&mut self, old: &str, new: &str) -> Result<usize>",
+        "pub fn replace_header_footer_text( &mut self, old: &str, new: &str, ) -> Result<usize>",
+        "pub fn replace_image_bmp(&mut self, bmp: &[u8], name: &str) -> Result<()>",
+        "pub fn replace_image_gif(&mut self, gif: &[u8], name: &str) -> Result<()>",
+        "pub fn replace_image_jpeg(&mut self, jpeg: &[u8], name: &str) -> Result<()>",
+        "pub fn replace_image_png(&mut self, png: &[u8], name: &str) -> Result<()>",
+        "pub fn replace_image_tiff(&mut self, tiff: &[u8], name: &str) -> Result<()>",
+        "pub fn replace_image_webp(&mut self, webp: &[u8], name: &str) -> Result<()>",
+        "pub fn replace_note_text(&mut self, old: &str, new: &str) -> Result<usize>",
+        "pub fn replace_text_in_part( &mut self, part_name: &str, old: &str, new: &str, ) -> Result<usize>",
+        "pub fn report(&self) -> DocumentReport",
+        "pub fn revisions(&self) -> Vec<Revision>",
+        "pub fn save(&self) -> Result<Vec<u8>>",
+        "pub fn set_comment_text(&mut self, comment_id: &str, text: &str) -> Result<()>",
+        "pub fn set_core_property( &mut self, property: CoreProperty, value: &str, ) -> Result<()>",
+        "pub fn set_field_result( &mut self, field_index: usize, result: &str, ) -> Result<()>",
+        "pub fn set_field_result_in_part( &mut self, part_name: &str, field_index: usize, result: &str, ) -> Result<()>",
+        "pub fn set_hyperlink_target( &mut self, hyperlink_index: usize, target: &str, ) -> Result<()>",
+        "pub fn set_table_cell_text( &mut self, table_index: usize, row_index: usize, cell_index: usize, text: &str, ) -> Result<()>",
+        "pub fn text(&self) -> String",
+        "pub fn text_box_text(&self) -> String",
+        "pub fn text_boxes(&self) -> Vec<TextBox>",
+        "pub fn to_docx(&self) -> Vec<u8> \u24d8",
+        "pub fn to_html(&self) -> String",
+        "pub fn to_html_with_max_bytes(&self, max_bytes: usize) -> Result<String>",
+        "pub fn to_markdown(&self) -> String",
+        "pub fn to_markdown_with_max_bytes(&self, max_bytes: usize) -> Result<String>",
+        "pub fn to_pdf(&self) -> Vec<u8> \u24d8",
+        "pub fn to_pdf_with_fonts(&self, fonts: &[Vec<u8>]) -> Vec<u8> \u24d8",
+        "pub fn to_pdf_with_fonts_and_report(&self, fonts: &[Vec<u8>]) -> RenderedPdf",
+        "pub fn to_pdf_with_options(&self, options: &RenderOptions) -> Result<Vec<u8>>",
+        "pub fn to_pdf_with_options_and_report( &self, options: &RenderOptions, ) -> Result<RenderedPdf>",
+        "pub fn to_pdf_with_report(&self) -> RenderedPdf",
+        "pub fn try_new() -> Result<Self>",
+        "pub fn try_to_pdf(&self) -> Result<Vec<u8>>",
+        "pub fn try_to_pdf_with_fixed_fonts_and_report( &self, fonts: &[Vec<u8>], ) -> Result<RenderedPdf>",
+        "pub fn try_to_pdf_with_fonts(&self, fonts: &[Vec<u8>]) -> Result<Vec<u8>>",
+        "pub fn try_to_pdf_with_fonts_and_report( &self, fonts: &[Vec<u8>], ) -> Result<RenderedPdf>",
+        "pub fn try_to_pdf_with_report(&self) -> Result<RenderedPdf>"
+      ],
+      "kind": "struct",
+      "path": "rwml::Document",
+      "trait_implementations": [
+        "impl Debug for Document",
+        "impl Default for Document"
+      ]
+    },
+    {
+      "declaration": "pub enum DocumentFormat { Doc, Docx, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::DocumentFormat",
+      "trait_implementations": [
+        "impl Clone for DocumentFormat",
+        "impl Copy for DocumentFormat",
+        "impl Debug for DocumentFormat",
+        "impl Eq for DocumentFormat",
+        "impl PartialEq for DocumentFormat",
+        "impl StructuralPartialEq for DocumentFormat"
+      ]
+    },
+    {
+      "declaration": "#[non_exhaustive]pub struct DocumentLimits { pub max_decompressed_bytes: u64, pub max_part_bytes: u64, pub max_archive_entries: usize, pub max_text_bytes: usize, pub max_xml_general_refs: usize, pub skip_image_bytes: bool, pub max_total_media_bytes: u64, pub max_repeated_header_footer_bytes: usize, pub max_repeated_picture_bytes: usize, pub max_repeated_chart_bytes: usize, }",
+      "inherent_items": [
+        "pub fn new() -> Self",
+        "pub fn with_max_archive_entries(self, entries: usize) -> Self",
+        "pub fn with_max_decompressed_bytes(self, bytes: u64) -> Self",
+        "pub fn with_max_part_bytes(self, bytes: u64) -> Self",
+        "pub fn with_max_repeated_chart_bytes(self, bytes: usize) -> Self",
+        "pub fn with_max_repeated_header_footer_bytes(self, bytes: usize) -> Self",
+        "pub fn with_max_repeated_picture_bytes(self, bytes: usize) -> Self",
+        "pub fn with_max_text_bytes(self, bytes: usize) -> Self",
+        "pub fn with_max_total_media_bytes(self, bytes: u64) -> Self",
+        "pub fn with_max_xml_general_refs(self, refs: usize) -> Self",
+        "pub fn with_skip_image_bytes(self, skip: bool) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::DocumentLimits",
+      "trait_implementations": [
+        "impl Clone for DocumentLimits",
+        "impl Debug for DocumentLimits",
+        "impl Default for DocumentLimits",
+        "impl Eq for DocumentLimits",
+        "impl PartialEq for DocumentLimits",
+        "impl StructuralPartialEq for DocumentLimits"
+      ]
+    },
+    {
+      "declaration": "pub struct DocumentReport { pub format: DocumentFormat, pub stats: Stats, pub core_properties: CoreProperties, pub custom_properties: BTreeMap<String, String>, pub edit: EditCapability, pub edited_parts: Vec<String>, pub features: FeatureInventory, pub warnings: Vec<DocumentWarning>, }",
+      "inherent_items": [
+        "pub fn schema_version(&self) -> u32",
+        "pub fn to_json(&self) -> String",
+        "pub fn to_json_with_content_warnings( &self, content: &[ContentWarning], ) -> String"
+      ],
+      "kind": "struct",
+      "path": "rwml::DocumentReport",
+      "trait_implementations": [
+        "impl Clone for DocumentReport",
+        "impl Debug for DocumentReport",
+        "impl Eq for DocumentReport",
+        "impl PartialEq for DocumentReport",
+        "impl StructuralPartialEq for DocumentReport"
+      ]
+    },
+    {
+      "declaration": "pub enum DocumentWarning { UnsupportedFieldEvaluation { count: usize, field_kinds: Vec<FieldKindCount>, }, TrackedChangesPresent { insertions: usize, deletions: usize, moves: usize, }, IncompleteRevisionView { property_changes: usize, }, FloatingShapePlaceholderOnly { count: usize, }, ChartsPreservedButNotModeled { count: usize, }, OleObjectsPreservedButNotModeled { count: usize, }, UnsupportedMetafileImages { count: usize, }, LegacyDocFlattenedSubdocuments { footnotes: usize, headers_footers: usize, annotations: usize, endnotes: usize, text_boxes: usize, }, PackageReadOnly { reasons: Vec<EditReadOnlyReason>, }, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::DocumentWarning",
+      "trait_implementations": [
+        "impl Clone for DocumentWarning",
+        "impl Debug for DocumentWarning",
+        "impl Eq for DocumentWarning",
+        "impl PartialEq for DocumentWarning",
+        "impl StructuralPartialEq for DocumentWarning"
+      ]
+    },
+    {
+      "declaration": "pub struct EditCapability { pub package_preserving: bool, pub read_only_reasons: Vec<EditReadOnlyReason>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::EditCapability",
+      "trait_implementations": [
+        "impl Clone for EditCapability",
+        "impl Debug for EditCapability",
+        "impl Eq for EditCapability",
+        "impl PartialEq for EditCapability",
+        "impl StructuralPartialEq for EditCapability"
+      ]
+    },
+    {
+      "declaration": "pub enum EditReadOnlyReason { LegacyDoc, IncompletePackage, LossyOpcMetadata, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::EditReadOnlyReason",
+      "trait_implementations": [
+        "impl Clone for EditReadOnlyReason",
+        "impl Debug for EditReadOnlyReason",
+        "impl Eq for EditReadOnlyReason",
+        "impl PartialEq for EditReadOnlyReason",
+        "impl StructuralPartialEq for EditReadOnlyReason"
+      ]
+    },
+    {
+      "declaration": "pub struct EditSession<'a> { /* private fields */ }",
+      "inherent_items": [
+        "pub fn accept_all_revisions(&mut self) -> Result<usize>",
+        "pub fn add_comment_on_text( &mut self, anchor_text: &str, comment_text: &str, author: &str, ) -> Result<String>",
+        "pub fn add_endnote_on_text( &mut self, anchor_text: &str, note_text: &str, ) -> Result<String>",
+        "pub fn add_footnote_on_text( &mut self, anchor_text: &str, note_text: &str, ) -> Result<String>",
+        "pub fn add_image_bmp(&mut self, bmp: &[u8], name: &str) -> Result<()>",
+        "pub fn add_image_gif(&mut self, gif: &[u8], name: &str) -> Result<()>",
+        "pub fn add_image_jpeg(&mut self, jpeg: &[u8], name: &str) -> Result<()>",
+        "pub fn add_image_png(&mut self, png: &[u8], name: &str) -> Result<()>",
+        "pub fn add_image_tiff(&mut self, tiff: &[u8], name: &str) -> Result<()>",
+        "pub fn add_image_webp(&mut self, webp: &[u8], name: &str) -> Result<()>",
+        "pub fn annotation_text(&self) -> String",
+        "pub fn body_blocks(&self) -> Result<Vec<BodyBlockInfo>>",
+        "pub fn char_count(&self) -> usize",
+        "pub fn comments(&self) -> Vec<Comment>",
+        "pub fn commit(self) -> Result<()>",
+        "pub fn content_warnings(&self) -> Vec<ContentWarning>",
+        "pub fn core_properties(&self) -> CoreProperties",
+        "pub fn edit_capability(&self) -> EditCapability",
+        "pub fn edit_session(&mut self) -> Result<EditSession<'_>>",
+        "pub fn edited_parts(&self) -> Vec<String>",
+        "pub fn endnote_text(&self) -> String",
+        "pub fn fields(&self) -> Vec<Field>",
+        "pub fn fields_in_part(&self, part_name: &str) -> Result<Vec<Field>>",
+        "pub fn fields_with_context(&self, context: &FieldContext) -> Vec<Field>",
+        "pub fn fill_content_control_by_tag( &mut self, tag: &str, text: &str, ) -> Result<usize>",
+        "pub fn fill_content_controls_by_tag<I, K, V>( &mut self, values: I, ) -> Result<usize>where I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>,",
+        "pub fn fill_template_fields<I, K, V>(&mut self, values: I) -> Result<usize>where I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>,",
+        "pub fn floating_shapes(&self) -> Vec<FloatingShape>",
+        "pub fn footnote_text(&self) -> String",
+        "pub fn header_footers(&self) -> Vec<HeaderFooter>",
+        "pub fn header_text(&self) -> String",
+        "pub fn images(&self) -> Vec<Image>",
+        "pub fn insert_body_paragraph( &mut self, block_index: usize, text: &str, ) -> Result<()>",
+        "pub fn is_complex(&self) -> bool",
+        "pub fn layout_pages_with_fonts(&self, fonts: &[Vec<u8>]) -> Result<LayoutPages>",
+        "pub fn main_text(&self) -> String",
+        "pub fn main_text_with_revision_view(&self, view: RevisionView) -> String",
+        "pub fn model(&self) -> DocModel",
+        "pub fn move_body_block( &mut self, from_index: usize, to_index: usize, ) -> Result<()>",
+        "pub fn notes(&self) -> Vec<Note>",
+        "pub fn refresh_read_view(&mut self) -> Result<()>",
+        "pub fn reject_all_revisions(&mut self) -> Result<usize>",
+        "pub fn remove_body_block(&mut self, block_index: usize) -> Result<()>",
+        "pub fn replace_body_text(&mut self, old: &str, new: &str) -> Result<usize>",
+        "pub fn replace_header_footer_text( &mut self, old: &str, new: &str, ) -> Result<usize>",
+        "pub fn replace_image_bmp(&mut self, bmp: &[u8], name: &str) -> Result<()>",
+        "pub fn replace_image_gif(&mut self, gif: &[u8], name: &str) -> Result<()>",
+        "pub fn replace_image_jpeg(&mut self, jpeg: &[u8], name: &str) -> Result<()>",
+        "pub fn replace_image_png(&mut self, png: &[u8], name: &str) -> Result<()>",
+        "pub fn replace_image_tiff(&mut self, tiff: &[u8], name: &str) -> Result<()>",
+        "pub fn replace_image_webp(&mut self, webp: &[u8], name: &str) -> Result<()>",
+        "pub fn replace_note_text(&mut self, old: &str, new: &str) -> Result<usize>",
+        "pub fn replace_text_in_part( &mut self, part_name: &str, old: &str, new: &str, ) -> Result<usize>",
+        "pub fn report(&self) -> DocumentReport",
+        "pub fn revisions(&self) -> Vec<Revision>",
+        "pub fn rollback(self)",
+        "pub fn save(&self) -> Result<Vec<u8>>",
+        "pub fn set_comment_text(&mut self, comment_id: &str, text: &str) -> Result<()>",
+        "pub fn set_core_property( &mut self, property: CoreProperty, value: &str, ) -> Result<()>",
+        "pub fn set_field_result( &mut self, field_index: usize, result: &str, ) -> Result<()>",
+        "pub fn set_field_result_in_part( &mut self, part_name: &str, field_index: usize, result: &str, ) -> Result<()>",
+        "pub fn set_hyperlink_target( &mut self, hyperlink_index: usize, target: &str, ) -> Result<()>",
+        "pub fn set_table_cell_text( &mut self, table_index: usize, row_index: usize, cell_index: usize, text: &str, ) -> Result<()>",
+        "pub fn text(&self) -> String",
+        "pub fn text_box_text(&self) -> String",
+        "pub fn text_boxes(&self) -> Vec<TextBox>",
+        "pub fn to_docx(&self) -> Vec<u8> \u24d8",
+        "pub fn to_html(&self) -> String",
+        "pub fn to_html_with_max_bytes(&self, max_bytes: usize) -> Result<String>",
+        "pub fn to_markdown(&self) -> String",
+        "pub fn to_markdown_with_max_bytes(&self, max_bytes: usize) -> Result<String>",
+        "pub fn to_pdf(&self) -> Vec<u8> \u24d8",
+        "pub fn to_pdf_with_fonts(&self, fonts: &[Vec<u8>]) -> Vec<u8> \u24d8",
+        "pub fn to_pdf_with_fonts_and_report(&self, fonts: &[Vec<u8>]) -> RenderedPdf",
+        "pub fn to_pdf_with_options(&self, options: &RenderOptions) -> Result<Vec<u8>>",
+        "pub fn to_pdf_with_options_and_report( &self, options: &RenderOptions, ) -> Result<RenderedPdf>",
+        "pub fn to_pdf_with_report(&self) -> RenderedPdf",
+        "pub fn try_to_pdf(&self) -> Result<Vec<u8>>",
+        "pub fn try_to_pdf_with_fixed_fonts_and_report( &self, fonts: &[Vec<u8>], ) -> Result<RenderedPdf>",
+        "pub fn try_to_pdf_with_fonts(&self, fonts: &[Vec<u8>]) -> Result<Vec<u8>>",
+        "pub fn try_to_pdf_with_fonts_and_report( &self, fonts: &[Vec<u8>], ) -> Result<RenderedPdf>",
+        "pub fn try_to_pdf_with_report(&self) -> Result<RenderedPdf>"
+      ],
+      "kind": "struct",
+      "path": "rwml::EditSession",
+      "trait_implementations": [
+        "impl Debug for EditSession<'_>",
+        "impl Deref for EditSession<'_>",
+        "impl DerefMut for EditSession<'_>",
+        "impl Drop for EditSession<'_>"
+      ]
+    },
+    {
+      "declaration": "pub enum Error { NotOle2, Cfb(Error), MissingStream(&'static str), Fib(&'static str), PieceTable(String), Encrypted { obfuscated: bool, }, UnsupportedVersion(u16), NoText, Docx(String), Render(String), }",
+      "inherent_items": [
+        "pub fn is_export_output_limit_exceeded(&self) -> bool",
+        "pub fn is_limit_exceeded(&self) -> bool"
+      ],
+      "kind": "enum",
+      "path": "rwml::Error",
+      "trait_implementations": [
+        "impl Debug for Error",
+        "impl Display for Error",
+        "impl Error for Error",
+        "impl From<Error> for Error"
+      ]
+    },
+    {
+      "declaration": "pub struct FeatureInventory { pub comments: usize, pub footnotes: usize, pub endnotes: usize, pub text_boxes: usize, pub tracked_insertions: usize, pub tracked_deletions: usize, pub tracked_moves: usize, pub tracked_property_changes: usize, pub fields: usize, pub field_kinds: Vec<FieldKindCount>, pub unsupported_field_kinds: Vec<FieldKindCount>, pub unsupported_field_reasons: Vec<FieldEvaluationReasonCount>, pub hyperlinks: usize, pub content_controls: usize, pub nested_tables: usize, pub floating_shapes: usize, pub charts: usize, pub unsupported_charts: usize, pub ole_objects: usize, pub unsupported_metafiles: usize, pub metafiles: Vec<MetafileInfo>, }",
+      "inherent_items": [
+        "pub fn has_unsupported_render_features(&self) -> bool"
+      ],
+      "kind": "struct",
+      "path": "rwml::FeatureInventory",
+      "trait_implementations": [
+        "impl Clone for FeatureInventory",
+        "impl Debug for FeatureInventory",
+        "impl Default for FeatureInventory",
+        "impl Eq for FeatureInventory",
+        "impl PartialEq for FeatureInventory",
+        "impl StructuralPartialEq for FeatureInventory"
+      ]
+    },
+    {
+      "declaration": "pub struct Field { pub kind: FieldKind, pub instruction: String, pub result: String, pub computed_result: Option<String>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::Field",
+      "trait_implementations": [
+        "impl Clone for Field",
+        "impl Debug for Field",
+        "impl Default for Field",
+        "impl Eq for Field",
+        "impl PartialEq for Field",
+        "impl StructuralPartialEq for Field"
+      ]
+    },
+    {
+      "declaration": "pub struct FieldContext { /* private fields */ }",
+      "inherent_items": [
+        "pub fn include_text( self, source: impl Into<String>, text: impl Into<String>, ) -> Self",
+        "pub fn merge_value( self, name: impl AsRef<str>, value: impl Into<String>, ) -> Self",
+        "pub fn new() -> Self",
+        "pub fn now(self, now: impl Into<String>) -> Self",
+        "pub fn user_address(self, address: impl Into<String>) -> Self",
+        "pub fn user_initials(self, initials: impl Into<String>) -> Self",
+        "pub fn user_name(self, name: impl Into<String>) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::FieldContext",
+      "trait_implementations": [
+        "impl Clone for FieldContext",
+        "impl Debug for FieldContext",
+        "impl Default for FieldContext",
+        "impl Eq for FieldContext",
+        "impl PartialEq for FieldContext",
+        "impl StructuralPartialEq for FieldContext"
+      ]
+    },
+    {
+      "declaration": "pub enum FieldEvaluationReason { UnknownField, UnresolvedBookmark, UnsupportedSwitch, NoComputedResult, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::FieldEvaluationReason",
+      "trait_implementations": [
+        "impl Clone for FieldEvaluationReason",
+        "impl Copy for FieldEvaluationReason",
+        "impl Debug for FieldEvaluationReason",
+        "impl Eq for FieldEvaluationReason",
+        "impl PartialEq for FieldEvaluationReason",
+        "impl StructuralPartialEq for FieldEvaluationReason"
+      ]
+    },
+    {
+      "declaration": "pub struct FieldEvaluationReasonCount { pub reason: FieldEvaluationReason, pub count: usize, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::FieldEvaluationReasonCount",
+      "trait_implementations": [
+        "impl Clone for FieldEvaluationReasonCount",
+        "impl Debug for FieldEvaluationReasonCount",
+        "impl Eq for FieldEvaluationReasonCount",
+        "impl PartialEq for FieldEvaluationReasonCount",
+        "impl StructuralPartialEq for FieldEvaluationReasonCount"
+      ]
+    },
+    {
+      "declaration": "pub enum FieldKind { Hyperlink, Page, Toc, Filename, MergeField, Ref, PageRef, NoteRef, TocEntry, Sequence, DocumentInfo(String), Dynamic(String), InsertedContent(String), MailMerge(String), ReferenceIndex(String), Numbering(String), DocumentStructure(String), Display(String), Action(String), Compatibility(String), Barcode(String), FormField(String), Unknown(String), }",
+      "inherent_items": [
+        "pub fn as_str(&self) -> &str",
+        "pub fn from_instruction(instruction: &str) -> Self"
+      ],
+      "kind": "enum",
+      "path": "rwml::FieldKind",
+      "trait_implementations": [
+        "impl Clone for FieldKind",
+        "impl Debug for FieldKind",
+        "impl Default for FieldKind",
+        "impl Eq for FieldKind",
+        "impl PartialEq for FieldKind",
+        "impl StructuralPartialEq for FieldKind"
+      ]
+    },
+    {
+      "declaration": "pub struct FieldKindCount { pub kind: FieldKind, pub count: usize, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::FieldKindCount",
+      "trait_implementations": [
+        "impl Clone for FieldKindCount",
+        "impl Debug for FieldKindCount",
+        "impl Eq for FieldKindCount",
+        "impl PartialEq for FieldKindCount",
+        "impl StructuralPartialEq for FieldKindCount"
+      ]
+    },
+    {
+      "declaration": "pub enum FieldRole { None, Hyperlink { url: String, }, Simple { instruction: String, }, Other, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::FieldRole",
+      "trait_implementations": [
+        "impl Clone for FieldRole",
+        "impl Debug for FieldRole",
+        "impl Default for FieldRole",
+        "impl Eq for FieldRole",
+        "impl PartialEq for FieldRole",
+        "impl StructuralPartialEq for FieldRole"
+      ]
+    },
+    {
+      "declaration": "pub enum FieldUnsupportedReason { UnresolvedBookmark, UnsupportedSwitch, NoComputedResult, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::FieldUnsupportedReason",
+      "trait_implementations": [
+        "impl Clone for FieldUnsupportedReason",
+        "impl Copy for FieldUnsupportedReason",
+        "impl Debug for FieldUnsupportedReason",
+        "impl Eq for FieldUnsupportedReason",
+        "impl PartialEq for FieldUnsupportedReason",
+        "impl StructuralPartialEq for FieldUnsupportedReason"
+      ]
+    },
+    {
+      "declaration": "pub struct FloatingShape { pub id: String, pub name: Option<String>, pub description: Option<String>, pub text: Option<String>, pub preset_geometry: Option<String>, pub fill_color: Option<Color>, pub outline_color: Option<Color>, pub simple_position_enabled: Option<bool>, pub simple_position: Option<ShapePoint>, pub effect_extent: Option<ShapeEffectExtent>, pub anchor_block_index: Option<usize>, pub anchor_text: Option<String>, pub anchor_char_offset: Option<usize>, pub extent: Option<ShapeExtent>, pub horizontal_position: Option<ShapePosition>, pub vertical_position: Option<ShapePosition>, pub relative_height: Option<i64>, pub behind_doc: Option<bool>, pub layout_in_cell: Option<bool>, pub locked: Option<bool>, pub allow_overlap: Option<bool>, pub distance: ShapeDistance, pub wrapping: Option<ShapeWrapping>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::FloatingShape",
+      "trait_implementations": [
+        "impl Clone for FloatingShape",
+        "impl Debug for FloatingShape",
+        "impl Eq for FloatingShape",
+        "impl PartialEq for FloatingShape",
+        "impl StructuralPartialEq for FloatingShape"
+      ]
+    },
+    {
+      "declaration": "pub struct HeaderFooter { pub id: String, pub kind: HeaderFooterKind, pub section: Option<usize>, pub text: String, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::HeaderFooter",
+      "trait_implementations": [
+        "impl Clone for HeaderFooter",
+        "impl Debug for HeaderFooter",
+        "impl Eq for HeaderFooter",
+        "impl PartialEq for HeaderFooter",
+        "impl StructuralPartialEq for HeaderFooter"
+      ]
+    },
+    {
+      "declaration": "pub enum HeaderFooterKind { Header, Footer, EvenPageHeader, OddPageHeader, EvenPageFooter, OddPageFooter, FirstPageHeader, FirstPageFooter, Unknown, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::HeaderFooterKind",
+      "trait_implementations": [
+        "impl Clone for HeaderFooterKind",
+        "impl Copy for HeaderFooterKind",
+        "impl Debug for HeaderFooterKind",
+        "impl Eq for HeaderFooterKind",
+        "impl PartialEq for HeaderFooterKind",
+        "impl StructuralPartialEq for HeaderFooterKind"
+      ]
+    },
+    {
+      "declaration": "pub struct Image { pub alt: Option<String>, pub bytes: Option<Vec<u8>>, pub mime: Option<String>, pub width_px: Option<u32>, pub height_px: Option<u32>, pub rotation_degrees: Option<i32>, pub floating_offset_emu: Option<(i64, i64)>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::Image",
+      "trait_implementations": [
+        "impl Clone for Image",
+        "impl Debug for Image",
+        "impl Default for Image",
+        "impl From<ImageBuilder> for Image",
+        "impl PartialEq for Image",
+        "impl StructuralPartialEq for Image"
+      ]
+    },
+    {
+      "declaration": "pub struct ImageBuilder { /* private fields */ }",
+      "inherent_items": [
+        "pub fn alt(self, alt: impl Into<String>) -> Self",
+        "pub fn build(self) -> Image",
+        "pub fn floating_offset_emu(self, x_emu: i64, y_emu: i64) -> Self",
+        "pub fn from_image(image: Image) -> Self",
+        "pub fn height_px(self, height_px: u32) -> Self",
+        "pub fn new(bytes: Vec<u8>, mime: impl Into<String>) -> Self",
+        "pub fn rotate_degrees(self, degrees: i32) -> Self",
+        "pub fn size_px(self, width_px: u32, height_px: u32) -> Self",
+        "pub fn width_px(self, width_px: u32) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::ImageBuilder",
+      "trait_implementations": [
+        "impl Clone for ImageBuilder",
+        "impl Debug for ImageBuilder",
+        "impl Default for ImageBuilder",
+        "impl From<ImageBuilder> for Image",
+        "impl PartialEq for ImageBuilder",
+        "impl StructuralPartialEq for ImageBuilder"
+      ]
+    },
+    {
+      "declaration": "pub struct Indent { pub left_pt: Option<f32>, pub right_pt: Option<f32>, pub first_line_pt: Option<f32>, pub hanging_pt: Option<f32>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::Indent",
+      "trait_implementations": [
+        "impl Clone for Indent",
+        "impl Copy for Indent",
+        "impl Debug for Indent",
+        "impl Default for Indent",
+        "impl PartialEq for Indent",
+        "impl StructuralPartialEq for Indent"
+      ]
+    },
+    {
+      "declaration": "pub struct LayoutPages { pub pages: usize, pub block_pages: Vec<Option<usize>>, pub page_fields: Vec<Option<usize>>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::LayoutPages",
+      "trait_implementations": [
+        "impl Clone for LayoutPages",
+        "impl Debug for LayoutPages",
+        "impl Eq for LayoutPages",
+        "impl PartialEq for LayoutPages",
+        "impl StructuralPartialEq for LayoutPages"
+      ]
+    },
+    {
+      "declaration": "pub struct ListInfo { pub level: u8, pub ordered: bool, pub label: String, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::ListInfo",
+      "trait_implementations": [
+        "impl Clone for ListInfo",
+        "impl Debug for ListInfo",
+        "impl Default for ListInfo",
+        "impl Eq for ListInfo",
+        "impl PartialEq for ListInfo",
+        "impl StructuralPartialEq for ListInfo"
+      ]
+    },
+    {
+      "declaration": "pub enum MetafileFormat { Emf, Wmf, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::MetafileFormat",
+      "trait_implementations": [
+        "impl Clone for MetafileFormat",
+        "impl Copy for MetafileFormat",
+        "impl Debug for MetafileFormat",
+        "impl Eq for MetafileFormat",
+        "impl PartialEq for MetafileFormat",
+        "impl StructuralPartialEq for MetafileFormat"
+      ]
+    },
+    {
+      "declaration": "pub struct MetafileInfo { pub path: String, pub format: MetafileFormat, pub bytes: usize, pub compressed: bool, pub width_px: Option<u32>, pub height_px: Option<u32>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::MetafileInfo",
+      "trait_implementations": [
+        "impl Clone for MetafileInfo",
+        "impl Debug for MetafileInfo",
+        "impl Eq for MetafileInfo",
+        "impl PartialEq for MetafileInfo",
+        "impl StructuralPartialEq for MetafileInfo"
+      ]
+    },
+    {
+      "declaration": "pub struct Note { pub id: String, pub kind: NoteKind, pub text: String, pub anchor: Option<TextAnchor>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::Note",
+      "trait_implementations": [
+        "impl Clone for Note",
+        "impl Debug for Note",
+        "impl Eq for Note",
+        "impl PartialEq for Note",
+        "impl StructuralPartialEq for Note"
+      ]
+    },
+    {
+      "declaration": "pub enum NoteKind { Footnote, Endnote, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::NoteKind",
+      "trait_implementations": [
+        "impl Clone for NoteKind",
+        "impl Copy for NoteKind",
+        "impl Debug for NoteKind",
+        "impl Eq for NoteKind",
+        "impl PartialEq for NoteKind",
+        "impl StructuralPartialEq for NoteKind"
+      ]
+    },
+    {
+      "declaration": "#[non_exhaustive]pub struct OpenOptions { /* private fields */ }",
+      "inherent_items": [
+        "pub fn extract_text(&self, bytes: &[u8]) -> Result<String>",
+        "pub fn limits(&self) -> &DocumentLimits",
+        "pub fn new() -> Self",
+        "pub fn open(&self, bytes: &[u8]) -> Result<Document>",
+        "pub fn with_limits(self, limits: DocumentLimits) -> Self",
+        "pub fn with_max_archive_entries(self, entries: usize) -> Self",
+        "pub fn with_max_decompressed_bytes(self, bytes: u64) -> Self",
+        "pub fn with_max_part_bytes(self, bytes: u64) -> Self",
+        "pub fn with_max_repeated_chart_bytes(self, bytes: usize) -> Self",
+        "pub fn with_max_repeated_header_footer_bytes(self, bytes: usize) -> Self",
+        "pub fn with_max_repeated_picture_bytes(self, bytes: usize) -> Self",
+        "pub fn with_max_text_bytes(self, bytes: usize) -> Self",
+        "pub fn with_max_total_media_bytes(self, bytes: u64) -> Self",
+        "pub fn with_max_xml_general_refs(self, refs: usize) -> Self",
+        "pub fn with_skip_image_bytes(self, skip: bool) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::OpenOptions",
+      "trait_implementations": [
+        "impl Clone for OpenOptions",
+        "impl Debug for OpenOptions",
+        "impl Default for OpenOptions",
+        "impl Eq for OpenOptions",
+        "impl PartialEq for OpenOptions",
+        "impl StructuralPartialEq for OpenOptions"
+      ]
+    },
+    {
+      "declaration": "pub enum PageNumberFormat { Decimal, DecimalZero, NumberInDash, DecimalFullWidth, DecimalHalfWidth, DecimalFullWidth2, DecimalEnclosedCircle, DecimalEnclosedFullstop, DecimalEnclosedParen, Ganada, Chosung, KoreanDigital, KoreanCounting, KoreanLegal, KoreanDigital2, LowerLetter, UpperLetter, LowerRoman, UpperRoman, Ordinal, CardinalText, OrdinalText, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::PageNumberFormat",
+      "trait_implementations": [
+        "impl Clone for PageNumberFormat",
+        "impl Copy for PageNumberFormat",
+        "impl Debug for PageNumberFormat",
+        "impl Eq for PageNumberFormat",
+        "impl PartialEq for PageNumberFormat",
+        "impl StructuralPartialEq for PageNumberFormat"
+      ]
+    },
+    {
+      "declaration": "pub struct PageSetup { pub width_pt: f32, pub height_pt: f32, pub margin_pt: f32, pub margin_left_pt: Option<f32>, pub margin_right_pt: Option<f32>, pub margin_top_pt: Option<f32>, pub margin_bottom_pt: Option<f32>, pub landscape: bool, }",
+      "inherent_items": [
+        "pub fn bottom(&self) -> f32",
+        "pub fn left(&self) -> f32",
+        "pub fn right(&self) -> f32",
+        "pub fn top(&self) -> f32"
+      ],
+      "kind": "struct",
+      "path": "rwml::PageSetup",
+      "trait_implementations": [
+        "impl Clone for PageSetup",
+        "impl Copy for PageSetup",
+        "impl Debug for PageSetup",
+        "impl Default for PageSetup",
+        "impl PartialEq for PageSetup",
+        "impl StructuralPartialEq for PageSetup"
+      ]
+    },
+    {
+      "declaration": "pub struct ParaProps { pub style_id: Option<String>, pub style_name: Option<String>, pub heading_level: Option<u8>, pub align: Align, pub outline_level: Option<u8>, pub list: Option<ListInfo>, pub spacing: Spacing, pub indent: Indent, pub shading: Option<Color>, pub page_break_before: bool, pub bidi: bool, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::ParaProps",
+      "trait_implementations": [
+        "impl Clone for ParaProps",
+        "impl Debug for ParaProps",
+        "impl Default for ParaProps",
+        "impl PartialEq for ParaProps",
+        "impl StructuralPartialEq for ParaProps"
+      ]
+    },
+    {
+      "declaration": "pub struct Paragraph { pub props: ParaProps, pub runs: Vec<Run>, }",
+      "inherent_items": [
+        "pub fn is_blank(&self) -> bool",
+        "pub fn text(&self) -> String"
+      ],
+      "kind": "struct",
+      "path": "rwml::Paragraph",
+      "trait_implementations": [
+        "impl Clone for Paragraph",
+        "impl Debug for Paragraph",
+        "impl Default for Paragraph",
+        "impl From<ParagraphBuilder> for Paragraph",
+        "impl PartialEq for Paragraph",
+        "impl StructuralPartialEq for Paragraph"
+      ]
+    },
+    {
+      "declaration": "pub struct ParagraphBuilder { /* private fields */ }",
+      "inherent_items": [
+        "pub fn align(self, align: Align) -> Self",
+        "pub fn bidi(self) -> Self",
+        "pub fn build(self) -> Paragraph",
+        "pub fn first_line_pt(self, first_line_pt: f32) -> Self",
+        "pub fn hanging_pt(self, hanging_pt: f32) -> Self",
+        "pub fn heading_level(self, level: u8) -> Self",
+        "pub fn indent_left_pt(self, left_pt: f32) -> Self",
+        "pub fn indent_right_pt(self, right_pt: f32) -> Self",
+        "pub fn line_pct(self, line_pct: f32) -> Self",
+        "pub fn new() -> Self",
+        "pub fn page_break_before(self) -> Self",
+        "pub fn push_run(self, run: Run) -> Self",
+        "pub fn runs<I>(self, runs: I) -> Selfwhere I: IntoIterator<Item = Run>,",
+        "pub fn shading(self, color: Color) -> Self",
+        "pub fn spacing_after_pt(self, after_pt: f32) -> Self",
+        "pub fn spacing_before_pt(self, before_pt: f32) -> Self",
+        "pub fn style(self, style_id: impl Into<String>) -> Self",
+        "pub fn text(text: impl Into<String>) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::ParagraphBuilder",
+      "trait_implementations": [
+        "impl Clone for ParagraphBuilder",
+        "impl Debug for ParagraphBuilder",
+        "impl Default for ParagraphBuilder",
+        "impl From<ParagraphBuilder> for Paragraph",
+        "impl PartialEq for ParagraphBuilder",
+        "impl StructuralPartialEq for ParagraphBuilder"
+      ]
+    },
+    {
+      "declaration": "pub struct ParagraphStyle { pub id: String, pub name: String, pub based_on: Option<String>, pub next: Option<String>, pub q_format: bool, pub heading_level: Option<u8>, pub align: Align, pub spacing: Spacing, pub indent: Indent, pub shading: Option<Color>, pub run: CharProps, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::ParagraphStyle",
+      "trait_implementations": [
+        "impl Clone for ParagraphStyle",
+        "impl Debug for ParagraphStyle",
+        "impl Default for ParagraphStyle",
+        "impl From<ParagraphStyleBuilder> for ParagraphStyle",
+        "impl PartialEq for ParagraphStyle",
+        "impl StructuralPartialEq for ParagraphStyle"
+      ]
+    },
+    {
+      "declaration": "pub struct ParagraphStyleBuilder { /* private fields */ }",
+      "inherent_items": [
+        "pub fn align(self, align: Align) -> Self",
+        "pub fn based_on(self, style_id: impl Into<String>) -> Self",
+        "pub fn build(self) -> ParagraphStyle",
+        "pub fn first_line_pt(self, first_line_pt: f32) -> Self",
+        "pub fn from_style(style: ParagraphStyle) -> Self",
+        "pub fn hanging_pt(self, hanging_pt: f32) -> Self",
+        "pub fn heading_level(self, level: u8) -> Self",
+        "pub fn indent_left_pt(self, left_pt: f32) -> Self",
+        "pub fn indent_right_pt(self, right_pt: f32) -> Self",
+        "pub fn line_pct(self, line_pct: f32) -> Self",
+        "pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self",
+        "pub fn next(self, style_id: impl Into<String>) -> Self",
+        "pub fn q_format(self) -> Self",
+        "pub fn run_bold(self) -> Self",
+        "pub fn run_color(self, color: Color) -> Self",
+        "pub fn run_font(self, font: impl Into<String>) -> Self",
+        "pub fn run_highlight(self, highlight: impl Into<String>) -> Self",
+        "pub fn run_italic(self) -> Self",
+        "pub fn run_size_half_pt(self, size: u16) -> Self",
+        "pub fn run_underline(self) -> Self",
+        "pub fn shading(self, color: Color) -> Self",
+        "pub fn spacing_after_pt(self, after_pt: f32) -> Self",
+        "pub fn spacing_before_pt(self, before_pt: f32) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::ParagraphStyleBuilder",
+      "trait_implementations": [
+        "impl Clone for ParagraphStyleBuilder",
+        "impl Debug for ParagraphStyleBuilder",
+        "impl Default for ParagraphStyleBuilder",
+        "impl From<ParagraphStyleBuilder> for ParagraphStyle",
+        "impl PartialEq for ParagraphStyleBuilder",
+        "impl StructuralPartialEq for ParagraphStyleBuilder"
+      ]
+    },
+    {
+      "declaration": "pub const RENDER_REPORT_SCHEMA_VERSION: u32 = 1;",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::RENDER_REPORT_SCHEMA_VERSION",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "#[non_exhaustive]pub struct RenderLimits { pub max_pages: usize, pub max_pdf_bytes: usize, pub max_table_depth: usize, }",
+      "inherent_items": [
+        "pub fn new() -> Self",
+        "pub fn with_max_pages(self, pages: usize) -> Self",
+        "pub fn with_max_pdf_bytes(self, bytes: usize) -> Self",
+        "pub fn with_max_table_depth(self, depth: usize) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::RenderLimits",
+      "trait_implementations": [
+        "impl Clone for RenderLimits",
+        "impl Debug for RenderLimits",
+        "impl Default for RenderLimits",
+        "impl Eq for RenderLimits",
+        "impl PartialEq for RenderLimits",
+        "impl StructuralPartialEq for RenderLimits"
+      ]
+    },
+    {
+      "declaration": "#[non_exhaustive]pub struct RenderOptions { /* private fields */ }",
+      "inherent_items": [
+        "pub fn fonts(&self) -> &[Vec<u8>]",
+        "pub fn limits(&self) -> &RenderLimits",
+        "pub fn new() -> Self",
+        "pub fn strict_fonts(&self) -> bool",
+        "pub fn with_font(self, font: Vec<u8>) -> Self",
+        "pub fn with_fonts(self, fonts: impl IntoIterator<Item = Vec<u8>>) -> Self",
+        "pub fn with_limits(self, limits: RenderLimits) -> Self",
+        "pub fn with_max_pages(self, pages: usize) -> Self",
+        "pub fn with_max_pdf_bytes(self, bytes: usize) -> Self",
+        "pub fn with_max_table_depth(self, depth: usize) -> Self",
+        "pub fn with_strict_fonts(self, strict: bool) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::RenderOptions",
+      "trait_implementations": [
+        "impl Clone for RenderOptions",
+        "impl Debug for RenderOptions",
+        "impl Default for RenderOptions"
+      ]
+    },
+    {
+      "declaration": "pub struct RenderReport { pub pages: usize, pub warnings: Vec<RenderWarning>, pub unsupported: FeatureInventory, }",
+      "inherent_items": [
+        "pub fn schema_version(&self) -> u32",
+        "pub fn to_json(&self) -> String",
+        "pub fn to_json_with_content_warnings( &self, content: &[ContentWarning], ) -> String"
+      ],
+      "kind": "struct",
+      "path": "rwml::RenderReport",
+      "trait_implementations": [
+        "impl Clone for RenderReport",
+        "impl Debug for RenderReport",
+        "impl Eq for RenderReport",
+        "impl PartialEq for RenderReport",
+        "impl StructuralPartialEq for RenderReport"
+      ]
+    },
+    {
+      "declaration": "pub enum RenderWarning { UnsupportedFieldEvaluation { count: usize, field_kinds: Vec<FieldKindCount>, }, FloatingShapePlaceholderOnly { count: usize, }, ChartsPreservedButNotModeled { count: usize, }, OleObjectsPreservedButNotModeled { count: usize, }, UnsupportedMetafileImages { count: usize, }, MissingImageBytes { count: usize, }, UndecodableRasterImages { count: usize, }, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::RenderWarning",
+      "trait_implementations": [
+        "impl Clone for RenderWarning",
+        "impl Debug for RenderWarning",
+        "impl Eq for RenderWarning",
+        "impl PartialEq for RenderWarning",
+        "impl StructuralPartialEq for RenderWarning"
+      ]
+    },
+    {
+      "declaration": "pub struct RenderedPdf { pub pdf: Vec<u8>, pub report: RenderReport, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::RenderedPdf",
+      "trait_implementations": [
+        "impl Clone for RenderedPdf",
+        "impl Debug for RenderedPdf",
+        "impl Eq for RenderedPdf",
+        "impl PartialEq for RenderedPdf",
+        "impl StructuralPartialEq for RenderedPdf"
+      ]
+    },
+    {
+      "declaration": "pub type Result<T> = Result<T, Error>;",
+      "inherent_items": [],
+      "kind": "type",
+      "path": "rwml::Result",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub struct Revision { pub kind: RevisionKind, pub id: Option<String>, pub author: Option<String>, pub date: Option<String>, pub text: String, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::Revision",
+      "trait_implementations": [
+        "impl Clone for Revision",
+        "impl Debug for Revision",
+        "impl Eq for Revision",
+        "impl PartialEq for Revision",
+        "impl StructuralPartialEq for Revision"
+      ]
+    },
+    {
+      "declaration": "pub struct RevisionBuilder { /* private fields */ }",
+      "inherent_items": [
+        "pub fn author(self, author: impl Into<String>) -> Self",
+        "pub fn build(self) -> AuthoredRevision",
+        "pub fn date(self, date: impl Into<String>) -> Self",
+        "pub fn deletion() -> Self",
+        "pub fn from_revision(revision: AuthoredRevision) -> Self",
+        "pub fn insertion() -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::RevisionBuilder",
+      "trait_implementations": [
+        "impl Clone for RevisionBuilder",
+        "impl Debug for RevisionBuilder",
+        "impl Default for RevisionBuilder",
+        "impl Eq for RevisionBuilder",
+        "impl From<RevisionBuilder> for AuthoredRevision",
+        "impl PartialEq for RevisionBuilder",
+        "impl StructuralPartialEq for RevisionBuilder"
+      ]
+    },
+    {
+      "declaration": "pub enum RevisionKind { Insertion, Deletion, MoveFrom, MoveTo, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::RevisionKind",
+      "trait_implementations": [
+        "impl Clone for RevisionKind",
+        "impl Copy for RevisionKind",
+        "impl Debug for RevisionKind",
+        "impl Eq for RevisionKind",
+        "impl PartialEq for RevisionKind",
+        "impl StructuralPartialEq for RevisionKind"
+      ]
+    },
+    {
+      "declaration": "pub enum RevisionView { Accepted, Original, Annotated, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::RevisionView",
+      "trait_implementations": [
+        "impl Clone for RevisionView",
+        "impl Copy for RevisionView",
+        "impl Debug for RevisionView",
+        "impl Eq for RevisionView",
+        "impl PartialEq for RevisionView",
+        "impl StructuralPartialEq for RevisionView"
+      ]
+    },
+    {
+      "declaration": "pub struct Row { pub cells: Vec<Cell>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::Row",
+      "trait_implementations": [
+        "impl Clone for Row",
+        "impl Debug for Row",
+        "impl Default for Row",
+        "impl PartialEq for Row",
+        "impl StructuralPartialEq for Row"
+      ]
+    },
+    {
+      "declaration": "pub struct Run { pub text: String, pub props: CharProps, pub field: FieldRole, pub field_dirty: bool, pub field_unsupported_reason: Option<FieldUnsupportedReason>, pub image: Option<Image>, pub comment: Option<AuthoredComment>, pub revision: Option<AuthoredRevision>, pub content_control: Option<AuthoredContentControl>, pub bookmark: Option<String>, pub note: Option<AuthoredNote>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::Run",
+      "trait_implementations": [
+        "impl Clone for Run",
+        "impl Debug for Run",
+        "impl Default for Run",
+        "impl PartialEq for Run",
+        "impl StructuralPartialEq for Run"
+      ]
+    },
+    {
+      "declaration": "pub struct RunBuilder { /* private fields */ }",
+      "inherent_items": [
+        "pub fn bold(self) -> Self",
+        "pub fn bookmark(self, name: impl Into<String>) -> Self",
+        "pub fn build(self) -> Run",
+        "pub fn caps(self) -> Self",
+        "pub fn color(self, color: Color) -> Self",
+        "pub fn comment<C>(self, comment: C) -> Selfwhere C: Into<AuthoredComment>,",
+        "pub fn content_control<C>(self, control: C) -> Selfwhere C: Into<AuthoredContentControl>,",
+        "pub fn endnote(self, text: impl Into<String>) -> Self",
+        "pub fn field(self, instruction: impl Into<String>) -> Self",
+        "pub fn font(self, font: impl Into<String>) -> Self",
+        "pub fn footnote(self, text: impl Into<String>) -> Self",
+        "pub fn highlight(self, highlight: impl Into<String>) -> Self",
+        "pub fn hyperlink(self, url: impl Into<String>) -> Self",
+        "pub fn italic(self) -> Self",
+        "pub fn new(text: impl Into<String>) -> Self",
+        "pub fn page_ref(self, bookmark: impl Into<String>) -> Self",
+        "pub fn revision<R>(self, revision: R) -> Selfwhere R: Into<AuthoredRevision>,",
+        "pub fn rtl(self) -> Self",
+        "pub fn size_half_pt(self, size: u16) -> Self",
+        "pub fn small_caps(self) -> Self",
+        "pub fn underline(self) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::RunBuilder",
+      "trait_implementations": [
+        "impl Clone for RunBuilder",
+        "impl Debug for RunBuilder",
+        "impl Default for RunBuilder",
+        "impl PartialEq for RunBuilder",
+        "impl StructuralPartialEq for RunBuilder"
+      ]
+    },
+    {
+      "declaration": "pub enum SectionBreakKind { NextPage, EvenPage, OddPage, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::SectionBreakKind",
+      "trait_implementations": [
+        "impl Clone for SectionBreakKind",
+        "impl Copy for SectionBreakKind",
+        "impl Debug for SectionBreakKind",
+        "impl Eq for SectionBreakKind",
+        "impl PartialEq for SectionBreakKind",
+        "impl StructuralPartialEq for SectionBreakKind"
+      ]
+    },
+    {
+      "declaration": "pub struct SectionSetup { pub section_break: Option<SectionBreakKind>, pub page: PageSetup, pub header: Vec<Block>, pub first_header: Vec<Block>, pub even_header: Vec<Block>, pub footer: Vec<Block>, pub first_footer: Vec<Block>, pub even_footer: Vec<Block>, pub title_page: bool, pub page_numbers: bool, pub page_number_start: Option<u32>, pub page_number_format: Option<PageNumberFormat>, pub columns: Option<u16>, pub text_direction: Option<TextDirection>, pub doc_grid: Option<DocGrid>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::SectionSetup",
+      "trait_implementations": [
+        "impl Clone for SectionSetup",
+        "impl Debug for SectionSetup",
+        "impl Default for SectionSetup",
+        "impl From<&DocSetup> for SectionSetup",
+        "impl PartialEq for SectionSetup",
+        "impl StructuralPartialEq for SectionSetup"
+      ]
+    },
+    {
+      "declaration": "pub struct ShapeDistance { pub top_emu: Option<i64>, pub bottom_emu: Option<i64>, pub left_emu: Option<i64>, pub right_emu: Option<i64>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::ShapeDistance",
+      "trait_implementations": [
+        "impl Clone for ShapeDistance",
+        "impl Copy for ShapeDistance",
+        "impl Debug for ShapeDistance",
+        "impl Default for ShapeDistance",
+        "impl Eq for ShapeDistance",
+        "impl PartialEq for ShapeDistance",
+        "impl StructuralPartialEq for ShapeDistance"
+      ]
+    },
+    {
+      "declaration": "pub struct ShapeEffectExtent { pub left_emu: i64, pub top_emu: i64, pub right_emu: i64, pub bottom_emu: i64, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::ShapeEffectExtent",
+      "trait_implementations": [
+        "impl Clone for ShapeEffectExtent",
+        "impl Copy for ShapeEffectExtent",
+        "impl Debug for ShapeEffectExtent",
+        "impl Eq for ShapeEffectExtent",
+        "impl PartialEq for ShapeEffectExtent",
+        "impl StructuralPartialEq for ShapeEffectExtent"
+      ]
+    },
+    {
+      "declaration": "pub struct ShapeExtent { pub cx_emu: i64, pub cy_emu: i64, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::ShapeExtent",
+      "trait_implementations": [
+        "impl Clone for ShapeExtent",
+        "impl Copy for ShapeExtent",
+        "impl Debug for ShapeExtent",
+        "impl Eq for ShapeExtent",
+        "impl PartialEq for ShapeExtent",
+        "impl StructuralPartialEq for ShapeExtent"
+      ]
+    },
+    {
+      "declaration": "pub struct ShapePoint { pub x_emu: i64, pub y_emu: i64, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::ShapePoint",
+      "trait_implementations": [
+        "impl Clone for ShapePoint",
+        "impl Copy for ShapePoint",
+        "impl Debug for ShapePoint",
+        "impl Eq for ShapePoint",
+        "impl PartialEq for ShapePoint",
+        "impl StructuralPartialEq for ShapePoint"
+      ]
+    },
+    {
+      "declaration": "pub struct ShapePosition { pub relative_from: Option<String>, pub offset_emu: Option<i64>, pub align: Option<String>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::ShapePosition",
+      "trait_implementations": [
+        "impl Clone for ShapePosition",
+        "impl Debug for ShapePosition",
+        "impl Eq for ShapePosition",
+        "impl PartialEq for ShapePosition",
+        "impl StructuralPartialEq for ShapePosition"
+      ]
+    },
+    {
+      "declaration": "pub struct ShapeWrapping { pub kind: String, pub text: Option<String>, pub distance: ShapeDistance, pub polygon: Vec<ShapePoint>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::ShapeWrapping",
+      "trait_implementations": [
+        "impl Clone for ShapeWrapping",
+        "impl Debug for ShapeWrapping",
+        "impl Eq for ShapeWrapping",
+        "impl PartialEq for ShapeWrapping",
+        "impl StructuralPartialEq for ShapeWrapping"
+      ]
+    },
+    {
+      "declaration": "pub struct SourceRegion { pub kind: SourceRegionKind, pub source_story_index: Option<usize>, pub block_start: usize, pub block_end: usize, pub source_start_cp: usize, pub source_len_cp: usize, pub text_start: usize, pub text_len: usize, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::SourceRegion",
+      "trait_implementations": [
+        "impl Clone for SourceRegion",
+        "impl Debug for SourceRegion",
+        "impl Eq for SourceRegion",
+        "impl PartialEq for SourceRegion",
+        "impl StructuralPartialEq for SourceRegion"
+      ]
+    },
+    {
+      "declaration": "pub enum SourceRegionKind { Main, Footnote, HeaderFooter, Annotation, Endnote, TextBox, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::SourceRegionKind",
+      "trait_implementations": [
+        "impl Clone for SourceRegionKind",
+        "impl Copy for SourceRegionKind",
+        "impl Debug for SourceRegionKind",
+        "impl Eq for SourceRegionKind",
+        "impl Hash for SourceRegionKind",
+        "impl PartialEq for SourceRegionKind",
+        "impl StructuralPartialEq for SourceRegionKind"
+      ]
+    },
+    {
+      "declaration": "pub struct Spacing { pub before_pt: Option<f32>, pub after_pt: Option<f32>, pub line_pct: Option<f32>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::Spacing",
+      "trait_implementations": [
+        "impl Clone for Spacing",
+        "impl Copy for Spacing",
+        "impl Debug for Spacing",
+        "impl Default for Spacing",
+        "impl PartialEq for Spacing",
+        "impl StructuralPartialEq for Spacing"
+      ]
+    },
+    {
+      "declaration": "pub struct Stats { pub paragraphs: u32, pub tables: u16, pub figures: u16, pub text_chars: usize, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::Stats",
+      "trait_implementations": [
+        "impl Clone for Stats",
+        "impl Copy for Stats",
+        "impl Debug for Stats",
+        "impl Default for Stats",
+        "impl Eq for Stats",
+        "impl PartialEq for Stats",
+        "impl StructuralPartialEq for Stats"
+      ]
+    },
+    {
+      "declaration": "pub struct Table { pub rows: Vec<Row>, pub header_rows: usize, pub col_widths_pct: Vec<f32>, pub width_pct: Option<f32>, pub fixed_layout: bool, pub indent_twips: Option<i32>, pub align: Option<Align>, pub bidi_visual: bool, pub border_color: Option<Color>, pub border_colors: TableBorderColors, pub border_size_eighths: Option<u16>, pub border_sizes: TableBorderSizes, pub border_style: Option<TableBorderStyle>, pub border_styles: TableBorderStyles, }",
+      "inherent_items": [
+        "pub fn is_simple_grid(&self) -> bool"
+      ],
+      "kind": "struct",
+      "path": "rwml::Table",
+      "trait_implementations": [
+        "impl Clone for Table",
+        "impl Debug for Table",
+        "impl Default for Table",
+        "impl From<TableBuilder> for Table",
+        "impl PartialEq for Table",
+        "impl StructuralPartialEq for Table"
+      ]
+    },
+    {
+      "declaration": "pub struct TableBorderColors { pub top: Option<Color>, pub left: Option<Color>, pub bottom: Option<Color>, pub right: Option<Color>, pub inside_h: Option<Color>, pub inside_v: Option<Color>, }",
+      "inherent_items": [
+        "pub fn get(&self, side: TableBorderSide) -> Option<Color>",
+        "pub fn set(&mut self, side: TableBorderSide, color: Color)"
+      ],
+      "kind": "struct",
+      "path": "rwml::TableBorderColors",
+      "trait_implementations": [
+        "impl Clone for TableBorderColors",
+        "impl Copy for TableBorderColors",
+        "impl Debug for TableBorderColors",
+        "impl Default for TableBorderColors",
+        "impl Eq for TableBorderColors",
+        "impl PartialEq for TableBorderColors",
+        "impl StructuralPartialEq for TableBorderColors"
+      ]
+    },
+    {
+      "declaration": "pub enum TableBorderSide { Top, Left, Bottom, Right, InsideHorizontal, InsideVertical, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::TableBorderSide",
+      "trait_implementations": [
+        "impl Clone for TableBorderSide",
+        "impl Copy for TableBorderSide",
+        "impl Debug for TableBorderSide",
+        "impl Eq for TableBorderSide",
+        "impl PartialEq for TableBorderSide",
+        "impl StructuralPartialEq for TableBorderSide"
+      ]
+    },
+    {
+      "declaration": "pub struct TableBorderSizes { pub top: Option<u16>, pub left: Option<u16>, pub bottom: Option<u16>, pub right: Option<u16>, pub inside_h: Option<u16>, pub inside_v: Option<u16>, }",
+      "inherent_items": [
+        "pub fn get(&self, side: TableBorderSide) -> Option<u16>",
+        "pub fn set(&mut self, side: TableBorderSide, size: u16)"
+      ],
+      "kind": "struct",
+      "path": "rwml::TableBorderSizes",
+      "trait_implementations": [
+        "impl Clone for TableBorderSizes",
+        "impl Copy for TableBorderSizes",
+        "impl Debug for TableBorderSizes",
+        "impl Default for TableBorderSizes",
+        "impl Eq for TableBorderSizes",
+        "impl PartialEq for TableBorderSizes",
+        "impl StructuralPartialEq for TableBorderSizes"
+      ]
+    },
+    {
+      "declaration": "pub enum TableBorderStyle { Single, Dotted, Dashed, Double, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::TableBorderStyle",
+      "trait_implementations": [
+        "impl Clone for TableBorderStyle",
+        "impl Copy for TableBorderStyle",
+        "impl Debug for TableBorderStyle",
+        "impl Eq for TableBorderStyle",
+        "impl PartialEq for TableBorderStyle",
+        "impl StructuralPartialEq for TableBorderStyle"
+      ]
+    },
+    {
+      "declaration": "pub struct TableBorderStyles { pub top: Option<TableBorderStyle>, pub left: Option<TableBorderStyle>, pub bottom: Option<TableBorderStyle>, pub right: Option<TableBorderStyle>, pub inside_h: Option<TableBorderStyle>, pub inside_v: Option<TableBorderStyle>, }",
+      "inherent_items": [
+        "pub fn get(&self, side: TableBorderSide) -> Option<TableBorderStyle>",
+        "pub fn set(&mut self, side: TableBorderSide, style: TableBorderStyle)"
+      ],
+      "kind": "struct",
+      "path": "rwml::TableBorderStyles",
+      "trait_implementations": [
+        "impl Clone for TableBorderStyles",
+        "impl Copy for TableBorderStyles",
+        "impl Debug for TableBorderStyles",
+        "impl Default for TableBorderStyles",
+        "impl Eq for TableBorderStyles",
+        "impl PartialEq for TableBorderStyles",
+        "impl StructuralPartialEq for TableBorderStyles"
+      ]
+    },
+    {
+      "declaration": "pub struct TableBuilder { /* private fields */ }",
+      "inherent_items": [
+        "pub fn align(self, align: Align) -> Self",
+        "pub fn bidi_visual(self) -> Self",
+        "pub fn border_color(self, color: Color) -> Self",
+        "pub fn border_side_color(self, side: TableBorderSide, color: Color) -> Self",
+        "pub fn border_side_size_eighths(self, side: TableBorderSide, size: u16) -> Self",
+        "pub fn border_side_style( self, side: TableBorderSide, style: TableBorderStyle, ) -> Self",
+        "pub fn border_size_eighths(self, size: u16) -> Self",
+        "pub fn border_style(self, style: TableBorderStyle) -> Self",
+        "pub fn build(self) -> Table",
+        "pub fn col_widths_pct<I>(self, widths: I) -> Selfwhere I: IntoIterator<Item = f32>,",
+        "pub fn fixed_layout(self) -> Self",
+        "pub fn from_table(table: Table) -> Self",
+        "pub fn header_rows(self, header_rows: usize) -> Self",
+        "pub fn indent_twips(self, indent_twips: i32) -> Self",
+        "pub fn new() -> Self",
+        "pub fn push_row(self, row: Row) -> Self",
+        "pub fn row<I, C>(self, cells: I) -> Selfwhere I: IntoIterator<Item = C>, C: Into<Cell>,",
+        "pub fn width_pct(self, width_pct: f32) -> Self"
+      ],
+      "kind": "struct",
+      "path": "rwml::TableBuilder",
+      "trait_implementations": [
+        "impl Clone for TableBuilder",
+        "impl Debug for TableBuilder",
+        "impl Default for TableBuilder",
+        "impl From<TableBuilder> for Table",
+        "impl PartialEq for TableBuilder",
+        "impl StructuralPartialEq for TableBuilder"
+      ]
+    },
+    {
+      "declaration": "pub struct TextAnchor { pub id: String, pub text: String, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::TextAnchor",
+      "trait_implementations": [
+        "impl Clone for TextAnchor",
+        "impl Debug for TextAnchor",
+        "impl Default for TextAnchor",
+        "impl Eq for TextAnchor",
+        "impl PartialEq for TextAnchor",
+        "impl StructuralPartialEq for TextAnchor"
+      ]
+    },
+    {
+      "declaration": "pub struct TextBox { pub id: String, pub text: String, pub anchor: Option<TextAnchor>, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::TextBox",
+      "trait_implementations": [
+        "impl Clone for TextBox",
+        "impl Debug for TextBox",
+        "impl Eq for TextBox",
+        "impl PartialEq for TextBox",
+        "impl StructuralPartialEq for TextBox"
+      ]
+    },
+    {
+      "declaration": "pub enum TextDirection { LeftToRightTopToBottom, TopToBottomRightToLeft, BottomToTopLeftToRight, LeftToRightTopToBottomVertical, TopToBottomRightToLeftVertical, TopToBottomLeftToRightVertical, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::TextDirection",
+      "trait_implementations": [
+        "impl Clone for TextDirection",
+        "impl Copy for TextDirection",
+        "impl Debug for TextDirection",
+        "impl Eq for TextDirection",
+        "impl PartialEq for TextDirection",
+        "impl StructuralPartialEq for TextDirection"
+      ]
+    },
+    {
+      "declaration": "pub enum VCell { Top, Center, Bottom, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::VCell",
+      "trait_implementations": [
+        "impl Clone for VCell",
+        "impl Copy for VCell",
+        "impl Debug for VCell",
+        "impl Default for VCell",
+        "impl Eq for VCell",
+        "impl PartialEq for VCell",
+        "impl StructuralPartialEq for VCell"
+      ]
+    },
+    {
+      "declaration": "pub enum VertAlign { Baseline, Super, Sub, }",
+      "inherent_items": [],
+      "kind": "enum",
+      "path": "rwml::VertAlign",
+      "trait_implementations": [
+        "impl Clone for VertAlign",
+        "impl Copy for VertAlign",
+        "impl Debug for VertAlign",
+        "impl Default for VertAlign",
+        "impl Eq for VertAlign",
+        "impl PartialEq for VertAlign",
+        "impl StructuralPartialEq for VertAlign"
+      ]
+    },
+    {
+      "declaration": "pub struct WebExtensionTaskPane { pub extension_id: String, pub reference_id: String, pub version: String, pub store: String, pub store_type: String, pub properties: BTreeMap<String, String>, pub dock_state: String, pub visible: bool, pub width: u32, pub row: u32, pub locked: bool, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::WebExtensionTaskPane",
+      "trait_implementations": [
+        "impl Clone for WebExtensionTaskPane",
+        "impl Debug for WebExtensionTaskPane",
+        "impl Default for WebExtensionTaskPane",
+        "impl Eq for WebExtensionTaskPane",
+        "impl PartialEq for WebExtensionTaskPane",
+        "impl StructuralPartialEq for WebExtensionTaskPane"
+      ]
+    },
+    {
+      "declaration": "pub fn extract_text(bytes: &[u8]) -> Result<String>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::extract_text",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn layout_pages_with_fonts( model: &DocModel, fonts: &[Vec<u8>], ) -> Result<LayoutPages>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::layout_pages_with_fonts",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn render_pdf(model: &DocModel) -> Vec<u8> \u24d8",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::render_pdf",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn render_pdf_bundled(model: &DocModel) -> Vec<u8> \u24d8",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::render_pdf_bundled",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn render_pdf_with_fonts(model: &DocModel, fonts: &[Vec<u8>]) -> Vec<u8> \u24d8",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::render_pdf_with_fonts",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn render_pdf_with_fonts_and_report( model: &DocModel, fonts: &[Vec<u8>], ) -> RenderedPdf",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::render_pdf_with_fonts_and_report",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn render_pdf_with_options( model: &DocModel, options: &RenderOptions, ) -> Result<Vec<u8>>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::render_pdf_with_options",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn render_pdf_with_options_and_report( model: &DocModel, options: &RenderOptions, ) -> Result<RenderedPdf>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::render_pdf_with_options_and_report",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn render_pdf_with_report(model: &DocModel) -> RenderedPdf",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::render_pdf_with_report",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn try_render_pdf(model: &DocModel) -> Result<Vec<u8>>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::try_render_pdf",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn try_render_pdf_bundled(model: &DocModel) -> Result<Vec<u8>>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::try_render_pdf_bundled",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn try_render_pdf_with_fixed_fonts_and_report( model: &DocModel, fonts: &[Vec<u8>], ) -> Result<RenderedPdf>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::try_render_pdf_with_fixed_fonts_and_report",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn try_render_pdf_with_fonts( model: &DocModel, fonts: &[Vec<u8>], ) -> Result<Vec<u8>>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::try_render_pdf_with_fonts",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn try_render_pdf_with_fonts_and_report( model: &DocModel, fonts: &[Vec<u8>], ) -> Result<RenderedPdf>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::try_render_pdf_with_fonts_and_report",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn try_render_pdf_with_report(model: &DocModel) -> Result<RenderedPdf>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::try_render_pdf_with_report",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn try_write_docx(model: &DocModel) -> Result<Vec<u8>>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::try_write_docx",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub mod wasm",
+      "inherent_items": [],
+      "kind": "module",
+      "path": "rwml::wasm",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub const MAX_EXPORT_OUTPUT_BYTES: usize = _; // 16_777_216usize",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::wasm::MAX_EXPORT_OUTPUT_BYTES",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn extract_text(bytes: &[u8]) -> Result<String>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::wasm::extract_text",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn html(bytes: &[u8]) -> Result<String>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::wasm::html",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn markdown(bytes: &[u8]) -> Result<String>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::wasm::markdown",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn max_export_output_bytes() -> usize",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::wasm::max_export_output_bytes",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn report(bytes: &[u8]) -> Result<DocumentReport>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::wasm::report",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn report_json(bytes: &[u8]) -> Result<String>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::wasm::report_json",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn write_docx(model: &DocModel) -> Vec<u8> \u24d8",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::write_docx",
+      "trait_implementations": []
+    }
+  ],
+  "schema": "rwml.public-api.v1",
+  "summary": {
+    "by_kind": {
+      "constant": 16,
+      "enum": 30,
+      "fn": 23,
+      "module": 1,
+      "struct": 75,
+      "type": 1
+    },
+    "items": 146
+  }
+}
