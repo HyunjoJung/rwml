@@ -19,13 +19,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     a Heading style. It moves with the table; an empty paragraph without
     `w:keepNext` in between ends the group.
   - Table rows whose first cell starts with a `w:keepNext` paragraph. Such a row
-    stays with the next row, and a last row with the block below the table.
+    stays with the next row, and a last row with the first line of the block below
+    the table. When widow control or `w:keepLines` needs more lines of that
+    paragraph on the page, the last row can still stay behind, as in 0.1.7.
   - Nested tables with a repeating header row or with a `w:keepNext` paragraph
     directly above them.
-  - Tables in a `DocModel` built in code with `header_rows` set.
+  - Tables with `header_rows` set in a `DocModel` that is rendered on its own,
+    whether it is built in code or read with `Document::model()`. A model does not
+    record the compatibility mode, so this includes models read from `.doc` files
+    and from DOCX files with an older mode.
+
+  The page numbers from `layout_pages_with_fonts` change in the same way.
 
   When the whole group is too tall for a page, the caption, the header rows and
-  the start of the first body row still stay together if they fit on one.
+  the start of the first body row still stay together if they fit on one. A run of
+  kept tables that is too tall fills its pages, and each table stays with its
+  caption. A table row that ends exactly on the bottom margin can now stay on the
+  page.
 
 ## [0.1.7] - 2026-12-26
 

@@ -576,7 +576,8 @@ fn shape_cell_in_scope(
                 release_paragraph_above_table(
                     &mut lines,
                     start,
-                    std::mem::take(&mut after_blank) || hint.is_some_and(|hint| hint.after_blank),
+                    std::mem::take(&mut after_blank)
+                        || table_pagination.is_some_and(|table| table.after_blank),
                     state.fresh_height,
                 );
             }

@@ -1217,7 +1217,7 @@ fn clear_legacy_running_layout_hints(
             }
             if let Some(rows) = table_row_pagination.get_mut(index) {
                 for row in rows {
-                    row.cant_split = false;
+                    *row = TableRowPaginationHint::default();
                 }
             }
             if let Some(rows) = table_cell_pagination.get_mut(index) {
@@ -4720,6 +4720,37 @@ mod tests {
         assert!(output.pagination_hints[2].widow_control);
         assert_eq!(output.table_cell_pagination.len(), output.blocks.len());
         assert!(output.table_cell_pagination.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn legacy_running_tables_lose_every_row_hint() {
+        let kept = TableRowPaginationHint {
+            cant_split: true,
+            keep_next: true,
+            ..TableRowPaginationHint::default()
+        };
+        let blocks = vec![Block::Table(crate::model::Table::default()); 2];
+        let regions = [SourceRegion {
+            kind: SourceRegionKind::HeaderFooter,
+            source_story_index: None,
+            block_start: 1,
+            block_end: 2,
+            source_start_cp: 0,
+            source_len_cp: 0,
+            text_start: 0,
+            text_len: 0,
+        }];
+        let mut rows = vec![vec![kept]; 2];
+        clear_legacy_running_layout_hints(
+            &blocks,
+            &regions,
+            &mut [],
+            &mut [],
+            &mut rows,
+            &mut [],
+            &mut [],
+        );
+        assert_eq!(rows, [[kept], [TableRowPaginationHint::default()]]);
     }
 
     fn all_text(blocks: &[Block]) -> String {

@@ -5,9 +5,15 @@ use std::io::Write;
 use rwml::Document;
 
 fn unequal_column_docx() -> Vec<u8> {
+    docx_with_columns(
+        r#"<w:p><w:r><w:t>seed</w:t><w:br w:type="column"/></w:r></w:p>
+        <w:p><w:r><w:t>alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu</w:t></w:r></w:p>"#,
+    )
+}
+
+fn docx_with_columns(paragraphs: &str) -> Vec<u8> {
     let document_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
-        <w:p><w:r><w:t>seed</w:t><w:br w:type="column"/></w:r></w:p>
-        <w:p><w:r><w:t>alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu</w:t></w:r></w:p>
+        PARAGRAPHS
         <w:sectPr>
             <w:pgSz w:w="4400" w:h="2400"/>
             <w:pgMar w:top="400" w:right="400" w:bottom="400" w:left="400"/>
@@ -16,7 +22,8 @@ fn unequal_column_docx() -> Vec<u8> {
                 <w:col w:w="2000"/>
             </w:cols>
         </w:sectPr>
-    </w:body></w:document>"#;
+    </w:body></w:document>"#
+        .replace("PARAGRAPHS", paragraphs);
     let mut out = Vec::new();
     {
         let cursor = std::io::Cursor::new(&mut out);
@@ -35,7 +42,7 @@ fn unequal_column_docx() -> Vec<u8> {
                 "word/_rels/document.xml.rels",
                 r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#,
             ),
-            ("word/document.xml", document_xml),
+            ("word/document.xml", document_xml.as_str()),
         ] {
             zip.start_file(name, options).unwrap();
             zip.write_all(body.as_bytes()).unwrap();
@@ -66,6 +73,28 @@ fn opened_docx_rewraps_a_paragraph_for_its_wider_target_column() {
             .try_to_pdf_with_fonts(&fonts)
             .expect("rerender is deterministic")
     );
+}
+
+/// Without widow control a paragraph is wrapped again where it enters the wider
+/// column. A dropped empty paragraph above it does not change that.
+#[test]
+fn an_empty_paragraph_above_does_not_stop_the_rewrap() {
+    const LOOSE: &str = r#"<w:pPr><w:widowControl w:val="0"/></w:pPr>"#;
+    let render = |blank: &str| {
+        let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi \
+                    omicron pi rho sigma tau upsilon phi chi psi omega";
+        let docx = docx_with_columns(&format!(
+            "<w:p>{LOOSE}<w:r><w:t>seed</w:t></w:r></w:p>{blank}<w:p>{LOOSE}<w:r><w:t>{text}</w:t></w:r></w:p>"
+        ));
+        let fonts = [rwml_fonts::noto_sans_kr_subset().to_vec()];
+        let document = Document::open(&docx).expect("fixture opens");
+        document
+            .try_to_pdf_with_fonts(&fonts)
+            .expect("fixture renders")
+    };
+    let expected = render("");
+    assert_eq!(render("<w:p/>"), expected);
+    assert_eq!(render(&format!("<w:p>{LOOSE}</w:p>")), expected);
 }
 
 #[test]

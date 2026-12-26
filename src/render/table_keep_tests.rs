@@ -187,6 +187,26 @@ fn a_kept_caption_moves_with_the_header_and_first_body_row() {
         let body = format!("{}{caption}{table}", filler(left));
         assert_eq!(layout(&body), expected, "{left}pt left");
     }
+    // The space above and below the caption counts too.
+    for space in [r#"w:before="0""#, r#"w:after="0""#] {
+        let caption = caption.replace(space, &space.replace('0', "360"));
+        let body = |left| format!("{}{caption}{splittable}", filler(left));
+        assert_eq!(layout(&body(45)), " | C H 1a 1b 2a 2b 3a 3b", "{space}");
+        assert_eq!(layout(&body(64)), "C H 1a | H 1b 2a 2b 3a 3b", "{space}");
+    }
+    // An empty cell does not separate the table from its caption, but an empty
+    // paragraph between them does.
+    let empty_cell = table(&[
+        header(),
+        row(
+            CANT_SPLIT,
+            &[line("1", ""), "<w:p><w:pPr/></w:p>".to_string()],
+        ),
+    ]);
+    let body = format!("{}{caption}{empty_cell}", filler(32));
+    assert_eq!(layout(&body), " | C H 1");
+    let body = format!("{}{caption}<w:p/>{splittable}", filler(32));
+    assert_eq!(layout(&body), "C | H 1a 1b 2a 2b 3a 3b");
     // A caption that is not kept stays behind.
     let body = format!("{}{}{splittable}", filler(32), line("C", ""));
     assert_eq!(layout(&body), "C | H 1a 1b 2a 2b 3a 3b");
@@ -235,26 +255,77 @@ fn kept_table(rows: std::ops::RangeInclusive<usize>) -> String {
 
 #[test]
 fn a_kept_group_too_tall_for_a_page_still_keeps_its_start() {
-    let caption = line("C", KEEP);
+    let captions = line("C", KEEP) + &line("D", KEEP);
     let first_pages = |body: String| {
         let result = layout(&body);
         let mut pages = result.split(" | ").map(str::to_string);
         (pages.next().unwrap(), pages.next().unwrap())
     };
-    // The table alone fits a page of 29 lines, or not even that.
-    for rows in [28, 40] {
+    // A page holds the table with one caption but not with two, or not even alone.
+    let one_page = format!("{}{}", line("D", KEEP), kept_table(1..=23));
+    assert!(!layout(&one_page).contains('|'));
+    assert!(layout(&(line("C", KEEP) + &one_page)).contains('|'));
+    for rows in [23, 40] {
         let rows = kept_table(1..=rows);
-        let (first, second) = first_pages(format!("{}{caption}{rows}", filler(32)));
+        let (first, second) = first_pages(format!("{}{captions}{rows}", filler(44)));
         assert_eq!(first, "");
-        assert!(second.starts_with("C H 1 2 "), "{second}");
-        let (first, second) = first_pages(format!("{}{caption}{rows}", filler(44)));
-        assert_eq!(first, "C H 1");
+        assert!(second.starts_with("C D H 1 2 "), "{second}");
+        let (first, second) = first_pages(format!("{}{captions}{rows}", filler(56)));
+        assert_eq!(first, "C D H 1");
         assert!(second.starts_with("H 2 3 "), "{second}");
     }
     let rows = kept_table(1..=40);
     let (first, second) = first_pages(format!("{}{rows}", filler(20)));
     assert_eq!(first, "");
     assert!(second.starts_with("H 1 2 "), "{second}");
+}
+
+/// A run of kept tables that no page can hold fills its pages. Every table stays whole
+/// and with its caption. Word also keeps the tables whole, but it always starts such a
+/// run on a fresh page and can leave a caption alone at the end of a page.
+#[test]
+fn a_run_of_kept_tables_taller_than_a_page_fills_its_pages() {
+    let run = |count: usize, caption: &str, between: &str| {
+        let tables = (0..count).map(|index| {
+            let rows = (1..=4).map(|row| row_named(&format!("{index}.{row}")));
+            let caption = match caption {
+                "" => String::new(),
+                name => line(&format!("{name}{index}"), KEEP),
+            };
+            caption + &table(&rows.collect::<Vec<_>>())
+        });
+        tables.collect::<Vec<_>>().join(between)
+    };
+    let expect = |pages: &[std::ops::Range<usize>], caption: &str| {
+        let page = |tables: &std::ops::Range<usize>| {
+            let table = |index| {
+                let rows = (1..=4).map(|row| format!("{index}.{row}"));
+                let caption = (!caption.is_empty()).then(|| format!("{caption}{index}"));
+                caption.into_iter().chain(rows).collect::<Vec<_>>()
+            };
+            tables.clone().flat_map(table).collect::<Vec<_>>().join(" ")
+        };
+        pages.iter().map(page).collect::<Vec<_>>().join(" | ")
+    };
+    let kept_blank = r#"<w:p><w:pPr><w:keepNext/><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr></w:p>"#;
+    let end = line("E", "");
+    // A page holds four captioned tables or five without captions.
+    for (caption, between, pages) in [
+        ("C", "", vec![0..4, 4..8, 8..12]),
+        ("C", kept_blank, vec![0..4, 4..8, 8..12]),
+        ("", kept_blank, vec![0..5, 5..10, 10..12]),
+    ] {
+        let body = run(12, caption, between) + &end;
+        let expected = expect(&pages, caption) + " E";
+        assert_eq!(layout(&body), expected, "{caption:?}");
+        // The largest part that fits a page moves first.
+        let moved = layout(&format!("{}{body}", filler(100)));
+        assert_eq!(moved, format!(" | {expected}"), "{caption:?}");
+    }
+}
+
+fn row_named(name: &str) -> String {
+    row("", &[line(name, KEEP)])
 }
 
 #[test]
@@ -456,7 +527,7 @@ fn groups_move_to_the_next_column_but_not_across_a_section_break() {
 
     let section = r#"<w:sectPr><w:pgSz w:w="8400" w:h="8400"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/></w:sectPr>"#;
     let caption = line("C", &format!("{KEEP}{section}"));
-    let body = format!("{}{caption}{table}", filler(45));
+    let body = format!("{}{caption}{table}", filler(30));
     assert_eq!(layout(&body), "C | H 1a 1b 2a 2b 3a 3b");
 }
 

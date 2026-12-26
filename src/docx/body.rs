@@ -2491,15 +2491,11 @@ impl BlockBatch {
         self.unkept_blank = true;
     }
 
-    fn push_table(&mut self, block: Block, pagination: TablePaginationHints) {
+    fn push_table(&mut self, block: Block, mut pagination: TablePaginationHints) {
         self.leading_keep_next.get_or_insert(false);
+        pagination.after_blank = std::mem::take(&mut self.unkept_blank);
         self.blocks.push(block);
-        self.pagination.push(
-            std::mem::take(&mut self.unkept_blank).then(|| PaginationHint {
-                after_blank: true,
-                ..PaginationHint::default()
-            }),
-        );
+        self.pagination.push(None);
         self.line_spacing.push(None);
         self.nested_tables.push(Some(pagination));
         self.tab_stops.push(Vec::new());
@@ -2511,8 +2507,8 @@ impl BlockBatch {
             self.unkept_blank |= other.unkept_blank;
         } else {
             if self.unkept_blank {
-                if let Some(first) = other.pagination.first_mut() {
-                    first.get_or_insert_default().after_blank = true;
+                if let Some(Some(table)) = other.nested_tables.first_mut() {
+                    table.after_blank = true;
                 }
             }
             self.unkept_blank = other.unkept_blank;
@@ -6855,6 +6851,7 @@ fn read_table(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> (Table, TablePagina
             cell_column_breaks,
             nested: nested_pagination,
             cell_tabs: cell_tab_stops,
+            after_blank: false,
         },
     )
 }

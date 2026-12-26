@@ -8209,6 +8209,7 @@ mod tests {
             ..Table::default()
         };
         let nested_hints = TablePaginationHints {
+            after_blank: false,
             rows: vec![TableRowPaginationHint::cant_split(true)],
             cells: vec![vec![vec![
                 Some(PaginationHint {
@@ -8236,6 +8237,7 @@ mod tests {
                 tab_stops: vec![Vec::new()],
                 column_break_offsets: vec![Vec::new()],
                 table_pagination: vec![Some(TablePaginationHints {
+                    after_blank: false,
                     rows: vec![TableRowPaginationHint::cant_split(true)],
                     cells: vec![vec![vec![
                         Some(PaginationHint {
@@ -9613,6 +9615,7 @@ mod tests {
         let table_nested_pagination = [vec![vec![vec![
             None,
             Some(TablePaginationHints {
+                after_blank: false,
                 rows: vec![TableRowPaginationHint::cant_split(true)],
                 cells: vec![vec![vec![Some(PaginationHint {
                     keep_lines: true,
@@ -9837,6 +9840,7 @@ mod tests {
             ..DocModel::default()
         };
         let nested_hint = || TablePaginationHints {
+            after_blank: false,
             rows: vec![TableRowPaginationHint::cant_split(true)],
             cells: vec![vec![vec![Some(PaginationHint {
                 keep_lines: true,
@@ -9983,6 +9987,7 @@ mod tests {
             Vec::new(),
         ]]]];
         let valid_nested = TablePaginationHints {
+            after_blank: false,
             rows: vec![TableRowPaginationHint::cant_split(true)],
             cells: vec![vec![vec![Some(PaginationHint {
                 keep_lines: true,

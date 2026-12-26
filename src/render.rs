@@ -14297,6 +14297,7 @@ mod tests {
         let nested_pagination = vec![vec![vec![
             None,
             Some(TablePaginationHints {
+                after_blank: false,
                 rows: vec![TableRowPaginationHint::default()],
                 cells: vec![vec![vec![None]]],
                 cell_line_spacing: vec![vec![vec![Some(LineSpacingHint::AtLeast(40.0))]]],
@@ -15110,6 +15111,7 @@ mod tests {
         };
         let cell_pagination = vec![vec![vec![None]]];
         let nested_pagination = vec![vec![vec![Some(TablePaginationHints {
+            after_blank: false,
             rows: vec![TableRowPaginationHint::cant_split(cant_split)],
             cells: vec![nested_cells
                 .iter()
@@ -15188,6 +15190,7 @@ mod tests {
         let mut nested_hints = vec![None];
         for _ in 0..depth {
             let table_hints = TablePaginationHints {
+                after_blank: false,
                 rows: vec![TableRowPaginationHint::default()],
                 cells: vec![vec![direct_hints]],
                 cell_line_spacing: vec![vec![vec![None]]],

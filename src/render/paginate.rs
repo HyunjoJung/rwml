@@ -327,6 +327,8 @@ struct TableContinuationCursor {
     /// End of the kept-row group already considered, so that an oversized group
     /// is not reconsidered at each of its rows.
     kept_until: usize,
+    /// The kept last row starts or continues a run that no page can hold.
+    run_is_split: bool,
     first_page: Option<usize>,
 }
 
@@ -345,13 +347,15 @@ impl TableContinuationCursor {
             repeated_headers,
             header_rows,
             kept_until: 0,
+            run_is_split: false,
             first_page: None,
         }
     }
 
     /// Move a group of kept rows that is about to start to a fresh track when it
     /// fits there but not in the remaining space. `following` gives what a kept
-    /// last row holds below a table that ends at the position it is passed.
+    /// last row holds below a table that ends at the position it is passed, and
+    /// whether that is the whole run.
     ///
     /// A group too tall for a fresh track is cut to the kept rows alone, then to
     /// the table's headers and the start of its first body row. When not even
@@ -362,7 +366,7 @@ impl TableContinuationCursor {
         pages: &mut Pages,
         cursor: &mut FlowCursor,
         geom: Geom,
-        following: impl Fn(f32) -> Option<Vec<PlacedStep>>,
+        following: impl Fn(f32) -> Option<(Vec<PlacedStep>, bool)>,
     ) {
         if self.next_row < self.kept_until {
             return;
@@ -373,9 +377,6 @@ impl TableContinuationCursor {
             return;
         }
         self.kept_until = self.next_row + kept;
-        if !cursor.column_nonempty {
-            return;
-        }
         let repeated_headers = if self.next_row < self.header_rows {
             &[]
         } else {
@@ -395,8 +396,13 @@ impl TableContinuationCursor {
                 .iter()
                 .chain(rows)
                 .fold(geom.top(), |y, row| y + row.height);
-            following(rows_end)
+            let held = following(rows_end);
+            self.run_is_split = !held.as_ref().is_some_and(|(_, whole_run)| *whole_run);
+            held.map(|(steps, _)| steps)
         });
+        if !cursor.column_nonempty {
+            return;
+        }
         let kept_headers = kept.min(self.header_rows.saturating_sub(self.next_row));
         let starts_table = self.next_row == 0;
         let group = [
@@ -444,7 +450,9 @@ impl TableContinuationCursor {
 
 /// Paginate a table: place every row, repeating the header rows after each break.
 /// `held_above` says that a kept paragraph has already placed the table's start,
-/// and `following` measures what a kept last row holds below the table.
+/// and `following` measures what a kept last row holds below the table. Returns the
+/// first page, and whether a group that ends with the last row began here and starts a
+/// run that no page can hold.
 fn place_table(
     pages: &mut Pages,
     cursor: &mut FlowCursor,
@@ -452,8 +460,8 @@ fn place_table(
     header_rows: usize,
     geom: Geom,
     held_above: bool,
-    following: impl Fn(f32) -> Option<Vec<PlacedStep>>,
-) -> Option<usize> {
+    following: impl Fn(f32) -> Option<(Vec<PlacedStep>, bool)>,
+) -> (Option<usize>, bool) {
     let mut table = TableContinuationCursor::new(rows, header_rows, geom);
     if held_above {
         table.start_is_placed();
@@ -461,7 +469,7 @@ fn place_table(
     loop {
         table.keep_next_group_together(pages, cursor, geom, &following);
         if !table.place_next(pages, cursor, geom) {
-            return table.first_page();
+            return (table.first_page(), table.run_is_split);
         }
     }
 }
@@ -521,6 +529,12 @@ struct BlockPlacementCursor {
     held_above: bool,
     /// The block after a kept paragraph whose group could not be kept together.
     next_in_loose_chain: Option<usize>,
+    /// The block after a kept paragraph or a kept last row.
+    next_in_run: Option<usize>,
+    /// The current run of kept blocks holds a table and is too tall for a page. The
+    /// largest part that fits has started; from there on each table is kept only with
+    /// the paragraphs right above it, so that the run fills its pages.
+    run_is_split: bool,
 }
 
 impl BlockPlacementCursor {
@@ -1360,6 +1374,9 @@ fn admit_block_start(
     block_cursor.held_above = continues_keep_chain;
     let continues_loose_chain = block_cursor.next_in_loose_chain.take() == Some(input.item_index)
         && !input.pagination.after_blank;
+    let continues_run =
+        block_cursor.next_in_run.take() == Some(input.item_index) && !input.pagination.after_blank;
+    block_cursor.run_is_split &= continues_run;
     block_exclusions.begin_block(input.pagination);
     block_projection.record_pending_page(pages.len().saturating_sub(1));
     if let Some(metric) = input.metric {
@@ -1373,6 +1390,7 @@ fn admit_block_start(
                     input.columns_by_item,
                     track.geom.top(),
                     track.geom,
+                    block_cursor.run_is_split,
                 )
                 // Below the start of a run too tall to keep, only the paragraph
                 // right above the table stays with it. Any other would break the
@@ -1387,6 +1405,10 @@ fn admit_block_start(
             };
             if chain.is_none() && !continues_keep_chain && metric.is_paragraph {
                 block_cursor.next_in_loose_chain = metric.next_start;
+            }
+            block_cursor.next_in_run = metric.next_start;
+            if !continues_keep_chain {
+                block_cursor.run_is_split |= !chain.as_ref().is_some_and(|chain| chain.whole_run);
             }
             match &chain {
                 Some(chain) if chain.has_table => {
@@ -1799,10 +1821,10 @@ fn prepare_live_paragraph_flow(
 ) -> Option<PreparedParagraphFlow> {
     let request = &paragraph.request;
     let eager_line_count = paragraph.item_range.len();
-    if candidate.pagination != PaginationHint::default()
+    if !candidate.pagination.is_default_flow()
         || block_cursor.current_block_start != Some(candidate.block_start_index)
         || !block_metric.is_paragraph
-        || block_metric.pagination != PaginationHint::default()
+        || !block_metric.pagination.is_default_flow()
         || block_metric.line_heights.len() != eager_line_count
         || eager_line_count < 2
         || !block_exclusions.permits_paragraph_fragment_substitution()
@@ -2084,6 +2106,8 @@ struct KeepNextChain {
     /// Kept paragraphs alone may be too tall for a page. A group that holds a table
     /// is cut to what fits.
     has_table: bool,
+    /// Nothing was cut off.
+    whole_run: bool,
 }
 
 impl KeepNextChain {
@@ -2106,10 +2130,12 @@ impl KeepNextChain {
         y: f32,
         geom: Geom,
         fitting: &mut Option<(usize, Vec<PlacedStep>)>,
-    ) {
-        if self.fits_fresh && group_fits_below(y, tail.clone(), geom) {
+    ) -> bool {
+        let fits = self.fits_fresh && group_fits_below(y, tail.clone(), geom);
+        if fits {
             *fitting = Some((self.steps.len(), tail.collect()));
         }
+        fits
     }
 }
 
@@ -2122,12 +2148,16 @@ impl KeepNextChain {
 /// part that does: through a later table or its kept rows, or at least through
 /// the headers and the start of the first body row of its first table. The result
 /// is `None` when not even that fits.
+///
+/// In a run that is already `split`, the group ends with its first table, together with
+/// the first line of an unkept paragraph below it.
 fn keep_next_chain(
     start: usize,
     metrics: &[Option<BlockPaginationMetrics>],
     columns_by_item: &[Option<u16>],
     fresh_top: f32,
     geom: Geom,
+    split: bool,
 ) -> Option<KeepNextChain> {
     const MAX_KEPT_PARAGRAPHS: usize = 32;
     /// Bounds the walk to a table past paragraphs of almost no height.
@@ -2142,7 +2172,10 @@ fn keep_next_chain(
         steps: Vec::new(),
         fits_fresh: true,
         has_table: false,
+        whole_run: false,
     };
+    // Whether everything seen so far still fits.
+    let mut whole = true;
     // The largest part through a table that still fits a page.
     let mut fitting = None;
     for blocks_above in 0..MAX_BLOCKS_WITH_TABLE {
@@ -2154,6 +2187,9 @@ fn keep_next_chain(
             break;
         };
         if let Some(table) = &metric.table {
+            if split && group.has_table {
+                break;
+            }
             let kept = table.kept_rows.len();
             for (rows, start) in [
                 (table.kept_headers, table.start_below_headers),
@@ -2162,7 +2198,7 @@ fn keep_next_chain(
                 if rows < kept && group.has_table {
                     continue;
                 }
-                group.cut_after(table.steps(rows, start), y, geom, &mut fitting);
+                whole = group.cut_after(table.steps(rows, start), y, geom, &mut fitting);
             }
             group.has_table = true;
             if table.start_below_kept.is_some() {
@@ -2174,17 +2210,21 @@ fn keep_next_chain(
             break;
         } else if !metric.pagination.keep_next {
             if group.has_table {
-                group.cut_after(metric.line_steps(1), y, geom, &mut fitting);
+                whole = group.cut_after(metric.line_steps(1), y, geom, &mut fitting);
                 break;
             }
             group.push(metric.line_steps(1), &mut y, geom);
             group.height += metric.first_line_extent;
+            group.whole_run = true;
             return (blocks_above <= MAX_KEPT_PARAGRAPHS).then_some(group);
         } else {
+            if split && group.has_table {
+                break;
+            }
             let lines = metric.line_heights.len();
             if group.has_table {
                 // Whatever follows, this paragraph stays with the table above it.
-                group.cut_after(metric.line_steps(lines), y, geom, &mut fitting);
+                whole = group.cut_after(metric.line_steps(lines), y, geom, &mut fitting);
             }
             let gap = PlacedStep::gap(metric.gap_below);
             group.push(metric.line_steps(lines).chain([gap]), &mut y, geom);
@@ -2209,32 +2249,37 @@ fn keep_next_chain(
     group.steps.truncate(kept_steps);
     group.steps.extend(tail);
     group.height = group.steps.iter().map(|step| step.advance).sum();
+    group.whole_run = whole && group.fits_fresh;
     group.fits_fresh = true;
     Some(group)
 }
 
 /// Measure what a table's kept last row holds below the table, starting at the
-/// block `next` at `y` on a fresh page, when at least a part of it fits there.
+/// block `next` at `y` on a fresh page, when at least a part of it fits there, and
+/// whether that is the whole run. In a run that is already `split`, only an unkept
+/// paragraph is held.
 fn held_below_table(
     next: usize,
     metrics: &[Option<BlockPaginationMetrics>],
     columns_by_item: &[Option<u16>],
     y: f32,
     geom: Geom,
-) -> Option<Vec<PlacedStep>> {
+    split: bool,
+) -> Option<(Vec<PlacedStep>, bool)> {
     let metric = metrics.get(next)?.as_ref()?;
-    if metric.pagination.after_blank {
+    let continues = metric.pagination.keep_next || metric.table.is_some();
+    if metric.pagination.after_blank || (split && continues) {
         return None;
     }
-    keep_next_chain(next, metrics, columns_by_item, y, geom)
+    keep_next_chain(next, metrics, columns_by_item, y, geom, false)
         .filter(|chain| chain.fits_fresh)
-        .map(|chain| chain.steps)
+        .map(|chain| (chain.steps, chain.whole_run))
         // A kept paragraph with nothing measurable below still stays with the table.
         .or_else(|| {
             let lines = metric.line_steps(metric.line_heights.len());
-            metric.is_paragraph.then(|| lines.collect::<Vec<_>>())
+            metric.is_paragraph.then(|| (lines.collect(), false))
         })
-        .filter(|steps| group_fits_below(y, steps.iter().copied(), geom))
+        .filter(|(steps, _)| group_fits_below(y, steps.iter().copied(), geom))
 }
 
 fn fitting_line_count_with_bands(
@@ -2574,18 +2619,23 @@ fn paginate_with_state(
                 let next_block = block_cursor
                     .current_block_start
                     .and_then(|start| plan.block_metrics.get(start)?.as_ref()?.next_start);
+                let last_row_is_kept = rows.last().is_some_and(|row| row.keep_next);
+                let all_rows_are_kept = kept_row_count(&rows) == rows.len();
+                // A row that is not kept ends the run above it.
+                let split = block_cursor.run_is_split && all_rows_are_kept;
                 let following = |table_end: f32| {
                     let gap = PlacedStep::gap(PARA_GAP);
-                    let below = held_below_table(
+                    let (below, whole_run) = held_below_table(
                         next_block?,
                         &plan.block_metrics,
                         &plan.columns_by_item,
                         table_end + gap.advance,
                         active_geom,
+                        split,
                     )?;
-                    Some(std::iter::once(gap).chain(below).collect())
+                    Some((std::iter::once(gap).chain(below).collect(), whole_run))
                 };
-                let first_page = place_table(
+                let (first_page, starts_split_run) = place_table(
                     &mut pages,
                     cursor,
                     rows,
@@ -2593,9 +2643,12 @@ fn paginate_with_state(
                     active_geom,
                     block_cursor.held_above,
                     following,
-                )
-                .unwrap_or(fallback_page);
-                block_projection.record_pending_page(first_page);
+                );
+                if last_row_is_kept {
+                    block_cursor.next_in_run = next_block;
+                    block_cursor.run_is_split = split || starts_split_run;
+                }
+                block_projection.record_pending_page(first_page.unwrap_or(fallback_page));
             }
             FlowItem::PageBreak => {
                 admit_forced_break(
