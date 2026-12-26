@@ -128,7 +128,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "${{ runner.temp }}/rwml-release-assets/rwml-${{ env.RWML_VERSION }}.crate",
             text,
         )
-        self.assertIn("actions/upload-artifact@v7", text)
+        self.assertIn(
+            "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2",
+            text,
+        )
         for artifact in [
             "rwml-${RWML_VERSION}.crate",
             "rwml-fonts-${RWML_VERSION}.crate",
@@ -291,8 +294,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
 
         self.assertIn("fetch-depth: 0", text)
-        self.assertIn("dtolnay/rust-toolchain@1.92.0", text)
-        self.assertNotIn("dtolnay/rust-toolchain@stable", text)
+        self.assertIn('toolchain: "1.92.0"', text)
+        self.assertNotIn("toolchain: stable", text)
         self.assertIn("components: rustfmt, clippy", text)
         self.assertIn("targets: wasm32-unknown-unknown", text)
         self.assertIn(

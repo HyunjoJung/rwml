@@ -12,6 +12,7 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+arbitrary = "1"
 libfuzzer-sys = "0.4"
 
 [dependencies.rwml]
@@ -26,8 +27,22 @@ doc = false
 bench = false
 
 [[bin]]
+name = "author"
+path = "fuzz_targets/author.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "edit"
 path = "fuzz_targets/edit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "field"
+path = "fuzz_targets/field.rs"
 test = false
 doc = false
 bench = false

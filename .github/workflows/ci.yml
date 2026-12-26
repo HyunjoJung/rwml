@@ -9,6 +9,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
@@ -18,15 +21,20 @@ jobs:
     name: fmt · clippy · test · doc
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       # cargo-semver-checks 0.48.0 supports rustdoc JSON through v57;
       # Rust 1.92 emits v56 while moving stable may emit a newer schema.
-      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
         with:
+          toolchain: "1.92.0"
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Enforce hosted workflow policy
+        run: python3 scripts/check_workflow_policy.py
+      - name: Validate multi-package release identity
+        run: python3 scripts/check_release_identity.py
       - name: Install semantic-version compatibility checker
         run: cargo install cargo-semver-checks --version 0.48.0 --locked
       - name: Install RustSec vulnerability scanner
@@ -103,13 +111,91 @@ jobs:
         if: always()
         run: rm -rf -- target/package target/semver-checks target/semver-locked
 
+  installed-product:
+    name: Installed product (${{ matrix.os_name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            os_name: Linux
+            executable: rwml
+          - os: macos-latest
+            os_name: macOS
+            executable: rwml
+          - os: windows-latest
+            os_name: Windows
+            executable: rwml.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: "1.92.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Test installed-product CLI surface
+        run: cargo test --test cli --locked
+      - name: Package crate and verify core package gate
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! python3 --version >/dev/null 2>&1; then
+            python3() { python "$@"; }
+          fi
+          python3 scripts/check_release_identity.py
+          version=$(python3 -c "import pathlib,tomllib; print(tomllib.loads(pathlib.Path('Cargo.toml').read_text(encoding='utf-8'))['package']['version'])")
+          cargo package --locked --config 'patch.crates-io.rwml-fonts.path="rwml-fonts"'
+          python3 scripts/check_core_package.py "target/package/rwml-${version}.crate"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Install CLI from the exact packaged crate contents
+        shell: bash
+        env:
+          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo install --path "target/package/rwml-${PACKAGE_VERSION}" --locked --root target/installed-product
+      - name: Smoke installed rwml CLI (extract and diagnose JSON)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! python3 --version >/dev/null 2>&1; then
+            python3() { python "$@"; }
+          fi
+          installed="target/installed-product/bin/${{ matrix.executable }}"
+          test -x "$installed"
+          "$installed" extract corpus/public/synthetic/comments.docx > target/installed-product-extract.txt
+          "$installed" diagnose corpus/public/synthetic/comments.docx > target/installed-product-diagnose.json
+          python3 - <<'PY'
+          import json
+          import pathlib
+
+          text = pathlib.Path("target/installed-product-extract.txt").read_text(encoding="utf-8")
+          assert "Alpha" in text and "Beta" in text, text
+          report = json.loads(
+              pathlib.Path("target/installed-product-diagnose.json").read_text(encoding="utf-8")
+          )
+          assert report["format"] == "docx", report
+          assert report["edit"]["package_preserving"] is True, report
+          assert report["warnings"] == [], report
+          PY
+      - name: Remove transient Cargo sources before cache save
+        if: always()
+        shell: bash
+        run: rm -rf -- target/package target/installed-product target/installed-product-extract.txt target/installed-product-diagnose.json
+
   windows-portability:
     name: Windows corpus and Python tooling
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.92.0
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: "1.92.0"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - name: Install pinned Python validation tools
@@ -128,12 +214,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install matching wasm-bindgen CLI
         run: cargo install wasm-bindgen-cli --version 0.2.126 --locked
       - name: Clippy WASM bindings
@@ -151,15 +238,19 @@ jobs:
     name: MSRV 1.88 · render 1.92
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install system libraries (fontconfig for the render feature)
         run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev pkg-config
-      - uses: dtolnay/rust-toolchain@1.88.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: "1.88.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build (no default features, legacy .doc, MSRV 1.88)
         run: cargo build --no-default-features --locked
       - name: Build (default features, MSRV 1.88)
         run: cargo build --locked
-      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: "1.92.0"
       - name: Build (render feature, MSRV 1.92)
         run: cargo build --features render --locked

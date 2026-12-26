@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Tests for the GitHub Actions workflow supply-chain and integrity policy linter."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "check_workflow_policy.py"
+WORKFLOWS = ROOT / ".github" / "workflows"
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("check_workflow_policy", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class WorkflowPolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.policy = _load()
+
+    def test_repository_workflows_pass(self) -> None:
+        self.assertEqual(self.policy.audit_repository(ROOT), [])
+
+    def test_rejects_mutable_action_ref(self) -> None:
+        errors = self.policy.audit_action_pins(
+            Path(".github/workflows/example.yml"),
+            "steps:\n  - uses: actions/checkout@v7 # v7.0.1\n",
+        )
+        self.assertTrue(any("full immutable commit SHA" in error for error in errors))
+
+    def test_rejects_sha_pin_without_version_comment(self) -> None:
+        errors = self.policy.audit_action_pins(
+            Path(".github/workflows/example.yml"),
+            "steps:\n  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n",
+        )
+        self.assertTrue(any("needs a version comment" in error for error in errors))
+
+    def test_rejects_unreviewed_pin_for_known_action(self) -> None:
+        errors = self.policy.audit_action_pins(
+            Path(".github/workflows/example.yml"),
+            f"steps:\n  - uses: actions/checkout@{'a' * 40} # v7.0.1\n",
+        )
+        self.assertTrue(any("does not match reviewed pins" in error for error in errors))
+
+    def test_rejects_mismatched_codeql_action_pins(self) -> None:
+        text = (WORKFLOWS / "codeql.yml").read_text(encoding="utf-8")
+        mutated = text.replace(
+            "github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7",
+            "github/codeql-action/analyze@1c5b675653bb5c22dbe9b12b556ec555138e09fd # v4.38.1",
+            1,
+        )
+        self.assertNotEqual(mutated, text)
+        self.assertTrue(self.policy.audit_action_pins(Path("codeql.yml"), mutated))
+
+    def test_enforces_top_level_least_privilege_permissions(self) -> None:
+        path = Path(".github/workflows/example.yml")
+        self.assertEqual(
+            self.policy.audit_permissions(path, "permissions:\n  contents: read\n"),
+            [],
+        )
+        for bad in (
+            "on: push\njobs: {}\n",
+            "permissions: write-all\n",
+            "permissions: read-all\n",
+            "permissions:\n  contents: write\n",
+            "permissions:\n  contents: read\njobs:\n  job:\n    permissions: write-all\n",
+        ):
+            with self.subTest(bad=bad):
+                self.assertTrue(self.policy.audit_permissions(path, bad))
+
+    def test_rejects_pull_request_target(self) -> None:
+        path = Path(".github/workflows/example.yml")
+        for trigger in (
+            "on: pull_request_target\n",
+            "on: [push, pull_request_target]\n",
+            "on:\n  pull_request_target:\n",
+        ):
+            with self.subTest(trigger=trigger):
+                errors = self.policy.audit_triggers(path, trigger)
+                self.assertTrue(any("pull_request_target" in error for error in errors))
+
+    def test_ci_workflow_mutations_fail(self) -> None:
+        original = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        self.assertEqual(self.policy.audit_ci_workflow(Path("ci.yml"), original), [])
+        for snippet in (
+            "python3 scripts/check_workflow_policy.py",
+            "python3 scripts/check_release_identity.py",
+            "installed-product:",
+            "macos-latest",
+        ):
+            with self.subTest(removed=snippet):
+                mutated = original.replace(snippet, "")
+                self.assertNotEqual(mutated, original)
+                self.assertTrue(self.policy.audit_ci_workflow(Path("ci.yml"), mutated))
+
+    def test_codeql_workflow_mutations_fail(self) -> None:
+        original = (WORKFLOWS / "codeql.yml").read_text(encoding="utf-8")
+        self.assertEqual(
+            self.policy.audit_codeql_workflow(Path("codeql.yml"), original), []
+        )
+        for old, new in (
+            ("schedule:", "# schedule:"),
+            (
+                "cargo build --all-targets --all-features --locked",
+                "cargo build --all-targets",
+            ),
+        ):
+            with self.subTest(old=old):
+                mutated = original.replace(old, new, 1)
+                self.assertNotEqual(mutated, original)
+                self.assertTrue(
+                    self.policy.audit_codeql_workflow(Path("codeql.yml"), mutated)
+                )
+
+    def test_fuzz_workflow_mutations_fail(self) -> None:
+        original = (WORKFLOWS / "fuzz.yml").read_text(encoding="utf-8")
+        self.assertEqual(
+            self.policy.audit_fuzz_workflow(Path("fuzz.yml"), original), []
+        )
+        for old, new in (
+            (
+                'cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked',
+                "cargo install cargo-fuzz --locked",
+            ),
+            ("python3 scripts/fuzz_seeds.py replay", "true"),
+            ("fuzz run author", "fuzz run other"),
+            ("fuzz run field", "fuzz run other"),
+            ("if: always()", "if: failure()"),
+        ):
+            with self.subTest(old=old):
+                mutated = original.replace(old, new, 1)
+                self.assertNotEqual(mutated, original)
+                self.assertTrue(
+                    self.policy.audit_fuzz_workflow(Path("fuzz.yml"), mutated)
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

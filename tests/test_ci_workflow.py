@@ -95,18 +95,19 @@ class CiWorkflowTests(unittest.TestCase):
 
     def test_ci_workflow_builds_no_default_msrv_surface(self):
         text = WORKFLOW.read_text(encoding="utf-8")
+        msrv_job = text[text.index("  msrv:\n") :]
 
-        self.assertIn("dtolnay/rust-toolchain@1.88.0", text)
-        self.assertIn("dtolnay/rust-toolchain@1.92.0", text)
-        self.assertIn("cargo build --no-default-features", text)
+        self.assertIn('toolchain: "1.88.0"', msrv_job)
+        self.assertIn('toolchain: "1.92.0"', msrv_job)
+        self.assertIn("cargo build --no-default-features", msrv_job)
 
     def test_ci_workflow_checks_patch_compatible_public_api(self):
         text = WORKFLOW.read_text(encoding="utf-8")
-        check_job = text[text.index("  check:\n") : text.index("\n  wasm:\n")]
+        check_job = text[text.index("  check:\n") : text.index("\n  installed-product:\n")]
 
         self.assertIn("fetch-depth: 0", text)
-        self.assertIn("dtolnay/rust-toolchain@1.92.0", check_job)
-        self.assertNotIn("dtolnay/rust-toolchain@stable", check_job)
+        self.assertIn('toolchain: "1.92.0"', check_job)
+        self.assertNotIn("toolchain: stable", check_job)
         self.assertIn(
             "cargo install cargo-semver-checks --version 0.48.0 --locked", text
         )
@@ -116,9 +117,11 @@ class CiWorkflowTests(unittest.TestCase):
     def test_ci_workflow_runs_pinned_rustsec_audit(self):
         text = WORKFLOW.read_text(encoding="utf-8")
         check_job = text[
-            text.index("  check:\n") : text.index("\n  windows-portability:\n")
+            text.index("  check:\n") : text.index("\n  installed-product:\n")
         ]
 
+        self.assertIn("python3 scripts/check_workflow_policy.py", check_job)
+        self.assertIn("python3 scripts/check_release_identity.py", check_job)
         self.assertIn(
             "cargo install cargo-audit --version 0.22.1 --locked", check_job
         )
@@ -129,7 +132,7 @@ class CiWorkflowTests(unittest.TestCase):
     def test_ci_workflow_enforces_feature_matrix_clippy_locked_docs_and_package_gate(self):
         text = WORKFLOW.read_text(encoding="utf-8")
         check_job = text[
-            text.index("  check:\n") : text.index("\n  windows-portability:\n")
+            text.index("  check:\n") : text.index("\n  installed-product:\n")
         ]
         wasm_job = text[text.index("  wasm:\n") : text.index("\n  msrv:\n")]
 
@@ -154,6 +157,25 @@ class CiWorkflowTests(unittest.TestCase):
             wasm_job,
         )
 
+    def test_ci_workflow_runs_three_os_installed_product_smoke(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        installed_job = text[
+            text.index("  installed-product:\n") : text.index("\n  windows-portability:\n")
+        ]
+
+        for expected in [
+            "ubuntu-latest",
+            "macos-latest",
+            "windows-latest",
+            "cargo test --test cli --locked",
+            "cargo package --locked",
+            "python3 scripts/check_core_package.py",
+            'cargo install --path "target/package/rwml-${PACKAGE_VERSION}" --locked --root target/installed-product',
+            "extract corpus/public/synthetic/comments.docx",
+            "diagnose corpus/public/synthetic/comments.docx",
+        ]:
+            self.assertIn(expected, installed_job)
+
     def test_ci_workflow_runs_windows_portability_gate(self):
         text = WORKFLOW.read_text(encoding="utf-8")
         windows_job = text[
@@ -162,9 +184,10 @@ class CiWorkflowTests(unittest.TestCase):
 
         for expected in [
             "runs-on: windows-latest",
-            "actions/checkout@v7",
-            "dtolnay/rust-toolchain@1.92.0",
-            "actions/setup-python@v7",
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+            "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)",
+            'toolchain: "1.92.0"',
+            "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0",
             'python-version: "3.13"',
             "PyMuPDF==1.28.2 Pillow==12.3.0 python-docx==1.2.0",
             'assert docx.__version__ == "1.2.0"',
