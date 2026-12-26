@@ -31,7 +31,7 @@ pub(crate) fn debug_size(value: &impl std::fmt::Debug) -> usize {
 
 /// Units of work done on this thread, so tests can check how a reader's cost grows
 /// without measuring time.
-#[cfg(test)]
+#[cfg(all(test, feature = "docx"))]
 pub(crate) mod work {
     use std::cell::Cell;
 
@@ -45,9 +45,11 @@ pub(crate) mod work {
         HeaderFooterParts,
         /// Bytes of pictures copied into the model.
         PictureBytes,
+        /// Sectors visited while checking the streams of a compound file.
+        ContainerSectors,
     }
 
-    const KINDS: usize = 4;
+    const KINDS: usize = 5;
 
     thread_local! {
         static DONE: [Cell<usize>; KINDS] = const { [const { Cell::new(0) }; KINDS] };
