@@ -84,8 +84,10 @@ pub const DEFAULT_MAX_RENDER_TABLE_DEPTH: usize = crate::model::MAX_MODEL_TABLE_
 /// - **`.docx` (OOXML/ZIP):** All fields apply. Note that opening a `.docx`
 ///   runs a read-model pass and a package-retention pass, each enforcing
 ///   `max_decompressed_bytes` independently. Package-preserving edits and
-///   [`Document::save`] still enforce the crate's built-in OPC write ceilings
-///   (64 MiB per part / 512 MiB total).
+///   [`Document::save`] still enforce the crate's built-in OPC and XML write
+///   ceilings (64 MiB per part / 512 MiB total, plus fixed XML nesting, node,
+///   and entity-reference caps even if `max_xml_general_refs` was raised on
+///   open).
 /// - **`.doc` (OLE2/CFB):** Legacy `.doc` files are uncompressed compound files
 ///   already provided as an in-memory `&[u8]` slice, so `max_decompressed_bytes`,
 ///   `max_part_bytes`, and `max_archive_entries` do not apply to `.doc` inputs.
@@ -119,7 +121,11 @@ pub struct DocumentLimits {
     ///
     /// Text, paragraph/table structure, and image placeholders (including
     /// raster and metafile figures) remain available without retaining image
-    /// payloads. For `.docx` packages this skips decompressing and retaining
+    /// payloads. Because metafiles are not decoded in this mode, rasterless
+    /// metafiles (WMF/EMF without an extractable single-raster fallback) remain
+    /// as figure placeholders and increment `stats.figures`, whereas default
+    /// open omits unrasterized metafiles from `stats.figures`. For `.docx`
+    /// packages this skips decompressing and retaining
     /// image parts (identified by relationship type, content type, or media
     /// path), making package-preserving edits and [`Document::save`] read-only.
     /// For legacy `.doc` files, the OLE2 `Data` stream is shared with binary
@@ -549,17 +555,29 @@ pub(crate) fn check_xml_general_refs(xml: &[u8], limit: usize) -> std::result::R
     Ok(())
 }
 
-/// Incremental UTF-8 non-whitespace text budget shared while parsing `.docx` stories.
+/// Auxiliary raw UTF-8 byte ceiling matching legacy `.doc` decoding
+/// (`4 * max_text_bytes + 64 KiB`), bounding whitespace-only expansions before
+/// `text::finalize` collapses them.
+#[cfg(feature = "docx")]
+pub(crate) fn raw_text_ceiling(max_text_bytes: usize) -> usize {
+    max_text_bytes.saturating_mul(4).saturating_add(64 << 10)
+}
+
+/// Incremental UTF-8 text budget shared while parsing `.docx` stories.
 ///
-/// Tracks a strict lower bound on finalized visible text so hostile expansions
-/// (such as repeated large bookmark references) abort during parsing before
-/// allocating unbounded memory. Callers still check the exact finalized total
-/// across body, notes, headers/footers, comments, and deleted revisions.
+/// Tracks both a strict lower bound on finalized visible (non-whitespace) text
+/// and an auxiliary raw-byte ceiling ([`raw_text_ceiling`]) so hostile
+/// expansions (including repeated large or whitespace-only bookmark references)
+/// abort during parsing before allocating unbounded memory. Callers still check
+/// the exact finalized total across body, notes, headers/footers, comments, and
+/// deleted revisions.
 #[cfg(feature = "docx")]
 #[derive(Debug)]
 pub(crate) struct TextBudget {
     max_bytes: usize,
+    raw_ceiling: usize,
     used_non_ws: Cell<usize>,
+    used_raw: Cell<usize>,
     exceeded: Cell<bool>,
 }
 
@@ -568,7 +586,9 @@ impl TextBudget {
     pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
+            raw_ceiling: raw_text_ceiling(max_bytes),
             used_non_ws: Cell::new(0),
+            used_raw: Cell::new(0),
             exceeded: Cell::new(false),
         }
     }
@@ -577,25 +597,23 @@ impl TextBudget {
         self.max_bytes
     }
 
-    pub(crate) fn charge_non_ws_bytes(&self, bytes: usize) -> bool {
+    pub(crate) fn charge_str(&self, text: &str) -> bool {
         if self.exceeded.get() {
             return false;
         }
-        let next = self.used_non_ws.get().saturating_add(bytes);
-        self.used_non_ws.set(next);
-        if next > self.max_bytes {
+        let next_non_ws = self
+            .used_non_ws
+            .get()
+            .saturating_add(count_non_ws_bytes(text));
+        let next_raw = self.used_raw.get().saturating_add(text.len());
+        self.used_non_ws.set(next_non_ws);
+        self.used_raw.set(next_raw);
+        if next_non_ws > self.max_bytes || next_raw > self.raw_ceiling {
             self.exceeded.set(true);
             false
         } else {
             true
         }
-    }
-
-    pub(crate) fn charge_str(&self, text: &str) -> bool {
-        if self.exceeded.get() {
-            return false;
-        }
-        self.charge_non_ws_bytes(count_non_ws_bytes(text))
     }
 
     pub(crate) fn is_exceeded(&self) -> bool {

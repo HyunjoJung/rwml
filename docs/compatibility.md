@@ -199,7 +199,7 @@ optionally skip image payload loading via `skip_image_bytes`) with
 
 | Limit | Default | Configurable via | Behavior when exceeded |
 |---|---:|---|---|
-| Single OPC ZIP part (decompressed) | 64 MiB | `DocumentLimits::max_part_bytes` | `Error::Docx` on required parts or `ContentWarning::UnreadablePart` on optional parts |
+| Single OPC ZIP part (decompressed) | 64 MiB | `DocumentLimits::max_part_bytes` | `Error::Docx` (enforced across all retained package entries) |
 | Whole OPC archive (decompressed) | 512 MiB | `DocumentLimits::max_decompressed_bytes` | `Error::Docx` (`.docx` only; cumulative across all ZIP reads, including failed CRC reads) |
 | OPC ZIP entry count | 65,536 | `DocumentLimits::max_archive_entries` | `Error::Docx` (`.docx` only) |
 | OPC ZIP compression method | `Stored` / `Deflated` | *(fixed)* | `Error::Docx` before payload read |

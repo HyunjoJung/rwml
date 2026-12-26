@@ -6,6 +6,40 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Caller-configurable document resource limits via `DocumentLimits`, `OpenOptions`,
+  `Document::open_with_limits`, and `Document::open_with_options`, exposing
+  `max_decompressed_bytes`, `max_part_bytes`, `max_archive_entries`, `max_text_bytes`,
+  `max_xml_general_refs`, `skip_image_bytes`, and media/repetition caps.
+- Caller-configurable PDF render budgets (`render` feature) via `RenderLimits`,
+  `RenderOptions`, `Document::to_pdf_with_options`, `Document::to_pdf_with_options_and_report`,
+  `render_pdf_with_options`, and `render_pdf_with_options_and_report` (existing `to_pdf*` /
+  `render_pdf*` entry points remain unbounded for backward compatibility).
+- Bounded Markdown and HTML export methods (`Document::to_markdown_with_max_bytes`,
+  `Document::to_html_with_max_bytes`, `DEFAULT_MAX_EXPORT_BYTES`) and WASM export ceiling
+  inspection (`rwml::wasm::MAX_EXPORT_OUTPUT_BYTES`, `maxExportOutputBytes()`).
+- Additive `"schema_version": 1` in `DocumentReport::to_json*` and `RenderReport::to_json*`,
+  along with `DOCUMENT_REPORT_SCHEMA_VERSION`, `RENDER_REPORT_SCHEMA_VERSION`, and
+  `schema_version()` methods.
+- Non-breaking `Error::is_limit_exceeded()` and `Error::is_export_output_limit_exceeded()`
+  helpers for programmatic host handling.
+- CLI `-V` / `--version` flag, pre-read 512 MiB input file size guard, and strict rejection
+  of unexpected extra positional arguments (exit code `64`).
+
+### Changed
+
+- `.docx` opening now enforces a default pre-parse cap of `1,048,576` `&` entity/character
+  references per XML part (`DEFAULT_MAX_XML_GENERAL_REFS`) across main, supplementary,
+  metadata, and `.rels` parts; callers with heavily-escaped XML can raise it via
+  `DocumentLimits::with_max_xml_general_refs`.
+- `.docx` opening now validates ZIP entry compression methods before reading payloads and
+  rejects methods other than `Stored` or `Deflated` explicitly instead of skipping unreadable
+  entries.
+- `rwml::wasm::markdown` / `html` and `rwml-wasm` `toMarkdown` / `toHtml` now bound UTF-8
+  export output to 16 MiB (`maxExportOutputBytes()`), throwing `RwmlError` with
+  `kind: "output_too_large"` when exceeded.
+
 ## [0.1.8] - 2026-12-26
 
 ### Added

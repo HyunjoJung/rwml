@@ -1574,11 +1574,13 @@ pub(crate) fn check_ref_expansion_budget(
     if bookmarks.is_empty() {
         return Ok(());
     }
-    let bookmark_non_ws: HashMap<&str, usize> = bookmarks
+    let raw_ceiling = crate::limits::raw_text_ceiling(max_text_bytes);
+    let bookmark_sizes: HashMap<&str, (usize, usize)> = bookmarks
         .iter()
-        .map(|(k, v)| (k.as_str(), crate::limits::count_non_ws_bytes(v)))
+        .map(|(k, v)| (k.as_str(), (crate::limits::count_non_ws_bytes(v), v.len())))
         .collect();
-    let mut expanded = 0usize;
+    let mut expanded_non_ws = 0usize;
+    let mut expanded_raw = 0usize;
     let mut check_instruction = |instruction: &str| -> crate::error::Result<()> {
         let normalized = normalize_instruction(instruction);
         let Some(spec) =
@@ -1597,9 +1599,10 @@ pub(crate) fn check_ref_expansion_budget(
         {
             return Ok(());
         }
-        if let Some(&non_ws) = bookmark_non_ws.get(spec.target.as_str()) {
-            expanded = expanded.saturating_add(non_ws);
-            if expanded > max_text_bytes {
+        if let Some(&(non_ws, raw)) = bookmark_sizes.get(spec.target.as_str()) {
+            expanded_non_ws = expanded_non_ws.saturating_add(non_ws);
+            expanded_raw = expanded_raw.saturating_add(raw);
+            if expanded_non_ws > max_text_bytes || expanded_raw > raw_ceiling {
                 return Err(crate::Error::Docx(format!(
                     "extracted text exceeds limit ({max_text_bytes} bytes)"
                 )));

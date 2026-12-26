@@ -932,7 +932,12 @@ pub(crate) fn open_with_limits(bytes: &[u8], limits: &DocumentLimits) -> Result<
     #[cfg(feature = "render")]
     let body_shape_count = floating_shapes.len();
     floating_shapes.extend(note_part.floating_shapes);
-    let mut text_boxes = read_text_boxes(&doc_xml, &ctx, &floating_shapes);
+    let mut text_box_ctx = ctx.clone();
+    text_box_ctx.text_budget = None;
+    let mut text_boxes = read_text_boxes(&doc_xml, &text_box_ctx, &floating_shapes);
+    if text_box_ctx.content_too_deep.get() {
+        ctx.content_too_deep.set(true);
+    }
     content_parts.record_depth("word/document.xml", &ctx);
     text_boxes.extend(note_part.text_boxes);
     // Running headers/footers referenced by the body's sectPr(s). `ctx` only holds
@@ -979,6 +984,7 @@ pub(crate) fn open_with_limits(bytes: &[u8], limits: &DocumentLimits) -> Result<
         limits.max_xml_general_refs,
     )?;
     let mut comments = if let Some(xml) = comments_xml.as_deref() {
+        fields::check_ref_expansion_budget(xml, &ref_targets, limits.max_text_bytes)?;
         let comments_section_context = fields::section_context_with_properties(
             xml,
             &ref_targets,
@@ -2010,7 +2016,12 @@ fn read_header_footer_part(
         render_note_entry: Default::default(),
     };
     // Ids are completed with the part name and reference type where they are used.
-    let text_boxes = read_text_boxes_with_prefix(&xml, &hf_ctx, &[], "");
+    let mut hf_text_box_ctx = hf_ctx.clone();
+    hf_text_box_ctx.text_budget = None;
+    let text_boxes = read_text_boxes_with_prefix(&xml, &hf_text_box_ctx, &[], "");
+    if hf_text_box_ctx.content_too_deep.get() {
+        hf_ctx.content_too_deep.set(true);
+    }
     let floating_shapes = read_floating_shapes(
         &xml,
         ShapeFieldContext {
@@ -2331,7 +2342,17 @@ fn read_notes(
         None,
     );
     let text_box_id_prefix = format!("{name}-text-box");
-    let text_boxes = read_text_boxes_with_prefix(&xml, &ctx, &floating_shapes, &text_box_id_prefix);
+    let mut note_text_box_ctx = ctx.clone();
+    note_text_box_ctx.text_budget = None;
+    let text_boxes = read_text_boxes_with_prefix(
+        &xml,
+        &note_text_box_ctx,
+        &floating_shapes,
+        &text_box_id_prefix,
+    );
+    if note_text_box_ctx.content_too_deep.get() {
+        ctx.content_too_deep.set(true);
+    }
     let fields = fields::parse(
         &xml,
         styles,

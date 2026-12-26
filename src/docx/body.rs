@@ -219,7 +219,7 @@ impl<'a> RenderNotes<'a> {
 }
 
 /// Resolved supplementary tables, passed down the descent.
-#[cfg_attr(feature = "render", derive(Clone))]
+#[derive(Clone)]
 pub(crate) struct Ctx<'a> {
     pub styles: &'a Styles,
     pub numbering: &'a Numbering,

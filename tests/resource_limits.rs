@@ -893,3 +893,134 @@ fn docx_skip_image_bytes_handles_nonstandard_paths_and_metafile_placeholders() {
         emf_doc.to_markdown()
     );
 }
+
+#[cfg(feature = "docx")]
+#[test]
+fn docx_text_boxes_do_not_double_charge_max_text_bytes() {
+    let payload = "T".repeat(200);
+
+    // 1. Body DrawingML text box (wps:txbx / w:txbxContent).
+    let dml_xml = format!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body><w:p><w:r><w:t>A</w:t></w:r><w:r><w:drawing><wp:inline><a:graphic><a:graphicData><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>{payload}</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#
+    );
+    let dml_bytes = docx_package(&[("word/document.xml", dml_xml.as_bytes())]);
+    let dml_base = Document::open(&dml_bytes).unwrap();
+    assert!(!dml_base.text_boxes().is_empty());
+    let dml_len = dml_base.text().len();
+    assert_eq!(
+        OpenOptions::new()
+            .with_max_text_bytes(dml_len)
+            .open(&dml_bytes)
+            .expect("exact max_text_bytes must accept body DrawingML text box")
+            .text(),
+        dml_base.text()
+    );
+    assert!(OpenOptions::new()
+        .with_max_text_bytes(dml_len - 1)
+        .open(&dml_bytes)
+        .expect_err("1 byte below actual length must fail")
+        .is_limit_exceeded());
+
+    // 2. Body VML text box (w:pict / v:shape / v:textbox / w:txbxContent).
+    let vml_xml = format!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml"><w:body><w:p><w:r><w:t>A</w:t></w:r><w:r><w:pict><v:shape id="s1"><v:textbox><w:txbxContent><w:p><w:r><w:t>{payload}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p></w:body></w:document>"#
+    );
+    let vml_bytes = docx_package(&[("word/document.xml", vml_xml.as_bytes())]);
+    let vml_base = Document::open(&vml_bytes).unwrap();
+    assert!(!vml_base.text_boxes().is_empty());
+    let vml_len = vml_base.text().len();
+    assert_eq!(
+        OpenOptions::new()
+            .with_max_text_bytes(vml_len)
+            .open(&vml_bytes)
+            .expect("exact max_text_bytes must accept body VML text box")
+            .text(),
+        vml_base.text()
+    );
+    assert!(OpenOptions::new()
+        .with_max_text_bytes(vml_len - 1)
+        .open(&vml_bytes)
+        .expect_err("1 byte below actual length must fail")
+        .is_limit_exceeded());
+
+    // 3. Header text box.
+    let body_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>Body</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr></w:body></w:document>"#;
+    let rels_xml = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>"#;
+    let hdr_xml = format!(
+        r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml"><w:p><w:r><w:t>H</w:t></w:r><w:r><w:pict><v:shape id="hs1"><v:textbox><w:txbxContent><w:p><w:r><w:t>{payload}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p></w:hdr>"#
+    );
+    let hdr_bytes = docx_package(&[
+        ("word/document.xml", body_xml.as_bytes()),
+        ("word/_rels/document.xml.rels", rels_xml.as_bytes()),
+        ("word/header1.xml", hdr_xml.as_bytes()),
+    ]);
+    let hdr_base = Document::open(&hdr_bytes).unwrap();
+    assert!(!hdr_base.text_boxes().is_empty());
+    let hdr_len = hdr_base.text().len();
+    assert_eq!(
+        OpenOptions::new()
+            .with_max_text_bytes(hdr_len)
+            .open(&hdr_bytes)
+            .expect("exact max_text_bytes must accept header text box")
+            .text(),
+        hdr_base.text()
+    );
+    assert!(OpenOptions::new()
+        .with_max_text_bytes(hdr_len - 1)
+        .open(&hdr_bytes)
+        .expect_err("1 byte below actual header text box length must fail")
+        .is_limit_exceeded());
+}
+
+#[cfg(feature = "docx")]
+#[test]
+fn docx_comment_ref_and_whitespace_bookmark_ref_amplification_abort_early() {
+    // 1. 200 REF fields inside word/comments.xml referencing a 1 MiB body bookmark.
+    let big_bookmark = "C".repeat(1 << 20);
+    let body_xml = format!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:bookmarkStart w:id="0" w:name="BIG"/><w:r><w:t>{big_bookmark}</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p></w:body></w:document>"#
+    );
+    let mut comments_xml = String::with_capacity(32 * 1024);
+    comments_xml.push_str(
+        r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="0" w:author="Tester">"#,
+    );
+    for _ in 0..200 {
+        comments_xml.push_str(
+            r#"<w:p><w:fldSimple w:instr=" REF BIG "><w:r><w:t>x</w:t></w:r></w:fldSimple></w:p>"#,
+        );
+    }
+    comments_xml.push_str(r#"</w:comment></w:comments>"#);
+    let comment_bytes = docx_package(&[
+        ("word/document.xml", body_xml.as_bytes()),
+        ("word/comments.xml", comments_xml.as_bytes()),
+    ]);
+    let comment_err = OpenOptions::new()
+        .with_max_text_bytes(2 << 20)
+        .open(&comment_bytes)
+        .expect_err("200 REF fields in comments.xml must abort before allocation");
+    assert!(
+        comment_err.is_limit_exceeded(),
+        "unexpected error: {comment_err}"
+    );
+
+    // 2. 1,500 REF fields referencing a 1 MiB whitespace-only bookmark.
+    let ws_bookmark = " ".repeat(1 << 20);
+    let mut ws_xml = String::with_capacity((1 << 20) + 128 * 1024);
+    ws_xml.push_str(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:bookmarkStart w:id="0" w:name="WS"/><w:r><w:t xml:space="preserve">"#,
+    );
+    ws_xml.push_str(&ws_bookmark);
+    ws_xml.push_str(r#"</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#);
+    for _ in 0..1500 {
+        ws_xml.push_str(
+            r#"<w:p><w:fldSimple w:instr=" REF WS "><w:r><w:t>x</w:t></w:r></w:fldSimple></w:p>"#,
+        );
+    }
+    ws_xml.push_str(r#"</w:body></w:document>"#);
+    let ws_bytes = docx_package(&[("word/document.xml", ws_xml.as_bytes())]);
+    let ws_err = OpenOptions::new()
+        .with_max_text_bytes(2 << 20)
+        .open(&ws_bytes)
+        .expect_err("1,500 whitespace-bookmark REF expansions must abort under raw ceiling");
+    assert!(ws_err.is_limit_exceeded(), "unexpected error: {ws_err}");
+}
