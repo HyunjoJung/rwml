@@ -13,7 +13,11 @@ fn main() -> ExitCode {
                 eprintln!("usage: rwml extract <file.doc|.docx>");
                 return ExitCode::from(64);
             };
-            match open_document(&path).and_then(|doc| indexable_text(&doc)) {
+            let text = open_document(&path).and_then(|doc| {
+                print_content_warnings(&path, &doc);
+                indexable_text(&doc)
+            });
+            match text {
                 Ok(text) => {
                     print!("{text}");
                     ExitCode::SUCCESS
@@ -31,8 +35,11 @@ fn main() -> ExitCode {
             };
             match read_file(&path).and_then(|bytes| rwml::Document::open(&bytes)) {
                 Ok(doc) => {
-                    let content = doc.content_warnings();
-                    println!("{}", doc.report().to_json_with_content_warnings(&content));
+                    let report = doc.report();
+                    println!(
+                        "{}",
+                        report.to_json_with_content_warnings(&doc.content_warnings())
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -48,24 +55,26 @@ fn main() -> ExitCode {
             };
             let format = args.next().unwrap_or_else(|| "md".to_string());
             match open_document(&path) {
-                Ok(doc) => match format.as_str() {
-                    "txt" => {
-                        println!("{}", doc.text());
+                Ok(doc) => {
+                    let converted = match format.as_str() {
+                        "txt" => {
+                            // Text needs no model, so find the warnings before holding it.
+                            doc.content_warnings();
+                            Some(doc.text())
+                        }
+                        "md" => Some(doc.to_markdown()),
+                        "html" => Some(doc.to_html()),
+                        _ => None,
+                    };
+                    print_content_warnings(&path, &doc);
+                    if let Some(converted) = converted {
+                        println!("{converted}");
                         ExitCode::SUCCESS
-                    }
-                    "md" => {
-                        println!("{}", doc.to_markdown());
-                        ExitCode::SUCCESS
-                    }
-                    "html" => {
-                        println!("{}", doc.to_html());
-                        ExitCode::SUCCESS
-                    }
-                    _ => {
+                    } else {
                         eprintln!("unknown convert format {format:?}; expected txt, md, or html");
                         ExitCode::from(64)
                     }
-                },
+                }
                 Err(e) => {
                     eprintln!("{path}: {e}");
                     ExitCode::from(1)
@@ -82,7 +91,11 @@ fn main() -> ExitCode {
                 return ExitCode::from(64);
             };
             match open_document(&input)
-                .map(|doc| doc.to_docx_with_notes_in_body())
+                .map(|doc| {
+                    let bytes = doc.to_docx_with_notes_in_body();
+                    print_content_warnings(&input, &doc);
+                    bytes
+                })
                 .and_then(|bytes| write_file(&output, &bytes))
             {
                 Ok(()) => ExitCode::SUCCESS,
@@ -152,13 +165,18 @@ fn read_file(path: &str) -> rwml::Result<Vec<u8>> {
     std::fs::read(path).map_err(|e| rwml::Error::Docx(format!("read {path}: {e}")))
 }
 
-/// Open a document for conversion, naming any content the output will lack.
 fn open_document(path: &str) -> rwml::Result<rwml::Document> {
-    let doc = read_file(path).and_then(|bytes| rwml::Document::open(&bytes))?;
+    read_file(path).and_then(|bytes| rwml::Document::open(&bytes))
+}
+
+/// Name any content the output will lack. A conversion that builds the document model
+/// of a legacy `.doc` finds the warnings on the way, so call this after it: asking first
+/// can build the model twice. Plain text needs no model, so `extract` and `convert ...
+/// txt` ask first and do not hold the text while a model is built for the warnings.
+fn print_content_warnings(path: &str, doc: &rwml::Document) {
     for warning in doc.content_warnings() {
         eprintln!("{path}: warning: {warning}");
     }
-    Ok(doc)
 }
 
 /// The text of [`rwml::extract_text`] for an already opened document.
@@ -188,15 +206,18 @@ fn render_pdf(input: &str, output: &str, report_json: Option<&str>) -> rwml::Res
     let fonts: Vec<Vec<u8>> = Vec::new();
 
     if let Some(report_path) = report_json {
-        let rendered = doc.try_to_pdf_with_fonts_and_report(&fonts)?;
+        let rendered = doc.try_to_pdf_with_fonts_and_report(&fonts);
+        print_content_warnings(input, &doc);
+        let rendered = rendered?;
         write_file(output, &rendered.pdf)?;
         let json = rendered
             .report
             .to_json_with_content_warnings(&doc.content_warnings());
         write_file(report_path, json.as_bytes())?;
     } else {
-        let pdf = doc.try_to_pdf_with_fonts(&fonts)?;
-        write_file(output, &pdf)?;
+        let pdf = doc.try_to_pdf_with_fonts(&fonts);
+        print_content_warnings(input, &doc);
+        write_file(output, &pdf?)?;
     }
     Ok(())
 }

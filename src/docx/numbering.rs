@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
-use crate::symbols;
+use crate::symbols::{self, SymbolFont};
 
 use super::xml_text::{skip_alternate_content_branch, skip_subtree, AlternateContentBranchState};
 use super::{attr_local, attr_local_trimmed, attr_u32, attr_u8, local};
@@ -128,12 +128,12 @@ impl Numbering {
 /// symbol font's encoding is decoded here. A private-use glyph without a declared
 /// font uses Symbol, as Word's default bullet does.
 fn bullet_text(font: Option<&str>, glyph: &str) -> String {
-    let font = font.unwrap_or("Symbol");
+    let font = font.map_or(Some(SymbolFont::Symbol), SymbolFont::named);
     glyph
         .chars()
         .map(|ch| {
-            if !symbols::is_unmapped(Some(font), ch) {
-                return symbols::to_unicode(font, ch).unwrap_or(ch);
+            if !symbols::is_unmapped(font, ch) {
+                return font.and_then(|font| font.to_unicode(ch)).unwrap_or(ch);
             }
             symbols::private_use(u32::from(ch)).unwrap_or(ch)
         })

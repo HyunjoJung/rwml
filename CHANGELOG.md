@@ -6,6 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Large text-heavy documents no longer take more CPU time and memory than in 0.1.6.
+  In 0.1.7 the command-line tool, `Document::content_warnings`, PDF rendering and the
+  npm `reportJson` looked up the font name again for every character, and warnings
+  for a legacy `.doc` always built the whole document model. Output and warnings are
+  unchanged. One case stays slower than 0.1.6: `rwml extract` and `rwml convert ...
+  txt` on a `.doc` with even one symbol-font or private-use character still build the
+  model to count those without a Unicode equivalent, as `Document::content_warnings`
+  does. For 6 MB files that took about 0.4 to 1 s instead of 0.2 s, with up to about
+  3.5 times the memory; 0.1.7 took about 1 to 2.4 s.
+
 ## [0.1.7] - 2026-12-26
 
 ### Added

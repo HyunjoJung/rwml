@@ -347,4 +347,17 @@ fn cli_render_report_includes_content_warnings() {
         1,
         "{json}"
     );
+
+    let plain = run_rwml_render(&["to-pdf", input.to_str().unwrap(), pdf.to_str().unwrap()]);
+    assert!(plain.status.success());
+    for (args, out) in [("--report-json", &out), ("no report", &plain)] {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr
+                .matches("warning: word/document.xml cannot be read past byte")
+                .count(),
+            1,
+            "{args}: {stderr}"
+        );
+    }
 }

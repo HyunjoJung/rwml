@@ -2,7 +2,8 @@
 //! tables into the rich [`DocModel`].
 //!
 //! This never runs for the fast [`crate::Document::text`] path; it is built only
-//! when a caller asks for the model or an exporter. It decodes the pieces a
+//! when a caller asks for the model or an exporter, or for the content warnings of a
+//! document that can contain unmapped symbol-font characters. It decodes the pieces a
 //! second time into a CP-aligned `(units, fcs, prms)` stream (each UTF-16 code
 //! unit tagged with its source `WordDocument` byte offset and PCD modifier) so
 //! character properties can be attached per run.
@@ -14,7 +15,7 @@ use encoding_rs::Encoding;
 use crate::chpx::{highlight_name, Chp, ChpxTable, PcdPrm1Patch};
 use crate::clx::Piece;
 use crate::fib::{self, Fib};
-use crate::list::Numberer;
+use crate::list::{Lists, Numberer};
 use crate::model::{
     normalize_field_instruction, Align, Block, CharProps, DocGrid, DocGridType, DocMeta, DocModel,
     DocSetup, FieldRole, FieldUnsupportedReason, Image, Indent, LineSpacingHint, ListInfo,
@@ -38,6 +39,7 @@ use crate::papx::{
     ParagraphSpacingOverrides,
 };
 use crate::stsh::StyleSheet;
+use crate::symbols::{self, SymbolFont};
 use crate::table::{self, CellBuild, RowBuild};
 use crate::util::{u16le, u32le};
 
@@ -135,10 +137,18 @@ pub(crate) struct LegacyNoteReferenceAnchor {
     pub(crate) text_offset: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Models built on this thread, so tests can tell when one is built needlessly.
+    pub(crate) static MODEL_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn build_model_with_render_hints(
     inputs: BuildInputs<'_>,
     numberer: &mut Numberer<'_>,
 ) -> LegacyBuildOutput {
+    #[cfg(test)]
+    MODEL_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let BuildInputs {
         word,
         table,
@@ -1962,6 +1972,61 @@ pub(crate) fn decode_with_fc(
 ) -> (Vec<u16>, Vec<u32>) {
     let (units, fcs, _) = decode_piece_stream(word, pieces, enc, false);
     (units, fcs)
+}
+
+/// Whether the model built from these inputs can hold a symbol-font character
+/// without a Unicode equivalent. `false` is certain and `true` is not: only the model
+/// knows which text is hidden, belongs to a field instruction or is left out.
+///
+/// Such a character is either private-use or set in a symbol font. Model text comes
+/// only from the pieces and the list labels, and model fonts only from CHPX ranges.
+pub(crate) fn may_have_unmapped_symbols(
+    word: &[u8],
+    pieces: &[Piece],
+    enc: &'static Encoding,
+    chpx: &ChpxTable,
+    fonts: &[String],
+    lists: &Lists,
+) -> bool {
+    let symbol_fonts: Vec<bool> = fonts
+        .iter()
+        .map(|name| SymbolFont::named(name).is_some())
+        .collect();
+    let uses_symbol_font = symbol_fonts.contains(&true)
+        && chpx
+            .font_indexes()
+            .any(|ftc| symbol_fonts.get(usize::from(ftc)) == Some(&true));
+    if uses_symbol_font || lists.may_label_private_use() {
+        return true;
+    }
+    // Same budget as `decode_piece_stream`, so overlapping pieces stay cheap.
+    let budget = word.len().saturating_add(16);
+    let mut consumed = 0usize;
+    for piece in pieces {
+        if consumed >= budget {
+            break;
+        }
+        let width = if piece.compressed { 1 } else { 2 };
+        let end = piece
+            .fc
+            .saturating_add(piece.cch.saturating_mul(width))
+            .min(word.len());
+        let Some(slice) = word.get(piece.fc..end) else {
+            continue;
+        };
+        consumed = consumed.saturating_add(slice.len());
+        let private_use = if piece.compressed {
+            enc.decode(slice).0.chars().any(symbols::is_private_use)
+        } else {
+            slice
+                .chunks_exact(2)
+                .any(|unit| symbols::is_private_use_unit(u16::from_le_bytes([unit[0], unit[1]])))
+        };
+        if private_use {
+            return true;
+        }
+    }
+    false
 }
 
 fn decode_with_fc_and_prm(

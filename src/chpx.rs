@@ -467,6 +467,11 @@ pub(crate) struct ChpxTable {
 }
 
 impl ChpxTable {
+    /// Font indexes used by any range, with repeats.
+    pub(crate) fn font_indexes(&self) -> impl Iterator<Item = u16> + '_ {
+        self.entries.iter().filter_map(|entry| entry.chp.ftc)
+    }
+
     /// The character properties at `WordDocument` byte offset `fc`. Default
     /// (all-off) when no CHPX range covers `fc`.
     pub(crate) fn chp_at(&self, fc: u32) -> Chp {

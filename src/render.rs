@@ -81,6 +81,7 @@ use crate::model::{
 };
 use crate::page_number::{format_page_number, PageNumberFormat};
 use crate::report::{self, FeatureInventory, RenderReport, RenderWarning, RenderedPdf};
+use crate::symbols::{self, SymbolFont};
 use crate::{Error, Result};
 use crate::{FieldKind, FloatingShape, ShapePosition};
 
@@ -1160,12 +1161,19 @@ fn add_symbol_fallbacks(
     text: &str,
     ranges: &[(usize, usize, CharProps)],
 ) {
+    let mut last = (None, false);
     for (start, ch) in text.char_indices().filter(|(_, ch)| !ch.is_ascii()) {
         let font = props_at(ranges, start)
             .and_then(|props| props.font.as_deref())
             .filter(|name| !name.is_empty());
-        if !needs_symbol_fallback(ch) && !font.is_some_and(crate::symbols::is_symbol_font) {
-            continue;
+        if !needs_symbol_fallback(ch) {
+            // Neighbors nearly always share a font, so its name is looked up on change.
+            if last.0 != font {
+                last = (font, font.and_then(SymbolFont::named).is_some());
+            }
+            if !last.1 {
+                continue;
+            }
         }
         let mut stack = font.map_or_else(font_stack, named_stack);
         if let FontFamily::List(families) = &mut stack {
@@ -1289,12 +1297,12 @@ fn cased(props: &CharProps, text: &str) -> String {
 /// Decode symbol-font codes to Unicode. With `font_installed`, private-use codes
 /// stay as stored: the authored font draws exactly those, and only those.
 fn font_mapped_text(props: &CharProps, text: &str, font_installed: bool) -> String {
-    let Some(font) = props.font.as_deref() else {
+    let Some(font) = props.font.as_deref().and_then(SymbolFont::named) else {
         return text.to_string();
     };
     text.chars()
-        .map(|ch| match crate::symbols::to_unicode(font, ch) {
-            Some(mapped) if !(font_installed && crate::symbols::is_private_use(ch)) => mapped,
+        .map(|ch| match font.to_unicode(ch) {
+            Some(mapped) if !(font_installed && symbols::is_private_use(ch)) => mapped,
             _ => ch,
         })
         .collect()
@@ -2156,7 +2164,7 @@ impl ListState {
         }
         // An unmapped symbol-font bullet has no glyph outside its own font, so the
         // synthesized bullet stands in; `content_warnings` reports the character.
-        let unmapped = |ch| crate::symbols::is_unmapped(None, ch);
+        let unmapped = |ch| symbols::is_unmapped(None, ch);
         if !list.label.trim().is_empty() && !list.label.trim().chars().all(unmapped) {
             return list.label.trim().to_string();
         }
@@ -2295,7 +2303,7 @@ fn shape_paragraph_content_with_page_fields<'a>(
         }
         let s = text.len();
         let font_installed = r.props.font.as_deref().is_some_and(|font| {
-            r.text.chars().any(crate::symbols::is_private_use)
+            r.text.chars().any(symbols::is_private_use)
                 && cx.font_cx.collection.family_id(font).is_some()
         });
         for segment in styled_display_segments(&r.props, &r.text, font_installed) {
@@ -7752,18 +7760,19 @@ mod tests {
     use std::rc::Rc;
 
     use super::{
-        assign_section_to_render_pages, cell_insets, cell_line_origin, count_missing_image_bytes,
-        display_page_numbers, display_text, dynamic_page_number_text, dynamic_text_for_field,
-        first_row_fragment_height, fit_chart_layout_to_box, fit_image_layout_to_box,
-        font_mapped_text, image_layout, image_paint_transform, layout_page_number_line,
-        layout_paragraph, layout_table, layout_table_with_row_pagination, page_field_text,
-        paginate, paginate_with_column_gap, render_pdf, rgb, running_footer_vertical_bounds,
-        running_header_footer_blocks_for_page, running_header_vertical_bounds,
-        running_surface_tab_stops, shape, shape_cell, shape_cell_with_pagination, split_row,
-        unsupported_placeholder_texts, ColumnLayout, FlowItem, Geom, LayoutCapture, LineLayout,
-        PageDisplayNumber, ParagraphFlowRequest, RunningSurfaceDistanceHints,
-        RunningSurfaceTabStopHints, RunningSurfaceVariant, SourceRenderHints, StyledText,
-        TablePaginationView, TextCx, DEFAULT_TAB_STOP_PT,
+        add_symbol_fallbacks, assign_section_to_render_pages, cell_insets, cell_line_origin,
+        count_missing_image_bytes, display_page_numbers, display_text, dynamic_page_number_text,
+        dynamic_text_for_field, first_row_fragment_height, fit_chart_layout_to_box,
+        fit_image_layout_to_box, font_mapped_text, font_stack, image_layout, image_paint_transform,
+        layout_page_number_line, layout_paragraph, layout_table, layout_table_with_row_pagination,
+        page_field_text, paginate, paginate_with_column_gap, render_pdf, rgb,
+        running_footer_vertical_bounds, running_header_footer_blocks_for_page,
+        running_header_vertical_bounds, running_surface_tab_stops, shape, shape_cell,
+        shape_cell_with_pagination, split_row, unsupported_placeholder_texts, ColumnLayout,
+        FlowItem, Geom, LayoutCapture, LineLayout, PageDisplayNumber, ParagraphFlowRequest,
+        RunningSurfaceDistanceHints, RunningSurfaceTabStopHints, RunningSurfaceVariant,
+        SourceRenderHints, StyleProperty, StyledText, TablePaginationView, TextCx,
+        DEFAULT_TAB_STOP_PT,
     };
     use crate::model::{
         Align, Block, Cell, CellMargins, CharProps, Chart, ChartSeries, ChartShape, Color,
@@ -15878,6 +15887,73 @@ mod tests {
             "\u{F0A7}✌",
             "an installed font draws its own private-use codes"
         );
+    }
+
+    #[test]
+    fn symbol_fallback_covers_exactly_the_symbol_font_text() {
+        use parley::fontique::FontInfoOverride;
+
+        // The normal font has no Hangul and only a symbol fallback has, so a character
+        // gets a glyph exactly when the fallback was added for it.
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        for (name, font) in [
+            ("Malgun Gothic", rwml_fonts::noto_sans_arabic_subset()),
+            ("Noto Sans Symbols 2", rwml_fonts::noto_sans_kr_subset()),
+        ] {
+            collection.register_fonts(
+                Blob::from(font.to_vec()),
+                Some(FontInfoOverride {
+                    family_name: Some(name),
+                    ..FontInfoOverride::default()
+                }),
+            );
+        }
+        let mut font_cx = FontContext {
+            collection,
+            source_cache: SourceCache::default(),
+        };
+
+        let mut text = String::new();
+        let mut ranges = Vec::new();
+        let mut expected = Vec::new();
+        for (font, covered) in [
+            (Some("Webdings"), true),
+            (None, false),
+            (Some("Webdings"), true),
+            (Some("Batang"), false),
+            (Some("Symbol"), true),
+            (Some(""), false),
+        ] {
+            let start = text.len();
+            text.push_str("가나");
+            let props = CharProps {
+                font: font.map(str::to_string),
+                ..CharProps::default()
+            };
+            ranges.push((start, text.len(), props));
+            expected.extend([covered; 2]);
+        }
+
+        let mut layout_cx: LayoutContext<rgb::Color> = LayoutContext::new();
+        let mut builder = layout_cx.ranged_builder(&mut font_cx, &text, 1.0, false);
+        builder.push_default(StyleProperty::FontFamily(font_stack()));
+        add_symbol_fallbacks(&mut builder, &text, &ranges);
+        let mut layout = builder.build(&text);
+        layout.break_all_lines(None);
+        let mut covered = vec![false; expected.len()];
+        for run in layout
+            .lines()
+            .flat_map(|line| line.runs().collect::<Vec<_>>())
+        {
+            for cluster in run.clusters() {
+                let index = cluster.text_range().start / "가".len();
+                covered[index] = cluster.glyphs().any(|glyph| glyph.id != 0);
+            }
+        }
+        assert_eq!(covered, expected);
     }
 
     #[test]
