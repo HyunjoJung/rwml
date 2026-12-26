@@ -81,6 +81,7 @@ use crate::model::{
 };
 use crate::page_number::{format_page_number, PageNumberFormat};
 use crate::report::{self, FeatureInventory, RenderReport, RenderWarning, RenderedPdf};
+use crate::symbols::{self, SymbolFont};
 use crate::{Error, Result};
 use crate::{FieldKind, FloatingShape, ShapePosition};
 
@@ -1160,12 +1161,19 @@ fn add_symbol_fallbacks(
     text: &str,
     ranges: &[(usize, usize, CharProps)],
 ) {
+    let mut last = (None, false);
     for (start, ch) in text.char_indices().filter(|(_, ch)| !ch.is_ascii()) {
         let font = props_at(ranges, start)
             .and_then(|props| props.font.as_deref())
             .filter(|name| !name.is_empty());
-        if !needs_symbol_fallback(ch) && !font.is_some_and(crate::symbols::is_symbol_font) {
-            continue;
+        if !needs_symbol_fallback(ch) {
+            // Neighbors nearly always share a font, so its name is looked up on change.
+            if last.0 != font {
+                last = (font, font.and_then(SymbolFont::named).is_some());
+            }
+            if !last.1 {
+                continue;
+            }
         }
         let mut stack = font.map_or_else(font_stack, named_stack);
         if let FontFamily::List(families) = &mut stack {
@@ -1289,12 +1297,12 @@ fn cased(props: &CharProps, text: &str) -> String {
 /// Decode symbol-font codes to Unicode. With `font_installed`, private-use codes
 /// stay as stored: the authored font draws exactly those, and only those.
 fn font_mapped_text(props: &CharProps, text: &str, font_installed: bool) -> String {
-    let Some(font) = props.font.as_deref() else {
+    let Some(font) = props.font.as_deref().and_then(SymbolFont::named) else {
         return text.to_string();
     };
     text.chars()
-        .map(|ch| match crate::symbols::to_unicode(font, ch) {
-            Some(mapped) if !(font_installed && crate::symbols::is_private_use(ch)) => mapped,
+        .map(|ch| match font.to_unicode(ch) {
+            Some(mapped) if !(font_installed && symbols::is_private_use(ch)) => mapped,
             _ => ch,
         })
         .collect()
@@ -2156,7 +2164,7 @@ impl ListState {
         }
         // An unmapped symbol-font bullet has no glyph outside its own font, so the
         // synthesized bullet stands in; `content_warnings` reports the character.
-        let unmapped = |ch| crate::symbols::is_unmapped(None, ch);
+        let unmapped = |ch| symbols::is_unmapped(None, ch);
         if !list.label.trim().is_empty() && !list.label.trim().chars().all(unmapped) {
             return list.label.trim().to_string();
         }
@@ -2295,7 +2303,7 @@ fn shape_paragraph_content_with_page_fields<'a>(
         }
         let s = text.len();
         let font_installed = r.props.font.as_deref().is_some_and(|font| {
-            r.text.chars().any(crate::symbols::is_private_use)
+            r.text.chars().any(symbols::is_private_use)
                 && cx.font_cx.collection.family_id(font).is_some()
         });
         for segment in styled_display_segments(&r.props, &r.text, font_installed) {

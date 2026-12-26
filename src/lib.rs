@@ -607,6 +607,9 @@ struct DocState {
     /// The `Data` stream bytes (inline pictures and field operands), empty if absent.
     data: Vec<u8>,
     enc: &'static encoding_rs::Encoding,
+    /// Result of [`report::unmapped_symbol_characters`], kept because the model it
+    /// comes from is expensive to build.
+    unmapped_symbols: std::sync::OnceLock<usize>,
 }
 
 fn doc_model_from_doc_state(state: &DocState) -> DocModel {
@@ -659,7 +662,7 @@ fn doc_model_from_doc_state(state: &DocState) -> DocModel {
 
 fn legacy_build_output_from_doc_state(state: &DocState) -> assemble::LegacyBuildOutput {
     let mut numberer = list::Numberer::new(&state.lists);
-    assemble::build_model_with_render_hints(
+    let output = assemble::build_model_with_render_hints(
         assemble::BuildInputs {
             word: &state.word,
             table: &state.table,
@@ -674,7 +677,32 @@ fn legacy_build_output_from_doc_state(state: &DocState) -> assemble::LegacyBuild
             fib: &state.fib,
         },
         &mut numberer,
-    )
+    );
+    state.unmapped_symbols.get_or_init(|| {
+        report::unmapped_symbol_characters(&[&output.model.blocks], &output.model.setup)
+    });
+    output
+}
+
+/// Count symbol-font characters without a Unicode equivalent, building the model
+/// only for a document that can have some.
+fn unmapped_symbols_from_doc_state(state: &DocState) -> usize {
+    if let Some(count) = state.unmapped_symbols.get() {
+        return *count;
+    }
+    let possible = assemble::may_have_unmapped_symbols(
+        &state.word,
+        &state.pieces,
+        state.enc,
+        &state.chpx,
+        &state.fonts,
+        &state.lists,
+    );
+    if possible {
+        // Building the model stores the count.
+        drop(legacy_build_output_from_doc_state(state));
+    }
+    *state.unmapped_symbols.get_or_init(|| 0)
 }
 
 impl Document {
@@ -913,11 +941,15 @@ impl Document {
     /// settings or extended comment data, [`Document::open`] returns an error.
     pub fn content_warnings(&self) -> Vec<ContentWarning> {
         let mut warnings = Vec::new();
-        #[cfg(feature = "docx")]
-        if let Backend::Docx(d) = &self.backend {
-            warnings.extend_from_slice(&d.part_warnings);
-        }
-        let count = report::unmapped_symbol_characters(&self.model());
+        let count = match &self.backend {
+            Backend::Doc(d) => unmapped_symbols_from_doc_state(d),
+            #[cfg(feature = "docx")]
+            Backend::Docx(d) => {
+                warnings.extend_from_slice(&d.part_warnings);
+                // The blocks of `Document::model`, without copying them.
+                report::unmapped_symbol_characters(&[&d.model.blocks, &d.notes], &d.model.setup)
+            }
+        };
         if count > 0 {
             warnings.push(ContentWarning::UnmappedSymbolCharacters { count });
         }
@@ -6206,6 +6238,7 @@ impl DocState {
             annotation_metadata,
             data,
             enc,
+            unmapped_symbols: std::sync::OnceLock::new(),
         })
     }
 }
@@ -6404,6 +6437,7 @@ mod tests {
         shape_anchor_lcb_override: Option<u32>,
         prcs: Option<&'a [&'a [u8]]>,
         piece_prms: [u16; 2],
+        fonts: Option<&'a [&'a str]>,
         chpx_runs: Option<&'a [SyntheticChpxRun]>,
         papx_runs: Option<&'a [SyntheticPapxRun]>,
         list_definition: Option<(&'a [u8], &'a [u8])>,
@@ -6597,6 +6631,22 @@ mod tests {
             word[fclcb + 36 * 8 + 4..fclcb + 36 * 8 + 8].copy_from_slice(&owners_lcb.to_le_bytes());
         }
 
+        if let Some(fonts) = tables.fonts {
+            let offset = clx.len();
+            clx.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            clx.extend_from_slice(&(fonts.len() as u16).to_le_bytes());
+            clx.extend_from_slice(&0u16.to_le_bytes());
+            for font in fonts {
+                let units: Vec<u16> = font.encode_utf16().chain([0]).collect();
+                clx.extend_from_slice(&(units.len() as u16).to_le_bytes());
+                clx.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+            }
+            word[fclcb + 15 * 8..fclcb + 15 * 8 + 4]
+                .copy_from_slice(&(offset as u32).to_le_bytes());
+            word[fclcb + 15 * 8 + 4..fclcb + 15 * 8 + 8]
+                .copy_from_slice(&((clx.len() - offset) as u32).to_le_bytes());
+        }
+
         if let Some(runs) = tables.chpx_runs {
             let (offset, lcb) = append_synthetic_chpx(&mut word, &mut clx, fc1, runs);
             word[fclcb + 12 * 8..fclcb + 12 * 8 + 4].copy_from_slice(&offset.to_le_bytes());
@@ -6655,6 +6705,152 @@ mod tests {
     fn legacy_doc_text_keeps_repeated_paragraphs() {
         let bytes = synth_doc("Yes\rYes\rNo\rNo\r", "");
         assert_eq!(extract_text(&bytes).unwrap(), "Yes\nYes\nNo\nNo");
+    }
+
+    fn count_during<T>(
+        counter: &'static std::thread::LocalKey<std::cell::Cell<usize>>,
+        work: impl FnOnce() -> T,
+    ) -> (T, usize) {
+        let before = counter.with(std::cell::Cell::get);
+        let result = work();
+        (result, counter.with(std::cell::Cell::get) - before)
+    }
+
+    fn unmapped_symbols(doc: &Document) -> usize {
+        match doc.content_warnings()[..] {
+            [] => 0,
+            [ContentWarning::UnmappedSymbolCharacters { count }] => count,
+            ref other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_doc_content_warnings_build_the_model_only_when_needed() {
+        use crate::assemble::MODEL_BUILDS;
+
+        let font_run = |cp_lim, font: u8, hidden: bool| SyntheticChpxRun {
+            cp_lim,
+            grpprl: [
+                &[0x4F, 0x4A, font, 0][..],
+                if hidden { &[0x3C, 0x08, 1] } else { &[] },
+            ]
+            .concat(),
+        };
+        let doc = |text: &str, ansi: &str, runs: &[SyntheticChpxRun]| {
+            let ccp = [
+                (text.encode_utf16().count() + ansi.len()) as u32,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ];
+            synth_doc_with_ccp_and_tables(
+                text,
+                ansi,
+                0x00C1,
+                0,
+                0,
+                ccp,
+                SyntheticDocTables {
+                    fonts: Some(&["Arial", "Symbol", "Webdings"]),
+                    chpx_runs: Some(runs),
+                    ..SyntheticDocTables::default()
+                },
+            )
+        };
+        let arial = |cp_lim| vec![font_run(cp_lim, 0, false)];
+        // Text, 8-bit text, runs, unmapped characters, models needed to count them.
+        for (text, ansi, runs, expected, builds) in [
+            // Symbol is only listed in the font table, as in most Word documents.
+            ("Plain 본문\r", "tail\r", arial(9), 0, 0),
+            ("Arial \u{F0B7}\r", "", arial(8), 1, 1),
+            (
+                "ab\u{F061}\r",
+                "",
+                vec![font_run(2, 0, false), font_run(4, 2, false)],
+                1,
+                1,
+            ),
+            (
+                "ab\r",
+                "",
+                vec![font_run(1, 0, false), font_run(3, 2, false)],
+                1,
+                1,
+            ),
+            // These have to be checked, but nothing is lost.
+            (
+                "ab\r",
+                "",
+                vec![font_run(1, 0, false), font_run(3, 1, false)],
+                0,
+                1,
+            ),
+            (
+                "ab\u{F061}\r",
+                "",
+                vec![font_run(2, 0, false), font_run(4, 0, true)],
+                0,
+                1,
+            ),
+            ("\u{13} X \u{F061} \u{14}ok\u{15}\r", "", arial(11), 0, 1),
+        ] {
+            let bytes = doc(text, ansi, &runs);
+            let opened = Document::open(&bytes).unwrap();
+            let (count, built) = count_during(&MODEL_BUILDS, || unmapped_symbols(&opened));
+            assert_eq!((count, built), (expected, builds), "{text:?}");
+            let (again, built) = count_during(&MODEL_BUILDS, || unmapped_symbols(&opened));
+            assert_eq!((again, built), (expected, 0), "{text:?}");
+
+            // The model is the reference, and converting first makes the count free.
+            let opened = Document::open(&bytes).unwrap();
+            let model = opened.model();
+            let reference = report::unmapped_symbol_characters(&[&model.blocks], &model.setup);
+            let (count, built) = count_during(&MODEL_BUILDS, || unmapped_symbols(&opened));
+            assert_eq!((count, built), (reference, 0), "{text:?}");
+            assert_eq!(reference, expected, "{text:?}");
+        }
+    }
+
+    #[cfg(feature = "docx")]
+    #[test]
+    fn symbol_font_lookups_do_not_grow_with_text_length() {
+        use crate::symbols::LOOKUPS;
+
+        let model = |words: usize| {
+            let run = |text: String, font: &str| Run {
+                text,
+                props: CharProps {
+                    font: Some(font.to_string()),
+                    ..CharProps::default()
+                },
+                ..Run::default()
+            };
+            DocModel {
+                blocks: vec![Block::Paragraph(Paragraph {
+                    runs: vec![
+                        run("text ".repeat(words), "Arial"),
+                        run("본문 ".repeat(words), "Batang"),
+                        run("\u{F0A7}".repeat(words), "Webdings"),
+                    ],
+                    ..Paragraph::default()
+                })],
+                ..DocModel::default()
+            }
+        };
+        let (short, long) = (model(2), model(200));
+        for (model, unmapped) in [(&short, 2), (&long, 200)] {
+            let doc = Document::open(&write_docx(model)).unwrap();
+            let (count, lookups) = count_during(&LOOKUPS, || unmapped_symbols(&doc));
+            assert_eq!((count, lookups), (unmapped, 3));
+        }
+        #[cfg(feature = "render")]
+        {
+            let lookups = |model| count_during(&LOOKUPS, || render_pdf(model)).1;
+            assert!(lookups(&short) > 0);
+            assert_eq!(lookups(&long), lookups(&short));
+        }
     }
 
     // NilPICFAndBinData containing a checkbox FFData with empty Xstz strings.

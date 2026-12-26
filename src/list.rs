@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use crate::numfmt;
+use crate::symbols;
 use crate::util::{u16le, u32le};
 
 /// Max UTF-16 units kept from a list level's number template (`LVL.xst`). Real templates are
@@ -31,6 +32,13 @@ struct Level {
     ixch_follow: u8,
     /// The number template: literal UTF-16 chars + placeholders (value = level).
     xst: Vec<u16>,
+}
+
+impl Level {
+    /// Whether the level shows a bullet or nothing instead of a number.
+    fn is_unnumbered(&self) -> bool {
+        matches!(self.nfc, 0x17 | 0xFF)
+    }
 }
 
 /// A list definition: a stable id and its 1 (simple) or 9 levels.
@@ -75,6 +83,23 @@ pub(crate) struct Lists {
 impl Lists {
     pub(crate) fn is_empty(&self) -> bool {
         self.defs.is_empty() || self.lfos.is_empty()
+    }
+
+    /// Whether a number label can contain a private-use character. Bullets never
+    /// become labels.
+    pub(crate) fn may_label_private_use(&self) -> bool {
+        let overrides = self
+            .lfos
+            .iter()
+            .flat_map(|lfo| &lfo.levels)
+            .filter_map(|(_, level)| level.formatting.as_ref());
+        self.defs
+            .iter()
+            .flat_map(|def| &def.levels)
+            .chain(overrides)
+            .filter(|level| !level.is_unnumbered())
+            .flat_map(|level| &level.xst)
+            .any(|unit| symbols::is_private_use_unit(*unit))
     }
 }
 
@@ -391,7 +416,7 @@ impl<'a> Numberer<'a> {
         let counters = *cnt;
 
         // Bullet / none → no number prefix (kept out of the indexed text).
-        if level.nfc == 0x17 || level.nfc == 0xFF {
+        if level.is_unnumbered() {
             return None;
         }
 
@@ -494,6 +519,30 @@ mod tests {
         table.extend(lfo);
 
         parse(&table, 0, lcb_lst, fc_lfo, lcb_lfo)
+    }
+
+    #[test]
+    fn private_use_labels_are_found_in_definitions_and_overrides() {
+        let number = [1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let level = |nfc, unit| serialized_lvl(1, nfc, number, 0, &[0, unit]);
+        let lists = |base, replacement| {
+            parsed_multilevel_decimal_lists(
+                vec![base],
+                vec![formatting_override(0, 1, replacement)],
+            )
+        };
+        for (base, replacement, expected) in [
+            (level(0, u16::from(b'.')), level(0, u16::from(b')')), false),
+            (level(0, 0xF0B7), level(0, u16::from(b')')), true),
+            (level(0, u16::from(b'.')), level(0, 0xF0B7), true),
+            // A bullet never becomes a label.
+            (level(0x17, 0xF0B7), level(0x17, 0xF0B7), false),
+        ] {
+            let lists = lists(base, replacement);
+            assert_eq!(lists.may_label_private_use(), expected);
+            let label = Numberer::new(&lists).label(1, 0).unwrap_or_default();
+            assert!(expected || !label.contains('\u{F0B7}'), "{label:?}");
+        }
     }
 
     fn parsed_simple_decimal_lists(entries: Vec<(i32, Vec<Vec<u8>>)>) -> Lists {

@@ -4,39 +4,62 @@
 //! character either as that code or in the private-use range U+F020-U+F0FF, so
 //! no other font can draw it and it means nothing outside the authored font.
 
-/// Symbol fonts whose encoding is recognized by name.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Encoding {
+/// A font whose codes are pictures, not letters. Look it up once per run of text
+/// with [`SymbolFont::named`], not once per character.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SymbolFont {
     Symbol,
     Wingdings,
     /// A related font with its own encoding that has no table here.
     Unknown,
 }
 
-fn encoding(font: &str) -> Option<Encoding> {
-    let name: String = font
-        .chars()
-        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '-' | '_'))
-        .flat_map(char::to_lowercase)
-        .collect();
-    Some(match name.as_str() {
-        "symbol" | "symbolmt" => Encoding::Symbol,
-        "wingdings" => Encoding::Wingdings,
-        "wingdings2" | "wingdings3" | "webdings" => Encoding::Unknown,
-        _ => return None,
-    })
+#[cfg(test)]
+thread_local! {
+    /// Font names looked up on this thread, so tests can tell work per run from
+    /// work per character without measuring time.
+    pub(crate) static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether `font` is one of the fonts whose codes are pictures, not letters.
-#[cfg(any(feature = "docx", feature = "render"))]
-pub(crate) fn is_symbol_font(font: &str) -> bool {
-    encoding(font).is_some()
-}
+impl SymbolFont {
+    /// The symbol font called `font`, ignoring case, spaces, `-` and `_`.
+    pub(crate) fn named(font: &str) -> Option<Self> {
+        #[cfg(test)]
+        LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
+        let is = |name: &str| {
+            font.chars()
+                .filter(|ch| !ch.is_whitespace() && !matches!(ch, '-' | '_'))
+                .flat_map(char::to_lowercase)
+                .eq(name.chars())
+        };
+        if is("symbol") || is("symbolmt") {
+            Some(Self::Symbol)
+        } else if is("wingdings") {
+            Some(Self::Wingdings)
+        } else if is("wingdings2") || is("wingdings3") || is("webdings") {
+            Some(Self::Unknown)
+        } else {
+            None
+        }
+    }
 
-/// Whether the encoding of `font` has a Unicode table.
-#[cfg(feature = "docx")]
-pub(crate) fn has_table(font: &str) -> bool {
-    matches!(encoding(font), Some(Encoding::Symbol | Encoding::Wingdings))
+    /// Whether the encoding of this font has a Unicode table.
+    #[cfg(feature = "docx")]
+    pub(crate) fn has_table(self) -> bool {
+        self != Self::Unknown
+    }
+
+    /// The Unicode character for `ch` as shown by this font, when its encoding is
+    /// known. `None` leaves the character as it is.
+    pub(crate) fn to_unicode(self, ch: char) -> Option<char> {
+        let table = match self {
+            Self::Symbol => &SYMBOL,
+            Self::Wingdings => &WINGDINGS,
+            Self::Unknown => return None,
+        };
+        let mapped = *table.get(usize::try_from(code(ch)?).ok()?.checked_sub(0x20)?)?;
+        (mapped != '\0').then_some(mapped)
+    }
 }
 
 /// The private-use character for a symbol-font code given in either form.
@@ -49,6 +72,11 @@ pub(crate) fn is_private_use(ch: char) -> bool {
     ('\u{F020}'..='\u{F0FF}').contains(&ch)
 }
 
+/// [`is_private_use`] for a UTF-16 code unit, which is never half of a pair here.
+pub(crate) fn is_private_use_unit(unit: u16) -> bool {
+    char::from_u32(u32::from(unit)).is_some_and(is_private_use)
+}
+
 /// The font code behind `ch`. A plain no-break space is spacing, not a picture.
 fn code(ch: char) -> Option<u32> {
     let value = u32::from(ch);
@@ -59,25 +87,13 @@ fn code(ch: char) -> Option<u32> {
     }
 }
 
-/// The Unicode character for `ch` as shown by `font`, when the font's encoding
-/// is known. `None` leaves the character as it is.
-pub(crate) fn to_unicode(font: &str, ch: char) -> Option<char> {
-    let table = match encoding(font)? {
-        Encoding::Symbol => &SYMBOL,
-        Encoding::Wingdings => &WINGDINGS,
-        Encoding::Unknown => return None,
-    };
-    let mapped = *table.get(usize::try_from(code(ch)?).ok()?.checked_sub(0x20)?)?;
-    (mapped != '\0').then_some(mapped)
-}
-
 /// Whether `ch` is a symbol-font code with no known Unicode equivalent, so its
 /// meaning is lost and it draws as a substitute glyph without the authored font.
-pub(crate) fn is_unmapped(font: Option<&str>, ch: char) -> bool {
-    let Some(font) = font.filter(|font| encoding(font).is_some()) else {
+pub(crate) fn is_unmapped(font: Option<SymbolFont>, ch: char) -> bool {
+    let Some(font) = font else {
         return is_private_use(ch);
     };
-    code(ch).is_some_and(|code| code != 0x20) && to_unicode(font, ch).is_none()
+    code(ch).is_some_and(|code| code != 0x20) && font.to_unicode(ch).is_none()
 }
 
 // Unicode Consortium VENDORS/ADOBE/symbol.txt, with its corporate-use codes for
@@ -151,6 +167,33 @@ const WINGDINGS: [char; 224] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn to_unicode(font: &str, ch: char) -> Option<char> {
+        SymbolFont::named(font)?.to_unicode(ch)
+    }
+
+    fn is_unmapped(font: Option<&str>, ch: char) -> bool {
+        super::is_unmapped(font.and_then(SymbolFont::named), ch)
+    }
+
+    #[test]
+    fn recognizes_font_names_in_any_spelling() {
+        for (name, font) in [
+            ("Symbol", Some(SymbolFont::Symbol)),
+            ("SYMBOL MT", Some(SymbolFont::Symbol)),
+            ("Symbol-MT", Some(SymbolFont::Symbol)),
+            (" wing_dings ", Some(SymbolFont::Wingdings)),
+            ("Wingdings 2", Some(SymbolFont::Unknown)),
+            ("WINGDINGS3", Some(SymbolFont::Unknown)),
+            ("Webdings", Some(SymbolFont::Unknown)),
+            ("Wingdings 4", None),
+            ("Symbo", None),
+            ("Segoe UI Symbol", None),
+            ("", None),
+        ] {
+            assert_eq!(SymbolFont::named(name), font, "{name:?}");
+        }
+    }
 
     #[test]
     fn maps_plain_and_private_use_codes() {

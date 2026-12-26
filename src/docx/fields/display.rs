@@ -1,7 +1,7 @@
 use crate::annotation::MAX_FIELD_EXPRESSION_DEPTH;
 
 use super::*;
-use crate::symbols;
+use crate::symbols::{self, SymbolFont};
 
 pub(super) fn unquote_field_text(text: &str) -> String {
     let bytes = text.as_bytes();
@@ -562,8 +562,12 @@ fn computed_symbol_result(instruction: &str) -> Option<String> {
     let font = spec.font.as_deref();
     let text = if spec.unicode {
         char::from_u32(spec.code)?.to_string()
-    } else if let Some(font) = font.filter(|font| symbols::has_table(font)) {
-        symbols::to_unicode(font, symbols::private_use(spec.code)?)?.to_string()
+    } else if let Some(font) = font
+        .and_then(SymbolFont::named)
+        .filter(|font| font.has_table())
+    {
+        font.to_unicode(symbols::private_use(spec.code)?)?
+            .to_string()
     } else {
         ansi_char(spec.code)?.to_string()
     };
@@ -575,11 +579,11 @@ fn computed_symbol_result(instruction: &str) -> Option<String> {
 /// instead of vanishing or turning into an unrelated letter.
 pub(crate) fn computed_run_symbol_char(font: Option<&str>, value: &str) -> Option<char> {
     let code = run_symbol_code(value)?;
-    let Some(font) = font.filter(|font| symbols::is_symbol_font(font)) else {
+    let Some(font) = font.and_then(SymbolFont::named) else {
         return char::from_u32(code);
     };
     let ch = symbols::private_use(code)?;
-    Some(symbols::to_unicode(font, ch).unwrap_or(ch))
+    Some(font.to_unicode(ch).unwrap_or(ch))
 }
 
 fn run_symbol_code(value: &str) -> Option<u32> {

@@ -42,9 +42,9 @@ use crate::annotation::{
 #[cfg(feature = "docx")]
 use crate::docx::local;
 use crate::model::{
-    Block, DocModel, FieldRole, FieldUnsupportedReason, SectionSetup, Stats, Table,
+    Block, DocSetup, FieldRole, FieldUnsupportedReason, SectionSetup, Stats, Table,
 };
-use crate::symbols;
+use crate::symbols::{self, SymbolFont};
 use crate::CoreProperties;
 #[cfg(feature = "docx")]
 use crate::RevisionKind;
@@ -596,9 +596,10 @@ impl RenderReport {
     }
 }
 
-/// Count symbol-font characters without a Unicode equivalent in the body, notes
-/// and running surfaces. A header or footer shared by sections counts once.
-pub(crate) fn unmapped_symbol_characters(model: &DocModel) -> usize {
+/// Count symbol-font characters without a Unicode equivalent in `body`, given as
+/// separate block lists, and in the running surfaces of `setup` and of the section
+/// breaks in `body`. A header or footer shared by sections counts once.
+pub(crate) fn unmapped_symbol_characters(body: &[&[Block]], setup: &DocSetup) -> usize {
     fn surfaces(section: &SectionSetup) -> [&[Block]; 6] {
         [
             &section.header,
@@ -623,12 +624,14 @@ pub(crate) fn unmapped_symbol_characters(model: &DocModel) -> usize {
                         .runs
                         .iter()
                         .filter(|run| !run.props.hidden)
-                        .flat_map(|run| {
+                        .map(|run| {
+                            let font = run.props.font.as_deref().and_then(SymbolFont::named);
                             run.text
                                 .chars()
-                                .filter(|ch| symbols::is_unmapped(run.props.font.as_deref(), *ch))
+                                .filter(|ch| symbols::is_unmapped(font, *ch))
+                                .count()
                         });
-                    label.count() + text.count()
+                    label.count() + text.sum::<usize>()
                 }
                 Block::Table(table) => table
                     .rows
@@ -641,7 +644,6 @@ pub(crate) fn unmapped_symbol_characters(model: &DocModel) -> usize {
             .sum()
     }
 
-    let setup = &model.setup;
     let mut running: Vec<&[Block]> = vec![
         &setup.header,
         &setup.first_header,
@@ -650,16 +652,24 @@ pub(crate) fn unmapped_symbol_characters(model: &DocModel) -> usize {
         &setup.first_footer,
         &setup.even_footer,
     ];
-    for block in &model.blocks {
+    let mut total: usize = body
+        .iter()
+        .chain(&running)
+        .map(|blocks| count(blocks))
+        .sum();
+    for block in body.iter().copied().flatten() {
         if let Block::SectionBreak(section) = block {
             for surface in surfaces(section) {
-                if !running.contains(&surface) {
+                // Comparing surfaces is only needed for those that would add to the total.
+                let characters = count(surface);
+                if characters > 0 && !running.contains(&surface) {
                     running.push(surface);
+                    total += characters;
                 }
             }
         }
     }
-    count(&model.blocks) + running.into_iter().map(count).sum::<usize>()
+    total
 }
 
 pub(crate) fn warnings_for(
