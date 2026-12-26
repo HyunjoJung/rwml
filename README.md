@@ -1,5 +1,7 @@
 # rwml
 
+**English** | [한국어](README.ko.md)
+
 **One native Rust toolkit for legacy and modern Microsoft Word files.**
 
 Read `.doc` and `.docx` through one document model. Create styled `.docx`,
@@ -271,6 +273,15 @@ from the lossy common model.
 
 | Resource | Contents |
 |---|---|
+| [First success](docs/first-success.md) | 5-minute quickstarts for the Rust library, `rwml` CLI, and `rwml-wasm` |
+| [Compatibility](docs/compatibility.md) | `.doc`/`.docx` support matrix, MSRV, platforms, CLI, WASM, and PDF preview bounds |
+| [Preservation](docs/preservation.md) | `EditSession` package-preserving edits and `to-docx` conversion guarantees |
+| [Fields](docs/fields.md) | Word field & table formula evaluation, budgets, and `UnsupportedFieldEvaluation` |
+| [Format internals](docs/format-internals.md) | OLE2/CFB (`.doc`) and OPC/OOXML (`.docx`) parsing pipeline and `DocModel` |
+| [Validation](docs/validation.md) | Test matrix, public corpus, Render Oracle, WASM, fuzzing, and release gates |
+| [Errors and warnings](docs/errors-and-warnings.md) | `Error`, all 9 `ContentWarning` variants, and incomplete-document detection |
+| [npm release](docs/npm-release.md) | Building, verifying, and publishing `rwml-wasm` |
+| [ROADMAP.md](ROADMAP.md) | Current `v0.1.8` scope and near-term direction |
 | [docs.rs](https://docs.rs/rwml/latest/rwml/) | Public Rust API and feature-gated surfaces |
 | [`examples/`](examples) | Read, write, convert, edit, diagnose, render, and WASM programs |
 | [`corpus/public/`](corpus/public) | License-clean fixtures, manifests, oracles, and provenance |
