@@ -56,17 +56,26 @@ Markdown and HTML can be partial without an error. Check the `warnings` array of
 ```js
 const { warnings } = JSON.parse(reportJson(bytes));
 const incomplete = warnings.filter(({ kind }) =>
-  ["TruncatedPart", "MalformedPart", "UnreadablePart", "TooDeepPart"].includes(kind));
+  [
+    "TruncatedPart", "MalformedPart", "UnreadablePart", "TooDeepPart",
+    "OmittedRepeatedHeadersFooters", "OmittedPictures", "OmittedCharts", "DamagedStream",
+  ].includes(kind));
 ```
 
-Each entry names the damaged `part`: the body, a header or footer in use, the
-footnotes, endnotes or comments. `TruncatedPart` means everything after
+The first four name the damaged `part` of a DOCX: the body, a header or footer in use,
+the footnotes, endnotes or comments. `TruncatedPart` means everything after
 `byte_offset` is missing. `MalformedPart` means there is a markup error at
 `byte_offset`, and content after it may be missing or out of place.
 `UnreadablePart` means none of the part could be read; `reason` says why, for example
 that its markup nests deeper than 512 XML elements.
 `TooDeepPart` means the part nests content, such as more than 64 tables inside one
 another, deeper than rwml reads; only that content is missing.
+The next three report limits on content that a document holds or repeats too often.
+`OmittedRepeatedHeadersFooters` gives the number of `sections` that lack a header or
+footer an earlier section shows. `OmittedPictures` and `OmittedCharts` give the `count`
+of pictures without their bytes and of charts without their data.
+`DamagedStream` means a DOC file is damaged: its `stream` cannot be read in full, and
+text or pictures may be missing or wrong.
 `UnmappedSymbolCharacters` counts characters from fonts such as Webdings that
 have no known Unicode form.
 

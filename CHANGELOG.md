@@ -8,10 +8,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Two content warnings report what the new limits below leave out:
+- Three content warnings report what the limits below leave out:
   `OmittedRepeatedHeadersFooters` gives the number of sections that lack a header or
-  footer an earlier section shows, and `OmittedPictures` the number of pictures that
-  are in the model without their bytes.
+  footer an earlier section shows, `OmittedPictures` the number of pictures that are in
+  the model without their bytes, and `OmittedCharts` the number of charts without their
+  data.
 - A `DamagedStream` content warning names the first stream of a `.doc` file that cannot be
   read in full, for example because it overlaps another one. Text or pictures of such a
   file may be missing or wrong.
@@ -23,20 +24,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a stream cannot be read in full. A file is still refused when that is one of the streams
   rwml needs.
 - `DocModel` holds its own copy of a header or footer for every section that shows it,
-  and of a picture for every place that shows it. These copies are now limited to about
-  128 MiB of header and footer content and 512 MiB of picture data per document. The
-  first copy of each is always kept and does not count. A mail merge with 1,000 letters
-  and a 490 KB logo stays below both limits.
+  and of a picture or chart for every place that shows it. These copies are now limited
+  to about 128 MiB of header and footer content, 128 MiB of chart data and 512 MiB of
+  picture data per document. The first copy of each is always kept and does not count. A
+  mail merge with 1,000 letters and a 490 KB logo stays below the limits.
+- The same limit on picture data applies to a legacy `.doc`. A picture shown several times
+  used to lose its bytes without notice after a few copies.
 - The 256 MiB limit on embedded picture data applies to the whole DOCX instead of the
   body and each header, footer and note part separately, and counts a picture shared by
   several parts once. A picture over the limit stays in the model without its bytes and
   is reported; it was left out without notice before.
 - A table formula reads at most about one million cells, and the formulas of one document
-  about 16 million together. A formula over a limit keeps its stored result and is
+  about 16 million together. A formula has at most about one million characters, fewer
+  when they are inside parentheses. A formula over a limit keeps its stored result and is
   reported as unsupported.
+- A picture without its bytes has the same note in a converted DOCX whether it is in the
+  body or in a header or footer: `[rwml image placeholder: bytes unavailable]`.
 
 ### Fixed
 
+- A table formula no longer reads the end of a longer word as a cell. `= 1E2` is 100 as
+  outside a table, and `= 2A1` has no result; both were read as the first digit followed
+  by the value of the cell.
 - Large text-heavy documents no longer take more CPU time and memory than in 0.1.6.
   In 0.1.7 the command-line tool, `Document::content_warnings`, PDF rendering and the
   npm `reportJson` looked up the font name again for every character, and warnings
