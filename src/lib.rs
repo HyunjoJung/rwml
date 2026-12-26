@@ -59,6 +59,7 @@ mod ffdata;
 mod ffn;
 mod fib;
 mod image;
+mod limits;
 mod list;
 #[cfg(feature = "docx")]
 mod metafile;
@@ -94,6 +95,17 @@ pub use builder::{
     ParagraphBuilder, ParagraphStyleBuilder, RevisionBuilder, RunBuilder, TableBuilder,
 };
 pub use error::{Error, Result};
+pub use limits::{
+    DocumentLimits, OpenOptions, DEFAULT_EXPORT_MAX_BYTES, DEFAULT_MAX_ARCHIVE_ENTRIES,
+    DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_PART_BYTES, DEFAULT_MAX_REPEATED_CHART_BYTES,
+    DEFAULT_MAX_REPEATED_HEADER_FOOTER_BYTES, DEFAULT_MAX_REPEATED_PICTURE_BYTES,
+    DEFAULT_MAX_TEXT_BYTES, DEFAULT_MAX_TOTAL_MEDIA_BYTES, DEFAULT_MAX_XML_GENERAL_REFS,
+};
+#[cfg(feature = "render")]
+pub use limits::{
+    RenderLimits, RenderOptions, DEFAULT_MAX_PDF_BYTES, DEFAULT_MAX_RENDER_PAGES,
+    DEFAULT_MAX_RENDER_TABLE_DEPTH,
+};
 pub use model::{
     Align, AuthoredComment, AuthoredContentControl, AuthoredNote, AuthoredRevision, Block, Cell,
     CellMargins, CharProps, Chart, ChartKind, ChartSeries, ChartShape, Color, DocGrid, DocGridType,
@@ -109,6 +121,7 @@ pub use report::{
     ContentWarning, DocumentFormat, DocumentReport, DocumentWarning, EditCapability,
     EditReadOnlyReason, FeatureInventory, FieldEvaluationReason, FieldEvaluationReasonCount,
     FieldKindCount, MetafileFormat, MetafileInfo, RenderReport, RenderWarning, RenderedPdf,
+    REPORT_SCHEMA_VERSION,
 };
 
 use fib::Fib;
@@ -297,6 +310,32 @@ pub fn try_render_pdf_with_fixed_fonts_and_report(
     render::try_to_pdf_with_fixed_fonts_and_report_and_shapes(
         model,
         fonts,
+        features,
+        &[],
+        render::SourceRenderHints::default(),
+    )
+}
+
+/// Render a [`DocModel`] to PDF under caller-supplied [`RenderOptions`]
+/// (font registration, strict-font mode, and page/output/nesting limits).
+/// Available with the `render` feature.
+#[cfg(feature = "render")]
+pub fn render_pdf_with_options(model: &DocModel, options: &RenderOptions) -> Result<Vec<u8>> {
+    render_pdf_with_options_and_report(model, options).map(|rendered| rendered.pdf)
+}
+
+/// Render a [`DocModel`] to PDF under caller-supplied [`RenderOptions`] and
+/// return renderer metrics and warnings produced by the same pagination pass.
+/// Available with the `render` feature.
+#[cfg(feature = "render")]
+pub fn render_pdf_with_options_and_report(
+    model: &DocModel,
+    options: &RenderOptions,
+) -> Result<RenderedPdf> {
+    let features = report::render_inventory_for_model(&model.blocks);
+    render::try_to_pdf_with_options_and_report_and_shapes(
+        model,
+        options,
         features,
         &[],
         render::SourceRenderHints::default(),
@@ -617,6 +656,8 @@ struct DocState {
     omitted_pictures: std::sync::OnceLock<usize>,
     /// The first stream of the file that cannot be read in full.
     damaged_stream: Option<String>,
+    /// Resource limits this document was opened with, used during lazy model assembly.
+    limits: DocumentLimits,
 }
 
 fn doc_model_from_doc_state(state: &DocState) -> DocModel {
@@ -684,6 +725,7 @@ fn legacy_build_output_from_doc_state(state: &DocState) -> assemble::LegacyBuild
             data: &state.data,
             fonts: &state.fonts,
             fib: &state.fib,
+            limits: &state.limits,
         },
         &mut numberer,
     );
@@ -728,6 +770,7 @@ fn may_omit_pictures(state: &DocState) -> bool {
             state.enc,
             &state.chpx,
             &state.data,
+            &state.limits,
         )
 }
 
@@ -773,10 +816,25 @@ impl Document {
     /// the OLE2/CFB magic (`D0CF11E0`) routes to the legacy `.doc` parser, the
     /// ZIP magic (`PK\x03\x04`) to the `.docx` parser (when the `docx` feature is
     /// enabled). Neither ⇒ [`Error::NotOle2`].
+    ///
+    /// Uses [`DocumentLimits::default`]. For custom budgets or lightweight
+    /// text-only extraction, see [`Document::open_with_limits`] and [`OpenOptions`].
     pub fn open(bytes: &[u8]) -> Result<Self> {
+        Self::open_with_limits(bytes, &DocumentLimits::for_default_open())
+    }
+
+    /// Open and decode a Word document under caller-configured [`DocumentLimits`].
+    ///
+    /// Format detection matches [`Document::open`]. Tightening limits such as
+    /// [`DocumentLimits::max_decompressed_bytes`], [`DocumentLimits::max_text_bytes`],
+    /// or [`DocumentLimits::max_xml_general_refs`] rejects inputs that exceed the
+    /// caller's budget with an [`Error`]. Setting [`DocumentLimits::skip_image_bytes`]
+    /// avoids loading raw image payloads into memory while preserving text and
+    /// document structure.
+    pub fn open_with_limits(bytes: &[u8], limits: &DocumentLimits) -> Result<Self> {
         if ole::is_ole2(bytes) {
             return Ok(Document {
-                backend: Backend::Doc(Box::new(DocState::open(bytes)?)),
+                backend: Backend::Doc(Box::new(DocState::open_with_limits(bytes, limits)?)),
                 #[cfg(feature = "docx")]
                 edit_session_active: false,
             });
@@ -784,7 +842,7 @@ impl Document {
         #[cfg(feature = "docx")]
         if docx::is_zip(bytes) {
             return Ok(Document {
-                backend: Backend::Docx(Box::new(docx::open(bytes)?)),
+                backend: Backend::Docx(Box::new(docx::open_with_limits(bytes, limits)?)),
                 edit_session_active: false,
             });
         }
@@ -795,6 +853,11 @@ impl Document {
             ));
         }
         Err(Error::NotOle2)
+    }
+
+    /// Open and decode a Word document using an [`OpenOptions`] builder.
+    pub fn open_with_options(bytes: &[u8], options: &OpenOptions) -> Result<Self> {
+        Self::open_with_limits(bytes, options.document_limits())
     }
 
     /// Create a new, empty `.docx`-backed document from the bundled blank template
@@ -864,10 +927,22 @@ impl Document {
         export::markdown::render(&self.model())
     }
 
+    /// Render the document as GitHub-Flavored **Markdown**, failing before
+    /// returning partial output if the UTF-8 result would exceed `max_bytes`.
+    pub fn to_markdown_with_max_bytes(&self, max_bytes: usize) -> Result<String> {
+        export::markdown::render_with_max_bytes(&self.model(), max_bytes)
+    }
+
     /// Render the document as semantic **HTML** (`<h1>`–`<h6>`, `<strong>`,
     /// `<table>` with `colspan`/`rowspan`, nested `<ol>`/`<ul>`, `<a href>`).
     pub fn to_html(&self) -> String {
         export::html::render(&self.model())
+    }
+
+    /// Render the document as semantic **HTML**, failing before returning
+    /// partial output if the UTF-8 result would exceed `max_bytes`.
+    pub fn to_html_with_max_bytes(&self, max_bytes: usize) -> Result<String> {
+        export::html::render_with_max_bytes(&self.model(), max_bytes)
     }
 
     /// Extract every embedded raster image (PNG/JPEG/GIF) with its bytes, in
@@ -3459,6 +3534,32 @@ impl Document {
         })
     }
 
+    /// Render this document to PDF under caller-supplied [`RenderOptions`].
+    /// Available with the `render` feature.
+    #[cfg(feature = "render")]
+    pub fn to_pdf_with_options(&self, options: &RenderOptions) -> Result<Vec<u8>> {
+        self.to_pdf_with_options_and_report(options)
+            .map(|rendered| rendered.pdf)
+    }
+
+    /// Render this document to PDF under caller-supplied [`RenderOptions`] and
+    /// return renderer metrics and warnings produced by the same pagination pass.
+    /// Available with the `render` feature.
+    #[cfg(feature = "render")]
+    pub fn to_pdf_with_options_and_report(&self, options: &RenderOptions) -> Result<RenderedPdf> {
+        let features = self.report().features;
+        let shapes = self.render_floating_shapes();
+        self.with_render_model_and_hints(|model, source_hints| {
+            render::try_to_pdf_with_options_and_report_and_shapes(
+                model,
+                options,
+                features,
+                &shapes,
+                source_hints,
+            )
+        })
+    }
+
     #[cfg(feature = "render")]
     fn with_render_model_and_hints<R>(
         &self,
@@ -3797,7 +3898,7 @@ fn commit_docx_package(d: &mut docx::DocxState, pkg: opc::Package) -> Result<()>
 #[cfg(feature = "docx")]
 fn refresh_docx_read_view(d: &mut docx::DocxState) -> Result<()> {
     let bytes = d.package.to_zip()?;
-    let mut refreshed = docx::open(&bytes)?;
+    let mut refreshed = docx::open_with_limits(&bytes, &d.limits)?;
     std::mem::swap(&mut refreshed.package, &mut d.package);
     *d = refreshed;
     Ok(())
@@ -6236,8 +6337,8 @@ fn image_paragraph_xml(rid: &str, cx: u32, cy: u32, did: u32) -> String {
 }
 
 impl DocState {
-    /// Open and decode a legacy `.doc` from its raw OLE2 bytes.
-    fn open(bytes: &[u8]) -> Result<Self> {
+    /// Open and decode a legacy `.doc` from its raw OLE2 bytes under caller limits.
+    fn open_with_limits(bytes: &[u8], limits: &DocumentLimits) -> Result<Self> {
         let mut container = ole::Container::open(bytes)?;
         let word = container.required("WordDocument")?;
         let fib = Fib::parse(&word)?;
@@ -6301,10 +6402,23 @@ impl DocState {
         );
 
         let enc = text::encoding_for_codepage(fib.ansi_codepage());
-        let decoded = {
+        let (decoded, exceeded) = {
             let mut numberer = list::Numberer::new(&lists);
-            text::decode_pieces(&word, &pieces, enc, &papx, &mut numberer)
+            text::decode_pieces_with_limit(
+                &word,
+                &pieces,
+                enc,
+                &papx,
+                &mut numberer,
+                limits.max_text_bytes,
+            )
         };
+        if exceeded || text::finalize(&decoded.labeled).len() > limits.max_text_bytes {
+            return Err(Error::PieceTable(format!(
+                "extracted text exceeds limit ({} bytes)",
+                limits.max_text_bytes
+            )));
+        }
         Ok(DocState {
             labeled: decoded.labeled,
             fib,
@@ -6325,6 +6439,7 @@ impl DocState {
             omitted_header_sections: std::sync::OnceLock::new(),
             omitted_pictures: std::sync::OnceLock::new(),
             damaged_stream,
+            limits: limits.clone(),
         })
     }
 }

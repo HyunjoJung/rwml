@@ -134,7 +134,10 @@ fn cli_diagnose_prints_report_json() {
         String::from_utf8_lossy(&out.stderr)
     );
     let json = String::from_utf8(out.stdout).unwrap();
-    assert!(json.starts_with(r#"{"format":"docx","#), "{json}");
+    assert!(
+        json.starts_with(r#"{"schema_version":1,"format":"docx","#),
+        "{json}"
+    );
     assert!(json.contains(r#""package_preserving":true"#), "{json}");
     assert!(json.ends_with("]}\n"), "{json}");
 }

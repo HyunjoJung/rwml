@@ -16,14 +16,15 @@ use encoding_rs::Encoding;
 use crate::chpx::{highlight_name, Chp, ChpxTable, PcdPrm1Patch};
 use crate::clx::Piece;
 use crate::fib::{self, Fib};
+use crate::limits::DocumentLimits;
 use crate::list::{Lists, Numberer};
 use crate::model::{
-    for_each_image_mut, normalize_field_instruction, repeat_limits, Align, Block, CharProps,
-    DocGrid, DocGridType, DocMeta, DocModel, DocSetup, FieldRole, FieldUnsupportedReason, Image,
-    Indent, LineSpacingHint, ListInfo, PageNumberFormat, PageSetup, PaginationHint, ParaProps,
-    Paragraph, RunningSurfaceDistanceHints, SectionBreakKind, SectionColumnHint,
-    SectionColumnLayoutHints, SectionSetup, SourceRegion, SourceRegionKind, Spacing, Stats,
-    TableCellLineSpacingHints, TableCellPaginationHints, TableRowPaginationHint, TextDirection,
+    for_each_image_mut, normalize_field_instruction, Align, Block, CharProps, DocGrid, DocGridType,
+    DocMeta, DocModel, DocSetup, FieldRole, FieldUnsupportedReason, Image, Indent, LineSpacingHint,
+    ListInfo, PageNumberFormat, PageSetup, PaginationHint, ParaProps, Paragraph,
+    RunningSurfaceDistanceHints, SectionBreakKind, SectionColumnHint, SectionColumnLayoutHints,
+    SectionSetup, SourceRegion, SourceRegionKind, Spacing, Stats, TableCellLineSpacingHints,
+    TableCellPaginationHints, TableRowPaginationHint, TextDirection,
 };
 #[cfg(feature = "docx")]
 use crate::model::{
@@ -58,6 +59,7 @@ struct LegacySource<'a> {
     stylesheet: &'a StyleSheet,
     data: &'a [u8],
     fonts: &'a [String],
+    limits: &'a DocumentLimits,
 }
 
 /// Positional descriptor for one region emitted by [`push_legacy_region`]: which CP
@@ -84,6 +86,7 @@ pub(crate) struct BuildInputs<'a> {
     pub data: &'a [u8],
     pub fonts: &'a [String],
     pub fib: &'a Fib,
+    pub limits: &'a DocumentLimits,
 }
 
 pub(crate) struct LegacyBuildOutput {
@@ -167,6 +170,7 @@ pub(crate) fn build_model_with_render_hints(
         data,
         fonts,
         fib,
+        limits,
     } = inputs;
     let (units, fcs, prms) = decode_with_fc_and_prm(word, pieces, enc);
     let section_spans = legacy_section_spans(word, table, fib.ccp_text as usize);
@@ -180,6 +184,7 @@ pub(crate) fn build_model_with_render_hints(
         stylesheet,
         data,
         fonts,
+        limits,
     };
     let LegacyRegionOutput {
         blocks,
@@ -224,6 +229,7 @@ pub(crate) fn build_model_with_render_hints(
         pictures
             .as_ref()
             .map_or(0, |pictures| pictures.repeats_left),
+        limits.max_repeated_header_footer_bytes,
     );
     let shared_header_sections = shared_header.sections;
     #[cfg(any(feature = "docx", feature = "render"))]
@@ -492,13 +498,14 @@ struct LegacySharedHeader {
 }
 
 /// Give every section a copy of the shared header story, unless that exceeds
-/// [`repeat_limits`]. `hints_size` is the size of the layout values copied along with the
-/// blocks, and `picture_bytes_left` what is left of the limit for pictures.
+/// `header_footer_limit`. `hints_size` is the size of the layout values copied along with
+/// the blocks, and `picture_bytes_left` what is left of the limit for pictures.
 fn legacy_shared_header(
     blocks: &[Block],
     regions: &[SourceRegion],
     hints_size: usize,
     picture_bytes_left: usize,
+    header_footer_limit: usize,
 ) -> LegacySharedHeader {
     let shared = regions.iter().find(|region| {
         region.kind == SourceRegionKind::HeaderFooter
@@ -525,7 +532,7 @@ fn legacy_shared_header(
     });
     let size = crate::util::debug_size(&header).saturating_add(hints_size);
     let within = |limit: usize, size: usize| (limit / size.max(1)).saturating_add(1);
-    let sections = section_count.min(within(repeat_limits().header_footer, size));
+    let sections = section_count.min(within(header_footer_limit, size));
     let sections_with_pictures = match picture_bytes {
         0 => sections,
         bytes => sections.min(within(picture_bytes_left, bytes)),
@@ -812,9 +819,10 @@ fn push_legacy_region(
         );
         asm.prm1_patches = src.prm1_patches;
         asm.suppress_terminal_page_break = suppress_terminal_page_break;
-        if let Some(pictures) = output.pictures.take() {
-            asm.pictures = pictures;
-        }
+        asm.pictures = output
+            .pictures
+            .take()
+            .unwrap_or_else(|| LegacyPictures::with_limits(src.data.len(), src.limits));
         let prm_start = actual_start.min(src.prms.len());
         let prm_end = actual_end.min(src.prms.len());
         asm.run_with_prms(
@@ -2179,8 +2187,12 @@ pub(crate) fn may_omit_pictures(
     enc: &'static Encoding,
     chpx: &ChpxTable,
     data: &[u8],
+    doc_limits: &DocumentLimits,
 ) -> bool {
-    let limits = LegacyPictures::new(data.len());
+    if doc_limits.skip_image_bytes {
+        return false;
+    }
+    let limits = LegacyPictures::with_limits(data.len(), doc_limits);
     let marks: usize = piece_slices(word, pieces)
         .map(|(piece, slice)| {
             if piece.compressed {
@@ -2191,8 +2203,14 @@ pub(crate) fn may_omit_pictures(
         })
         .sum();
     // Most documents show few enough pictures to stop here.
-    if marks.saturating_mul(data.len()) <= limits.search_left.min(limits.repeats_left) {
+    let media_limit = usize::try_from(limits.max_total_media).unwrap_or(usize::MAX);
+    if marks.saturating_mul(data.len())
+        <= limits.search_left.min(limits.repeats_left).min(media_limit)
+    {
         return false;
+    }
+    if marks > 0 && media_limit < data.len() {
+        return true;
     }
     let (units, fcs, _) = decode_piece_stream(word, pieces, enc, false);
     let mut locations = HashSet::new();
@@ -2405,8 +2423,12 @@ struct LegacyPictures {
     /// Bytes that may still be searched for pictures. Real pictures do not overlap, so
     /// together they are no longer than the stream.
     search_left: usize,
-    /// Bytes that further copies may still take, out of [`repeat_limits`].
+    /// Bytes that further copies may still take, out of `max_repeated_picture_bytes`.
     repeats_left: usize,
+    /// Cumulative unique picture byte limit (`max_total_media_bytes`).
+    max_total_media: u64,
+    media_loaded: u64,
+    skip_image_bytes: bool,
     /// Places where a picture lacks its bytes because of a limit.
     omitted: usize,
 }
@@ -2414,15 +2436,22 @@ struct LegacyPictures {
 struct LegacyPicture {
     image: Image,
     shown: bool,
-    /// It was not searched for because of the limit.
+    /// It was not searched for or loaded because of a limit.
     skipped: bool,
 }
 
 impl LegacyPictures {
     fn new(data_len: usize) -> Self {
+        Self::with_limits(data_len, &DocumentLimits::for_default_open())
+    }
+
+    fn with_limits(data_len: usize, limits: &DocumentLimits) -> Self {
         Self {
             search_left: data_len.saturating_mul(2).saturating_add(1 << 20),
-            repeats_left: repeat_limits().pictures,
+            repeats_left: limits.max_repeated_picture_bytes,
+            max_total_media: limits.max_total_media_bytes,
+            media_loaded: 0,
+            skip_image_bytes: limits.skip_image_bytes,
             ..Self::default()
         }
     }
@@ -2430,15 +2459,33 @@ impl LegacyPictures {
     /// The picture at `fc_pic` of the `Data` stream. It has no bytes if there is no
     /// supported picture or a limit is reached.
     fn get(&mut self, data: &[u8], fc_pic: u32) -> Image {
+        if self.skip_image_bytes {
+            return Image::default();
+        }
+        let max_total_media = self.max_total_media;
+        let media_loaded = &mut self.media_loaded;
+        let search_left = &mut self.search_left;
         let picture = self.by_location.entry(fc_pic).or_insert_with(|| {
             let len = legacy_picture_len(data, fc_pic);
-            let left = self.search_left.checked_sub(len).filter(|_| len > 0);
-            self.search_left = left.unwrap_or(self.search_left);
+            let left = search_left.checked_sub(len).filter(|_| len > 0);
+            *search_left = left.unwrap_or(*search_left);
+            let mut image =
+                left.map_or_else(Image::default, |_| crate::image::extract(data, fc_pic));
+            let mut skipped = left.is_none() && len > 0 && len <= data.len();
+            if let Some(bytes) = &image.bytes {
+                let next = media_loaded.saturating_add(bytes.len() as u64);
+                if next > max_total_media {
+                    *media_loaded = u64::MAX;
+                    image.bytes = None;
+                    skipped = true;
+                } else {
+                    *media_loaded = next;
+                }
+            }
             LegacyPicture {
-                image: left.map_or_else(Image::default, |_| crate::image::extract(data, fc_pic)),
+                image,
                 shown: false,
-                // A longer one than the whole stream is damaged.
-                skipped: left.is_none() && len > 0 && len <= data.len(),
+                skipped,
             }
         });
         let len = picture.image.bytes.as_ref().map_or(0, Vec::len);
@@ -4891,6 +4938,7 @@ mod tests {
         let stsh = StyleSheet::default();
         let lists = Lists::default();
         let mut numberer = Numberer::new(&lists);
+        let limits = DocumentLimits::default();
         let source = LegacySource {
             units: &units,
             fcs: &fcs,
@@ -4901,6 +4949,7 @@ mod tests {
             stylesheet: &stsh,
             data: &[],
             fonts: &[],
+            limits: &limits,
         };
         let mut output = LegacyRegionOutput::default();
 
@@ -5411,6 +5460,7 @@ mod tests {
         let mut numberer = Numberer::new(&lists);
         let fib = minimal_fib_for_header_footer(units.len() as u32, plcf_hdd.len());
 
+        let limits = DocumentLimits::default();
         let src = LegacySource {
             units: &units,
             fcs: &fcs,
@@ -5421,6 +5471,7 @@ mod tests {
             stylesheet: &stsh,
             data: &[],
             fonts: &[],
+            limits: &limits,
         };
         let LegacyRegionOutput {
             blocks,

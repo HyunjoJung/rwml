@@ -10,12 +10,15 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 
 use super::{
-    chart, entry_index, is_authored_chart_part, mime_for, normalize_part, part, part_bytes, Rels,
+    chart, entry_index, is_authored_chart_part, mime_for, normalize_part, part_bytes_with_budget,
+    part_with_budget, Rels,
 };
-use crate::model::{for_each_large_mut, repeat_limits, Block, Chart, Image, LargeContent};
+use crate::limits::DecompressionBudget;
+use crate::model::{for_each_large_mut, Block, Chart, Image, LargeContent};
 
 /// Budget for the picture bytes read from one document, each part counted once.
-const MAX_TOTAL_MEDIA: u64 = 256 << 20;
+#[cfg(test)]
+const MAX_TOTAL_MEDIA: u64 = crate::limits::DEFAULT_MAX_TOTAL_MEDIA_BYTES;
 
 /// Read from the start of a picture that is over the budget, to find its size in pixels.
 const PICTURE_HEADER_LEN: u64 = 64 << 10;
@@ -29,19 +32,18 @@ thread_local! {
         const { std::cell::Cell::new(MAX_TOTAL_MEDIA) };
 }
 
-fn max_total_media() -> u64 {
-    #[cfg(test)]
-    return TEST_MAX_TOTAL_MEDIA.get();
-    #[cfg(not(test))]
-    MAX_TOTAL_MEDIA
+#[cfg(test)]
+pub(super) fn test_max_total_media() -> u64 {
+    TEST_MAX_TOTAL_MEDIA.get()
 }
 
 /// The picture parts read so far, by key.
-#[derive(Default)]
 pub(super) struct PictureStore {
+    max_total_media: u64,
+    skip_image_bytes: bool,
     /// `None` for a part that is missing or holds no extractable raster.
     by_path: HashMap<String, Option<Image>>,
-    /// Bytes by key, `None` when [`MAX_TOTAL_MEDIA`] was reached.
+    /// Bytes by key, `None` when `max_total_media` was reached or `skip_image_bytes` is set.
     bytes: Vec<Option<Vec<u8>>>,
     total: u64,
     /// Bytes of metafiles read after the budget was reached, to tell those that hold a
@@ -54,6 +56,19 @@ pub(super) struct PictureStore {
 }
 
 impl PictureStore {
+    pub(super) fn new(max_total_media: u64, skip_image_bytes: bool) -> Self {
+        Self {
+            max_total_media,
+            skip_image_bytes,
+            by_path: HashMap::new(),
+            bytes: Vec::new(),
+            total: 0,
+            checked: 0,
+            charts_by_path: HashMap::new(),
+            charts: Vec::new(),
+        }
+    }
+
     /// Read every embedded picture `rels` points to and return them by relationship id,
     /// with a key in place of the bytes. Metafiles are extracted only when they are a
     /// bounded single-DIB wrapper; vector metafiles stay placeholders.
@@ -61,6 +76,7 @@ impl PictureStore {
         &mut self,
         zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
         rels: &Rels,
+        budget: &mut DecompressionBudget,
     ) -> HashMap<String, Image> {
         let mut targets: Vec<(String, &String)> = rels
             .iter()
@@ -75,8 +91,11 @@ impl PictureStore {
         targets.sort_unstable();
         let mut media = HashMap::new();
         for (path, id) in targets {
+            if budget.is_exceeded() {
+                break;
+            }
             if !self.by_path.contains_key(&path) {
-                let image = self.load(zip, &path);
+                let image = self.load(zip, &path, budget);
                 self.by_path.insert(path.clone(), image);
             }
             if let Some(image) = &self.by_path[&path] {
@@ -86,16 +105,34 @@ impl PictureStore {
         media
     }
 
-    fn load(&mut self, zip: &mut zip::ZipArchive<Cursor<&[u8]>>, path: &str) -> Option<Image> {
-        let full = self.total >= max_total_media();
+    fn load(
+        &mut self,
+        zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
+        path: &str,
+        budget: &mut DecompressionBudget,
+    ) -> Option<Image> {
+        if self.skip_image_bytes {
+            let mime = mime_for(path)?;
+            entry_index(zip, path)?;
+            let image = Image {
+                mime: Some(mime.to_string()),
+                ..Image::default()
+            };
+            return Some(self.keep(image, None));
+        }
+        let full = self.total >= self.max_total_media;
         let (image, bytes) = if let Some(mime) = mime_for(path) {
             let bytes = if full {
                 let mut start = Vec::new();
                 let file = zip.by_index(entry_index(zip, path)?).ok()?;
-                file.take(PICTURE_HEADER_LEN).read_to_end(&mut start).ok()?;
+                let cap = PICTURE_HEADER_LEN.min(budget.remaining().saturating_add(1));
+                file.take(cap).read_to_end(&mut start).ok()?;
+                if !budget.charge(start.len() as u64) {
+                    return None;
+                }
                 start
             } else {
-                part_bytes(zip, path)?
+                part_bytes_with_budget(zip, path, budget)?
             };
             let (width_px, height_px) = crate::image::dims(&bytes, mime).unzip();
             let image = Image {
@@ -106,10 +143,10 @@ impl PictureStore {
             };
             (image, bytes)
         } else {
-            if full && self.checked >= max_total_media() {
+            if full && self.checked >= self.max_total_media {
                 return entry_index(zip, path).map(|_| self.keep(Image::default(), None));
             }
-            let bytes = part_bytes(zip, path)?;
+            let bytes = part_bytes_with_budget(zip, path, budget)?;
             if full {
                 self.checked = self.checked.saturating_add(bytes.len() as u64);
             }
@@ -125,7 +162,7 @@ impl PictureStore {
             (image, raster.rgba)
         };
         let total = self.total.saturating_add(bytes.len() as u64);
-        if full || total > max_total_media() {
+        if full || total > self.max_total_media {
             // Later pictures are left out too, even if they are small.
             self.total = u64::MAX;
             return Some(self.keep(image, None));
@@ -146,6 +183,8 @@ impl PictureStore {
         &mut self,
         zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
         rels: &Rels,
+        budget: &mut DecompressionBudget,
+        max_xml_general_refs: usize,
     ) -> HashMap<String, Chart> {
         let mut targets: Vec<(&String, String)> = rels
             .iter()
@@ -157,10 +196,14 @@ impl PictureStore {
         targets.truncate(MAX_CHARTS_PER_STORY);
         let mut charts = HashMap::new();
         for (id, path) in targets {
+            if budget.is_exceeded() {
+                break;
+            }
             let key = match self.charts_by_path.get(&path) {
                 Some(key) => *key,
                 None => {
-                    let chart = part(zip, &path).and_then(|xml| chart::parse(&xml));
+                    let chart = part_with_budget(zip, &path, budget, max_xml_general_refs)
+                        .and_then(|xml| chart::parse(&xml));
                     let key = chart.map(|chart| {
                         self.charts.push((chart, OnceCell::new()));
                         self.charts.len() - 1
@@ -199,22 +242,26 @@ pub(super) struct PicturePlacer {
     /// The same for the data of charts.
     chart_repeats_left: usize,
     pub(super) omitted_charts: usize,
-}
-
-impl Default for PicturePlacer {
-    fn default() -> Self {
-        Self {
-            placed: HashSet::new(),
-            repeats_left: repeat_limits().pictures,
-            omitted: 0,
-            placed_charts: HashSet::new(),
-            chart_repeats_left: repeat_limits().charts,
-            omitted_charts: 0,
-        }
-    }
+    skip_image_bytes: bool,
 }
 
 impl PicturePlacer {
+    pub(super) fn new(
+        max_repeated_picture_bytes: usize,
+        max_repeated_chart_bytes: usize,
+        skip_image_bytes: bool,
+    ) -> Self {
+        Self {
+            placed: HashSet::new(),
+            repeats_left: max_repeated_picture_bytes,
+            omitted: 0,
+            placed_charts: HashSet::new(),
+            chart_repeats_left: max_repeated_chart_bytes,
+            omitted_charts: 0,
+            skip_image_bytes,
+        }
+    }
+
     /// Replace each key in `blocks` with a copy of the picture's bytes or the chart's data,
     /// or with nothing when a limit is reached: the picture or chart stays in the model as
     /// a placeholder.
@@ -230,6 +277,9 @@ impl PicturePlacer {
         let Some(key) = image.bytes.take() else {
             return;
         };
+        if self.skip_image_bytes {
+            return;
+        }
         let key = key
             .try_into()
             .map(usize::from_le_bytes)

@@ -7187,7 +7187,7 @@ pub(crate) fn layout_pages_with_fonts_and_pagination(
     source_hints: SourceRenderHints<'_>,
     floating_shapes: &[FloatingShape],
 ) -> Result<LayoutPages> {
-    check_table_nesting(model)?;
+    check_table_nesting(model, crate::model::MAX_MODEL_TABLE_DEPTH)?;
     let mut font_cx = strict_font_context(fonts, false)?;
     let mut layout_cx: LayoutContext<rgb::Color> = LayoutContext::new();
     let mut font_cache: HashMap<u64, Font> = HashMap::new();
@@ -7374,7 +7374,46 @@ pub(crate) fn try_to_pdf_with_fixed_fonts_and_report_and_shapes(
         floating_shapes,
         source_hints,
         true,
+        &crate::limits::RenderLimits::default(),
     )?;
+    Ok(RenderedPdf {
+        pdf: rendered.pdf,
+        report: RenderReport {
+            pages: rendered.pages,
+            warnings: render_warnings_for_model(&unsupported, model),
+            unsupported,
+        },
+    })
+}
+
+pub(crate) fn try_to_pdf_with_options_and_report_and_shapes(
+    model: &DocModel,
+    options: &crate::limits::RenderOptions,
+    features: FeatureInventory,
+    floating_shapes: &[FloatingShape],
+    source_hints: SourceRenderHints<'_>,
+) -> Result<RenderedPdf> {
+    let unsupported = report::render_unsupported_features(&features);
+    let rendered = if options.strict_fonts {
+        render_pdf_with_font_context(
+            model,
+            strict_font_context(&options.fonts, true)?,
+            Some(&unsupported),
+            floating_shapes,
+            source_hints,
+            true,
+            &options.limits,
+        )?
+    } else {
+        render_pdf_with_limits(
+            model,
+            &options.fonts,
+            Some(&unsupported),
+            floating_shapes,
+            source_hints,
+            &options.limits,
+        )?
+    };
     Ok(RenderedPdf {
         pdf: rendered.pdf,
         report: RenderReport {
@@ -7392,6 +7431,24 @@ fn render_pdf(
     floating_shapes: &[FloatingShape],
     source_hints: SourceRenderHints<'_>,
 ) -> Result<PdfRender> {
+    render_pdf_with_limits(
+        model,
+        extra_fonts,
+        unsupported_features,
+        floating_shapes,
+        source_hints,
+        &crate::limits::RenderLimits::default(),
+    )
+}
+
+fn render_pdf_with_limits(
+    model: &DocModel,
+    extra_fonts: &[Vec<u8>],
+    unsupported_features: Option<&FeatureInventory>,
+    floating_shapes: &[FloatingShape],
+    source_hints: SourceRenderHints<'_>,
+    limits: &crate::limits::RenderLimits,
+) -> Result<PdfRender> {
     use parley::fontique::Blob;
     let mut font_cx = FontContext::default();
     for f in extra_fonts {
@@ -7408,17 +7465,18 @@ fn render_pdf(
         floating_shapes,
         source_hints,
         false,
+        limits,
     )
 }
 
 /// Table layout recurses once per nested table, so refuse a model that is too deep.
-fn check_table_nesting(model: &DocModel) -> Result<()> {
-    if crate::model::table_nesting_is_bounded(model) {
+fn check_table_nesting(model: &DocModel, max_depth: usize) -> Result<()> {
+    let cap = max_depth.min(crate::model::MAX_MODEL_TABLE_DEPTH);
+    if crate::model::table_nesting_is_bounded_with_limit(model, cap) {
         return Ok(());
     }
     Err(crate::Error::Render(format!(
-        "document model: table nesting exceeds {} levels",
-        crate::model::MAX_MODEL_TABLE_DEPTH
+        "document model: table nesting exceeds {cap} levels"
     )))
 }
 
@@ -7429,8 +7487,9 @@ fn render_pdf_with_font_context(
     floating_shapes: &[FloatingShape],
     source_hints: SourceRenderHints<'_>,
     fixed_fonts: bool,
+    limits: &crate::limits::RenderLimits,
 ) -> Result<PdfRender> {
-    check_table_nesting(model)?;
+    check_table_nesting(model, limits.max_table_depth)?;
     let mut layout_cx: LayoutContext<rgb::Color> = LayoutContext::new();
     let mut font_cache: HashMap<u64, Font> = HashMap::new();
     let mut tcx = TextCx {
@@ -7450,6 +7509,13 @@ fn render_pdf_with_font_context(
         floating_shapes,
         unsupported_features,
     );
+    if pagination.pages.len() > limits.max_pages {
+        return Err(Error::Render(format!(
+            "rendered page count ({}) exceeds limit ({})",
+            pagination.pages.len(),
+            limits.max_pages
+        )));
+    }
     let final_section_setup = SectionSetup::from(&model.setup);
     let section_column_paint_hints = section_column_paint_hints_by_section(
         &model.blocks,
@@ -7745,6 +7811,13 @@ fn render_pdf_with_font_context(
     let pdf = document
         .finish()
         .map_err(|e| Error::Render(e.to_string()))?;
+    if pdf.len() > limits.max_pdf_bytes {
+        return Err(Error::Render(format!(
+            "PDF output ({} bytes) exceeds limit ({} bytes)",
+            pdf.len(),
+            limits.max_pdf_bytes
+        )));
+    }
     Ok(PdfRender {
         pdf,
         pages: page_count,

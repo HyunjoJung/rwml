@@ -34,6 +34,10 @@ use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
 use crate::error::{Error, Result};
+use crate::limits::{
+    check_xml_general_refs, DocumentLimits, DEFAULT_MAX_ARCHIVE_ENTRIES,
+    DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_PART_BYTES,
+};
 use crate::xmltree::XmlTree;
 
 type CtRecordIdentity = (String, String);
@@ -46,7 +50,7 @@ const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 const CONTENT_TYPES: &str = "[Content_Types].xml";
 
 /// Largest accepted decompressed size for a single part (zip-bomb guard).
-const MAX_PART: u64 = 64 << 20;
+const MAX_PART: u64 = DEFAULT_MAX_PART_BYTES;
 /// Namespace bindings accepted on one OPC metadata element. This mirrors quick-xml's
 /// conservative default explicitly so the untrusted-input memory bound cannot drift.
 const MAX_NAMESPACE_DECLARATIONS_PER_ELEMENT: usize = 256;
@@ -84,10 +88,10 @@ pub(crate) fn max_part() -> u64 {
     }
 }
 /// Whole-archive decompressed budget across all parts.
-const MAX_TOTAL: u64 = 512 << 20;
+const MAX_TOTAL: u64 = DEFAULT_MAX_DECOMPRESSED_BYTES;
 /// Max ZIP entries (files + directories) — bounds memory/CPU on a many-tiny-entry
 /// archive that stays under the byte budgets.
-const MAX_ENTRIES: usize = 1 << 16;
+const MAX_ENTRIES: usize = DEFAULT_MAX_ARCHIVE_ENTRIES;
 
 // Test-lowerable copy of the entry cap, so the open/save entry-count boundary is testable
 // without a 65k-entry fixture. Production always uses the const.
@@ -105,7 +109,7 @@ pub(crate) fn set_test_max_entries(n: usize) {
 pub(crate) fn reset_test_max_entries() {
     TEST_MAX_ENTRIES.with(|c| c.set(MAX_ENTRIES));
 }
-fn max_entries() -> usize {
+pub(crate) fn max_entries() -> usize {
     #[cfg(test)]
     {
         TEST_MAX_ENTRIES.with(|c| c.get())
@@ -329,33 +333,50 @@ impl Package {
 }
 
 impl Package {
-    /// Parse a `.docx`/OPC ZIP into a retained package. Every entry is kept as raw
-    /// bytes; `[Content_Types].xml` and `*.rels` are additionally parsed into views.
+    /// Parse a `.docx`/OPC ZIP into a retained package using crate defaults.
+    #[cfg(test)]
     pub(crate) fn from_zip(bytes: &[u8]) -> Result<Package> {
-        check_zip_entry_budget(bytes)?;
+        Self::from_zip_with_limits(bytes, &DocumentLimits::for_default_open())
+    }
+
+    /// Parse a `.docx`/OPC ZIP into a retained package under caller-specified limits.
+    /// Every entry is kept as raw bytes (unless [`DocumentLimits::skip_image_bytes`]
+    /// skips `word/media/*`); `[Content_Types].xml` and `*.rels` are additionally parsed
+    /// into views.
+    pub(crate) fn from_zip_with_limits(bytes: &[u8], limits: &DocumentLimits) -> Result<Package> {
+        let entry_cap = limits.max_archive_entries;
+        let max_part_limit = limits.max_part_bytes;
+        let max_total_limit = limits.max_decompressed_bytes;
+        check_zip_entry_budget_with_limit(bytes, entry_cap)?;
         let mut zip = ZipArchive::new(std::io::Cursor::new(bytes))
             .map_err(|e| Error::Docx(format!("not a valid OPC (zip) package: {e}")))?;
-        let entry_cap = max_entries();
         if zip.len() > entry_cap {
             return Err(Error::Docx(format!(
                 "package has too many entries ({} > {entry_cap})",
                 zip.len()
             )));
         }
+        validate_zip_compression(&mut zip)?;
         let mut order = Vec::new();
         let mut seen: HashSet<String> = HashSet::new(); // O(1) dedup (vs order.contains)
         let mut seen_ci: HashSet<String> = HashSet::new();
         let mut parts: HashMap<String, Part> = HashMap::new();
         let mut total: u64 = 0;
         let mut meta_lossy = false;
-        // Cleared if any central-directory entry can't be opened/read. The OPEN path
-        // stays lenient (`Document::open` is also the reader and must still read a
-        // recoverable-but-imperfect file), but a package missing a part it advertised is
-        // NOT fully retained — `Document::save` refuses such a package so it can never
-        // silently drop the part. (Intentional normalizations below — directory dedup,
-        // duplicate names, non-file entries — are not data loss and keep `complete`.)
+        // Cleared if any central-directory entry can't be opened/read (or was skipped
+        // by `skip_image_bytes`). The OPEN path stays lenient, but a package missing a
+        // part it advertised is NOT fully retained — `Document::save` refuses it so it
+        // can never silently drop the part.
         let mut complete = true;
         for i in 0..zip.len() {
+            if limits.skip_image_bytes {
+                if let Some(Ok(raw_name)) = zip.name_for_index(i) {
+                    if is_media_part_path(&raw_name) {
+                        complete = false;
+                        continue;
+                    }
+                }
+            }
             let mut f = match zip.by_index(i) {
                 Ok(f) => f,
                 Err(_) => {
@@ -386,19 +407,26 @@ impl Package {
             if !f.is_file() {
                 continue;
             }
+            if limits.skip_image_bytes && is_media_part_path(&name) {
+                complete = false;
+                continue;
+            }
             // Fast reject on the ZIP-declared size. zip 9 fails any read that yields
             // more than the declared size, so an understated entry lands in the
             // unreadable branch below; the length check still guards the total budget.
-            if f.size() > MAX_PART {
+            if f.size() > max_part_limit || total.saturating_add(f.size()) > max_total_limit {
                 return Err(Error::Docx(format!("part {name} exceeds the size budget")));
             }
+            let read_cap = max_part_limit
+                .min(max_total_limit.saturating_sub(total))
+                .saturating_add(1);
             let mut buf = Vec::new();
-            if (&mut f).take(MAX_PART + 1).read_to_end(&mut buf).is_err() {
+            if (&mut f).take(read_cap).read_to_end(&mut buf).is_err() {
                 complete = false; // unreadable entry: skip (lenient read; save() refuses)
                 continue;
             }
             total = total.saturating_add(buf.len() as u64);
-            if buf.len() as u64 > MAX_PART || total > MAX_TOTAL {
+            if buf.len() as u64 > max_part_limit || total > max_total_limit {
                 return Err(Error::Docx(format!("part {name} exceeds the size budget")));
             }
             // Duplicate part names are invalid OPC. The ZIP reader already collapses them
@@ -420,7 +448,10 @@ impl Package {
         // package `meta_lossy`; the editor refuses to *regenerate* metadata from a
         // possibly-incomplete view (so an edit never silently rewrites malformed metadata).
         let ctypes = match parts.get(CONTENT_TYPES) {
-            Some(p) => match parse_content_types(p.bytes().as_ref()) {
+            Some(p) => match parse_content_types_with_ref_limit(
+                p.bytes().as_ref(),
+                limits.max_xml_general_refs,
+            ) {
                 Ok(c) => c,
                 Err(_) => {
                     meta_lossy = true;
@@ -450,7 +481,8 @@ impl Package {
         for name in &order {
             if is_rels(name) {
                 if let Some(p) = parts.get(name) {
-                    match parse_rels(p.bytes().as_ref()) {
+                    match parse_rels_with_ref_limit(p.bytes().as_ref(), limits.max_xml_general_refs)
+                    {
                         Ok(r) => {
                             rels.insert(name.clone(), r);
                         }
@@ -1258,17 +1290,52 @@ fn find_attr<'a>(attrs: &'a [(Vec<u8>, String)], key: &[u8]) -> Option<&'a str> 
         .map(|(_, v)| v.as_str())
 }
 
-/// Reject a ZIP whose End-Of-Central-Directory declares more than `MAX_ENTRIES` entries,
-/// **before** any `ZipArchive::new` parses (and allocates) the central directory. Shared
-/// by the package layer ([`Package::from_zip`]) and the `.docx` reader so both the
-/// read-model and preservation paths are guarded by one authoritative limit. Best-effort
-/// (a non-locatable EOCD passes here; the post-construction `zip.len()` check backstops it).
-pub(crate) fn check_zip_entry_budget(bytes: &[u8]) -> Result<()> {
-    if let Some(n) = eocd_entry_count(bytes) {
-        if n > max_entries() as u64 {
+fn is_media_part_path(name: &str) -> bool {
+    name.get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("word/media/"))
+        && !name.ends_with('/')
+}
+
+/// Reject ZIP entries using compression methods other than `Stored` or `Deflated`
+/// before reading any payload, so unsupported archives fail explicitly rather than
+/// silently dropping unreadable entries.
+pub(crate) fn validate_zip_compression<R: Read + std::io::Seek>(
+    zip: &mut ZipArchive<R>,
+) -> Result<()> {
+    for index in 0..zip.len() {
+        let Ok(file) = zip.by_index_raw(index) else {
+            continue;
+        };
+        let Ok(name) = file.name() else {
+            continue;
+        };
+        if name.ends_with('/') {
+            continue;
+        }
+        let method = file.compression();
+        if !matches!(
+            method,
+            zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+        ) {
             return Err(Error::Docx(format!(
-                "package declares too many entries ({n} > {})",
-                max_entries()
+                "part {name} uses unsupported ZIP compression method ({method})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Reject a ZIP whose End-Of-Central-Directory declares more than `limit` entries,
+/// **before** any `ZipArchive::new` parses (and allocates) the central directory. Shared
+/// by the package layer ([`Package::from_zip_with_limits`]) and the `.docx` reader so
+/// both the read-model and preservation paths are guarded by one authoritative limit.
+/// Best-effort (a non-locatable EOCD passes here; the post-construction `zip.len()`
+/// check backstops it).
+pub(crate) fn check_zip_entry_budget_with_limit(bytes: &[u8], limit: usize) -> Result<()> {
+    if let Some(n) = eocd_entry_count(bytes) {
+        if n > limit as u64 {
+            return Err(Error::Docx(format!(
+                "package declares too many entries ({n} > {limit})"
             )));
         }
     }
@@ -1561,7 +1628,14 @@ fn validate_opc_root(
     Ok(())
 }
 
+#[cfg(test)]
 fn parse_content_types(xml: &[u8]) -> Result<ContentTypes> {
+    parse_content_types_with_ref_limit(xml, crate::limits::DEFAULT_MAX_XML_GENERAL_REFS)
+}
+
+fn parse_content_types_with_ref_limit(xml: &[u8], max_refs: usize) -> Result<ContentTypes> {
+    check_xml_general_refs(xml, max_refs)
+        .map_err(|reason| Error::Docx(format!("[Content_Types].xml: {reason}")))?;
     let mut r = NsReader::from_reader(xml);
     r.config_mut().check_end_names = true; // reject mismatched end tags
     r.resolver_mut()
@@ -1888,7 +1962,14 @@ fn rel_record(e: &quick_xml::events::BytesStart<'_>, out: &mut Vec<Rel>) -> Resu
     Ok(())
 }
 
+#[cfg(test)]
 fn parse_rels(xml: &[u8]) -> Result<Vec<Rel>> {
+    parse_rels_with_ref_limit(xml, crate::limits::DEFAULT_MAX_XML_GENERAL_REFS)
+}
+
+fn parse_rels_with_ref_limit(xml: &[u8], max_refs: usize) -> Result<Vec<Rel>> {
+    check_xml_general_refs(xml, max_refs)
+        .map_err(|reason| Error::Docx(format!(".rels: {reason}")))?;
     let mut r = NsReader::from_reader(xml);
     r.config_mut().check_end_names = true;
     r.resolver_mut()

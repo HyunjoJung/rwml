@@ -4,15 +4,21 @@
 //! `<h1>`–`<h6>`, `<strong>`/`<em>`/`<u>`/`<s>`, `<a href>`, nested `<ol>`/`<ul>`,
 //! and `<table>` with `colspan`/`rowspan`. Hidden (`fVanish`) runs are omitted.
 
+use super::{estimated_data_uri_len, BoundedString};
+use crate::error::Result;
 use crate::model::{Align, Block, Cell, DocModel, FieldRole, ParaProps, Paragraph, Run, Table};
 
 pub(crate) fn render(doc: &DocModel) -> String {
-    let mut out = String::new();
+    render_with_max_bytes(doc, usize::MAX).unwrap_or_default()
+}
+
+pub(crate) fn render_with_max_bytes(doc: &DocModel, max_bytes: usize) -> Result<String> {
+    let mut out = BoundedString::new(max_bytes, "HTML");
     let mut stack: Vec<bool> = Vec::new(); // ordered flag per open list level
     for block in &doc.blocks {
         if matches!(block, Block::Paragraph(p) if p.props.page_break_before) && !out.is_empty() {
-            close_lists(&mut out, &mut stack);
-            out.push_str("<hr class=\"page-break\">");
+            close_lists(&mut out, &mut stack)?;
+            out.push_str("<hr class=\"page-break\">")?;
         }
         match block {
             Block::Paragraph(Paragraph {
@@ -21,72 +27,85 @@ pub(crate) fn render(doc: &DocModel) -> String {
                     list: Some(list), ..
                 },
             }) => {
-                adjust_lists(&mut out, &mut stack, list.level as usize, list.ordered);
-                out.push_str("<li>");
-                out.push_str(&render_runs(runs));
-                out.push_str("</li>");
+                adjust_lists(&mut out, &mut stack, list.level as usize, list.ordered)?;
+                out.push_str("<li>")?;
+                write_runs(runs, &mut out)?;
+                out.push_str("</li>")?;
             }
             other => {
-                close_lists(&mut out, &mut stack);
-                out.push_str(&render_block(other));
+                close_lists(&mut out, &mut stack)?;
+                write_block(other, &mut out)?;
             }
         }
     }
-    close_lists(&mut out, &mut stack);
-    out
+    close_lists(&mut out, &mut stack)?;
+    Ok(out.into_inner())
 }
 
-fn adjust_lists(out: &mut String, stack: &mut Vec<bool>, level: usize, ordered: bool) {
+fn adjust_lists(
+    out: &mut BoundedString,
+    stack: &mut Vec<bool>,
+    level: usize,
+    ordered: bool,
+) -> Result<()> {
     while stack.len() > level + 1 {
         let o = stack.pop().unwrap_or(false);
-        out.push_str(if o { "</ol>" } else { "</ul>" });
+        out.push_str(if o { "</ol>" } else { "</ul>" })?;
     }
     while stack.len() < level + 1 {
         stack.push(ordered);
-        out.push_str(if ordered { "<ol>" } else { "<ul>" });
+        out.push_str(if ordered { "<ol>" } else { "<ul>" })?;
     }
     if stack.last().copied() != Some(ordered) {
         let o = stack.pop().unwrap_or(false);
-        out.push_str(if o { "</ol>" } else { "</ul>" });
+        out.push_str(if o { "</ol>" } else { "</ul>" })?;
         stack.push(ordered);
-        out.push_str(if ordered { "<ol>" } else { "<ul>" });
+        out.push_str(if ordered { "<ol>" } else { "<ul>" })?;
     }
+    Ok(())
 }
 
-fn close_lists(out: &mut String, stack: &mut Vec<bool>) {
+fn close_lists(out: &mut BoundedString, stack: &mut Vec<bool>) -> Result<()> {
     while let Some(o) = stack.pop() {
-        out.push_str(if o { "</ol>" } else { "</ul>" });
+        out.push_str(if o { "</ol>" } else { "</ul>" })?;
     }
+    Ok(())
 }
 
-fn render_block(block: &Block) -> String {
+fn write_block(block: &Block, out: &mut BoundedString) -> Result<()> {
     match block {
-        Block::Paragraph(p) => render_paragraph(p),
-        Block::Table(t) => render_table_fragment(t),
-        Block::Image(img) => render_image(img),
-        Block::Chart(chart) => format!(
-            "<figure class=\"chart\" aria-label=\"{}\"></figure>",
-            escape_attr(
+        Block::Paragraph(p) => write_paragraph(p, out),
+        Block::Table(t) => write_table_fragment(t, out),
+        Block::Image(img) => write_image(img, out),
+        Block::Chart(chart) => {
+            out.push_str("<figure class=\"chart\" aria-label=\"")?;
+            out.push_str(&escape_attr(
                 chart
                     .alt
                     .as_deref()
                     .or(chart.title.as_deref())
-                    .unwrap_or("chart")
-            )
-        ),
-        Block::PageBreak => "<hr class=\"page-break\">".to_string(),
-        Block::SectionBreak(_) => "<hr class=\"section-break\">".to_string(),
+                    .unwrap_or("chart"),
+            ))?;
+            out.push_str("\"></figure>")
+        }
+        Block::PageBreak => out.push_str("<hr class=\"page-break\">"),
+        Block::SectionBreak(_) => out.push_str("<hr class=\"section-break\">"),
     }
 }
 
-fn render_paragraph(p: &Paragraph) -> String {
-    let inline = render_runs(&p.runs);
+fn write_paragraph(p: &Paragraph, out: &mut BoundedString) -> Result<()> {
     let style = align_style(p.props.align);
     if let Some(level) = p.props.heading_level {
         let n = level.clamp(1, 6);
-        return format!("<h{n}{style}>{inline}</h{n}>");
+        out.push_str(&format!("<h{n}{style}>"))?;
+        write_runs(&p.runs, out)?;
+        return out.push_str(&format!("</h{n}>"));
     }
-    format!("<p{style}>{inline}</p>")
+    out.push_str("<p")?;
+    out.push_str(style)?;
+    out.push('>')?;
+    write_runs(&p.runs, out)?;
+    out.push_str("</p>")
 }
 
 fn align_style(align: Align) -> &'static str {
@@ -98,11 +117,10 @@ fn align_style(align: Align) -> &'static str {
     }
 }
 
-fn render_runs(runs: &[Run]) -> String {
-    let mut out = String::new();
+fn write_runs(runs: &[Run], out: &mut BoundedString) -> Result<()> {
     for run in runs {
         if let Some(img) = &run.image {
-            out.push_str(&render_image(img));
+            write_image(img, out)?;
             continue;
         }
         if run.props.hidden {
@@ -126,68 +144,97 @@ fn render_runs(runs: &[Run]) -> String {
         }
         match &run.field {
             FieldRole::Hyperlink { url } => {
-                out.push_str(&format!("<a href=\"{}\">{t}</a>", escape_attr(url)))
+                out.push_str("<a href=\"")?;
+                out.push_str(&escape_attr(url))?;
+                out.push_str("\">")?;
+                out.push_str(&t)?;
+                out.push_str("</a>")?;
             }
-            _ => out.push_str(&t),
+            _ => out.push_str(&t)?,
         }
     }
-    out
+    Ok(())
 }
 
 fn escaped_image_alt(image: &crate::model::Image) -> String {
     escape_attr(image.alt.as_deref().unwrap_or("image"))
 }
 
-fn render_image(image: &crate::model::Image) -> String {
+fn write_image(image: &crate::model::Image, out: &mut BoundedString) -> Result<()> {
     let alt = escaped_image_alt(image);
+    if let Some(est) = estimated_data_uri_len(image) {
+        out.check_additional(alt.len().saturating_add(est).saturating_add(19))?;
+    }
     match crate::image::data_uri(image) {
-        Some(src) => format!("<img src=\"{src}\" alt=\"{alt}\">"),
-        None => format!("<span class=\"image-placeholder\">[image unavailable: {alt}]</span>"),
+        Some(src) => {
+            out.push_str("<img src=\"")?;
+            out.push_str(&src)?;
+            out.push_str("\" alt=\"")?;
+            out.push_str(&alt)?;
+            out.push_str("\">")
+        }
+        None => {
+            out.push_str("<span class=\"image-placeholder\">[image unavailable: ")?;
+            out.push_str(&alt)?;
+            out.push_str("]</span>")
+        }
     }
 }
 
-/// Render a table as an HTML `<table>` fragment. Used both by the HTML exporter
-/// and as the Markdown fallback for tables GFM cannot express.
-pub(crate) fn render_table_fragment(t: &Table) -> String {
-    let mut out = String::from("<table>");
+/// Write a table as an HTML `<table>` fragment into `out`. Used both by the HTML
+/// exporter and as the Markdown fallback for tables GFM cannot express.
+pub(crate) fn write_table_fragment(t: &Table, out: &mut BoundedString) -> Result<()> {
+    out.push_str("<table>")?;
     for (i, row) in t.rows.iter().enumerate() {
         let header = i < t.header_rows;
         if i == 0 && t.header_rows > 0 {
-            out.push_str("<thead>");
+            out.push_str("<thead>")?;
         }
         if i == t.header_rows {
             out.push_str(if t.header_rows > 0 {
                 "</thead><tbody>"
             } else {
                 "<tbody>"
-            });
+            })?;
         }
-        out.push_str("<tr>");
+        out.push_str("<tr>")?;
         for cell in &row.cells {
-            out.push_str(&render_cell(cell, header || cell.is_header));
+            write_cell(cell, header || cell.is_header, out)?;
         }
-        out.push_str("</tr>");
+        out.push_str("</tr>")?;
     }
     if t.rows.len() <= t.header_rows && t.header_rows > 0 {
-        out.push_str("</thead>");
+        out.push_str("</thead>")?;
     } else if !t.rows.is_empty() {
-        out.push_str("</tbody>");
+        out.push_str("</tbody>")?;
     }
-    out.push_str("</table>");
-    out
+    out.push_str("</table>")
 }
 
-fn render_cell(cell: &Cell, header: bool) -> String {
+#[cfg(test)]
+fn render_table_fragment(t: &Table) -> String {
+    let mut out = BoundedString::new(usize::MAX, "HTML");
+    let _ = write_table_fragment(t, &mut out);
+    out.into_inner()
+}
+
+fn write_cell(cell: &Cell, header: bool, out: &mut BoundedString) -> Result<()> {
     let tag = if header { "th" } else { "td" };
-    let mut attrs = String::new();
+    out.push('<')?;
+    out.push_str(tag)?;
     if cell.col_span > 1 {
-        attrs.push_str(&format!(" colspan=\"{}\"", cell.col_span));
+        out.push_str(&format!(" colspan=\"{}\"", cell.col_span))?;
     }
     if cell.row_span > 1 {
-        attrs.push_str(&format!(" rowspan=\"{}\"", cell.row_span));
+        out.push_str(&format!(" rowspan=\"{}\"", cell.row_span))?;
     }
-    let inner: String = cell.blocks.iter().map(render_block).collect();
-    format!("<{tag}{attrs}>{inner}</{tag}>")
+    out.push('>')?;
+    for block in &cell.blocks {
+        write_block(block, out)?;
+    }
+    out.push_str("</")?;
+    out.push_str(tag)?;
+    out.push('>')
 }
 
 fn escape(s: &str) -> String {

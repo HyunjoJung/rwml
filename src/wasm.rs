@@ -11,6 +11,27 @@ use crate::{DocumentReport, Result};
 #[cfg(all(target_arch = "wasm32", not(feature = "external-wasm-bindings")))]
 use wasm_bindgen::prelude::*;
 
+/// Maximum UTF-8 output size returned by one WebAssembly Markdown or HTML
+/// export call (16 MiB).
+///
+/// This is intentionally lower than [`crate::DEFAULT_EXPORT_MAX_BYTES`]
+/// because WebAssembly retains the Rust string while `wasm-bindgen` copies it
+/// into JavaScript memory.
+pub const MAX_EXPORT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Return the maximum Markdown or HTML output size in UTF-8 bytes.
+#[cfg(all(target_arch = "wasm32", not(feature = "external-wasm-bindings")))]
+#[wasm_bindgen(js_name = maxExportOutputBytes)]
+pub fn max_export_output_bytes() -> usize {
+    MAX_EXPORT_OUTPUT_BYTES
+}
+
+/// Return the maximum Markdown or HTML output size in UTF-8 bytes.
+#[cfg(any(not(target_arch = "wasm32"), feature = "external-wasm-bindings"))]
+pub fn max_export_output_bytes() -> usize {
+    MAX_EXPORT_OUTPUT_BYTES
+}
+
 /// Extract normalized plain text from `.doc` or `.docx` bytes.
 #[cfg(all(target_arch = "wasm32", not(feature = "external-wasm-bindings")))]
 #[wasm_bindgen(js_name = extractText)]
@@ -24,34 +45,40 @@ pub fn extract_text(bytes: &[u8]) -> Result<String> {
     crate::extract_text(bytes)
 }
 
-/// Convert Word bytes to Markdown through the core document model.
+/// Convert Word bytes to Markdown through the core document model, bounded by
+/// [`MAX_EXPORT_OUTPUT_BYTES`].
 #[cfg(all(target_arch = "wasm32", not(feature = "external-wasm-bindings")))]
 #[wasm_bindgen(js_name = markdown)]
 pub fn markdown(bytes: &[u8]) -> std::result::Result<String, JsValue> {
     Document::open(bytes)
-        .map(|document| document.to_markdown())
+        .and_then(|document| document.to_markdown_with_max_bytes(MAX_EXPORT_OUTPUT_BYTES))
         .map_err(js_error)
 }
 
-/// Convert Word bytes to Markdown through the core document model.
+/// Convert Word bytes to Markdown through the core document model, bounded by
+/// [`MAX_EXPORT_OUTPUT_BYTES`].
 #[cfg(any(not(target_arch = "wasm32"), feature = "external-wasm-bindings"))]
 pub fn markdown(bytes: &[u8]) -> Result<String> {
-    Document::open(bytes).map(|document| document.to_markdown())
+    Document::open(bytes)
+        .and_then(|document| document.to_markdown_with_max_bytes(MAX_EXPORT_OUTPUT_BYTES))
 }
 
-/// Convert Word bytes to HTML through the core document model.
+/// Convert Word bytes to HTML through the core document model, bounded by
+/// [`MAX_EXPORT_OUTPUT_BYTES`].
 #[cfg(all(target_arch = "wasm32", not(feature = "external-wasm-bindings")))]
 #[wasm_bindgen(js_name = html)]
 pub fn html(bytes: &[u8]) -> std::result::Result<String, JsValue> {
     Document::open(bytes)
-        .map(|document| document.to_html())
+        .and_then(|document| document.to_html_with_max_bytes(MAX_EXPORT_OUTPUT_BYTES))
         .map_err(js_error)
 }
 
-/// Convert Word bytes to HTML through the core document model.
+/// Convert Word bytes to HTML through the core document model, bounded by
+/// [`MAX_EXPORT_OUTPUT_BYTES`].
 #[cfg(any(not(target_arch = "wasm32"), feature = "external-wasm-bindings"))]
 pub fn html(bytes: &[u8]) -> Result<String> {
-    Document::open(bytes).map(|document| document.to_html())
+    Document::open(bytes)
+        .and_then(|document| document.to_html_with_max_bytes(MAX_EXPORT_OUTPUT_BYTES))
 }
 
 /// Return compact diagnostics JSON for Word bytes, including content warnings.

@@ -52,6 +52,10 @@ use crate::RevisionKind;
 use std::collections::HashMap;
 use std::collections::{BTreeMap, HashSet};
 
+/// Current schema version emitted in [`DocumentReport::to_json`] and
+/// [`RenderReport::to_json`].
+pub const REPORT_SCHEMA_VERSION: u32 = 1;
+
 /// Source document format detected by [`crate::Document::open`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentFormat {
@@ -545,13 +549,18 @@ pub struct RenderedPdf {
 }
 
 impl DocumentReport {
+    /// Return the report JSON schema version ([`REPORT_SCHEMA_VERSION`]).
+    pub fn schema_version(&self) -> u32 {
+        REPORT_SCHEMA_VERSION
+    }
+
     /// Serialize this report as compact JSON without requiring a serde
     /// dependency.
     ///
     /// The schema is intentionally small and stable enough for examples, shell
     /// scripts, and future CLI output:
-    /// `format`, `stats`, `core_properties`, `custom_properties`, `edit`,
-    /// `edited_parts`, `features`, and `warnings`.
+    /// `schema_version`, `format`, `stats`, `core_properties`,
+    /// `custom_properties`, `edit`, `edited_parts`, `features`, and `warnings`.
     pub fn to_json(&self) -> String {
         self.to_json_with_content_warnings(&[])
     }
@@ -561,6 +570,8 @@ impl DocumentReport {
     pub fn to_json_with_content_warnings(&self, content: &[ContentWarning]) -> String {
         let mut out = String::new();
         out.push('{');
+        json_field_num(&mut out, "schema_version", REPORT_SCHEMA_VERSION as usize);
+        out.push(',');
         json_field_str(&mut out, "format", self.format.as_json_str());
         out.push(',');
         out.push_str("\"stats\":{");
@@ -606,11 +617,16 @@ impl DocumentReport {
 }
 
 impl RenderReport {
+    /// Return the report JSON schema version ([`REPORT_SCHEMA_VERSION`]).
+    pub fn schema_version(&self) -> u32 {
+        REPORT_SCHEMA_VERSION
+    }
+
     /// Serialize this render report as compact JSON without requiring a serde
     /// dependency.
     ///
     /// The schema is intended for CLI and validation-script output:
-    /// `pages`, `unsupported`, and `warnings`.
+    /// `schema_version`, `pages`, `unsupported`, and `warnings`.
     pub fn to_json(&self) -> String {
         self.to_json_with_content_warnings(&[])
     }
@@ -620,6 +636,8 @@ impl RenderReport {
     pub fn to_json_with_content_warnings(&self, content: &[ContentWarning]) -> String {
         let mut out = String::new();
         out.push('{');
+        json_field_num(&mut out, "schema_version", REPORT_SCHEMA_VERSION as usize);
+        out.push(',');
         json_field_num(&mut out, "pages", self.pages);
         out.push(',');
         out.push_str("\"unsupported\":");

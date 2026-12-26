@@ -220,6 +220,12 @@ pub(crate) const MAX_MODEL_TABLE_DEPTH: usize = 64;
 /// explicit stack, so it is safe on the models it rejects.
 #[cfg(any(feature = "docx", feature = "render"))]
 pub(crate) fn table_nesting_is_bounded(model: &DocModel) -> bool {
+    table_nesting_is_bounded_with_limit(model, MAX_MODEL_TABLE_DEPTH)
+}
+
+/// Whether every block list of `model` stays within `max_depth` nested tables.
+#[cfg(any(feature = "docx", feature = "render"))]
+pub(crate) fn table_nesting_is_bounded_with_limit(model: &DocModel, max_depth: usize) -> bool {
     let setup = &model.setup;
     let mut pending: Vec<(&[Block], usize)> = vec![
         (&model.blocks, 0),
@@ -234,7 +240,7 @@ pub(crate) fn table_nesting_is_bounded(model: &DocModel) -> bool {
         for block in blocks {
             match block {
                 Block::Table(table) => {
-                    if depth >= MAX_MODEL_TABLE_DEPTH {
+                    if depth >= max_depth {
                         return false;
                     }
                     for cell in table.rows.iter().flat_map(|row| &row.cells) {
@@ -263,6 +269,7 @@ pub(crate) fn table_nesting_is_bounded(model: &DocModel) -> bool {
 /// How much content the public model may hold more than once. It owns all of its data,
 /// so every section has its own copy of a shared header, and every reference its own copy
 /// of a picture or of the data of a chart. The first copy is always made and does not count.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct RepeatLimits {
     /// Headers and footers without their pictures and chart data, in units of
@@ -275,11 +282,12 @@ pub(crate) struct RepeatLimits {
     pub(crate) pictures: usize,
 }
 
+#[cfg(test)]
 const REPEAT_LIMITS: RepeatLimits = RepeatLimits {
-    header_footer: 128 << 20,
+    header_footer: crate::limits::DEFAULT_MAX_REPEATED_HEADER_FOOTER_BYTES,
     #[cfg(feature = "docx")]
-    charts: 128 << 20,
-    pictures: 512 << 20,
+    charts: crate::limits::DEFAULT_MAX_REPEATED_CHART_BYTES,
+    pictures: crate::limits::DEFAULT_MAX_REPEATED_PICTURE_BYTES,
 };
 
 #[cfg(test)]
@@ -288,11 +296,9 @@ thread_local! {
         const { std::cell::Cell::new(REPEAT_LIMITS) };
 }
 
+#[cfg(test)]
 pub(crate) fn repeat_limits() -> RepeatLimits {
-    #[cfg(test)]
-    return TEST_REPEAT_LIMITS.get();
-    #[cfg(not(test))]
-    REPEAT_LIMITS
+    TEST_REPEAT_LIMITS.get()
 }
 
 /// A part of some blocks that can hold much more data than the text around it.
