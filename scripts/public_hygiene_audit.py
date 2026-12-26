@@ -20,9 +20,10 @@ import json
 import re
 import subprocess
 import sys
+import tarfile
 import zipfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -63,6 +64,7 @@ SECRET_PATTERNS = [
     ("openai_api_key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b")),
     ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{30,}\b")),
     ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("crates_io_token", re.compile(r"\bcio[A-Za-z0-9_-]{20,}\b")),
     ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     (
@@ -125,6 +127,18 @@ MAX_NESTED_OFFICE_PACKAGE_DEPTH = 2
 BINARY_TEXT_SCAN_SUFFIXES = {".doc"}
 BINARY_TEXT_SCAN_ENCODINGS = ("utf-8", "cp949", "utf-16le", "utf-16be")
 MAX_BINARY_TEXT_SCAN_BYTES = 16 * 1024 * 1024
+TAR_GZIP_SUFFIXES = (".crate", ".tgz", ".tar.gz")
+ARCHIVE_BINARY_SUFFIXES = BINARY_SUFFIXES | {".ttf", ".otf", ".woff", ".woff2"}
+MAX_ARCHIVE_MEMBERS = 10_000
+MAX_ARCHIVE_MEMBER_BYTES = 8 * 1024 * 1024
+MAX_ARCHIVE_TEXT_BYTES = 64 * 1024 * 1024
+INTERNAL_PLANNING_PREFIXES = (
+    "ROADMAP-",
+    "MIGRATION-",
+    "T" + "RD-",
+    "P" + "RD-",
+)
+INTERNAL_PLANNING_BASENAMES = {"T" + "RD.MD", "P" + "RD.MD"}
 
 
 @dataclass(frozen=True)
@@ -420,6 +434,340 @@ def audit_docx_file(path: Path) -> list[Finding]:
     return audit_office_file(path)
 
 
+def is_tar_gzip_archive(path: Path) -> bool:
+    lowered = path.name.lower()
+    return any(lowered.endswith(suffix) for suffix in TAR_GZIP_SUFFIXES)
+
+
+def _display_path(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(REPO.resolve()).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _unsafe_archive_path(name: str) -> bool:
+    if "\\" in name or "\0" in name:
+        return True
+    normalized_name = name.replace("\\", "/")
+    member = PurePosixPath(normalized_name)
+    return (
+        not normalized_name
+        or member.is_absolute()
+        or ".." in member.parts
+        or re.match(r"^[A-Za-z]:/", normalized_name) is not None
+    )
+
+
+def scan_internal_planning_name(
+    name: str, display_path: str | None = None
+) -> list[Finding]:
+    normalized = name.replace("\\", "/")
+    basename = PurePosixPath(normalized).name.upper()
+    if (
+        basename.startswith(INTERNAL_PLANNING_PREFIXES)
+        or basename in INTERNAL_PLANNING_BASENAMES
+    ):
+        return [
+            Finding(
+                display_path or name,
+                None,
+                "internal_planning_document",
+                "internal planning document must not enter public release archives",
+            )
+        ]
+    return []
+
+
+def audit_tar_archive(
+    path: Path, display_path: str | None = None
+) -> list[Finding]:
+    """Scan a packaged .crate, .tgz, or .tar.gz release archive."""
+    prefix = display_path if display_path is not None else _display_path(path)
+    findings: list[Finding] = []
+    text_bytes = 0
+    try:
+        with tarfile.open(path, mode="r:gz") as archive:
+            for index, info in enumerate(archive, start=1):
+                member_path = f"{prefix}::{info.name}"
+                if index > MAX_ARCHIVE_MEMBERS:
+                    findings.append(
+                        Finding(
+                            prefix,
+                            None,
+                            "archive_member_limit",
+                            "release archive exceeds member audit limit",
+                        )
+                    )
+                    break
+                findings.extend(
+                    scan_internal_planning_name(info.name, member_path)
+                )
+                findings.extend(
+                    audit_text_blob(
+                        member_path, info.name, "release archive member path"
+                    )
+                )
+                if _unsafe_archive_path(info.name):
+                    findings.append(
+                        Finding(
+                            member_path,
+                            None,
+                            "unsafe_archive_member",
+                            "unsafe release archive member path",
+                        )
+                    )
+                if info.issym() or info.islnk():
+                    findings.append(
+                        Finding(
+                            member_path,
+                            None,
+                            "archive_symlink",
+                            "release archive must not contain symbolic or hard links",
+                        )
+                    )
+                    findings.extend(
+                        audit_text_blob(
+                            member_path, info.linkname, "release archive link target"
+                        )
+                    )
+                    if _unsafe_archive_path(info.linkname):
+                        findings.append(
+                            Finding(
+                                member_path,
+                                None,
+                                "unsafe_archive_link",
+                                "unsafe release archive link target",
+                            )
+                        )
+                    continue
+                if info.isdir():
+                    continue
+                if not info.isfile():
+                    findings.append(
+                        Finding(
+                            member_path,
+                            None,
+                            "unsupported_archive_member",
+                            "release archive contains a non-regular special member",
+                        )
+                    )
+                    continue
+                member_suffix = PurePosixPath(info.name).suffix.lower()
+                if member_suffix in OFFICE_PACKAGE_SUFFIXES:
+                    if info.size > MAX_EMBEDDED_OFFICE_PACKAGE_BYTES:
+                        findings.append(
+                            Finding(
+                                member_path,
+                                None,
+                                "embedded_office_package_too_large",
+                                "Office package inside release archive exceeds audit limit",
+                            )
+                        )
+                        continue
+                    extracted = archive.extractfile(info)
+                    if extracted is None:
+                        findings.append(
+                            Finding(
+                                member_path,
+                                None,
+                                "unreadable_archive_member",
+                                "release archive member could not be read",
+                            )
+                        )
+                        continue
+                    try:
+                        with zipfile.ZipFile(io.BytesIO(extracted.read())) as nested:
+                            findings.extend(audit_office_zip(nested, member_path))
+                    except zipfile.BadZipFile:
+                        findings.append(
+                            Finding(
+                                member_path,
+                                None,
+                                "invalid_office_package",
+                                "Office package inside release archive is not a valid ZIP",
+                            )
+                        )
+                    continue
+                if member_suffix in BINARY_TEXT_SCAN_SUFFIXES:
+                    if info.size > MAX_BINARY_TEXT_SCAN_BYTES:
+                        findings.append(
+                            Finding(
+                                member_path,
+                                None,
+                                "binary_text_scan_too_large",
+                                "legacy binary document inside archive exceeds scan limit",
+                            )
+                        )
+                        continue
+                    extracted = archive.extractfile(info)
+                    if extracted is None:
+                        findings.append(
+                            Finding(
+                                member_path,
+                                None,
+                                "unreadable_archive_member",
+                                "release archive member could not be read",
+                            )
+                        )
+                        continue
+                    seen: set[tuple[str, str, str]] = set()
+                    for view in decode_binary_text_views(extracted.read()):
+                        for finding in audit_text_blob(
+                            member_path, view, "legacy binary document in archive"
+                        ):
+                            key = (finding.path, finding.kind, finding.detail)
+                            if key not in seen:
+                                seen.add(key)
+                                findings.append(finding)
+                    continue
+                if member_suffix in ARCHIVE_BINARY_SUFFIXES:
+                    continue
+                if info.size > MAX_ARCHIVE_MEMBER_BYTES:
+                    findings.append(
+                        Finding(
+                            member_path,
+                            None,
+                            "archive_text_too_large",
+                            "archive text member exceeds audit limit",
+                        )
+                    )
+                    continue
+                text_bytes += info.size
+                if text_bytes > MAX_ARCHIVE_TEXT_BYTES:
+                    findings.append(
+                        Finding(
+                            prefix,
+                            None,
+                            "archive_text_total_too_large",
+                            "release archive text exceeds total audit limit",
+                        )
+                    )
+                    break
+                extracted = archive.extractfile(info)
+                if extracted is None:
+                    findings.append(
+                        Finding(
+                            member_path,
+                            None,
+                            "unreadable_archive_member",
+                            "release archive member could not be read",
+                        )
+                    )
+                    continue
+                data = extracted.read(MAX_ARCHIVE_MEMBER_BYTES + 1)
+                if len(data) > MAX_ARCHIVE_MEMBER_BYTES:
+                    findings.append(
+                        Finding(
+                            member_path,
+                            None,
+                            "archive_text_too_large",
+                            "archive text member exceeds audit limit",
+                        )
+                    )
+                    continue
+                try:
+                    text = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    findings.append(
+                        Finding(
+                            member_path,
+                            None,
+                            "non_utf8_archive_text",
+                            "non-binary archive member is not UTF-8",
+                        )
+                    )
+                else:
+                    findings.extend(audit_text_lines(member_path, text.splitlines()))
+    except (OSError, tarfile.TarError):
+        findings.append(
+            Finding(
+                prefix,
+                None,
+                "invalid_release_archive",
+                "release archive is not a valid gzip-compressed tar archive",
+            )
+        )
+    return sorted(findings, key=lambda item: (item.path, item.line or 0, item.kind))
+
+
+def audit_target_file(path: Path) -> list[Finding]:
+    display = _display_path(path)
+    findings = scan_internal_planning_name(display, display)
+    findings.extend(audit_text_blob(display, display, "target path"))
+    if is_tar_gzip_archive(path):
+        findings.extend(audit_tar_archive(path, display))
+        return findings
+    if is_top_level_office_package(path):
+        try:
+            with zipfile.ZipFile(path) as archive:
+                findings.extend(audit_office_zip(archive, display))
+        except zipfile.BadZipFile:
+            findings.append(
+                Finding(
+                    display,
+                    None,
+                    "invalid_office_package",
+                    "Office package is not a valid ZIP package",
+                )
+            )
+        return findings
+    if is_binary_text_scan_file(path):
+        if path.stat().st_size > MAX_BINARY_TEXT_SCAN_BYTES:
+            findings.append(
+                Finding(
+                    display,
+                    None,
+                    "binary_text_scan_too_large",
+                    "legacy binary document exceeds bounded text-view hygiene scan limit",
+                )
+            )
+            return findings
+        seen: set[tuple[str, str, str]] = set()
+        for view in decode_binary_text_views(path.read_bytes()):
+            for finding in audit_text_blob(
+                display, view, "legacy binary document text view"
+            ):
+                key = (finding.path, finding.kind, finding.detail)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append(finding)
+        return findings
+    if path.suffix.lower() in ARCHIVE_BINARY_SUFFIXES:
+        return findings
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        findings.append(
+            Finding(display, None, "non_utf8_text", "text file is not valid UTF-8")
+        )
+        return findings
+    findings.extend(audit_text_lines(display, text.splitlines()))
+    return findings
+
+
+def audit_targets(
+    paths: list[Path] | None = None,
+    archives: list[Path] | None = None,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for archive in archives or []:
+        if not archive.is_file():
+            raise FileNotFoundError(archive)
+        findings.extend(audit_tar_archive(archive))
+    for target in paths or []:
+        if not target.exists():
+            raise FileNotFoundError(target)
+        if target.is_dir():
+            for child in sorted(
+                candidate for candidate in target.rglob("*") if candidate.is_file()
+            ):
+                findings.extend(audit_target_file(child))
+        elif target.is_file():
+            findings.extend(audit_target_file(target))
+    return sorted(findings, key=lambda item: (item.path, item.line or 0, item.kind))
+
+
 def audit() -> list[Finding]:
     files = git_files()
     findings = audit_paths(files)
@@ -428,6 +776,8 @@ def audit() -> list[Finding]:
             findings.extend(audit_office_file(path))
         elif is_binary_text_scan_file(path) and path.is_file():
             findings.extend(audit_binary_document_file(path))
+        elif is_tar_gzip_archive(path) and path.is_file():
+            findings.extend(audit_tar_archive(path, relpath(path)))
         elif not should_skip(path):
             findings.extend(audit_text_file(path))
     return sorted(findings, key=lambda item: (item.path, item.line or 0, item.kind))
@@ -439,6 +789,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--json",
         action="store_true",
         help="emit machine-readable JSON instead of text",
+    )
+    parser.add_argument(
+        "--archive",
+        action="append",
+        type=Path,
+        default=[],
+        help="scan a packaged .crate, .tgz, or .tar.gz archive (may be repeated)",
+    )
+    parser.add_argument(
+        "paths",
+        nargs="*",
+        type=Path,
+        help="optional files, directories, or archives to scan instead of the full repo tree",
     )
     return parser.parse_args(argv)
 
@@ -455,7 +818,14 @@ def json_payload(payload: dict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    findings = audit()
+    try:
+        if args.archive or args.paths:
+            findings = audit_targets(paths=args.paths, archives=args.archive)
+        else:
+            findings = audit()
+    except (FileNotFoundError, ValueError) as error:
+        print(f"public_hygiene_audit: {error}", file=sys.stderr)
+        return 2
     if args.json:
         print(
             json_payload(

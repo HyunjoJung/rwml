@@ -18,6 +18,7 @@ from urllib import error, parse, request
 
 
 API_ROOT = "https://crates.io/api/v1/crates"
+INDEX_ROOT = "https://index.crates.io"
 DOWNLOAD_ROOT = "https://static.crates.io/crates"
 USER_AGENT = "rwml-release-ci (github actions)"
 
@@ -183,6 +184,125 @@ def synchronize_published_artifact(
     )
 
 
+def sparse_index_path(name: str) -> str:
+    """Return the Cargo sparse-index relative path for a crate name."""
+    lowered = name.lower()
+    if not lowered or any(
+        not (char.isalnum() or char in {"-", "_"}) for char in lowered
+    ):
+        raise PublishError(f"invalid crate name for sparse index: {name!r}")
+    if len(lowered) == 1:
+        return f"1/{lowered}"
+    if len(lowered) == 2:
+        return f"2/{lowered}"
+    if len(lowered) == 3:
+        return f"3/{lowered[0]}/{lowered}"
+    return f"{lowered[:2]}/{lowered[2:4]}/{lowered}"
+
+
+def sparse_index_checksum(name: str, version: str) -> Optional[str]:
+    """Query the live crates.io sparse index directly for an exact version checksum."""
+    rel = sparse_index_path(name)
+    url = f"{INDEX_ROOT}/{rel}"
+    index_request = request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with request.urlopen(index_request, timeout=15) as response:
+            body = response.read().decode("utf-8")
+    except error.HTTPError as exc:
+        if exc.fp is not None:
+            exc.close()
+        if exc.code == 404:
+            return None
+        raise PublishError(
+            f"crates.io sparse index returned HTTP {exc.code} for {name} {version}"
+        ) from exc
+    except (error.URLError, TimeoutError, UnicodeDecodeError) as exc:
+        raise PublishError(
+            f"failed to query crates.io sparse index for {name} {version}: {exc}"
+        ) from exc
+
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise PublishError(
+                f"crates.io sparse index returned invalid JSON for {name}: {exc}"
+            ) from exc
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("vers") != version:
+            continue
+        if entry.get("yanked") is True:
+            raise PublishError(
+                f"crates.io sparse index marks {name} {version} as yanked"
+            )
+        checksum = entry.get("cksum")
+        if not isinstance(checksum, str) or len(checksum) != 64:
+            raise PublishError(
+                f"crates.io sparse index returned no valid checksum for {name} {version}"
+            )
+        try:
+            bytes.fromhex(checksum)
+        except ValueError as exc:
+            raise PublishError(
+                f"crates.io sparse index returned an invalid checksum for {name} {version}"
+            ) from exc
+        return checksum.lower()
+    return None
+
+
+def wait_for_registry_visibility(
+    name: str,
+    version: str,
+    artifact: pathlib.Path,
+    *,
+    attempts: int = 18,
+    interval: float = 10,
+) -> str:
+    """Poll crates.io API and sparse index directly until the published artifact matches."""
+    if attempts < 1 or interval < 0:
+        raise PublishError("poll attempts must be positive and interval must be nonnegative")
+    if not artifact.is_file():
+        raise PublishError(f"crate artifact does not exist: {artifact}")
+    local_checksum = sha256_file(artifact)
+    last_error: Optional[PublishError] = None
+    for attempt in range(attempts):
+        api_checksum: Optional[str] = None
+        index_checksum: Optional[str] = None
+        try:
+            api_checksum = registry_checksum(name, version)
+            if api_checksum is not None:
+                require_matching_checksum(name, version, local_checksum, api_checksum)
+                index_checksum = sparse_index_checksum(name, version)
+                if index_checksum is not None:
+                    require_matching_checksum(
+                        name, version, local_checksum, index_checksum
+                    )
+                    print(
+                        f"{name} {version} is visible in crates.io API and sparse index "
+                        f"with matching checksum {index_checksum}"
+                    )
+                    return index_checksum
+            last_error = None
+        except PublishError as exc:
+            if "does not match" in str(exc) or "yanked" in str(exc):
+                raise
+            last_error = exc
+        if attempt + 1 < attempts:
+            time.sleep(interval)
+
+    if last_error is not None:
+        raise PublishError(
+            f"{name} {version} did not become visible on crates.io registry: {last_error}"
+        ) from last_error
+    raise PublishError(
+        f"{name} {version} did not become visible in both crates.io API and sparse index"
+    )
+
+
 def wait_for_matching_version(
     name: str,
     version: str,
@@ -279,22 +399,37 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--manifest-path", type=pathlib.Path)
     parser.add_argument("--poll-attempts", type=int, default=12)
     parser.add_argument("--poll-interval", type=float, default=10)
-    parser.add_argument("--check-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-only", action="store_true")
+    mode.add_argument(
+        "--wait-visible",
+        action="store_true",
+        help="poll live crates.io API and sparse index until the matching checksum is visible",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     try:
-        ensure_published(
-            args.name,
-            args.version,
-            args.artifact,
-            args.manifest_path,
-            poll_attempts=args.poll_attempts,
-            poll_interval=args.poll_interval,
-            check_only=args.check_only,
-        )
+        if args.wait_visible:
+            wait_for_registry_visibility(
+                args.name,
+                args.version,
+                args.artifact,
+                attempts=args.poll_attempts,
+                interval=args.poll_interval,
+            )
+        else:
+            ensure_published(
+                args.name,
+                args.version,
+                args.artifact,
+                args.manifest_path,
+                poll_attempts=args.poll_attempts,
+                poll_interval=args.poll_interval,
+                check_only=args.check_only,
+            )
     except PublishError as exc:
         print(f"publish_crate: {exc}", file=sys.stderr)
         return 2

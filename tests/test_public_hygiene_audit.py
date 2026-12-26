@@ -2,6 +2,7 @@ import importlib.util
 import json
 import pathlib
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -536,6 +537,83 @@ class PublicHygieneAuditTests(unittest.TestCase):
     def test_json_payload_rejects_non_finite_values(self):
         with self.assertRaisesRegex(ValueError, "Out of range float values"):
             public_hygiene_audit.json_payload({"score": float("nan")})
+
+    def test_archive_audit_accepts_clean_crate_and_tgz(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            crate = root / "rwml-0.1.8.crate"
+            with tarfile.open(crate, "w:gz") as archive:
+                for rel, data in (
+                    ("rwml-0.1.8/Cargo.toml", b'[package]\nname = "rwml"\n'),
+                    ("rwml-0.1.8/src/lib.rs", b"pub fn ok() {}\n"),
+                ):
+                    info = tarfile.TarInfo(rel)
+                    info.size = len(data)
+                    archive.addfile(info, BytesIO(data))
+            self.assertEqual(public_hygiene_audit.audit_tar_archive(crate), [])
+
+            buf = StringIO()
+            old_stdout = sys.stdout
+            try:
+                sys.stdout = buf
+                code = public_hygiene_audit.main(["--json", "--archive", str(crate)])
+            finally:
+                sys.stdout = old_stdout
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(code, 0)
+            self.assertTrue(payload["passed"])
+            self.assertEqual(payload["findings"], [])
+
+    def test_archive_audit_flags_traversal_symlinks_secrets_paths_and_planning_docs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            tgz = root / "rwml-wasm-0.1.8.tgz"
+            with tarfile.open(tgz, "w:gz") as archive:
+                secret_body = (
+                    "token=" + "sk-" + ("A" * 32) + "\n"
+                    "home=/Users/" + "alice/private/key\n"
+                ).encode("utf-8")
+                info_secret = tarfile.TarInfo("package/index.js")
+                info_secret.size = len(secret_body)
+                archive.addfile(info_secret, BytesIO(secret_body))
+
+                info_escape = tarfile.TarInfo("../escape.txt")
+                info_escape.size = 4
+                archive.addfile(info_escape, BytesIO(b"nope"))
+
+                info_sym = tarfile.TarInfo("package/link")
+                info_sym.type = tarfile.SYMTYPE
+                info_sym.linkname = "../../etc/passwd"
+                archive.addfile(info_sym)
+
+                info_plan = tarfile.TarInfo("package/" + "T" + "RD.md")
+                info_plan.size = 5
+                archive.addfile(info_plan, BytesIO(b"notes"))
+
+            findings = public_hygiene_audit.audit_tar_archive(tgz)
+            kinds = {finding.kind for finding in findings}
+            self.assertIn("openai_api_key", kinds)
+            self.assertIn("mac_home_path", kinds)
+            self.assertIn("unsafe_archive_member", kinds)
+            self.assertIn("archive_symlink", kinds)
+            self.assertIn("unsafe_archive_link", kinds)
+            self.assertIn("internal_planning_document", kinds)
+
+    def test_archive_audit_scans_nested_docx_inside_crate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            crate = root / "rwml-0.1.8.crate"
+            nested_docx = BytesIO()
+            with zipfile.ZipFile(nested_docx, "w") as docx:
+                docx.writestr("[Content_Types].xml", "<Types/>")
+                docx.writestr("word/document.xml", "project=" + "kr" + "-bid")
+            docx_bytes = nested_docx.getvalue()
+            with tarfile.open(crate, "w:gz") as archive:
+                info = tarfile.TarInfo("rwml-0.1.8/assets/blank.docx")
+                info.size = len(docx_bytes)
+                archive.addfile(info, BytesIO(docx_bytes))
+            findings = public_hygiene_audit.audit_tar_archive(crate)
+            self.assertEqual([f.kind for f in findings], ["kr_bid_trace"])
 
 
 if __name__ == "__main__":

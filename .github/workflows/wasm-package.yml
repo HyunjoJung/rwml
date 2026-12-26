@@ -59,6 +59,15 @@ jobs:
           cargo +1.92.0 --version >> target/npm-artifact/tool-versions.txt
           wasm-bindgen --version >> target/npm-artifact/tool-versions.txt
           cp target/wasm-package-files.json target/npm-artifact/
+      - name: Enforce WASM bundle budget, metadata, CSP, and archive hygiene
+        run: |
+          package_file=$(node -e 'const p=require("./target/npm-artifact/pack.json"); if(p.length!==1) throw Error("Expected one package"); process.stdout.write(p[0].filename)')
+          python3 scripts/check_wasm_package.py target/wasm-package \
+            --archive "target/npm-artifact/$package_file" \
+            --npm-pack target/npm-artifact/pack.json \
+            --git-rev "$GITHUB_SHA" \
+            --write-report target/npm-artifact/wasm-size-report.json
+          python3 scripts/public_hygiene_audit.py --archive "target/npm-artifact/$package_file"
       - name: Verify installed Node API, exports, types and exact package bytes
         run: |
           node tests/wasm_package_node.mjs target/npm-consumer/node_modules/rwml-wasm target/wasm-fixtures | tee target/npm-artifact/node.log

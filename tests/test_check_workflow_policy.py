@@ -142,6 +142,57 @@ class WorkflowPolicyTests(unittest.TestCase):
                     self.policy.audit_fuzz_workflow(Path("fuzz.yml"), mutated)
                 )
 
+    def test_release_wasm_binary_and_render_hardening_workflows_pass_and_reject_mutations(self) -> None:
+        release_text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+        self.assertEqual(
+            self.policy.audit_release_workflow(Path("release.yml"), release_text), []
+        )
+        self.assertTrue(
+            self.policy.audit_release_workflow(
+                Path("release.yml"), release_text.replace("--wait-visible", "cargo info")
+            )
+        )
+
+        wasm_text = (WORKFLOWS / "wasm-package.yml").read_text(encoding="utf-8")
+        self.assertEqual(
+            self.policy.audit_wasm_package_workflow(Path("wasm-package.yml"), wasm_text),
+            [],
+        )
+        self.assertTrue(
+            self.policy.audit_wasm_package_workflow(
+                Path("wasm-package.yml"),
+                wasm_text.replace("python3 scripts/check_wasm_package.py", "true"),
+            )
+        )
+
+        binary_text = (WORKFLOWS / "binary-candidate.yml").read_text(encoding="utf-8")
+        self.assertEqual(
+            self.policy.audit_binary_candidate_workflow(
+                Path("binary-candidate.yml"), binary_text
+            ),
+            [],
+        )
+        self.assertTrue(
+            self.policy.audit_binary_candidate_workflow(
+                Path("binary-candidate.yml"),
+                binary_text.replace("macos-arm64", "other"),
+            )
+        )
+
+        render_text = (WORKFLOWS / "render-hardening.yml").read_text(encoding="utf-8")
+        self.assertEqual(
+            self.policy.audit_render_hardening_workflow(
+                Path("render-hardening.yml"), render_text
+            ),
+            [],
+        )
+        self.assertTrue(
+            self.policy.audit_render_hardening_workflow(
+                Path("render-hardening.yml"),
+                render_text.replace("--max-rss-mib", "--max-other"),
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

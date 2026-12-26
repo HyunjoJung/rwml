@@ -98,6 +98,20 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --no-deps --all-features --locked
+      - name: Generate deterministic SBOM
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/generate-sbom.py \
+            --manifest-path Cargo.toml \
+            --manifest-path bindings/wasm/Cargo.toml \
+            --output "$RUNNER_TEMP/rwml-sbom-1.cdx.json"
+          python3 scripts/generate-sbom.py \
+            --manifest-path Cargo.toml \
+            --manifest-path bindings/wasm/Cargo.toml \
+            --output "$RUNNER_TEMP/rwml-sbom-2.cdx.json"
+          cmp "$RUNNER_TEMP/rwml-sbom-1.cdx.json" "$RUNNER_TEMP/rwml-sbom-2.cdx.json"
+          python3 -m json.tool "$RUNNER_TEMP/rwml-sbom-1.cdx.json" > /dev/null
       - name: Package dry run and core package gate
         shell: bash
         run: |
@@ -105,6 +119,7 @@ jobs:
           version=$(python3 -c "import pathlib,tomllib; print(tomllib.loads(pathlib.Path('Cargo.toml').read_text(encoding='utf-8'))['package']['version'])")
           cargo package --locked --config 'patch.crates-io.rwml-fonts.path="rwml-fonts"'
           python3 scripts/check_core_package.py "target/package/rwml-${version}.crate"
+          python3 scripts/public_hygiene_audit.py --archive "target/package/rwml-${version}.crate"
       # rust-cache v2 misclassifies transient package/semver `tests/` trees
       # during post-save cleanup: https://github.com/Swatinem/rust-cache/issues/193
       - name: Remove transient Cargo sources before cache save

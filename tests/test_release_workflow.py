@@ -18,11 +18,15 @@ def step_body(text, name):
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
-    def test_release_workflow_is_tag_only(self):
+    def test_release_workflow_supports_tag_publish_and_dispatch_rehearsal(self):
         text = WORKFLOW.read_text(encoding="utf-8")
 
-        self.assertNotIn("workflow_dispatch", text)
         self.assertIn("tags: ['v*']", text)
+        self.assertIn("workflow_dispatch:", text)
+        self.assertIn("baseline_run_id:", text)
+        self.assertIn("rehearse_publication:", text)
+        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", text)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && needs.verify.outputs.rehearse == 'true'", text)
 
     def test_local_release_preflight_is_non_publishing_and_complete(self):
         preflight = WORKFLOW.parents[2] / "scripts" / "release_preflight.py"
@@ -319,13 +323,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )
         self.assertLess(
             text.index("- name: Extract release notes from the changelog"),
-            text.index("- name: Publish bundled font crate dependency"),
+            text.index("- name: Package and publish bundled font crate dependency"),
         )
 
     def test_release_removes_transient_cargo_sources_before_cache_save(self):
         text = WORKFLOW.read_text(encoding="utf-8")
+        publish_section = text[text.index("\n  publish:\n") :]
         cleanup = step_body(
-            text, "Remove transient Cargo sources before cache save"
+            publish_section, "Remove transient Cargo sources before cache save"
         )
 
         self.assertIn("if: always()", cleanup)
@@ -335,22 +340,29 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )
         self.assertIn("https://github.com/Swatinem/rust-cache/issues/193", text)
         self.assertLess(
-            text.index("- name: Create GitHub Release"),
-            text.index("- name: Remove transient Cargo sources before cache save"),
+            publish_section.index("- name: Create GitHub Release"),
+            publish_section.index(
+                "- name: Remove transient Cargo sources before cache save"
+            ),
         )
 
     def test_release_workflow_publishes_font_dependency_before_main_package(self):
         text = WORKFLOW.read_text(encoding="utf-8")
 
         font_package = "cargo package --manifest-path rwml-fonts/Cargo.toml"
-        font_publish_step = "- name: Publish bundled font crate dependency"
+        font_publish_step = "- name: Package and publish bundled font crate dependency"
         main_package_step = "- name: Package main crate"
-        font_publish = step_body(text, "Publish bundled font crate dependency")
+        font_publish = step_body(
+            text, "Package and publish bundled font crate dependency"
+        )
         main_package = step_body(text, "Package main crate")
         main_identity = step_body(text, "Verify main crate registry identity")
         manifest = step_body(text, "Generate release manifest")
         upload = step_body(text, "Upload release manifest artifacts")
         main_publish = step_body(text, "Publish main crate")
+        post_verify = step_body(
+            text, "Verify published crates.io distribution and docs.rs"
+        )
         self.assertIn("cargo test --manifest-path rwml-fonts/Cargo.toml", text)
         self.assertNotIn(
             "cargo test --manifest-path rwml-fonts/Cargo.toml --locked", text
@@ -368,14 +380,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
             font_publish,
         )
         self.assertIn(main_package_step, text)
-        self.assertIn("for attempt in {1..12}", main_package)
-        self.assertIn('cargo info "rwml-fonts@${RWML_VERSION}"', main_package)
-        self.assertIn("registry_visible=true", main_package)
+        self.assertNotIn("cargo info", main_package)
+        self.assertIn("--wait-visible", main_package)
+        self.assertIn("python3 scripts/check_core_package.py", main_package)
+        self.assertIn("python3 scripts/public_hygiene_audit.py", main_package)
         package_commands = [
             line.strip() for line in main_package.splitlines() if line.strip() == "cargo package"
         ]
         self.assertEqual(package_commands, ["cargo package"])
-        self.assertLess(main_package.index("cargo info"), main_package.index("cargo package"))
+        self.assertLess(main_package.index("--wait-visible"), main_package.index("cargo package"))
         self.assertIn("python3 scripts/publish_crate.py", main_identity)
         self.assertIn("--name rwml", main_identity)
         self.assertIn('target/package/rwml-${RWML_VERSION}.crate', main_identity)
@@ -384,6 +397,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn(
             "rwml-fonts/target/package/rwml-fonts-${RWML_VERSION}.crate", manifest
         )
+        self.assertIn("rwml-sbom.cdx.json", manifest)
         self.assertIn(
             "${{ runner.temp }}/rwml-release-assets/rwml-${{ env.RWML_VERSION }}.crate",
             upload,
@@ -397,6 +411,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("python3 scripts/publish_crate.py", main_publish)
         self.assertIn("--name rwml", main_publish)
         self.assertIn('target/package/rwml-${RWML_VERSION}.crate', main_publish)
+        self.assertIn("smoke_crate_distribution.py", post_verify)
+        self.assertIn('--registry-version "$RWML_VERSION"', post_verify)
+        self.assertIn("https://docs.rs/rwml/${RWML_VERSION}/rwml/", post_verify)
         self.assertNotIn("--token", text)
         self.assertLess(text.index(font_package), text.index(font_publish_step))
         self.assertLess(text.index(font_publish_step), text.index(main_package_step))
@@ -406,9 +423,19 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "- name: Generate release manifest",
             "- name: Upload release manifest artifacts",
             "- name: Publish main crate",
+            "- name: Verify published crates.io distribution and docs.rs",
         ]
         positions = [text.index(step) for step in ordered_steps]
         self.assertEqual(positions, sorted(positions))
+
+    def test_release_workflow_generates_sbom_compares_candidates_and_checks_exact_sha_ci(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+
+        self.assertIn("scripts/generate-sbom.py", text)
+        self.assertIn("scripts/compare_release_bundles.py", text)
+        self.assertIn("scripts/measure-performance.py", text)
+        self.assertIn("require_successful_push ci.yml .github/workflows/ci.yml CI", text)
+        self.assertIn("require_successful_push codeql.yml .github/workflows/codeql.yml CodeQL", text)
 
 
 if __name__ == "__main__":
