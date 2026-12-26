@@ -34,7 +34,7 @@ fn error_details(error: &rwml::Error) -> (&'static str, &'static str, Option<Str
         Error::UnsupportedVersion(_) => ("unsupported_version", "document", None),
         Error::NoText => ("no_text", "document", None),
         Error::Docx(cause) => ("docx", "document", Some(cause.clone())),
-        Error::Render(cause) if cause.contains("output exceeds the configured") => {
+        Error::Render(cause) if error.is_export_output_limit_exceeded() => {
             ("output_too_large", "output", Some(cause.clone()))
         }
         Error::Render(cause) => ("render", "output", Some(cause.clone())),
@@ -138,12 +138,12 @@ mod tests {
         );
         assert_eq!(
             error_details(&rwml::Error::Render(
-                "Markdown output exceeds the configured 16-byte limit".into()
+                "Markdown export output exceeds the configured 16-byte limit".into()
             )),
             (
                 "output_too_large",
                 "output",
-                Some("Markdown output exceeds the configured 16-byte limit".into())
+                Some("Markdown export output exceeds the configured 16-byte limit".into())
             )
         );
     }

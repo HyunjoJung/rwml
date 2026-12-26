@@ -47,7 +47,7 @@ impl BoundedString {
             .is_none_or(|total| total > self.max_bytes)
         {
             return Err(Error::Render(format!(
-                "{} output exceeds the configured {}-byte limit",
+                "{} export output exceeds the configured {}-byte limit",
                 self.format, self.reported_limit
             )));
         }
@@ -72,8 +72,7 @@ impl BoundedString {
 }
 
 pub(crate) fn estimated_data_uri_len(image: &crate::model::Image) -> Option<usize> {
-    let bytes = image.bytes.as_ref()?;
-    let mime = image.mime.as_deref()?;
+    let (mime, bytes) = crate::image::inlineable_data_uri_parts(image)?;
     let b64_len = bytes.len().div_ceil(3).saturating_mul(4);
     Some("data:".len() + mime.len() + ";base64,".len() + b64_len)
 }

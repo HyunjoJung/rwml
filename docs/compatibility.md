@@ -90,9 +90,12 @@ additionally requires `render` (and benefits from `bundled-fonts`).
 | `rwml diagnose <file.doc\|.docx>` | Compact `DocumentReport` JSON (includes `ContentWarning` entries in `warnings`) | Error messages | `0` success, `1` open/I/O error, `64` usage |
 | `rwml to-docx <input.doc\|.docx> <output.docx>` | *(none)* | `ContentWarning` lines; error messages | `0` success, `1` open/write error, `64` usage |
 | `rwml to-pdf <input.doc\|.docx> <output.pdf> [--report-json report.json]` | *(none)* | `ContentWarning` lines; error messages | `0` success, `1` open/render/write error, `64` usage or missing `render` feature |
+| `rwml --version` / `-V` | `rwml <version>` | *(none)* | `0` success, `64` unexpected extra arguments |
 | `rwml help` / `-h` / `--help` | Usage summary | *(none)* | `0` |
 
-`rwml to-docx` writes footnotes and endnotes at the end of the body so rich
+The CLI rejects unexpected extra positional arguments with exit code `64` and
+rejects input files larger than **512 MiB** (`MAX_INPUT_BYTES`) before reading
+the file into memory. `rwml to-docx` writes footnotes and endnotes at the end of the body so rich
 note formatting, links, images, and tables are preserved without dropping
 unsupported note constructs; see [Preservation and conversion](preservation.md#fresh-conversion-to_docx-and-write_docx).
 
@@ -103,11 +106,15 @@ unsupported note constructs; see [Preservation and conversion](preservation.md#f
 - **Runtime:** Node.js `>= 20` (CommonJS and ESM, synchronous initialization)
   and browsers via `rwml-wasm/web` (async `init()`).
 - **Exports:** `extractText`, `toMarkdown`, `toHtml`, `reportJson`,
-  `maxInputBytes`.
+  `maxInputBytes`, `maxExportOutputBytes`.
 - **Input ceiling:** `maxInputBytes()` returns **`33,554,432` bytes (32 MiB)**.
   Inputs larger than 32 MiB throw `RwmlError` with `kind: "input_too_large"`
   before copying bytes into WASM linear memory. Non-`Uint8Array` inputs throw
   `kind: "input_type"`.
+- **Export output ceiling:** `maxExportOutputBytes()` returns **`16,777,216`
+  bytes (16 MiB)**. `toMarkdown` and `toHtml` enforce this UTF-8 output limit
+  and throw `RwmlError` with `kind: "output_too_large"` (`location: "output"`)
+  when a document's serialized Markdown or HTML would exceed it.
 - **Scope:** Read-only. Authoring, package-preserving editing, and PDF
   rendering are intentionally excluded from `rwml-wasm`.
 - **Threading:** All calls are synchronous with no streaming or cancellation;
@@ -120,12 +127,15 @@ See [bindings/wasm/npm/README.md](../bindings/wasm/npm/README.md) and
 
 `Document::to_markdown()`, `Document::to_html()`, and `rwml convert` embed
 extracted PNG, JPEG, GIF, BMP, TIFF, and WebP bytes inline as base64 `data:`
-URIs in document order without writing external asset files. Markdown tables
-containing images emit HTML `<table>` markup so mixed text and images stay in
-order. Missing image bytes and unsupported image media types (including SVG,
-metafiles without a raster fallback, and internal raw pixels) produce visible
-`[image unavailable: ...]` placeholders. Callers that want separate asset files
-should read `Document::images()` directly.
+URIs in document order without writing external asset files. These default methods are unbounded; use `Document::to_markdown_with_max_bytes`
+or `Document::to_html_with_max_bytes` (with default constant
+`DEFAULT_MAX_EXPORT_BYTES` = 256 MiB) when a host needs a strict UTF-8 output
+cap. Markdown tables containing images emit HTML `<table>` markup so mixed text
+and images stay in order. Missing image bytes and unsupported image media types
+(including SVG, metafiles without a raster fallback, and internal raw pixels)
+produce visible `[image unavailable: ...]` placeholders and are not charged
+against the export byte limit as inline `data:` URIs. Callers that want
+separate asset files should read `Document::images()` directly.
 
 ## PDF bounded preview
 
@@ -164,7 +174,13 @@ preview and report renderer**, not a Word-exact layout engine.
 - **Resource ceilings:** rendering caps scene operations (`262,144`), path
   points (`1,048,576`), links (`16,384`), image resources (`4,096`), font
   resources (`4,096`), glyphs (`1,048,576`), graphics state depth (`128`),
-  cell lines (`4,096`), and table columns (`1,024`).
+  cell lines (`4,096`), and table columns (`1,024`). Callers using
+  `Document::to_pdf_with_options`, `Document::to_pdf_with_options_and_report`,
+  `render_pdf_with_options`, or `render_pdf_with_options_and_report` can also
+  configure `RenderOptions` / `RenderLimits` (`max_pages` default `10,000`,
+  `max_pdf_bytes` default 256 MiB, `max_table_depth` default `64`). Existing
+  `to_pdf*` / `render_pdf*` entry points keep unbounded page and PDF byte
+  limits for backward compatibility.
 - **Ordinary vs fixed-font fallback:** `render_pdf`, `render_pdf_with_fonts`,
   `render_pdf_bundled`, and `rwml to-pdf` allow system font fallback. Use the
   `fixed_fonts` APIs or `examples/to_pdf.rs --font ...` when strict font
@@ -175,20 +191,30 @@ For Word-exact or archival PDF conversion, use Microsoft Word or LibreOffice.
 ## Known parser and model limits
 
 These bounds protect callers against hostile or degenerate inputs without
-panicking:
+panicking. Multi-document hosts can tighten the primary parsing budgets (and
+optionally skip image payload loading via `skip_image_bytes`) with
+`DocumentLimits`, `OpenOptions`, and `Document::open_with_limits` /
+`Document::open_with_options`. Report JSON payloads include `"schema_version": 1`
+(`DOCUMENT_REPORT_SCHEMA_VERSION` / `RENDER_REPORT_SCHEMA_VERSION`).
 
-| Limit | Value | Behavior when exceeded |
-|---|---:|---|
-| Single OPC ZIP part (decompressed) | 64 MiB | `Error::Docx` on required parts or `ContentWarning::UnreadablePart` on optional parts |
-| Whole OPC archive (decompressed) | 512 MiB | `Error::Docx` |
-| OPC ZIP entry count | 65,536 | `Error::Docx` |
-| OPC metadata records (`[Content_Types].xml`, `.rels`) | 65,536 | Lossy/read-only metadata or `Error::Docx` |
-| WordprocessingML XML element nesting | 512 | `Error::Docx` for body/styles/numbering/settings/extended comments; `UnreadablePart` for header/footer/note/comment parts |
-| OPC metadata XML element nesting | 128 | `Error::Docx` / read-only metadata |
-| `XmlTree` edit nesting / nodes / attrs per element | 256 / 8,000,000 / 65,536 | Edit returns `Error::Docx` |
-| Nested table depth | 64 | Deeper DOCX tables skipped with `TooDeepPart`; `try_write_docx`/`try_render_pdf` return error |
-| Embedded DOCX picture data (unique parts) | 256 MiB | Further pictures omit bytes and emit `OmittedPictures` |
-| Repeated model copies (headers/footers, charts, pictures) | 128 MiB / 128 MiB / 512 MiB | First copy always kept; later copies omitted with `OmittedRepeatedHeadersFooters` / `OmittedCharts` / `OmittedPictures` |
-| Field expression nesting / reads | 64 / 1,048,576 | Keeps cached text, reported as unsupported |
-| Table formula cells (per formula / per document) | 1,048,576 / 16,777,216 | Keeps cached text, reported as unsupported |
-| Synchronous `rwml-wasm` input size | 32 MiB | Throws `RwmlError` (`kind: "input_too_large"`) |
+| Limit | Default | Configurable via | Behavior when exceeded |
+|---|---:|---|---|
+| Single OPC ZIP part (decompressed) | 64 MiB | `DocumentLimits::max_part_bytes` | `Error::Docx` on required parts or `ContentWarning::UnreadablePart` on optional parts |
+| Whole OPC archive (decompressed) | 512 MiB | `DocumentLimits::max_decompressed_bytes` | `Error::Docx` (`.docx` only; cumulative across all ZIP reads, including failed CRC reads) |
+| OPC ZIP entry count | 65,536 | `DocumentLimits::max_archive_entries` | `Error::Docx` (`.docx` only) |
+| OPC ZIP compression method | `Stored` / `Deflated` | *(fixed)* | `Error::Docx` before payload read |
+| Global extracted text (UTF-8 bytes) | 256 MiB | `DocumentLimits::max_text_bytes` | `Error::Docx` (`.docx`, including body, notes, headers/footers, comments, and deleted revisions) or `Error::PieceTable` (`.doc`) |
+| XML `&` entity/character references per part | 1,048,576 | `DocumentLimits::max_xml_general_refs` | `Error::Docx` on every `.docx` XML part (`[Content_Types].xml`, `.rels`, body, styles, numbering, headers/footers, notes, comments, charts, properties, customXml) |
+| Skip image payloads | `false` | `DocumentLimits::skip_image_bytes` | Skips image decompression in `.docx` (and marks package read-only for `save()`); skips image payload extraction in `.doc` while keeping the `Data` stream readable for fields |
+| OPC metadata records (`[Content_Types].xml`, `.rels`) | 65,536 | *(fixed)* | Lossy/read-only metadata or `Error::Docx` |
+| WordprocessingML XML element nesting | 512 | *(fixed)* | `Error::Docx` for body/styles/numbering/settings/extended comments; `UnreadablePart` for header/footer/note/comment parts |
+| OPC metadata XML element nesting | 128 | *(fixed)* | `Error::Docx` / read-only metadata |
+| `XmlTree` edit nesting / nodes / attrs per element | 256 / 8,000,000 / 65,536 | *(fixed)* | Edit returns `Error::Docx` |
+| Nested table depth | 64 | `RenderLimits::max_table_depth` (for `*_with_options` PDF) | Deeper DOCX tables skipped with `TooDeepPart`; `try_write_docx`/`try_render_pdf` return error |
+| Embedded DOCX picture data (unique parts) | 256 MiB | `DocumentLimits::max_total_media_bytes` | Further pictures omit bytes and emit `OmittedPictures` (for `.doc`, enforced only when explicitly lowered below the 256 MiB default) |
+| Repeated model copies (headers/footers, charts, pictures) | 128 MiB / 128 MiB / 512 MiB | `DocumentLimits::max_repeated_*_bytes` | First copy always kept; later copies omitted with `OmittedRepeatedHeadersFooters` / `OmittedCharts` / `OmittedPictures` |
+| Field expression nesting / reads | 64 / 1,048,576 | *(fixed)* | Keeps cached text, reported as unsupported |
+| Table formula cells (per formula / per document) | 1,048,576 / 16,777,216 | *(fixed)* | Keeps cached text, reported as unsupported |
+| Bounded Markdown/HTML export (`*_with_max_bytes`) | 256 MiB (`DEFAULT_MAX_EXPORT_BYTES`) | `max_bytes` argument | `Error::Render` (`Error::is_export_output_limit_exceeded() == true`; default `to_markdown`/`to_html` are unbounded) |
+| CLI input file size | 512 MiB | *(fixed)* | CLI exits `1` before reading file |
+| Synchronous `rwml-wasm` input / export size | 32 MiB / 16 MiB | *(fixed)* | Throws `RwmlError` (`kind: "input_too_large"` / `"output_too_large"`) |

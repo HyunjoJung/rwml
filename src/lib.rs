@@ -96,8 +96,8 @@ pub use builder::{
 };
 pub use error::{Error, Result};
 pub use limits::{
-    DocumentLimits, OpenOptions, DEFAULT_EXPORT_MAX_BYTES, DEFAULT_MAX_ARCHIVE_ENTRIES,
-    DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_PART_BYTES, DEFAULT_MAX_REPEATED_CHART_BYTES,
+    DocumentLimits, OpenOptions, DEFAULT_MAX_ARCHIVE_ENTRIES, DEFAULT_MAX_DECOMPRESSED_BYTES,
+    DEFAULT_MAX_EXPORT_BYTES, DEFAULT_MAX_PART_BYTES, DEFAULT_MAX_REPEATED_CHART_BYTES,
     DEFAULT_MAX_REPEATED_HEADER_FOOTER_BYTES, DEFAULT_MAX_REPEATED_PICTURE_BYTES,
     DEFAULT_MAX_TEXT_BYTES, DEFAULT_MAX_TOTAL_MEDIA_BYTES, DEFAULT_MAX_XML_GENERAL_REFS,
 };
@@ -121,7 +121,7 @@ pub use report::{
     ContentWarning, DocumentFormat, DocumentReport, DocumentWarning, EditCapability,
     EditReadOnlyReason, FeatureInventory, FieldEvaluationReason, FieldEvaluationReasonCount,
     FieldKindCount, MetafileFormat, MetafileInfo, RenderReport, RenderWarning, RenderedPdf,
-    REPORT_SCHEMA_VERSION,
+    DOCUMENT_REPORT_SCHEMA_VERSION, RENDER_REPORT_SCHEMA_VERSION,
 };
 
 use fib::Fib;
@@ -828,9 +828,20 @@ impl Document {
     /// Format detection matches [`Document::open`]. Tightening limits such as
     /// [`DocumentLimits::max_decompressed_bytes`], [`DocumentLimits::max_text_bytes`],
     /// or [`DocumentLimits::max_xml_general_refs`] rejects inputs that exceed the
-    /// caller's budget with an [`Error`]. Setting [`DocumentLimits::skip_image_bytes`]
+    /// caller's budget with an [`Error`] (checkable with
+    /// [`Error::is_limit_exceeded`]). Setting [`DocumentLimits::skip_image_bytes`]
     /// avoids loading raw image payloads into memory while preserving text and
     /// document structure.
+    ///
+    /// Format applicability:
+    /// - For `.docx`, all archive, decompression, XML entity-reference, text,
+    ///   media, and repetition limits apply.
+    /// - For legacy `.doc` (OLE2/CFB, not ZIP/XML), `max_text_bytes`,
+    ///   `skip_image_bytes` (skips image payload extraction; the OLE2 `Data`
+    ///   stream is still read when fields are present), and explicitly lowered
+    ///   `max_total_media_bytes` apply; `max_decompressed_bytes`,
+    ///   `max_part_bytes`, and `max_archive_entries` are ZIP/OPC budgets and do
+    ///   not alter OLE2 stream reading.
     pub fn open_with_limits(bytes: &[u8], limits: &DocumentLimits) -> Result<Self> {
         if ole::is_ole2(bytes) {
             return Ok(Document {
@@ -857,7 +868,7 @@ impl Document {
 
     /// Open and decode a Word document using an [`OpenOptions`] builder.
     pub fn open_with_options(bytes: &[u8], options: &OpenOptions) -> Result<Self> {
-        Self::open_with_limits(bytes, options.document_limits())
+        Self::open_with_limits(bytes, options.limits())
     }
 
     /// Create a new, empty `.docx`-backed document from the bundled blank template
@@ -1615,16 +1626,27 @@ impl Document {
     #[cfg(feature = "docx")]
     pub fn save(&self) -> Result<Vec<u8>> {
         match &self.backend {
-            // Refuse to save a package that wasn't fully retained on open: if `from_zip`
-            // had to skip an unreadable/corrupt entry, `save()` would silently drop that
-            // part, breaking the preservation guarantee. (Reading still works — use
-            // `to_docx()` to emit a fresh package from the model instead.)
-            Backend::Docx(d) if !d.package.is_complete() => Err(Error::Docx(
-                "save() cannot preserve this package: it was opened with one or more \
-                 unreadable/corrupt parts that were not retained — re-acquire the source \
-                 file, or use to_docx() to emit a fresh package from the model"
-                    .into(),
-            )),
+            // Refuse to save a package that wasn't fully retained on open: either
+            // `skip_image_bytes` intentionally omitted image parts, or `from_zip`
+            // skipped an unreadable/corrupt entry. Saving would drop those parts.
+            Backend::Docx(d) if !d.package.is_complete() => {
+                if d.package.skipped_image_bytes() {
+                    Err(Error::Docx(
+                        "save() cannot preserve this package: it was opened with \
+                         DocumentLimits::skip_image_bytes = true, so image parts were \
+                         not retained — reopen with skip_image_bytes = false to edit or \
+                         save, or use to_docx() to emit a fresh package from the model"
+                            .into(),
+                    ))
+                } else {
+                    Err(Error::Docx(
+                        "save() cannot preserve this package: it was opened with one or more \
+                         unreadable/corrupt parts that were not retained — re-acquire the source \
+                         file, or use to_docx() to emit a fresh package from the model"
+                            .into(),
+                    ))
+                }
+            }
             // The retained package already holds every part (and any element-tree edit
             // is already applied to its `document.xml`); serializing it preserves them.
             Backend::Docx(d) => d.package.to_zip(),
@@ -3818,6 +3840,14 @@ fn ensure_docx_tree_editable(d: &docx::DocxState) -> Result<()> {
     // An incomplete package (an unreadable entry was dropped on open) cannot be
     // package-preserving-saved, so editable must remain equivalent to saveable.
     if !d.package.is_complete() {
+        if d.package.skipped_image_bytes() {
+            return Err(Error::Docx(
+                "cannot edit: this document was opened with DocumentLimits::skip_image_bytes = \
+                 true, so image parts were not retained for package-preserving save — reopen \
+                 with skip_image_bytes = false"
+                    .into(),
+            ));
+        }
         return Err(Error::Docx(
             "cannot edit: this document was opened with unreadable/dropped parts, so a \
              package-preserving save is impossible — re-acquire the source file"

@@ -97,11 +97,12 @@ pub(crate) use self::page_ref::{
     page_ref_context_with_properties, supports_page_field_syntax, PageRefContext, PageRefPosition,
 };
 pub(crate) use self::reference::{
-    computed_direct_bookmark_ref_result, computed_preserved_note_local_ref_result,
-    computed_ref_result, is_direct_bookmark_ref_field_instruction,
-    is_ref_position_field_instruction, preserved_note_local_ref_target, ref_number_context,
-    ref_position_context, ref_targets, ref_targets_with_note_context, ref_targets_with_properties,
-    RefFieldPosition, RefNumberContext, RefPositionContext, RefResultContext,
+    check_ref_expansion_budget, computed_direct_bookmark_ref_result,
+    computed_preserved_note_local_ref_result, computed_ref_result,
+    is_direct_bookmark_ref_field_instruction, is_ref_position_field_instruction,
+    preserved_note_local_ref_target, ref_number_context, ref_position_context, ref_targets,
+    ref_targets_with_note_context, ref_targets_with_properties, RefFieldPosition, RefNumberContext,
+    RefPositionContext, RefResultContext,
 };
 use self::reference::{
     computed_ref_instruction_result, direct_bookmark_ref_instruction, ref_instruction,

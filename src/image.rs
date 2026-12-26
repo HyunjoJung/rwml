@@ -281,25 +281,35 @@ fn find_webp(region: &[u8]) -> Option<usize> {
         .find(|&i| &region[i..i + 4] == b"RIFF" && &region[i + 8..i + 12] == b"WEBP")
 }
 
-/// A `data:` URI for an extracted raster image, shared by semantic exporters.
-pub(crate) fn data_uri(img: &Image) -> Option<String> {
-    let bytes = img.bytes.as_ref()?;
+/// Canonical web-inlineable raster MIME types accepted by [`data_uri`].
+const INLINEABLE_IMAGE_MIMES: [&str; 6] = [
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/bmp",
+    "image/tiff",
+    "image/webp",
+];
+
+/// Return the canonical MIME type and non-empty raster bytes if `img` can be
+/// emitted as an inline `data:` URI by the Markdown/HTML exporters.
+pub(crate) fn inlineable_data_uri_parts(img: &Image) -> Option<(&'static str, &[u8])> {
+    let bytes = img.bytes.as_deref()?;
     if bytes.is_empty() {
         return None;
     }
     // Never interpolate a document-supplied media type into HTML/Markdown.
     // Opaque metafiles, SVG, and internal raw RGBA are not web image payloads.
     let supplied_mime = img.mime.as_deref()?;
-    let mime = [
-        "image/png",
-        "image/jpeg",
-        "image/gif",
-        "image/bmp",
-        "image/tiff",
-        "image/webp",
-    ]
-    .into_iter()
-    .find(|mime| mime.eq_ignore_ascii_case(supplied_mime))?;
+    let mime = INLINEABLE_IMAGE_MIMES
+        .into_iter()
+        .find(|mime| mime.eq_ignore_ascii_case(supplied_mime))?;
+    Some((mime, bytes))
+}
+
+/// A `data:` URI for an extracted raster image, shared by semantic exporters.
+pub(crate) fn data_uri(img: &Image) -> Option<String> {
+    let (mime, bytes) = inlineable_data_uri_parts(img)?;
     Some(format!("data:{mime};base64,{}", base64(bytes)))
 }
 

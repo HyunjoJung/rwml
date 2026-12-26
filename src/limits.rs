@@ -6,6 +6,9 @@
 //! picture payloads via [`DocumentLimits::skip_image_bytes`] — using
 //! [`DocumentLimits`] and [`OpenOptions`].
 
+#[cfg(feature = "docx")]
+use std::cell::Cell;
+
 use crate::error::Result;
 use crate::Document;
 
@@ -22,10 +25,15 @@ pub const DEFAULT_MAX_ARCHIVE_ENTRIES: usize = 1 << 16;
 pub const DEFAULT_MAX_TEXT_BYTES: usize = 256 << 20;
 
 /// Default pre-parse cap on `&` entity/character references per XML part (1,048,576).
+///
+/// This guards XML readers against parts packed with millions of entity
+/// references. Callers opening legitimate heavily-escaped XML documents can
+/// raise this limit via [`DocumentLimits::with_max_xml_general_refs`] or
+/// [`OpenOptions::with_max_xml_general_refs`].
 pub const DEFAULT_MAX_XML_GENERAL_REFS: usize = 1 << 20;
 
-/// Default cumulative raw picture byte budget loaded from a document, each unique
-/// media part counted once (256 MiB).
+/// Default cumulative raw picture byte budget loaded from a `.docx` document,
+/// each unique media part counted once (256 MiB).
 pub const DEFAULT_MAX_TOTAL_MEDIA_BYTES: u64 = 256 << 20;
 
 /// Default cumulative repeated header/footer copy budget across sections (128 MiB).
@@ -37,14 +45,25 @@ pub const DEFAULT_MAX_REPEATED_PICTURE_BYTES: usize = 512 << 20;
 /// Default cumulative repeated chart data copy budget across references (128 MiB).
 pub const DEFAULT_MAX_REPEATED_CHART_BYTES: usize = 128 << 20;
 
-/// Default maximum UTF-8 byte length for bounded Markdown and HTML exports (256 MiB).
-pub const DEFAULT_EXPORT_MAX_BYTES: usize = 256 << 20;
+/// Recommended maximum UTF-8 byte length for bounded Markdown and HTML exports (256 MiB).
+///
+/// [`Document::to_markdown`] and [`Document::to_html`] are unbounded by default
+/// for backward compatibility; pass this constant (or a tighter cap) to
+/// [`Document::to_markdown_with_max_bytes`] or [`Document::to_html_with_max_bytes`]
+/// to bound in-memory export allocations.
+pub const DEFAULT_MAX_EXPORT_BYTES: usize = 256 << 20;
 
 /// Default maximum PDF page count emitted by [`RenderOptions`] (10,000 pages).
+///
+/// Applies to `*_with_options` rendering entry points; legacy `to_pdf*` and
+/// `render_pdf*` entry points remain unbounded for backward compatibility.
 #[cfg(feature = "render")]
 pub const DEFAULT_MAX_RENDER_PAGES: usize = 10_000;
 
 /// Default maximum PDF output size in bytes emitted by [`RenderOptions`] (256 MiB).
+///
+/// Applies to `*_with_options` rendering entry points; legacy `to_pdf*` and
+/// `render_pdf*` entry points remain unbounded for backward compatibility.
 #[cfg(feature = "render")]
 pub const DEFAULT_MAX_PDF_BYTES: usize = 256 << 20;
 
@@ -58,34 +77,61 @@ pub const DEFAULT_MAX_RENDER_TABLE_DEPTH: usize = crate::model::MAX_MODEL_TABLE_
 /// [`Document::open`]. Multi-document hosts can tighten caps or enable
 /// [`DocumentLimits::skip_image_bytes`] for lightweight text/structure extraction
 /// and pass the configuration to [`Document::open_with_limits`] or
-/// [`OpenOptions::limits`].
+/// [`OpenOptions::with_limits`].
+///
+/// # Format applicability
+///
+/// - **`.docx` (OOXML/ZIP):** All fields apply. Note that opening a `.docx`
+///   runs a read-model pass and a package-retention pass, each enforcing
+///   `max_decompressed_bytes` independently. Package-preserving edits and
+///   [`Document::save`] still enforce the crate's built-in OPC write ceilings
+///   (64 MiB per part / 512 MiB total).
+/// - **`.doc` (OLE2/CFB):** Legacy `.doc` files are uncompressed compound files
+///   already provided as an in-memory `&[u8]` slice, so `max_decompressed_bytes`,
+///   `max_part_bytes`, and `max_archive_entries` do not apply to `.doc` inputs.
+///   `max_text_bytes`, `skip_image_bytes`, `max_repeated_header_footer_bytes`,
+///   `max_repeated_picture_bytes`, and tightened `max_total_media_bytes` apply
+///   to `.doc` inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DocumentLimits {
     /// Cumulative decompressed byte budget across OPC/ZIP entries read while
     /// opening a `.docx` package (default: [`DEFAULT_MAX_DECOMPRESSED_BYTES`]).
+    ///
+    /// Includes bytes decompressed from entries whose read later fails (for
+    /// example due to a CRC mismatch). Not applied to uncompressed `.doc` inputs.
     pub max_decompressed_bytes: u64,
     /// Per-part decompressed byte limit for individual `.docx` entries
-    /// (default: [`DEFAULT_MAX_PART_BYTES`]).
+    /// (default: [`DEFAULT_MAX_PART_BYTES`]). Not applied to `.doc` inputs.
     pub max_part_bytes: u64,
     /// Maximum number of ZIP entries accepted in a `.docx` package
-    /// (default: [`DEFAULT_MAX_ARCHIVE_ENTRIES`]).
+    /// (default: [`DEFAULT_MAX_ARCHIVE_ENTRIES`]). Not applied to `.doc` inputs.
     pub max_archive_entries: usize,
-    /// Cumulative extracted UTF-8 text byte limit across the opened document
-    /// (default: [`DEFAULT_MAX_TEXT_BYTES`]).
+    /// Cumulative extracted UTF-8 text byte limit across the opened document,
+    /// including body, footnotes/endnotes, headers/footers, comments, and
+    /// deleted tracked-change text (default: [`DEFAULT_MAX_TEXT_BYTES`]).
     pub max_text_bytes: usize,
     /// Pre-parse cap on `&` entity/character references per XML part
-    /// (default: [`DEFAULT_MAX_XML_GENERAL_REFS`]).
+    /// (default: [`DEFAULT_MAX_XML_GENERAL_REFS`]). Enforced across main,
+    /// supplementary, metadata, and relationship XML parts.
     pub max_xml_general_refs: usize,
     /// Skip loading raw picture bytes into memory when `true` (default: `false`).
     ///
-    /// Text, paragraph/table structure, and image placeholders remain available
-    /// without decompressing or retaining raw raster payloads. For `.docx`
-    /// packages this also skips retaining media parts in the editing package,
-    /// making package-preserving edits read-only.
+    /// Text, paragraph/table structure, and image placeholders (including
+    /// raster and metafile figures) remain available without retaining image
+    /// payloads. For `.docx` packages this skips decompressing and retaining
+    /// image parts (identified by relationship type, content type, or media
+    /// path), making package-preserving edits and [`Document::save`] read-only.
+    /// For legacy `.doc` files, the OLE2 `Data` stream is shared with binary
+    /// field operands (such as form checkbox state) and is still read when
+    /// present, while per-picture extraction into [`crate::DocModel`] is skipped.
     pub skip_image_bytes: bool,
     /// Cumulative raw picture byte budget loaded from a document, each unique
     /// media part counted once (default: [`DEFAULT_MAX_TOTAL_MEDIA_BYTES`]).
+    ///
+    /// Always enforced for `.docx`. For legacy `.doc`, the default 256 MiB
+    /// value preserves historical behavior, while any tighter value configured
+    /// by the caller is enforced during picture extraction.
     pub max_total_media_bytes: u64,
     /// Cumulative repeated header/footer copy budget across sections
     /// (default: [`DEFAULT_MAX_REPEATED_HEADER_FOOTER_BYTES`]).
@@ -218,9 +264,9 @@ impl DocumentLimits {
 /// # fn main() -> rwml::Result<()> {
 /// let bytes = std::fs::read("report.docx").unwrap();
 /// let doc = rwml::OpenOptions::new()
-///     .max_decompressed_bytes(64 << 20)
-///     .max_text_bytes(16 << 20)
-///     .skip_image_bytes(true)
+///     .with_max_decompressed_bytes(64 << 20)
+///     .with_max_text_bytes(16 << 20)
+///     .with_skip_image_bytes(true)
 ///     .open(&bytes)?;
 /// println!("{}", doc.text());
 /// # Ok(())
@@ -239,72 +285,72 @@ impl OpenOptions {
     }
 
     /// Replace the resource limits on this builder.
-    pub fn limits(mut self, limits: DocumentLimits) -> Self {
+    pub fn with_limits(mut self, limits: DocumentLimits) -> Self {
         self.limits = limits;
         self
     }
 
     /// Inspect the resource limits configured on this builder.
-    pub fn document_limits(&self) -> &DocumentLimits {
+    pub fn limits(&self) -> &DocumentLimits {
         &self.limits
     }
 
     /// Set [`DocumentLimits::max_decompressed_bytes`].
-    pub fn max_decompressed_bytes(mut self, bytes: u64) -> Self {
+    pub fn with_max_decompressed_bytes(mut self, bytes: u64) -> Self {
         self.limits.max_decompressed_bytes = bytes;
         self
     }
 
     /// Set [`DocumentLimits::max_part_bytes`].
-    pub fn max_part_bytes(mut self, bytes: u64) -> Self {
+    pub fn with_max_part_bytes(mut self, bytes: u64) -> Self {
         self.limits.max_part_bytes = bytes;
         self
     }
 
     /// Set [`DocumentLimits::max_archive_entries`].
-    pub fn max_archive_entries(mut self, entries: usize) -> Self {
+    pub fn with_max_archive_entries(mut self, entries: usize) -> Self {
         self.limits.max_archive_entries = entries;
         self
     }
 
     /// Set [`DocumentLimits::max_text_bytes`].
-    pub fn max_text_bytes(mut self, bytes: usize) -> Self {
+    pub fn with_max_text_bytes(mut self, bytes: usize) -> Self {
         self.limits.max_text_bytes = bytes;
         self
     }
 
     /// Set [`DocumentLimits::max_xml_general_refs`].
-    pub fn max_xml_general_refs(mut self, refs: usize) -> Self {
+    pub fn with_max_xml_general_refs(mut self, refs: usize) -> Self {
         self.limits.max_xml_general_refs = refs;
         self
     }
 
     /// Set [`DocumentLimits::skip_image_bytes`].
-    pub fn skip_image_bytes(mut self, skip: bool) -> Self {
+    pub fn with_skip_image_bytes(mut self, skip: bool) -> Self {
         self.limits.skip_image_bytes = skip;
         self
     }
 
     /// Set [`DocumentLimits::max_total_media_bytes`].
-    pub fn max_total_media_bytes(mut self, bytes: u64) -> Self {
+    pub fn with_max_total_media_bytes(mut self, bytes: u64) -> Self {
         self.limits.max_total_media_bytes = bytes;
         self
     }
 
     /// Set [`DocumentLimits::max_repeated_header_footer_bytes`].
-    pub fn max_repeated_header_footer_bytes(mut self, bytes: usize) -> Self {
+    pub fn with_max_repeated_header_footer_bytes(mut self, bytes: usize) -> Self {
         self.limits.max_repeated_header_footer_bytes = bytes;
         self
     }
 
     /// Set [`DocumentLimits::max_repeated_picture_bytes`].
-    pub fn max_repeated_picture_bytes(mut self, bytes: usize) -> Self {
+    pub fn with_max_repeated_picture_bytes(mut self, bytes: usize) -> Self {
         self.limits.max_repeated_picture_bytes = bytes;
         self
     }
 
     /// Set [`DocumentLimits::max_repeated_chart_bytes`].
-    pub fn max_repeated_chart_bytes(mut self, bytes: usize) -> Self {
+    pub fn with_max_repeated_chart_bytes(mut self, bytes: usize) -> Self {
         self.limits.max_repeated_chart_bytes = bytes;
         self
     }
@@ -331,7 +377,9 @@ impl OpenOptions {
 
 /// Caller-configurable resource limits for native PDF rendering.
 ///
-/// Available with the `render` feature.
+/// Enforced by `*_with_options` rendering entry points (`max_table_depth` before
+/// layout, `max_pages` during pagination, and `max_pdf_bytes` on the emitted PDF
+/// buffer). Available with the `render` feature.
 #[cfg(feature = "render")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -364,6 +412,16 @@ impl RenderLimits {
         Self::default()
     }
 
+    /// Unbounded page and PDF-byte limits used by legacy `to_pdf*` / `render_pdf*`
+    /// entry points to preserve v0.1.8 compatibility.
+    pub(crate) fn unbounded() -> Self {
+        Self {
+            max_pages: usize::MAX,
+            max_pdf_bytes: usize::MAX,
+            max_table_depth: DEFAULT_MAX_RENDER_TABLE_DEPTH,
+        }
+    }
+
     /// Set [`Self::max_pages`].
     pub fn with_max_pages(mut self, pages: usize) -> Self {
         self.max_pages = pages;
@@ -387,17 +445,25 @@ impl RenderLimits {
 ///
 /// Available with the `render` feature.
 #[cfg(feature = "render")]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct RenderOptions {
-    /// Resource limits enforced during layout and PDF emission.
-    pub limits: RenderLimits,
-    /// Additional font blobs registered before system fallback (or exclusively
-    /// when [`Self::strict_fonts`] is `true`).
-    pub fonts: Vec<Vec<u8>>,
-    /// Disable system font fallback and require every rendered glyph to be
-    /// covered by [`Self::fonts`].
-    pub strict_fonts: bool,
+    limits: RenderLimits,
+    fonts: Vec<Vec<u8>>,
+    strict_fonts: bool,
+}
+
+#[cfg(feature = "render")]
+impl std::fmt::Debug for RenderOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let font_byte_lengths: Vec<usize> = self.fonts.iter().map(Vec::len).collect();
+        f.debug_struct("RenderOptions")
+            .field("limits", &self.limits)
+            .field("font_count", &self.fonts.len())
+            .field("font_byte_lengths", &font_byte_lengths)
+            .field("strict_fonts", &self.strict_fonts)
+            .finish()
+    }
 }
 
 #[cfg(feature = "render")]
@@ -407,19 +473,41 @@ impl RenderOptions {
         Self::default()
     }
 
-    /// Replace [`Self::limits`].
+    /// Inspect the resource limits configured on these options.
+    pub fn limits(&self) -> &RenderLimits {
+        &self.limits
+    }
+
+    /// Inspect the caller-supplied font blobs registered on these options.
+    pub fn fonts(&self) -> &[Vec<u8>] {
+        &self.fonts
+    }
+
+    /// Return whether system font fallback is disabled.
+    pub fn strict_fonts(&self) -> bool {
+        self.strict_fonts
+    }
+
+    /// Replace the resource limits on these options.
     pub fn with_limits(mut self, limits: RenderLimits) -> Self {
         self.limits = limits;
         self
     }
 
-    /// Set [`Self::fonts`].
-    pub fn with_fonts(mut self, fonts: Vec<Vec<u8>>) -> Self {
-        self.fonts = fonts;
+    /// Append one caller-supplied font blob.
+    pub fn with_font(mut self, font: Vec<u8>) -> Self {
+        self.fonts.push(font);
         self
     }
 
-    /// Set [`Self::strict_fonts`].
+    /// Replace the caller-supplied font blobs registered before system fallback
+    /// (or exclusively when [`Self::strict_fonts`] is `true`).
+    pub fn with_fonts(mut self, fonts: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        self.fonts = fonts.into_iter().collect();
+        self
+    }
+
+    /// Disable or enable system font fallback.
     pub fn with_strict_fonts(mut self, strict: bool) -> Self {
         self.strict_fonts = strict;
         self
@@ -459,6 +547,83 @@ pub(crate) fn check_xml_general_refs(xml: &[u8], limit: usize) -> std::result::R
         }
     }
     Ok(())
+}
+
+/// Incremental UTF-8 non-whitespace text budget shared while parsing `.docx` stories.
+///
+/// Tracks a strict lower bound on finalized visible text so hostile expansions
+/// (such as repeated large bookmark references) abort during parsing before
+/// allocating unbounded memory. Callers still check the exact finalized total
+/// across body, notes, headers/footers, comments, and deleted revisions.
+#[cfg(feature = "docx")]
+#[derive(Debug)]
+pub(crate) struct TextBudget {
+    max_bytes: usize,
+    used_non_ws: Cell<usize>,
+    exceeded: Cell<bool>,
+}
+
+#[cfg(feature = "docx")]
+impl TextBudget {
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used_non_ws: Cell::new(0),
+            exceeded: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub(crate) fn charge_non_ws_bytes(&self, bytes: usize) -> bool {
+        if self.exceeded.get() {
+            return false;
+        }
+        let next = self.used_non_ws.get().saturating_add(bytes);
+        self.used_non_ws.set(next);
+        if next > self.max_bytes {
+            self.exceeded.set(true);
+            false
+        } else {
+            true
+        }
+    }
+
+    pub(crate) fn charge_str(&self, text: &str) -> bool {
+        if self.exceeded.get() {
+            return false;
+        }
+        self.charge_non_ws_bytes(count_non_ws_bytes(text))
+    }
+
+    pub(crate) fn is_exceeded(&self) -> bool {
+        self.exceeded.get()
+    }
+
+    pub(crate) fn ensure_within_limit(&self) -> Result<()> {
+        if self.exceeded.get() {
+            Err(crate::Error::Docx(format!(
+                "extracted text exceeds limit ({} bytes)",
+                self.max_bytes
+            )))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Count UTF-8 bytes of visible (non-whitespace, non-control) characters in `s`.
+#[cfg(feature = "docx")]
+pub(crate) fn count_non_ws_bytes(s: &str) -> usize {
+    let mut total = 0usize;
+    for ch in s.chars() {
+        if !ch.is_whitespace() && !ch.is_control() {
+            total = total.saturating_add(ch.len_utf8());
+        }
+    }
+    total
 }
 
 /// Cumulative decompression budget shared across reads of one `.docx` archive.

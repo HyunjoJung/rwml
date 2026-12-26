@@ -266,6 +266,8 @@ pub(crate) struct Ctx<'a> {
     pub paragraph_charts: std::cell::RefCell<Vec<Vec<Chart>>>,
     /// Set when content beyond [`MAX_DEPTH`] was skipped while reading this part.
     pub content_too_deep: std::cell::Cell<bool>,
+    /// Shared incremental extracted-text budget across body, notes, and headers/footers.
+    pub text_budget: Option<&'a crate::limits::TextBudget>,
     pub(super) section_column_capture: std::cell::RefCell<Option<SectionColumnCapture>>,
     pub(super) pagination_capture: std::cell::RefCell<Option<PaginationCapture>>,
     #[cfg(feature = "render")]
@@ -275,6 +277,16 @@ pub(crate) struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    fn text_budget_exceeded(&self) -> bool {
+        self.text_budget
+            .is_some_and(crate::limits::TextBudget::is_exceeded)
+    }
+
+    fn charge_text(&self, text: &str) -> bool {
+        self.text_budget
+            .is_none_or(|budget| budget.charge_str(text))
+    }
+
     fn begin_paragraph_charts(&self) {
         self.paragraph_charts.borrow_mut().push(Vec::new());
     }
@@ -2541,6 +2553,9 @@ fn read_blocks_with_pagination(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> Bl
     }
     let mut batch = BlockBatch::default();
     loop {
+        if ctx.text_budget_exceeded() {
+            break;
+        }
         match r.read_event() {
             Ok(Event::Start(e)) => {
                 match local(e.name().as_ref()) {
@@ -2615,6 +2630,9 @@ fn read_content_control_blocks_with_pagination(
     let mut control = None;
     let mut batch = BlockBatch::default();
     loop {
+        if ctx.text_budget_exceeded() {
+            break;
+        }
         match r.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"sdtPr" => control = read_content_control_pr(r),
@@ -3473,6 +3491,9 @@ fn append_runs_container_with_complex(
         return;
     }
     loop {
+        if ctx.text_budget_exceeded() {
+            break;
+        }
         match r.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"r" => {
@@ -4590,6 +4611,9 @@ fn read_run(
             .is_some_and(|tracker| tracker.preserve_empty_runs && tracker.phase.is_none());
     if !text.is_empty() || preserve_empty_run {
         let props = effective_run_props(ctx, paragraph_style_id, &direct_props);
+        if !props.hidden && !text.is_empty() && !text_is_field_result {
+            let _ = ctx.charge_text(&text);
+        }
         if text_is_field_result {
             if let Some(tracker) = complex_field.as_deref_mut() {
                 tracker.push_result_run(base_index + runs.len(), &text, link.is_some());
@@ -5952,6 +5976,23 @@ fn computed_simple_field_result(
     ctx: &Ctx<'_>,
     current_result: &str,
 ) -> Option<String> {
+    if ctx.text_budget_exceeded() {
+        return None;
+    }
+    let result = computed_simple_field_result_inner(instruction, ctx, current_result);
+    if let Some(text) = result.as_deref() {
+        if !ctx.charge_text(text) {
+            return None;
+        }
+    }
+    result
+}
+
+fn computed_simple_field_result_inner(
+    instruction: &str,
+    ctx: &Ctx<'_>,
+    current_result: &str,
+) -> Option<String> {
     ctx.last_formula_field_used_table_context.set(false);
     let (ref_position, note_ref_position) = ref_field_positions(instruction, ctx);
     let ref_result = {
@@ -6732,6 +6773,9 @@ fn read_table(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> (Table, TablePagina
     let mut props = TableProps::default();
     let mut grid_widths = Vec::new();
     loop {
+        if ctx.text_budget_exceeded() {
+            break;
+        }
         match r.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"tblPr" => props = read_tblpr(r),
@@ -8239,6 +8283,9 @@ fn read_cell_alternate_content_branch(
     }
     let mut batch = BlockBatch::default();
     loop {
+        if ctx.text_budget_exceeded() {
+            break;
+        }
         match r.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"tcPr" => *tc = Some(read_tcpr(r)),
@@ -8901,6 +8948,7 @@ mod tests {
             counters: Default::default(),
             paragraph_charts: Default::default(),
             content_too_deep: Default::default(),
+            text_budget: None,
             section_column_capture: Default::default(),
             pagination_capture: Default::default(),
             #[cfg(feature = "render")]
@@ -11316,6 +11364,7 @@ mod tests {
             counters: Default::default(),
             paragraph_charts: Default::default(),
             content_too_deep: Default::default(),
+            text_budget: None,
             section_column_capture: Default::default(),
             pagination_capture: Default::default(),
             #[cfg(feature = "render")]
@@ -11404,6 +11453,7 @@ mod tests {
             counters: Default::default(),
             paragraph_charts: Default::default(),
             content_too_deep: Default::default(),
+            text_budget: None,
             section_column_capture: Default::default(),
             pagination_capture: Default::default(),
             #[cfg(feature = "render")]
@@ -11505,6 +11555,7 @@ mod tests {
             counters: Default::default(),
             paragraph_charts: Default::default(),
             content_too_deep: Default::default(),
+            text_budget: None,
             section_column_capture: Default::default(),
             pagination_capture: Default::default(),
             #[cfg(feature = "render")]

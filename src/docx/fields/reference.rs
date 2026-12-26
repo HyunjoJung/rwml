@@ -1563,6 +1563,157 @@ pub(super) fn computed_ref_bookmark_text_result(
     Some(text.to_string())
 }
 
+/// Fast linear preflight over `xml` that detects when `REF` / direct bookmark
+/// fields expanding raw bookmark text would exceed `max_text_bytes`, before
+/// any field pre-pass or body parser clones those bookmark strings.
+pub(crate) fn check_ref_expansion_budget(
+    xml: &str,
+    bookmarks: &HashMap<String, String>,
+    max_text_bytes: usize,
+) -> crate::error::Result<()> {
+    if bookmarks.is_empty() {
+        return Ok(());
+    }
+    let bookmark_non_ws: HashMap<&str, usize> = bookmarks
+        .iter()
+        .map(|(k, v)| (k.as_str(), crate::limits::count_non_ws_bytes(v)))
+        .collect();
+    let mut expanded = 0usize;
+    let mut check_instruction = |instruction: &str| -> crate::error::Result<()> {
+        let normalized = normalize_instruction(instruction);
+        let Some(spec) =
+            ref_instruction(&normalized).or_else(|| direct_bookmark_ref_instruction(&normalized))
+        else {
+            return Ok(());
+        };
+        if spec.note_reference
+            || spec.relative
+            || spec.paragraph_number
+            || spec.full_context_number
+            || spec.relative_context_number
+            || spec.sequence_separator
+            || spec.number_format.is_some()
+            || spec.number_picture.is_some()
+        {
+            return Ok(());
+        }
+        if let Some(&non_ws) = bookmark_non_ws.get(spec.target.as_str()) {
+            expanded = expanded.saturating_add(non_ws);
+            if expanded > max_text_bytes {
+                return Err(crate::Error::Docx(format!(
+                    "extracted text exceeds limit ({max_text_bytes} bytes)"
+                )));
+            }
+        }
+        Ok(())
+    };
+
+    let mut r = Reader::from_str(xml);
+    let mut xml_depth = 0usize;
+    let mut alternate_content_stack: Vec<AlternateContentBranchState> = Vec::new();
+    let mut field_stack: Vec<(bool, String)> = Vec::new();
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                if should_skip_alternate_branch(&mut alternate_content_stack, xml_depth, name) {
+                    skip_subtree(&mut r);
+                    continue;
+                }
+                if matches!(name, b"del" | b"moveFrom") {
+                    skip_subtree(&mut r);
+                    continue;
+                }
+                match name {
+                    b"AlternateContent" => {
+                        alternate_content_stack.push(AlternateContentBranchState {
+                            branch_depth: xml_depth + 1,
+                            took_branch: false,
+                        });
+                    }
+                    b"fldSimple" => {
+                        if let Some(instr) = attr_local_trimmed(&e, b"instr") {
+                            check_instruction(&instr)?;
+                        }
+                    }
+                    b"fldChar" => {
+                        if let Some(kind) = field_char_type(&e) {
+                            match kind.as_str() {
+                                "begin" => field_stack.push((true, String::new())),
+                                "separate" => {
+                                    if let Some((in_instr, _)) = field_stack.last_mut() {
+                                        *in_instr = false;
+                                    }
+                                }
+                                "end" => {
+                                    if let Some((_, instr)) = field_stack.pop() {
+                                        check_instruction(&instr)?;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        skip_subtree(&mut r);
+                        continue;
+                    }
+                    b"instrText" => {
+                        let text = read_text(&mut r);
+                        if let Some((true, instr)) = field_stack.last_mut() {
+                            instr.push_str(&text);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                xml_depth += 1;
+            }
+            Ok(Event::Empty(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                match name {
+                    b"fldSimple" => {
+                        if let Some(instr) = attr_local_trimmed(&e, b"instr") {
+                            check_instruction(&instr)?;
+                        }
+                    }
+                    b"fldChar" => {
+                        if let Some(kind) = field_char_type(&e) {
+                            match kind.as_str() {
+                                "begin" => field_stack.push((true, String::new())),
+                                "separate" => {
+                                    if let Some((in_instr, _)) = field_stack.last_mut() {
+                                        *in_instr = false;
+                                    }
+                                }
+                                "end" => {
+                                    if let Some((_, instr)) = field_stack.pop() {
+                                        check_instruction(&instr)?;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(_)) => {
+                xml_depth = xml_depth.saturating_sub(1);
+                if alternate_content_stack
+                    .last()
+                    .is_some_and(|state| xml_depth < state.branch_depth)
+                {
+                    alternate_content_stack.pop();
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn ref_instruction_target_known(
     spec: &RefInstruction,
     ctx: &RefResultContext<'_>,

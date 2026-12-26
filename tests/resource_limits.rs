@@ -5,9 +5,9 @@
 use std::path::Path;
 
 use rwml::{
-    Document, DocumentLimits, OpenOptions, DEFAULT_EXPORT_MAX_BYTES,
-    DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_TEXT_BYTES, DEFAULT_MAX_XML_GENERAL_REFS,
-    REPORT_SCHEMA_VERSION,
+    Document, DocumentLimits, OpenOptions, DEFAULT_MAX_DECOMPRESSED_BYTES,
+    DEFAULT_MAX_EXPORT_BYTES, DEFAULT_MAX_TEXT_BYTES, DEFAULT_MAX_XML_GENERAL_REFS,
+    DOCUMENT_REPORT_SCHEMA_VERSION,
 };
 
 #[cfg(feature = "docx")]
@@ -81,8 +81,11 @@ fn document_limits_defaults_match_documented_constants() {
     assert_eq!(limits.max_text_bytes, DEFAULT_MAX_TEXT_BYTES);
     assert_eq!(limits.max_xml_general_refs, DEFAULT_MAX_XML_GENERAL_REFS);
     assert!(!limits.skip_image_bytes);
-    assert_eq!(DEFAULT_EXPORT_MAX_BYTES, 256 << 20);
-    assert_eq!(REPORT_SCHEMA_VERSION, 1);
+    assert_eq!(DEFAULT_MAX_EXPORT_BYTES, 256 << 20);
+    assert_eq!(DOCUMENT_REPORT_SCHEMA_VERSION, 1);
+    assert_eq!(rwml::RENDER_REPORT_SCHEMA_VERSION, 1);
+    let opts = OpenOptions::new().with_max_text_bytes(1234);
+    assert_eq!(opts.limits().max_text_bytes, 1234);
 }
 
 #[test]
@@ -103,13 +106,16 @@ fn legacy_doc_max_text_bytes_enforces_exact_boundary_and_default_parity() {
     assert!(text_len > 1);
 
     let at_limit = OpenOptions::new()
-        .max_text_bytes(text_len)
+        .with_max_text_bytes(text_len)
         .open(&bytes)
         .expect("exact text byte limit should succeed");
     assert_eq!(at_limit.text(), baseline.text());
 
-    let over_limit = OpenOptions::new().max_text_bytes(text_len - 1).open(&bytes);
+    let over_limit = OpenOptions::new()
+        .with_max_text_bytes(text_len - 1)
+        .open(&bytes);
     let err = over_limit.expect_err("text exceeding max_text_bytes must fail");
+    assert!(err.is_limit_exceeded(), "unexpected error: {err}");
     assert!(
         err.to_string().contains("extracted text exceeds limit"),
         "unexpected error: {err}"
@@ -124,7 +130,7 @@ fn legacy_doc_skip_image_bytes_omits_payloads_while_preserving_text() {
 
     let baseline = Document::open(&bytes).expect("open default");
     let skipped = OpenOptions::new()
-        .skip_image_bytes(true)
+        .with_skip_image_bytes(true)
         .open(&bytes)
         .expect("open with skip_image_bytes");
 
@@ -146,9 +152,10 @@ fn docx_max_decompressed_bytes_bounds_total_package_expansion() {
     let bytes = simple_docx(&payload);
 
     let err = OpenOptions::new()
-        .max_decompressed_bytes(1024)
+        .with_max_decompressed_bytes(1024)
         .open(&bytes)
         .expect_err("decompressed bytes over limit must fail");
+    assert!(err.is_limit_exceeded(), "unexpected error: {err}");
     let msg = err.to_string();
     assert!(
         msg.contains("decompressed") || msg.contains("size budget"),
@@ -156,7 +163,7 @@ fn docx_max_decompressed_bytes_bounds_total_package_expansion() {
     );
 
     let doc = OpenOptions::new()
-        .max_decompressed_bytes(64 << 10)
+        .with_max_decompressed_bytes(64 << 10)
         .open(&bytes)
         .expect("sufficient decompressed budget succeeds");
     assert_eq!(doc.text(), payload);
@@ -179,15 +186,16 @@ fn docx_max_text_bytes_enforces_exact_global_boundary() {
     let exact = baseline.text().len();
 
     let ok = OpenOptions::new()
-        .max_text_bytes(exact)
+        .with_max_text_bytes(exact)
         .open(&bytes)
         .expect("exact global text limit succeeds");
     assert_eq!(ok.text(), "Hello\nHeaderText");
 
     let err = OpenOptions::new()
-        .max_text_bytes(exact - 1)
+        .with_max_text_bytes(exact - 1)
         .open(&bytes)
         .expect_err("body + header text exceeding max_text_bytes must fail");
+    assert!(err.is_limit_exceeded(), "unexpected error: {err}");
     assert!(
         err.to_string().contains("extracted text exceeds limit"),
         "unexpected error: {err}"
@@ -201,16 +209,17 @@ fn docx_max_xml_general_refs_rejects_excess_references_before_parsing() {
     let bytes = simple_docx(&entities);
 
     let err = OpenOptions::new()
-        .max_xml_general_refs(10)
+        .with_max_xml_general_refs(10)
         .open(&bytes)
         .expect_err("XML exceeding max_xml_general_refs must fail");
+    assert!(err.is_limit_exceeded(), "unexpected error: {err}");
     assert!(
         err.to_string().contains("entity/character references"),
         "unexpected error: {err}"
     );
 
     let ok = OpenOptions::new()
-        .max_xml_general_refs(50)
+        .with_max_xml_general_refs(50)
         .open(&bytes)
         .expect("exact ref count succeeds");
     assert_eq!(ok.text(), "&".repeat(50));
@@ -224,15 +233,15 @@ fn docx_skip_image_bytes_skips_media_decompression_and_retains_structure() {
 
     // Without skip_image_bytes, a tight decompression budget rejects the large image.
     assert!(OpenOptions::new()
-        .max_decompressed_bytes(8 * 1024)
+        .with_max_decompressed_bytes(8 * 1024)
         .open(&bytes)
         .is_err());
 
     // With skip_image_bytes, image media is not decompressed or retained, so the tight
     // decompression budget succeeds cleanly and preserves text/structure.
     let doc = OpenOptions::new()
-        .max_decompressed_bytes(8 * 1024)
-        .skip_image_bytes(true)
+        .with_max_decompressed_bytes(8 * 1024)
+        .with_skip_image_bytes(true)
         .open(&bytes)
         .expect("skip_image_bytes should succeed under tight decompression budget");
     assert_eq!(doc.text(), "Text beside image");
@@ -244,6 +253,14 @@ fn docx_skip_image_bytes_skips_media_decompression_and_retains_structure() {
         "explicit skip_image_bytes should not emit OmittedPictures warning"
     );
     assert!(!doc.edit_capability().package_preserving);
+    let save_err = doc
+        .save()
+        .expect_err("save must reject skipped-media package");
+    assert!(
+        save_err.to_string().contains("skip_image_bytes")
+            && !save_err.to_string().contains("corrupt"),
+        "unexpected save error: {save_err}"
+    );
 
     // Also verify on a real-producer corpus fixture that contains embedded images.
     let corpus_path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -251,7 +268,7 @@ fn docx_skip_image_bytes_skips_media_decompression_and_retains_structure() {
     let corpus_bytes = std::fs::read(corpus_path).expect("read having-images.docx");
     let full = Document::open(&corpus_bytes).expect("open full");
     let light = OpenOptions::new()
-        .skip_image_bytes(true)
+        .with_skip_image_bytes(true)
         .open(&corpus_bytes)
         .expect("open light");
     assert!(!full.images().is_empty());
@@ -325,10 +342,32 @@ fn export_max_bytes_bounds_markdown_and_html_and_matches_default_output() {
     let html = doc.to_html();
 
     assert_eq!(doc.to_markdown_with_max_bytes(md.len()).unwrap(), md);
-    assert!(doc.to_markdown_with_max_bytes(md.len() - 1).is_err());
+    let md_err = doc
+        .to_markdown_with_max_bytes(md.len() - 1)
+        .expect_err("markdown over limit must fail");
+    assert!(md_err.is_limit_exceeded(), "unexpected error: {md_err}");
+    assert!(
+        md_err.is_export_output_limit_exceeded(),
+        "unexpected error: {md_err}"
+    );
+    assert!(
+        !md_err.to_string().contains("render failed"),
+        "export error should not say render failed: {md_err}"
+    );
 
     assert_eq!(doc.to_html_with_max_bytes(html.len()).unwrap(), html);
-    assert!(doc.to_html_with_max_bytes(html.len() - 1).is_err());
+    let html_err = doc
+        .to_html_with_max_bytes(html.len() - 1)
+        .expect_err("html over limit must fail");
+    assert!(html_err.is_limit_exceeded(), "unexpected error: {html_err}");
+    assert!(
+        html_err.is_export_output_limit_exceeded(),
+        "unexpected error: {html_err}"
+    );
+    assert!(
+        !html_err.to_string().contains("render failed"),
+        "export error should not say render failed: {html_err}"
+    );
 
     assert_eq!(rwml::wasm::MAX_EXPORT_OUTPUT_BYTES, 16 * 1024 * 1024);
     assert_eq!(rwml::wasm::max_export_output_bytes(), 16 * 1024 * 1024);
@@ -348,7 +387,7 @@ fn report_json_includes_schema_version_and_default_limits_match_corpus() {
     assert_eq!(doc.to_html(), with_limits.to_html());
 
     let report = doc.report();
-    assert_eq!(report.schema_version(), REPORT_SCHEMA_VERSION);
+    assert_eq!(report.schema_version(), DOCUMENT_REPORT_SCHEMA_VERSION);
     let json = report.to_json();
     assert!(json.starts_with(r#"{"schema_version":1,"format":"docx","#));
 }
@@ -356,7 +395,7 @@ fn report_json_includes_schema_version_and_default_limits_match_corpus() {
 #[cfg(all(feature = "docx", feature = "render"))]
 #[test]
 fn render_options_enforces_page_pdf_byte_and_table_depth_limits() {
-    use rwml::{DocBuilder, RenderOptions};
+    use rwml::{DocBuilder, RenderOptions, RENDER_REPORT_SCHEMA_VERSION};
 
     let bytes = simple_docx("Render limits test");
     let doc = Document::open(&bytes).unwrap();
@@ -367,7 +406,7 @@ fn render_options_enforces_page_pdf_byte_and_table_depth_limits() {
     assert!(default_rendered.pdf.starts_with(b"%PDF"));
     assert_eq!(
         default_rendered.report.schema_version(),
-        REPORT_SCHEMA_VERSION
+        RENDER_REPORT_SCHEMA_VERSION
     );
     assert!(default_rendered
         .report
@@ -377,6 +416,7 @@ fn render_options_enforces_page_pdf_byte_and_table_depth_limits() {
     let page_err = doc
         .to_pdf_with_options(&RenderOptions::new().with_max_pages(0))
         .expect_err("max_pages=0 must reject 1-page document");
+    assert!(page_err.is_limit_exceeded(), "unexpected error: {page_err}");
     assert!(
         page_err.to_string().contains("rendered page count"),
         "unexpected error: {page_err}"
@@ -385,6 +425,7 @@ fn render_options_enforces_page_pdf_byte_and_table_depth_limits() {
     let size_err = doc
         .to_pdf_with_options(&RenderOptions::new().with_max_pdf_bytes(16))
         .expect_err("tiny max_pdf_bytes must reject PDF output");
+    assert!(size_err.is_limit_exceeded(), "unexpected error: {size_err}");
     assert!(
         size_err.to_string().contains("PDF output"),
         "unexpected error: {size_err}"
@@ -395,9 +436,49 @@ fn render_options_enforces_page_pdf_byte_and_table_depth_limits() {
         rwml::render_pdf_with_options(&model, &RenderOptions::new().with_max_table_depth(0))
             .expect_err("max_table_depth=0 must reject model containing a table");
     assert!(
+        depth_err.is_limit_exceeded(),
+        "unexpected error: {depth_err}"
+    );
+    assert!(
         depth_err.to_string().contains("table nesting exceeds"),
         "unexpected error: {depth_err}"
     );
+
+    // RenderOptions::Debug redacts raw font bytes and exposes only count/lengths.
+    let opts = RenderOptions::new()
+        .with_fonts([vec![0xDE, 0xAD, 0xBE, 0xEF]])
+        .with_font(vec![1u8, 2u8]);
+    assert_eq!(opts.fonts().len(), 2);
+    let debug = format!("{opts:?}");
+    assert!(
+        debug.contains("font_count: 2") && debug.contains("font_byte_lengths: [4, 2]"),
+        "unexpected RenderOptions debug: {debug}"
+    );
+    assert!(
+        !debug.contains("222"),
+        "RenderOptions debug must not dump raw font bytes: {debug}"
+    );
+
+    // Multi-page document aborts pagination early when max_pages is exceeded, while
+    // legacy try_to_pdf() remains unbounded.
+    let mut multi = DocBuilder::new();
+    for i in 0..5 {
+        if i > 0 {
+            multi = multi.page_break();
+        }
+        multi = multi.paragraph(format!("Page {}", i + 1));
+    }
+    let multi_model = multi.build();
+    let multi_err =
+        rwml::render_pdf_with_options(&multi_model, &RenderOptions::new().with_max_pages(2))
+            .expect_err("5-page model must fail under max_pages(2)");
+    assert!(
+        multi_err.is_limit_exceeded(),
+        "unexpected error: {multi_err}"
+    );
+    assert!(rwml::try_render_pdf(&multi_model)
+        .expect("legacy try_render_pdf succeeds")
+        .starts_with(b"%PDF"));
 }
 
 #[cfg(feature = "docx")]
@@ -474,5 +555,341 @@ fn cli_supports_version_rejects_extra_args_and_bounds_input_size() {
     assert!(
         stderr.contains("exceeds the") && stderr.contains("CLI limit"),
         "expected size limit error, got stderr={stderr}"
+    );
+}
+
+#[cfg(feature = "docx")]
+#[test]
+fn docx_failed_crc_zip_reads_charge_max_decompressed_bytes() {
+    use std::io::Write;
+
+    let payload = vec![0u8; 1 << 20];
+    let mut out = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
+        let opt = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let base: [(&str, &[u8]); 3] = [
+            (
+                "[Content_Types].xml",
+                br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+            ),
+            (
+                "word/document.xml",
+                br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#,
+            ),
+        ];
+        for (name, body) in base {
+            zip.start_file(name, opt).unwrap();
+            zip.write_all(body).unwrap();
+        }
+        for i in 0..20 {
+            zip.start_file(format!("word/extra/bad{i:02}.bin"), opt)
+                .unwrap();
+            zip.write_all(&payload).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    // Corrupt the CRC-32 of the 20 extra 1 MiB entries (indices 3..23) in both local
+    // and central directory headers so each read decompresses 1 MiB and then fails CRC.
+    let local_positions: Vec<usize> = out
+        .windows(4)
+        .enumerate()
+        .filter_map(|(idx, w)| (w == b"PK\x03\x04").then_some(idx))
+        .collect();
+    let central_positions: Vec<usize> = out
+        .windows(4)
+        .enumerate()
+        .filter_map(|(idx, w)| (w == b"PK\x01\x02").then_some(idx))
+        .collect();
+    assert_eq!(local_positions.len(), 23);
+    assert_eq!(central_positions.len(), 23);
+    for idx in 3..23 {
+        let lp = local_positions[idx];
+        let cp = central_positions[idx];
+        out[lp + 14] ^= 0xFF;
+        out[cp + 16] ^= 0xFF;
+    }
+
+    let err = OpenOptions::new()
+        .with_max_decompressed_bytes(2 << 20)
+        .open(&out)
+        .expect_err("bad-CRC reads exceeding max_decompressed_bytes must fail");
+    assert!(err.is_limit_exceeded(), "unexpected error: {err}");
+    assert!(
+        err.to_string().contains("decompressed"),
+        "unexpected error: {err}"
+    );
+}
+
+#[cfg(feature = "docx")]
+#[test]
+fn docx_auxiliary_parts_propagate_max_xml_general_refs_errors() {
+    let doc_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>Body</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr></w:body></w:document>"#;
+    let noisy_rels = format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><!-- {} --><Relationship Id="rIdH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>"#,
+        "&amp;".repeat(40)
+    );
+    let clean_hdr = r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Hdr</w:t></w:r></w:p></w:hdr>"#;
+
+    let bytes = docx_package(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/_rels/document.xml.rels", noisy_rels.as_bytes()),
+        ("word/header1.xml", clean_hdr.as_bytes()),
+    ]);
+    let err = OpenOptions::new()
+        .with_max_xml_general_refs(10)
+        .open(&bytes)
+        .expect_err("document.xml.rels exceeding max_xml_general_refs must fail");
+    assert!(err.is_limit_exceeded(), "unexpected error: {err}");
+    assert!(
+        err.to_string().contains("entity/character references"),
+        "unexpected error: {err}"
+    );
+
+    // Header part exceeding max_xml_general_refs must also propagate rather than
+    // silently degrading to an UnreadablePart warning.
+    let clean_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>"#;
+    let noisy_hdr = format!(
+        r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:hdr>"#,
+        "&amp;".repeat(40)
+    );
+    let hdr_bytes = docx_package(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/_rels/document.xml.rels", clean_rels.as_bytes()),
+        ("word/header1.xml", noisy_hdr.as_bytes()),
+    ]);
+    let hdr_err = OpenOptions::new()
+        .with_max_xml_general_refs(10)
+        .open(&hdr_bytes)
+        .expect_err("header1.xml exceeding max_xml_general_refs must fail");
+    assert!(hdr_err.is_limit_exceeded(), "unexpected error: {hdr_err}");
+}
+
+#[cfg(feature = "docx")]
+#[test]
+fn docx_max_text_bytes_counts_comments_and_deleted_revisions() {
+    let big = "X".repeat(100 * 1024);
+
+    // 100 KB comment must be rejected under max_text_bytes(1000).
+    let doc_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:commentRangeStart w:id="0"/><w:r><w:t>Hi</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r></w:p></w:body></w:document>"#;
+    let comments_xml = format!(
+        r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="0" w:author="Tester"><w:p><w:r><w:t>{big}</w:t></w:r></w:p></w:comment></w:comments>"#
+    );
+    let with_comment = docx_package(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/comments.xml", comments_xml.as_bytes()),
+    ]);
+    let err = OpenOptions::new()
+        .with_max_text_bytes(1000)
+        .open(&with_comment)
+        .expect_err("100 KB comment must exceed max_text_bytes(1000)");
+    assert!(err.is_limit_exceeded(), "unexpected error: {err}");
+
+    let ok_comment = OpenOptions::new()
+        .with_max_text_bytes(200 * 1024)
+        .open(&with_comment)
+        .expect("sufficient budget accepts comment");
+    assert_eq!(ok_comment.comments().len(), 1);
+
+    // 100 KB tracked deletion must be rejected under max_text_bytes(1000).
+    let del_xml = format!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hi</w:t></w:r><w:del w:id="1" w:author="Tester"><w:r><w:delText>{big}</w:delText></w:r></w:del></w:p></w:body></w:document>"#
+    );
+    let with_deletion = docx_package(&[("word/document.xml", del_xml.as_bytes())]);
+    let del_err = OpenOptions::new()
+        .with_max_text_bytes(1000)
+        .open(&with_deletion)
+        .expect_err("100 KB deleted revision must exceed max_text_bytes(1000)");
+    assert!(del_err.is_limit_exceeded(), "unexpected error: {del_err}");
+
+    let ok_del = OpenOptions::new()
+        .with_max_text_bytes(200 * 1024)
+        .open(&with_deletion)
+        .expect("sufficient budget accepts deleted revision");
+    assert_eq!(ok_del.revisions().len(), 1);
+}
+
+#[cfg(feature = "docx")]
+#[test]
+fn docx_ref_field_amplification_aborts_before_large_allocation() {
+    let bookmark_text = "B".repeat(1 << 20);
+    let mut xml = String::with_capacity((1 << 20) + 32 * 1024);
+    xml.push_str(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:bookmarkStart w:id="0" w:name="BIG"/><w:r><w:t>"#,
+    );
+    xml.push_str(&bookmark_text);
+    xml.push_str(r#"</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#);
+    for _ in 0..400 {
+        xml.push_str(
+            r#"<w:p><w:fldSimple w:instr=" REF BIG "><w:r><w:t>placeholder</w:t></w:r></w:fldSimple></w:p>"#,
+        );
+    }
+    xml.push_str(r#"</w:body></w:document>"#);
+    let bytes = docx_package(&[("word/document.xml", xml.as_bytes())]);
+
+    let err = OpenOptions::new()
+        .with_max_text_bytes(2 << 20)
+        .open(&bytes)
+        .expect_err("400x 1 MiB REF expansion must abort under max_text_bytes(2 MiB)");
+    assert!(err.is_limit_exceeded(), "unexpected error: {err}");
+    assert!(
+        err.to_string().contains("extracted text exceeds limit"),
+        "unexpected error: {err}"
+    );
+}
+
+#[cfg(feature = "docx")]
+#[test]
+fn non_inlineable_large_rgba_image_succeeds_in_bounded_export_and_wasm() {
+    // Build a valid EMF containing a 4-bit paletted 2048x2100 DIB (~2.15 MiB raw,
+    // ~5 KiB deflated in ZIP) whose extracted RGBA fallback is 17.2 MiB (> 16 MiB
+    // WASM export limit). Because `image/x-rwml-rgba` is emitted as a short
+    // placeholder rather than an inline base64 data URI, bounded export and WASM
+    // must succeed cleanly.
+    let width: u32 = 2048;
+    let height: u32 = 2100;
+    let row_bytes = (width as usize) / 2; // 4 bpp, already 4-byte aligned
+    let bits_len = row_bytes * (height as usize);
+    let bmi_len = 40 + 16 * 4; // BITMAPINFOHEADER + 16 RGBQUAD entries
+    let mut dib = vec![0u8; bmi_len + bits_len];
+    dib[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+    dib[4..8].copy_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    dib[8..12].copy_from_slice(&(height as i32).to_le_bytes()); // biHeight
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib[14..16].copy_from_slice(&4u16.to_le_bytes()); // biBitCount
+    dib[32..36].copy_from_slice(&16u32.to_le_bytes()); // biClrUsed
+
+    let mut emf = vec![0u8; 88];
+    emf[0..4].copy_from_slice(&1u32.to_le_bytes()); // EMR_HEADER
+    emf[4..8].copy_from_slice(&88u32.to_le_bytes()); // nSize
+    emf[16..20].copy_from_slice(&(width as i32 - 1).to_le_bytes()); // rclBounds.right
+    emf[20..24].copy_from_slice(&(height as i32 - 1).to_le_bytes()); // rclBounds.bottom
+    emf[40..44].copy_from_slice(b" EMF");
+    emf[44..48].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+
+    let start = emf.len();
+    let record_size = 76 + dib.len();
+    emf.resize(start + record_size, 0);
+    emf[start..start + 4].copy_from_slice(&80u32.to_le_bytes()); // EMR_SETDIBITSTODEVICE
+    emf[start + 4..start + 8].copy_from_slice(&(record_size as u32).to_le_bytes());
+    emf[start + 16..start + 20].copy_from_slice(&(width as i32 - 1).to_le_bytes());
+    emf[start + 20..start + 24].copy_from_slice(&(height as i32 - 1).to_le_bytes());
+    emf[start + 40..start + 44].copy_from_slice(&(width as i32).to_le_bytes());
+    emf[start + 44..start + 48].copy_from_slice(&(height as i32).to_le_bytes());
+    emf[start + 48..start + 52].copy_from_slice(&76u32.to_le_bytes()); // offBmiSrc
+    emf[start + 52..start + 56].copy_from_slice(&(bmi_len as u32).to_le_bytes()); // cbBmiSrc
+    emf[start + 56..start + 60].copy_from_slice(&((76 + bmi_len) as u32).to_le_bytes()); // offBitsSrc
+    emf[start + 60..start + 64].copy_from_slice(&(bits_len as u32).to_le_bytes()); // cbBitsSrc
+    emf[start + 72..start + 76].copy_from_slice(&height.to_le_bytes()); // cScans
+    emf[start + 76..start + record_size].copy_from_slice(&dib);
+
+    let eof_start = emf.len();
+    emf.resize(eof_start + 20, 0);
+    emf[eof_start..eof_start + 4].copy_from_slice(&14u32.to_le_bytes()); // EMR_EOF
+    emf[eof_start + 4..eof_start + 8].copy_from_slice(&20u32.to_le_bytes());
+    emf[eof_start + 16..eof_start + 20].copy_from_slice(&20u32.to_le_bytes());
+    let emf_len = emf.len() as u32;
+    emf[48..52].copy_from_slice(&emf_len.to_le_bytes());
+    emf[52..56].copy_from_slice(&3u32.to_le_bytes());
+
+    let doc_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body><w:p><w:r><w:t>Before image</w:t></w:r></w:p><w:p><w:r><w:drawing><wp:inline><wp:extent cx="9525" cy="9525"/><a:graphic><a:blip r:embed="rIdEmf"/></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#;
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdEmf" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/large.emf"/></Relationships>"#;
+    let bytes = docx_package(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/_rels/document.xml.rels", rels.as_bytes()),
+        ("word/media/large.emf", &emf),
+    ]);
+
+    let doc = Document::open(&bytes).expect("open docx with large raster EMF");
+    let images = doc.images();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].mime.as_deref(), Some("image/x-rwml-rgba"));
+    assert!(
+        images[0].bytes.as_ref().unwrap().len() > rwml::wasm::MAX_EXPORT_OUTPUT_BYTES,
+        "test fixture RGBA payload must exceed WASM 16 MiB export ceiling"
+    );
+
+    let md = doc
+        .to_markdown_with_max_bytes(4096)
+        .expect("non-inlineable RGBA image should succeed under tight markdown cap");
+    assert!(md.contains("[image unavailable"), "unexpected md: {md}");
+
+    let html = doc
+        .to_html_with_max_bytes(4096)
+        .expect("non-inlineable RGBA image should succeed under tight html cap");
+    assert!(
+        html.contains("[image unavailable"),
+        "unexpected html: {html}"
+    );
+
+    let wasm_md = rwml::wasm::markdown(&bytes)
+        .expect("wasm markdown must succeed for non-inlineable >16 MiB RGBA image");
+    assert!(wasm_md.contains("[image unavailable"));
+
+    let wasm_html = rwml::wasm::html(&bytes)
+        .expect("wasm html must succeed for non-inlineable >16 MiB RGBA image");
+    assert!(wasm_html.contains("[image unavailable"));
+}
+
+#[cfg(feature = "docx")]
+#[test]
+fn docx_skip_image_bytes_handles_nonstandard_paths_and_metafile_placeholders() {
+    // 1. Image at non-`word/media/` path (`/media/a.png`, 3 MiB) must be skipped by
+    //    relationship/content-type detection before decompression.
+    let big_png = sample_png_with_padding(3 << 20);
+    let doc_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body><w:p><w:r><w:t>Nonstandard path</w:t></w:r></w:p><w:p><w:r><w:drawing><wp:inline><wp:extent cx="9525" cy="9525"/><a:graphic><a:blip r:embed="rIdImg"/></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#;
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="/media/a.png"/></Relationships>"#;
+    let bytes = docx_package(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/_rels/document.xml.rels", rels.as_bytes()),
+        ("media/a.png", &big_png),
+    ]);
+
+    assert!(OpenOptions::new()
+        .with_max_decompressed_bytes(1 << 20)
+        .open(&bytes)
+        .is_err());
+
+    let doc = OpenOptions::new()
+        .with_max_decompressed_bytes(1 << 20)
+        .with_skip_image_bytes(true)
+        .open(&bytes)
+        .expect("skip_image_bytes must skip /media/a.png before decompression");
+    assert_eq!(doc.text(), "Nonstandard path");
+    assert!(doc.images().is_empty());
+    assert_eq!(doc.report().stats.figures, 1);
+
+    let save_err = doc
+        .save()
+        .expect_err("save must reject skipped-media package");
+    assert!(
+        save_err.to_string().contains("skip_image_bytes")
+            && !save_err.to_string().contains("corrupt"),
+        "unexpected save error: {save_err}"
+    );
+
+    // 2. EMF metafile drawing stays in model/stats as a placeholder under skip_image_bytes.
+    let emf_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/figure1.emf"/></Relationships>"#;
+    let emf_bytes = docx_package(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/_rels/document.xml.rels", emf_rels.as_bytes()),
+        ("word/media/figure1.emf", b"not-even-decompressed-emf"),
+    ]);
+    let emf_doc = OpenOptions::new()
+        .with_skip_image_bytes(true)
+        .open(&emf_bytes)
+        .expect("skip_image_bytes opens EMF doc");
+    assert_eq!(emf_doc.report().stats.figures, 1);
+    assert!(emf_doc.images().is_empty());
+    assert!(
+        emf_doc.to_markdown().contains("[image unavailable"),
+        "EMF placeholder should appear in Markdown: {}",
+        emf_doc.to_markdown()
     );
 }

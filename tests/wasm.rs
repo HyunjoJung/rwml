@@ -34,7 +34,10 @@ fn wasm_read_api_uses_core_document_surface() {
     assert!(report_json.contains(r#""paragraphs":2"#), "{report_json}");
 
     let report = rwml::wasm::report(&bytes).expect("wasm report");
-    assert_eq!(report.schema_version(), rwml::REPORT_SCHEMA_VERSION);
+    assert_eq!(
+        report.schema_version(),
+        rwml::DOCUMENT_REPORT_SCHEMA_VERSION
+    );
     assert_eq!(report.format, DocumentFormat::Docx);
     assert_eq!(report.stats.paragraphs, 2);
     assert_eq!(rwml::wasm::MAX_EXPORT_OUTPUT_BYTES, 16 * 1024 * 1024);

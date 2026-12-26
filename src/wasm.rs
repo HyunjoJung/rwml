@@ -14,7 +14,7 @@ use wasm_bindgen::prelude::*;
 /// Maximum UTF-8 output size returned by one WebAssembly Markdown or HTML
 /// export call (16 MiB).
 ///
-/// This is intentionally lower than [`crate::DEFAULT_EXPORT_MAX_BYTES`]
+/// This is intentionally lower than [`crate::DEFAULT_MAX_EXPORT_BYTES`]
 /// because WebAssembly retains the Rust string while `wasm-bindgen` copies it
 /// into JavaScript memory.
 pub const MAX_EXPORT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;

@@ -56,6 +56,8 @@ try {
     await wasm.default();
     const limit = wasm.maxInputBytes();
     if (limit !== 32 * 1024 * 1024) throw new Error("Unexpected synchronous input limit");
+    const exportLimit = wasm.maxExportOutputBytes();
+    if (exportLimit !== 16 * 1024 * 1024) throw new Error("Unexpected synchronous export output limit");
     const cases = [];
     for (const name of files) {
       const bytes = new Uint8Array(await (await fetch(`/fixtures/${encodeURIComponent(name)}`)).arrayBuffer());
@@ -111,7 +113,7 @@ try {
       }
       if (wasm.extractText(first) !== expected) throw new Error(`${label}: module did not recover`);
     }
-    return { cases, failures, maxInputBytes: limit, hostileDocuments: rejected.length + accepted.length + partial.length };
+    return { cases, failures, maxInputBytes: limit, maxExportOutputBytes: exportLimit, hostileDocuments: rejected.length + accepted.length + partial.length };
   }, { files: fixtures, rejected: hostile.rejected.map(([label, , cause]) => [label, cause]),
     accepted: hostile.accepted.map(([label]) => label), partial: hostile.partial.map(([label, , missing]) => [label, missing]) });
   assert.deepEqual(pageErrors, []);

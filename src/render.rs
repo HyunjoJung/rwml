@@ -6947,6 +6947,7 @@ fn collect_and_paginate_pdf_flow<'source>(
     source_hints: SourceRenderHints<'source>,
     floating_shapes: &[FloatingShape],
     unsupported_features: Option<&FeatureInventory>,
+    max_pages: usize,
 ) -> Pagination {
     let final_section_setup = SectionSetup::from(&model.setup);
     if !has_source_column_width_variants(source_hints) {
@@ -6968,6 +6969,7 @@ fn collect_and_paginate_pdf_flow<'source>(
             source_hints.final_section_column_gap_pt,
             source_hints.final_section_column_layout,
             source_hints.final_section_column_rtl,
+            max_pages,
         );
     }
 
@@ -7002,7 +7004,11 @@ fn collect_and_paginate_pdf_flow<'source>(
             source_hints.final_section_column_gap_pt,
             source_hints.final_section_column_layout,
             source_hints.final_section_column_rtl,
+            max_pages,
         );
+        if pagination.pages.len() > max_pages {
+            return pagination;
+        }
         suppress_unstable_target_paragraphs(&pagination, &paragraph_widths, &mut suppressed);
         let next = target_column_paragraph_widths(
             model,
@@ -7043,6 +7049,7 @@ fn collect_and_paginate_pdf_flow<'source>(
         source_hints.final_section_column_gap_pt,
         source_hints.final_section_column_layout,
         source_hints.final_section_column_rtl,
+        max_pages,
     )
 }
 
@@ -7206,6 +7213,7 @@ pub(crate) fn layout_pages_with_fonts_and_pagination(
         source_hints,
         floating_shapes,
         None,
+        usize::MAX,
     );
     let mut page_fields = capture.page_fields;
     record_page_fields(&pagination.pages, &mut page_fields);
@@ -7374,7 +7382,7 @@ pub(crate) fn try_to_pdf_with_fixed_fonts_and_report_and_shapes(
         floating_shapes,
         source_hints,
         true,
-        &crate::limits::RenderLimits::default(),
+        &crate::limits::RenderLimits::unbounded(),
     )?;
     Ok(RenderedPdf {
         pdf: rendered.pdf,
@@ -7394,24 +7402,24 @@ pub(crate) fn try_to_pdf_with_options_and_report_and_shapes(
     source_hints: SourceRenderHints<'_>,
 ) -> Result<RenderedPdf> {
     let unsupported = report::render_unsupported_features(&features);
-    let rendered = if options.strict_fonts {
+    let rendered = if options.strict_fonts() {
         render_pdf_with_font_context(
             model,
-            strict_font_context(&options.fonts, true)?,
+            strict_font_context(options.fonts(), true)?,
             Some(&unsupported),
             floating_shapes,
             source_hints,
             true,
-            &options.limits,
+            options.limits(),
         )?
     } else {
         render_pdf_with_limits(
             model,
-            &options.fonts,
+            options.fonts(),
             Some(&unsupported),
             floating_shapes,
             source_hints,
-            &options.limits,
+            options.limits(),
         )?
     };
     Ok(RenderedPdf {
@@ -7437,7 +7445,7 @@ fn render_pdf(
         unsupported_features,
         floating_shapes,
         source_hints,
-        &crate::limits::RenderLimits::default(),
+        &crate::limits::RenderLimits::unbounded(),
     )
 }
 
@@ -7508,11 +7516,11 @@ fn render_pdf_with_font_context(
         source_hints,
         floating_shapes,
         unsupported_features,
+        limits.max_pages,
     );
     if pagination.pages.len() > limits.max_pages {
         return Err(Error::Render(format!(
-            "rendered page count ({}) exceeds limit ({})",
-            pagination.pages.len(),
+            "rendered page count exceeds limit ({})",
             limits.max_pages
         )));
     }
@@ -17408,6 +17416,7 @@ mod tests {
             hints,
             &[],
             None,
+            usize::MAX,
         );
         let conservative_short = &conservative.block_line_widths[&1];
         let adaptive_short = &adaptive.block_line_widths[&1];
@@ -17545,6 +17554,7 @@ mod tests {
             hints,
             &[],
             None,
+            usize::MAX,
         );
         let ranges = |pagination: &super::Pagination| {
             pagination.block_line_pages[&1]

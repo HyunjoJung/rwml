@@ -243,6 +243,29 @@ impl ContentTypes {
             None => false,
         }
     }
+
+    fn is_image_part(&self, part: &str) -> bool {
+        let is_image_ct = |ct: &str| {
+            ct.trim()
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+        };
+        let pn = format!("/{part}");
+        if let Some(o) = self
+            .overrides
+            .iter()
+            .find(|o| o.part_name.eq_ignore_ascii_case(&pn))
+        {
+            return is_image_ct(&o.content_type);
+        }
+        match part.rsplit_once('.') {
+            Some((_, ext)) => self
+                .defaults
+                .iter()
+                .any(|d| d.extension.eq_ignore_ascii_case(ext) && is_image_ct(&d.content_type)),
+            None => false,
+        }
+    }
 }
 
 /// A part's content: raw bytes by default, or a parsed [`XmlTree`] once it has been
@@ -288,10 +311,14 @@ pub(crate) struct Package {
     /// even if the source package is itself non-conformant (e.g. an extensionless
     /// extra entry), so editing never *rejects* a file it could otherwise preserve.
     touched: HashSet<String>,
-    /// `false` if `from_zip` skipped any unreadable/unopenable central-directory entry,
-    /// i.e. not every advertised part was retained. The package then can't honor the
-    /// preservation guarantee, so `Document::save` refuses it (read still works).
+    /// `false` if `from_zip` skipped any unreadable/unopenable central-directory entry
+    /// or omitted image parts via `skip_image_bytes`, i.e. not every advertised part was
+    /// retained. The package then can't honor the preservation guarantee, so
+    /// `Document::save` refuses it (read still works).
     complete: bool,
+    /// `true` when `complete` is `false` because [`DocumentLimits::skip_image_bytes`]
+    /// intentionally skipped image parts on open.
+    skipped_media: bool,
     /// `true` if a metadata part (`[Content_Types].xml` / a `.rels`) failed to parse
     /// cleanly. Read + no-op save still work (raw bytes preserved), but the editor refuses
     /// to *regenerate* metadata from the resulting partial view — so an edit can never
@@ -316,6 +343,7 @@ impl Package {
             rid_next: 1,
             touched: HashSet::new(),
             complete: false,
+            skipped_media: false,
             meta_lossy: false,
             ct_rels_injected: false,
         }
@@ -324,6 +352,11 @@ impl Package {
     /// Whether every advertised part was retained on open (see [`Package::complete`]).
     pub(crate) fn is_complete(&self) -> bool {
         self.complete
+    }
+
+    /// Whether image parts were intentionally skipped via `skip_image_bytes`.
+    pub(crate) fn skipped_image_bytes(&self) -> bool {
+        self.skipped_media
     }
 
     /// Whether any OPC metadata part parsed lossily (see [`Package::meta_lossy`]).
@@ -368,67 +401,154 @@ impl Package {
         // part it advertised is NOT fully retained — `Document::save` refuses it so it
         // can never silently drop the part.
         let mut complete = true;
-        for i in 0..zip.len() {
-            if limits.skip_image_bytes {
-                if let Some(Ok(raw_name)) = zip.name_for_index(i) {
-                    if is_media_part_path(&raw_name) {
+        let mut skipped_media = false;
+
+        // When `skip_image_bytes` is enabled, pre-read only `[Content_Types].xml` and
+        // `*.rels` so image parts at arbitrary OPC paths (identified by relationship
+        // type or image/* content type, not only `word/media/`) are skipped before
+        // decompression. Each pre-read entry is reused below so it is never read twice.
+        let mut preloaded: HashMap<usize, (String, Vec<u8>)> = HashMap::new();
+        let mut pre_ctypes: Option<ContentTypes> = None;
+        let mut image_targets_ci: HashSet<String> = HashSet::new();
+        if limits.skip_image_bytes {
+            for i in 0..zip.len() {
+                let is_meta = matches!(
+                    zip.name_for_index(i),
+                    Some(Ok(raw_name)) if raw_name == CONTENT_TYPES || is_rels(&raw_name)
+                );
+                if !is_meta {
+                    continue;
+                }
+                let mut f = match zip.by_index(i) {
+                    Ok(f) => f,
+                    Err(_) => {
                         complete = false;
                         continue;
                     }
+                };
+                let name = match f.name() {
+                    Ok(name) => name.into_owned(),
+                    Err(_) => {
+                        complete = false;
+                        continue;
+                    }
+                };
+                if name.len() > MAX_NAME_LEN {
+                    return Err(Error::Docx("part name too long".into()));
                 }
+                if !f.is_file() {
+                    continue;
+                }
+                let Some(buf) = read_zip_entry_bounded(
+                    &mut f,
+                    &name,
+                    max_part_limit,
+                    max_total_limit,
+                    &mut total,
+                )?
+                else {
+                    complete = false;
+                    continue;
+                };
+                if name == CONTENT_TYPES {
+                    check_xml_general_refs(&buf, limits.max_xml_general_refs)
+                        .map_err(|reason| Error::Docx(format!("{CONTENT_TYPES}: {reason}")))?;
+                    if let Ok(ct) =
+                        parse_content_types_with_ref_limit(&buf, limits.max_xml_general_refs)
+                    {
+                        pre_ctypes = Some(ct);
+                    }
+                } else if is_rels(&name) {
+                    check_xml_general_refs(&buf, limits.max_xml_general_refs)
+                        .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
+                    if let (Some(source_part), Ok(entries)) = (
+                        source_part_of_rels_path(&name),
+                        parse_rels_with_ref_limit(&buf, limits.max_xml_general_refs),
+                    ) {
+                        for rel in entries {
+                            if !rel.external && rel.rel_type == REL_IMAGE {
+                                let target = resolve_rel_target(
+                                    &source_part,
+                                    rel_target_part_path(&rel.target),
+                                );
+                                image_targets_ci.insert(target.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+                preloaded.insert(i, (name, buf));
             }
-            let mut f = match zip.by_index(i) {
-                Ok(f) => f,
-                Err(_) => {
+        }
+
+        let should_skip_image = |name: &str| {
+            limits.skip_image_bytes
+                && !name.ends_with('/')
+                && (image_targets_ci.contains(&name.to_ascii_lowercase())
+                    || pre_ctypes.as_ref().is_some_and(|ct| ct.is_image_part(name))
+                    || is_media_part_path(name))
+        };
+
+        for i in 0..zip.len() {
+            let (name, buf) = if let Some((name, buf)) = preloaded.remove(&i) {
+                (name, buf)
+            } else {
+                if limits.skip_image_bytes {
+                    if let Some(Ok(raw_name)) = zip.name_for_index(i) {
+                        if should_skip_image(&raw_name) {
+                            skipped_media = true;
+                            complete = false;
+                            continue;
+                        }
+                    }
+                }
+                let mut f = match zip.by_index(i) {
+                    Ok(f) => f,
+                    Err(_) => {
+                        complete = false;
+                        continue;
+                    }
+                };
+                // zip 9 decodes entry names lazily and can fail; an unreadable name
+                // means the part cannot be retained, so the package is not complete.
+                let name = match f.name() {
+                    Ok(name) => name.into_owned(),
+                    Err(_) => {
+                        complete = false;
+                        continue;
+                    }
+                };
+                if name.len() > MAX_NAME_LEN {
+                    return Err(Error::Docx("part name too long".into()));
+                }
+                // Preserve directory entries (names only; they carry no content) so the
+                // round-trip keeps them. Deduped via the seen-set, not an O(n^2) scan.
+                if name.ends_with('/') {
+                    if seen.insert(name.clone()) {
+                        order.push(name);
+                    }
+                    continue;
+                }
+                if !f.is_file() {
+                    continue;
+                }
+                if should_skip_image(&name) {
+                    skipped_media = true;
                     complete = false;
                     continue;
                 }
-            };
-            // zip 9 decodes entry names lazily and can fail; an unreadable name
-            // means the part cannot be retained, so the package is not complete.
-            let name = match f.name() {
-                Ok(name) => name.into_owned(),
-                Err(_) => {
-                    complete = false;
+                let Some(buf) = read_zip_entry_bounded(
+                    &mut f,
+                    &name,
+                    max_part_limit,
+                    max_total_limit,
+                    &mut total,
+                )?
+                else {
+                    complete = false; // unreadable entry: skip (lenient read; save() refuses)
                     continue;
-                }
+                };
+                (name, buf)
             };
-            if name.len() > MAX_NAME_LEN {
-                return Err(Error::Docx("part name too long".into()));
-            }
-            // Preserve directory entries (names only; they carry no content) so the
-            // round-trip keeps them. Deduped via the seen-set, not an O(n^2) scan.
-            if name.ends_with('/') {
-                if seen.insert(name.clone()) {
-                    order.push(name);
-                }
-                continue;
-            }
-            if !f.is_file() {
-                continue;
-            }
-            if limits.skip_image_bytes && is_media_part_path(&name) {
-                complete = false;
-                continue;
-            }
-            // Fast reject on the ZIP-declared size. zip 9 fails any read that yields
-            // more than the declared size, so an understated entry lands in the
-            // unreadable branch below; the length check still guards the total budget.
-            if f.size() > max_part_limit || total.saturating_add(f.size()) > max_total_limit {
-                return Err(Error::Docx(format!("part {name} exceeds the size budget")));
-            }
-            let read_cap = max_part_limit
-                .min(max_total_limit.saturating_sub(total))
-                .saturating_add(1);
-            let mut buf = Vec::new();
-            if (&mut f).take(read_cap).read_to_end(&mut buf).is_err() {
-                complete = false; // unreadable entry: skip (lenient read; save() refuses)
-                continue;
-            }
-            total = total.saturating_add(buf.len() as u64);
-            if buf.len() as u64 > max_part_limit || total > max_total_limit {
-                return Err(Error::Docx(format!("part {name} exceeds the size budget")));
-            }
             // Duplicate part names are invalid OPC. The ZIP reader already collapses them
             // to one entry per name; this `seen` guard keeps our `order`/`parts` in lock
             // step (one slot per name) so re-emit is deterministic and single.
@@ -444,24 +564,26 @@ impl Package {
 
         // Parse the metadata VIEWS leniently: `Document::open` is also the reader, so a
         // malformed `[Content_Types].xml` / unrelated `.rels` must NOT fail open — the raw
-        // bytes are still retained and a no-op save preserves them. Instead flag the
-        // package `meta_lossy`; the editor refuses to *regenerate* metadata from a
-        // possibly-incomplete view (so an edit never silently rewrites malformed metadata).
+        // bytes are still retained and a no-op save preserves them. Exceeding
+        // `max_xml_general_refs` IS a caller policy limit and propagates as an error.
         let ctypes = match parts.get(CONTENT_TYPES) {
-            Some(p) => match parse_content_types_with_ref_limit(
-                p.bytes().as_ref(),
-                limits.max_xml_general_refs,
-            ) {
-                Ok(c) => c,
-                Err(_) => {
-                    meta_lossy = true;
-                    ContentTypes {
-                        defaults: vec![CtDefault::new("rels", CT_RELS)],
-                        overrides: Vec::new(),
-                        rels_default_injected: false,
+            Some(p) => {
+                let raw = p.bytes();
+                check_xml_general_refs(raw.as_ref(), limits.max_xml_general_refs)
+                    .map_err(|reason| Error::Docx(format!("{CONTENT_TYPES}: {reason}")))?;
+                match parse_content_types_with_ref_limit(raw.as_ref(), limits.max_xml_general_refs)
+                {
+                    Ok(c) => c,
+                    Err(_) => {
+                        meta_lossy = true;
+                        ContentTypes {
+                            defaults: vec![CtDefault::new("rels", CT_RELS)],
+                            overrides: Vec::new(),
+                            rels_default_injected: false,
+                        }
                     }
                 }
-            },
+            }
             // No `[Content_Types].xml` at all — the package is non-conformant. Read +
             // no-op save still work, but mark it `meta_lossy` so the editor refuses: a
             // regenerated `[Content_Types].xml` built from this empty view would type only
@@ -481,8 +603,10 @@ impl Package {
         for name in &order {
             if is_rels(name) {
                 if let Some(p) = parts.get(name) {
-                    match parse_rels_with_ref_limit(p.bytes().as_ref(), limits.max_xml_general_refs)
-                    {
+                    let raw = p.bytes();
+                    check_xml_general_refs(raw.as_ref(), limits.max_xml_general_refs)
+                        .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
+                    match parse_rels_with_ref_limit(raw.as_ref(), limits.max_xml_general_refs) {
                         Ok(r) => {
                             rels.insert(name.clone(), r);
                         }
@@ -507,6 +631,7 @@ impl Package {
             rid_next,
             touched: HashSet::new(),
             complete,
+            skipped_media,
             meta_lossy,
             ct_rels_injected,
         })
@@ -1288,6 +1413,43 @@ fn find_attr<'a>(attrs: &'a [(Vec<u8>, String)], key: &[u8]) -> Option<&'a str> 
         .iter()
         .find(|(k, _)| k.as_slice() == key)
         .map(|(_, v)| v.as_str())
+}
+
+fn read_zip_entry_bounded(
+    file: &mut zip::read::ZipFile<'_, std::io::Cursor<&[u8]>>,
+    name: &str,
+    max_part_limit: u64,
+    max_total_limit: u64,
+    total: &mut u64,
+) -> Result<Option<Vec<u8>>> {
+    // Fast reject on the ZIP-declared size before decompressing.
+    if file.size() > max_part_limit {
+        return Err(Error::Docx(format!("part {name} exceeds the size budget")));
+    }
+    if total.saturating_add(file.size()) > max_total_limit {
+        return Err(Error::Docx(format!(
+            "decompressed package bytes exceed limit ({max_total_limit} bytes)"
+        )));
+    }
+    let read_cap = max_part_limit
+        .min(max_total_limit.saturating_sub(*total))
+        .saturating_add(1);
+    let mut buf = Vec::new();
+    let read_result = file.take(read_cap).read_to_end(&mut buf);
+    // Always charge actual decompressed bytes, even when a later CRC/I/O check fails.
+    *total = total.saturating_add(buf.len() as u64);
+    if buf.len() as u64 > max_part_limit {
+        return Err(Error::Docx(format!("part {name} exceeds the size budget")));
+    }
+    if *total > max_total_limit {
+        return Err(Error::Docx(format!(
+            "decompressed package bytes exceed limit ({max_total_limit} bytes)"
+        )));
+    }
+    if read_result.is_err() {
+        return Ok(None);
+    }
+    Ok(Some(buf))
 }
 
 fn is_media_part_path(name: &str) -> bool {

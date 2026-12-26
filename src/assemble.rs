@@ -2446,10 +2446,19 @@ impl LegacyPictures {
     }
 
     fn with_limits(data_len: usize, limits: &DocumentLimits) -> Self {
+        // Legacy `.doc` had no 256 MiB unique picture cap in v0.1.8; enforce
+        // `max_total_media_bytes` on `.doc` only when explicitly tightened below
+        // the crate's default 256 MiB `.docx` cap.
+        let max_total_media =
+            if limits.max_total_media_bytes < crate::limits::DEFAULT_MAX_TOTAL_MEDIA_BYTES {
+                limits.max_total_media_bytes
+            } else {
+                u64::MAX
+            };
         Self {
             search_left: data_len.saturating_mul(2).saturating_add(1 << 20),
             repeats_left: limits.max_repeated_picture_bytes,
-            max_total_media: limits.max_total_media_bytes,
+            max_total_media,
             media_loaded: 0,
             skip_image_bytes: limits.skip_image_bytes,
             ..Self::default()

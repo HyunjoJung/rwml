@@ -112,10 +112,15 @@ impl PictureStore {
         budget: &mut DecompressionBudget,
     ) -> Option<Image> {
         if self.skip_image_bytes {
-            let mime = mime_for(path)?;
             entry_index(zip, path)?;
+            let mime = mime_for(path).map(str::to_string).or_else(|| {
+                crate::metafile::format_for_part(path).map(|(kind, _)| match kind {
+                    crate::metafile::MetafileKind::Emf => "image/x-emf".to_string(),
+                    crate::metafile::MetafileKind::Wmf => "image/x-wmf".to_string(),
+                })
+            })?;
             let image = Image {
-                mime: Some(mime.to_string()),
+                mime: Some(mime),
                 ..Image::default()
             };
             return Some(self.keep(image, None));
@@ -126,10 +131,11 @@ impl PictureStore {
                 let mut start = Vec::new();
                 let file = zip.by_index(entry_index(zip, path)?).ok()?;
                 let cap = PICTURE_HEADER_LEN.min(budget.remaining().saturating_add(1));
-                file.take(cap).read_to_end(&mut start).ok()?;
+                let read_res = file.take(cap).read_to_end(&mut start);
                 if !budget.charge(start.len() as u64) {
                     return None;
                 }
+                read_res.ok()?;
                 start
             } else {
                 part_bytes_with_budget(zip, path, budget)?
@@ -185,7 +191,7 @@ impl PictureStore {
         rels: &Rels,
         budget: &mut DecompressionBudget,
         max_xml_general_refs: usize,
-    ) -> HashMap<String, Chart> {
+    ) -> crate::error::Result<HashMap<String, Chart>> {
         let mut targets: Vec<(&String, String)> = rels
             .iter()
             .filter(|(_, (_, external))| !external)
@@ -196,13 +202,11 @@ impl PictureStore {
         targets.truncate(MAX_CHARTS_PER_STORY);
         let mut charts = HashMap::new();
         for (id, path) in targets {
-            if budget.is_exceeded() {
-                break;
-            }
+            budget.ensure_within_limit()?;
             let key = match self.charts_by_path.get(&path) {
                 Some(key) => *key,
                 None => {
-                    let chart = part_with_budget(zip, &path, budget, max_xml_general_refs)
+                    let chart = part_with_budget(zip, &path, budget, max_xml_general_refs)?
                         .and_then(|xml| chart::parse(&xml));
                     let key = chart.map(|chart| {
                         self.charts.push((chart, OnceCell::new()));
@@ -226,7 +230,7 @@ impl PictureStore {
                 charts.insert(id.clone(), reference);
             }
         }
-        charts
+        Ok(charts)
     }
 }
 

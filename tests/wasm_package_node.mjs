@@ -10,6 +10,7 @@ const directory = resolve(packagePath);
 const require = createRequire(pathToFileURL(join(directory, "package.json")));
 const rwml = require(directory);
 assert.equal(rwml.maxInputBytes(), 32 * 1024 * 1024);
+assert.equal(rwml.maxExportOutputBytes(), 16 * 1024 * 1024);
 for (const name of ["korean-cp949.doc", "korean.docx"]) {
   const bytes = new Uint8Array(await readFile(join(fixturePath, name)));
   for (const [api, suffix] of [["extractText", "txt"], ["toMarkdown", "md"], ["toHtml", "html"], ["reportJson", "report.json"]]) {
@@ -48,4 +49,5 @@ for (const [label, bytes, expected] of hostile.partial) {
 }
 const esm = await import(pathToFileURL(join(directory, "node/rwml_wasm.js")));
 assert.equal(esm.extractText, rwml.extractText);
+assert.equal(esm.maxExportOutputBytes, rwml.maxExportOutputBytes);
 console.log("wasm_package_node: DOC cp949 + DOCX; four native-matched APIs; CJS/ESM; structured errors and exact/over input limit passed");

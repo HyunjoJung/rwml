@@ -49,9 +49,75 @@ pub enum Error {
     #[error("malformed or unsupported .docx: {0}")]
     Docx(String),
 
-    /// Native PDF rendering failed.
-    #[error("render failed: {0}")]
+    /// Native PDF rendering or bounded export failed.
+    #[error("{}", format_render_error(.0))]
     Render(String),
+}
+
+fn format_render_error(message: &str) -> std::borrow::Cow<'_, str> {
+    if message.starts_with("Markdown export ") || message.starts_with("HTML export ") {
+        std::borrow::Cow::Borrowed(message)
+    } else {
+        std::borrow::Cow::Owned(format!("render failed: {message}"))
+    }
+}
+
+impl Error {
+    /// Return `true` when this error was caused by a configured or built-in
+    /// resource limit (such as decompressed package size, extracted text size,
+    /// XML reference/nesting/node caps, archive entry counts, export byte caps,
+    /// or PDF page/size/depth limits) rather than structural corruption.
+    pub fn is_limit_exceeded(&self) -> bool {
+        match self {
+            Error::Docx(message) => {
+                message.contains("decompressed package bytes exceed limit")
+                    || message.contains("exceeds the size budget")
+                    || message.contains("exceeds the per-part size budget")
+                    || message.contains("exceeds the total size budget")
+                    || message.contains("too large:")
+                    || message.contains("too many entries")
+                    || message.contains("part name too long")
+                    || message.contains("XML entity/character references exceed limit")
+                    || message.contains("XML nesting exceeds")
+                    || message.contains("xml nesting too deep")
+                    || message.contains("xml has too many nodes")
+                    || message.contains("too many attributes")
+                    || message.contains("too many relationships")
+                    || message.contains("extracted text exceeds limit")
+            }
+            Error::PieceTable(message) => {
+                message.contains("extracted text exceeds limit")
+                    || message.contains("exceeds limit")
+            }
+            Error::Render(message) => {
+                self.is_export_output_limit_exceeded()
+                    || message.contains("rendered page count")
+                    || message.contains("PDF output")
+                    || message.contains("table nesting exceeds")
+                    || message.contains("page scene exceeds")
+                    || message.contains("page scene state depth exceeds")
+            }
+            Error::NotOle2
+            | Error::Cfb(_)
+            | Error::MissingStream(_)
+            | Error::Fib(_)
+            | Error::Encrypted { .. }
+            | Error::UnsupportedVersion(_)
+            | Error::NoText => false,
+        }
+    }
+
+    /// Return `true` when this error was returned by a bounded Markdown or HTML
+    /// export exceeding its configured UTF-8 output byte limit.
+    pub fn is_export_output_limit_exceeded(&self) -> bool {
+        matches!(
+            self,
+            Error::Render(message)
+                if (message.starts_with("Markdown export ")
+                    || message.starts_with("HTML export "))
+                    && message.contains("exceeds the configured")
+        )
+    }
 }
 
 /// Convenience alias.

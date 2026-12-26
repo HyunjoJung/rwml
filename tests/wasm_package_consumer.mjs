@@ -31,7 +31,8 @@ assert.deepEqual(installed.sort(byPath), [...inventory.files].sort(byPath), "Pac
 const requireConsumer = createRequire(resolve(consumer, "package.json"));
 const wasm = requireConsumer("rwml-wasm");
 assert.equal(wasm.maxInputBytes(), 32 * 1024 * 1024);
-for (const name of ["extractText", "toMarkdown", "toHtml", "reportJson"]) assert.equal(typeof wasm[name], "function");
+assert.equal(wasm.maxExportOutputBytes(), 16 * 1024 * 1024);
+for (const name of ["extractText", "toMarkdown", "toHtml", "reportJson", "maxInputBytes", "maxExportOutputBytes"]) assert.equal(typeof wasm[name], "function");
 // This licensed real-producer fixture has three PNG parts occurring five times.
 const imageFixture = new URL("../corpus/public/vendored/python-docx/having-images.docx", import.meta.url);
 const markdown = wasm.toMarkdown(new Uint8Array(await readFile(imageFixture)));
@@ -51,20 +52,22 @@ const scratch = await mkdtemp(resolve(scratchRoot, "rwml-typecheck-"));
 try {
   // Resolve the installed package by name without writing to its consumer tree.
   await symlink(resolve(consumer, "node_modules"), resolve(scratch, "node_modules"), process.platform === "win32" ? "junction" : "dir");
-  const nodeSource = `import { extractText, toMarkdown, toHtml, reportJson, maxInputBytes, type RwmlErrorObject } from "rwml-wasm";
+  const nodeSource = `import { extractText, toMarkdown, toHtml, reportJson, maxInputBytes, maxExportOutputBytes, type RwmlErrorObject } from "rwml-wasm";
 const data = new Uint8Array();
 const results: string[] = [extractText(data), toMarkdown(data), toHtml(data), reportJson(data)];
 const limit: number = maxInputBytes();
+const exportLimit: number = maxExportOutputBytes();
 declare const failure: RwmlErrorObject;
 const kind: string = failure.kind;
-void [results, limit, kind];\n`;
-  const browserSource = `import init, { extractText, type RwmlErrorObject } from "rwml-wasm";
+void [results, limit, exportLimit, kind];\n`;
+  const browserSource = `import init, { extractText, maxExportOutputBytes, type RwmlErrorObject } from "rwml-wasm";
 import initWeb, { toMarkdown, toHtml, reportJson, maxInputBytes } from "rwml-wasm/web";
 await init(); await initWeb();
 const values: string[] = [extractText(new Uint8Array()), toMarkdown(new Uint8Array()), toHtml(new Uint8Array()), reportJson(new Uint8Array())];
 const limit: number = maxInputBytes();
+const exportLimit: number = maxExportOutputBytes();
 declare const failure: RwmlErrorObject;
-void [values, limit, failure.location];\n`;
+void [values, limit, exportLimit, failure.location];\n`;
   for (const [name, source, options] of [
     ["node", nodeSource, { module: "NodeNext", moduleResolution: "NodeNext" }],
     ["browser", browserSource, { module: "ESNext", moduleResolution: "Bundler", customConditions: ["browser"] }],
@@ -76,11 +79,11 @@ void [values, limit, failure.location];\n`;
     assert.equal(checked.status, 0, checked.stdout + checked.stderr + String(checked.error || ""));
   }
   const webEntry = resolve(scratch, "web-entry.mjs");
-  await writeFile(webEntry, 'import init, { maxInputBytes } from "rwml-wasm"; if (typeof init !== "function" || typeof maxInputBytes !== "function") throw new Error("browser export condition not selected");\n');
+  await writeFile(webEntry, 'import init, { maxInputBytes, maxExportOutputBytes } from "rwml-wasm"; if (typeof init !== "function" || typeof maxInputBytes !== "function" || typeof maxExportOutputBytes !== "function") throw new Error("browser export condition not selected");\n');
   const checked = spawnSync(process.execPath, ["--conditions=browser", webEntry], { cwd: consumer, encoding: "utf8", timeout: 30_000 });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr + String(checked.error || ""));
   const nodeEntry = resolve(scratch, "node-entry.mjs");
-  await writeFile(nodeEntry, 'import { extractText, toMarkdown, toHtml, reportJson, maxInputBytes } from "rwml-wasm"; import { createRequire } from "node:module"; const common = createRequire(import.meta.url)("rwml-wasm"); for (const [name, value] of Object.entries({extractText, toMarkdown, toHtml, reportJson, maxInputBytes})) { if (common[name] !== value) throw new Error("ESM and CJS exports differ: " + name); }\n');
+  await writeFile(nodeEntry, 'import { extractText, toMarkdown, toHtml, reportJson, maxInputBytes, maxExportOutputBytes } from "rwml-wasm"; import { createRequire } from "node:module"; const common = createRequire(import.meta.url)("rwml-wasm"); for (const [name, value] of Object.entries({extractText, toMarkdown, toHtml, reportJson, maxInputBytes, maxExportOutputBytes})) { if (common[name] !== value) throw new Error("ESM and CJS exports differ: " + name); }\n');
   const nodeChecked = spawnSync(process.execPath, [nodeEntry], { cwd: consumer, encoding: "utf8", timeout: 30_000 });
   assert.equal(nodeChecked.status, 0, nodeChecked.stdout + nodeChecked.stderr + String(nodeChecked.error || ""));
   const metadata = JSON.parse(await readFile(resolve(consumer, "node_modules/rwml-wasm/package.json"), "utf8"));
