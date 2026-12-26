@@ -7,18 +7,34 @@
 //! cargo run -p rwml --example convert -- file.docx txt
 //! ```
 
-fn main() {
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
-    let path = args
-        .next()
-        .expect("usage: convert <file.doc|.docx> [md|html|txt]");
+    let Some(path) = args.next() else {
+        eprintln!("usage: convert <file.doc|.docx> [md|html|txt]");
+        return ExitCode::from(64);
+    };
     let fmt = args.next().unwrap_or_else(|| "md".to_string());
-    let bytes = std::fs::read(&path).expect("read file");
-    let doc = rwml::Document::open(&bytes).expect("parse Word document");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("read {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let doc = match rwml::Document::open(&bytes) {
+        Ok(doc) => doc,
+        Err(err) => {
+            eprintln!("parse {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
     let out = match fmt.as_str() {
         "html" => doc.to_html(),
         "txt" => doc.text(),
         _ => doc.to_markdown(),
     };
     println!("{out}");
+    ExitCode::SUCCESS
 }

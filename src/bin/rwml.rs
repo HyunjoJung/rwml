@@ -1,3 +1,5 @@
+//! Command-line interface for extracting, converting, diagnosing, and rendering Word documents.
+
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

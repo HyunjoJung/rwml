@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 //! Bundled OFL font subsets for rwml's PDF renderer.
 //!
 //! The bundled faces are regular-weight Noto Sans KR, Noto Sans Arabic, and

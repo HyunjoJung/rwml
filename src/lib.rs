@@ -32,9 +32,8 @@
 //!   and [`Document::to_html`]. Built lazily, so the flat path never pays for it.
 //!
 //! Parsing **untrusted input** is panic-free / bounds-checked: a malformed or hostile
-//! `.doc`/`.docx` yields [`Error`], never a crash. (The only `expect` is on the crate's
-//! own compiled-in blank template behind the infallible [`Document::new`]/[`Default`];
-//! use [`Document::try_new`] for a `Result` instead of that build-invariant panic.)
+//! `.doc`/`.docx` yields [`Error`], never a crash. Use [`Document::try_new`] when you
+//! want an explicit `Result` when opening the bundled blank template.
 //!
 //! ---
 //! `rwml` (from WordprocessingML) is an independent project, not affiliated with or
@@ -43,7 +42,9 @@
 //! solely from the public [MS-DOC]/[MS-CFB]/OOXML specifications.
 
 #![forbid(unsafe_code)]
-#![warn(missing_docs, missing_debug_implementations, rust_2018_idioms)]
+#![deny(missing_docs)]
+#![warn(missing_debug_implementations, rust_2018_idioms)]
+#![cfg_attr(test, allow(clippy::unreachable))]
 
 mod annotation;
 mod assemble;
@@ -801,9 +802,8 @@ impl Document {
     /// `Document()` opens its `default.docx`. The returned document carries a full,
     /// valid OPC package, so [`Document::save`] produces an Office-openable file.
     ///
-    /// Panics only if the crate's own bundled template is corrupt (a build-time
-    /// invariant covered by tests); use [`Document::try_new`] for a non-panicking
-    /// variant. Available with the default `docx` feature.
+    /// Use [`Document::try_new`] for a fallible variant that surfaces any template-open
+    /// error explicitly. Available with the default `docx` feature.
     #[cfg(feature = "docx")]
     pub fn new() -> Self {
         Document {

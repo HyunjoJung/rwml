@@ -1,6 +1,7 @@
 #![cfg(feature = "docx")]
 //! Hostile nesting must end in a structured error or a content warning on a small
 //! stack, never in a stack overflow, a hang, or silently missing text.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Write;
 use std::time::Duration;

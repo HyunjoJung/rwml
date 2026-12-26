@@ -697,7 +697,7 @@ fn decode_dib(bmi: &[u8], bits: &[u8]) -> Option<MetafileRaster> {
                                 }
                             }
                             8 => *row.get(x)?,
-                            _ => unreachable!(),
+                            _ => return None,
                         } as usize;
                         let entry = index.checked_mul(4)?;
                         (

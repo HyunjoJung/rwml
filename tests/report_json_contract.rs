@@ -1,4 +1,5 @@
 #![cfg(feature = "docx")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
 use std::path::Path;

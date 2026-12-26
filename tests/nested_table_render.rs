@@ -1,4 +1,5 @@
 #![cfg(feature = "render")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use rwml::{try_render_pdf_with_fonts, Align, Block, Cell, DocModel, Paragraph, Row, Run, Table};
 

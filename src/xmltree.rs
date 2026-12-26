@@ -119,12 +119,13 @@ fn commit_should_fail() -> bool {
 
 /// The WordprocessingML namespace URI — used to resolve which `t` elements are real
 /// body text runs vs DrawingML text.
-pub(crate) const WML_NS: &[u8] = b"http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const WML_NS_STR: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+pub(crate) const WML_NS: &[u8] = WML_NS_STR.as_bytes();
 const MC_NS: &[u8] = b"http://schemas.openxmlformats.org/markup-compatibility/2006";
 const OOXML_REL_NS: &[u8] = b"http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
 fn wml_ns_str() -> &'static str {
-    std::str::from_utf8(WML_NS).expect("WML namespace is valid UTF-8")
+    WML_NS_STR
 }
 
 /// A `Copy` handle into an [`XmlTree`]'s arena.
@@ -624,15 +625,36 @@ fn esc_attr_into(s: &[u8], out: &mut Vec<u8>) {
 }
 
 fn escaped_text(s: &str) -> String {
-    let mut out = Vec::new();
-    esc_text_into(s.as_bytes(), &mut out);
-    String::from_utf8(out).expect("XML text escaping preserves UTF-8")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' => out.push_str("&#13;"),
+            _ if !is_xml_legal_char(c) => {}
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn escaped_attr(s: &str) -> String {
-    let mut out = Vec::new();
-    esc_attr_into(s.as_bytes(), &mut out);
-    String::from_utf8(out).expect("XML attribute escaping preserves UTF-8")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            _ if !is_xml_legal_char(c) => {}
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn wml_text_run_content_xml_with_prefix(

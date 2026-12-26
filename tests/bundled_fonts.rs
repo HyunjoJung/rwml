@@ -1,4 +1,5 @@
 #![cfg(all(feature = "render", feature = "bundled-fonts"))]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use rwml::DocBuilder;
 

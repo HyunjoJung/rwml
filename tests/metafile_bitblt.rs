@@ -1,4 +1,5 @@
 #![cfg(feature = "docx")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Write;
 
@@ -146,7 +147,7 @@ fn wmf_source_dib_blt_with_dib(function: u16, raster_operation: u32, dib: &[u8])
             put_u16le(&mut bytes, start + 18, 1);
             put_u16le(&mut bytes, start + 20, 2);
         }
-        _ => unreachable!(),
+        _ => panic!("unsupported WMF DIB function {function:#06x}"),
     }
     bytes[start + fixed_size..start + record_size].copy_from_slice(dib);
     let eof = bytes.len();

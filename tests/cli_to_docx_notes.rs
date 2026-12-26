@@ -2,6 +2,7 @@
 //! `rwml to-docx` keeps footnotes, endnotes, comments, text boxes and header
 //! stories no section uses at the end of the body, with their pictures, links
 //! and formatting. Header stories a section uses are saved as headers only.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::{Cursor, Read, Write};
 use std::process::Command;

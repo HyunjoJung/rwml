@@ -2,6 +2,7 @@
 
 //! Saved and freshly written packages record the same ZIP creating host on every
 //! platform, so their bytes do not depend on where `rwml` was built.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use rwml::{write_docx, DocModel, Document};
 
