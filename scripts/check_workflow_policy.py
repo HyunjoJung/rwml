@@ -12,10 +12,12 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_DIR = ".github/workflows"
 EXPECTED_WORKFLOWS = (
+    "binary-candidate.yml",
     "ci.yml",
     "codeql.yml",
     "fuzz.yml",
     "release.yml",
+    "render-hardening.yml",
     "render-oracle.yml",
     "wasm-package.yml",
 )
@@ -43,6 +45,9 @@ REVIEWED_ACTION_PINS: dict[str, set[tuple[str, str]]] = {
     },
     "actions/upload-artifact": {
         ("cf430e030ddbb5b0abf93d22962f4752f3646cd9", "v7.0.2"),
+    },
+    "actions/download-artifact": {
+        ("70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3", "v8.0.0"),
     },
     "Swatinem/rust-cache": {
         ("d1527c8f67ef9af357290475d4af4b0fab8f12e0", "v2.9.3"),
@@ -364,6 +369,8 @@ def audit_ci_workflow(path: Path, text: str) -> list[str]:
         "python3 scripts/check_workflow_policy.py": "workflow policy linter step",
         "python3 scripts/check_release_identity.py": "release identity gate step",
         "python3 scripts/public_hygiene_audit.py": "public hygiene audit step",
+        "python3 scripts/public_hygiene_audit.py --archive": "packaged crate hygiene archive scan",
+        "python3 scripts/generate-sbom.py": "deterministic SBOM generation step",
         "python3 scripts/check_core_package.py": "core package gate step",
         "cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked": "fuzz target compilation check",
         "EmbarkStudios/cargo-deny-action@": "cargo-deny security/license gate",
@@ -447,15 +454,79 @@ def audit_release_workflow(path: Path, text: str) -> list[str]:
     errors: list[str] = []
     triggers, trigger_errors = _workflow_trigger_names(text)
     errors.extend(f"{path}: {err}" for err in trigger_errors)
-    if triggers != {"push"}:
-        errors.append(f"{path}: release workflow must be tag-push only (got {sorted(triggers)})")
+    if triggers != {"push", "workflow_dispatch"}:
+        errors.append(
+            f"{path}: release workflow must trigger only on push tags and workflow_dispatch (got {sorted(triggers)})"
+        )
 
     active = _without_commented_lines(text)
     if "--token" in active:
         errors.append(f"{path}: release workflow must not pass tokens via --token CLI flags")
+    if "cargo info" in active:
+        errors.append(
+            f"{path}: release workflow must verify live crates.io visibility via publish_crate.py --wait-visible instead of local cargo info"
+        )
     for snippet, label in (
         ("python3 scripts/check_workflow_policy.py", "workflow policy gate"),
         ("python3 scripts/check_release_identity.py", "release identity gate"),
+        ("python3 scripts/generate-sbom.py", "deterministic SBOM generation"),
+        ("python3 scripts/compare_release_bundles.py", "two-candidate reproducibility comparison"),
+        ("python3 scripts/smoke_crate_distribution.py", "crate distribution smoke"),
+        ("--wait-visible", "live crates.io registry visibility wait"),
+        ("public_hygiene_audit.py", "public hygiene audit"),
+        ("--archive", "packaged archive hygiene audit"),
+    ):
+        if snippet not in active:
+            errors.append(f"{path}: missing {label}")
+    return errors
+
+
+def audit_wasm_package_workflow(path: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    active = _without_commented_lines(text)
+    for snippet, label in (
+        ("python3 scripts/check_wasm_package.py", "WASM bundle budget and metadata gate"),
+        ("python3 scripts/public_hygiene_audit.py --archive", "WASM tarball archive hygiene scan"),
+    ):
+        if snippet not in active:
+            errors.append(f"{path}: missing {label}")
+    return errors
+
+
+def audit_binary_candidate_workflow(path: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    triggers, trigger_errors = _workflow_trigger_names(text)
+    errors.extend(f"{path}: {err}" for err in trigger_errors)
+    for required in ("push", "pull_request", "workflow_dispatch"):
+        if required not in triggers:
+            errors.append(f"{path}: binary candidate workflow must trigger on {required}")
+    active = _without_commented_lines(text)
+    for snippet, label in (
+        ("windows-x64", "Windows x64 candidate matrix target"),
+        ("linux-x64", "Linux x64 candidate matrix target"),
+        ("macos-arm64", "macOS arm64 candidate matrix target"),
+        ("scripts/binary_candidate.py build", "native binary candidate build and verification"),
+        ("scripts/check_workflow_policy.py", "workflow policy gate"),
+    ):
+        if snippet not in active:
+            errors.append(f"{path}: missing {label}")
+    return errors
+
+
+def audit_render_hardening_workflow(path: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    triggers, trigger_errors = _workflow_trigger_names(text)
+    errors.extend(f"{path}: {err}" for err in trigger_errors)
+    for required in ("push", "pull_request", "schedule", "workflow_dispatch"):
+        if required not in triggers:
+            errors.append(f"{path}: render hardening workflow must trigger on {required}")
+    active = _without_commented_lines(text)
+    for snippet, label in (
+        ("poppler-utils", "Poppler PDF inspection tools"),
+        ("scripts/render_hardening_smoke.py", "Poppler PDF reopen and text extraction smoke"),
+        ("scripts/measure-performance.py", "Peak RSS and wall-time regression gate"),
+        ("--max-rss-mib", "Peak RSS ceiling"),
+        ("scripts/check_workflow_policy.py", "workflow policy gate"),
     ):
         if snippet not in active:
             errors.append(f"{path}: missing {label}")
@@ -492,6 +563,12 @@ def audit_repository(root: Path = ROOT) -> list[str]:
             errors.extend(audit_fuzz_workflow(rel, text))
         elif path.name == "release.yml":
             errors.extend(audit_release_workflow(rel, text))
+        elif path.name == "wasm-package.yml":
+            errors.extend(audit_wasm_package_workflow(rel, text))
+        elif path.name == "binary-candidate.yml":
+            errors.extend(audit_binary_candidate_workflow(rel, text))
+        elif path.name == "render-hardening.yml":
+            errors.extend(audit_render_hardening_workflow(rel, text))
 
     return errors
 

@@ -1,24 +1,50 @@
 name: Release
 
-# Publishes to crates.io only from an exact `v*` tag. Requires the
-# CARGO_REGISTRY_TOKEN repository secret.
+# Multi-stage reproducible release workflow:
+# - `workflow_dispatch`: verification-only candidate build, optional two-candidate
+#   reproducibility comparison (`baseline_run_id`), or read-only publication
+#   rehearsal (`rehearse_publication`). Never publishes.
+# - `push` on `v*` tags: verifies exact-SHA CI/CodeQL gates, publishes `rwml-fonts`
+#   and `rwml` to crates.io (using CARGO_REGISTRY_TOKEN), verifies live crates.io
+#   distribution and docs.rs, and creates the GitHub Release.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      baseline_run_id:
+        description: "Prior clean verification run ID to compare against"
+        required: false
+        type: string
+      rehearse_publication:
+        description: "Rehearse the exact verified publication handoff without publishing"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
+concurrency:
+  group: rwml-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  publish:
-    name: Publish to crates.io
+  verify:
+    name: Verify release candidate
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      actions: read
+      contents: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      rehearse: ${{ steps.release.outputs.rehearse }}
+      source_attempt: ${{ steps.release.outputs.source_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       # Keep rustdoc JSON compatible with the pinned cargo-semver-checks.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
         with:
@@ -45,15 +71,22 @@ jobs:
             'import docx, pymupdf, PIL; assert docx.__version__ == "1.2.0"; assert pymupdf.__version__ == "1.28.2"; assert PIL.__version__ == "12.3.0"'
 
       - name: Verify release identity
+        id: release
+        env:
+          REQUEST_REHEARSAL: ${{ github.event_name == 'workflow_dispatch' && toJSON(inputs.rehearse_publication) || 'false' }}
+          BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
         run: |
-          if [[ "$GITHUB_REF_TYPE" != "tag" ]] || [[ "$GITHUB_REF_NAME" != v* ]]; then
-            echo "release workflow must run from a v* tag (got $GITHUB_REF)" >&2
-            exit 1
-          fi
-          tag_commit=$(git rev-list -n 1 "$GITHUB_REF_NAME")
-          if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
-            echo "tag $GITHUB_REF_NAME does not point at workflow revision $GITHUB_SHA" >&2
-            exit 1
+          set -euo pipefail
+          case "$REQUEST_REHEARSAL" in
+            true|false) ;;
+            *) echo "rehearsal input must be a boolean" >&2; exit 1 ;;
+          esac
+          if [[ "$REQUEST_REHEARSAL" == "true" ]]; then
+            test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+            test -z "$BASELINE_RUN_ID" || {
+              echo "rehearsal and baseline comparison are mutually exclusive" >&2
+              exit 1
+            }
           fi
           git fetch origin main:refs/remotes/origin/main
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
@@ -66,11 +99,27 @@ jobs:
           fi
           crate_version=$(cargo metadata --no-deps --format-version 1 \
             | python3 -c "import sys,json;print(json.load(sys.stdin)['packages'][0]['version'])")
-          if [[ "$GITHUB_REF_NAME" != "v${crate_version}" ]]; then
-            echo "tag $GITHUB_REF_NAME does not match Cargo version ${crate_version}" >&2
-            exit 1
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            if [[ "$GITHUB_REF_TYPE" != "tag" ]] || [[ "$GITHUB_REF_NAME" != v* ]]; then
+              echo "release workflow must run from a v* tag (got $GITHUB_REF)" >&2
+              exit 1
+            fi
+            tag_commit=$(git rev-list -n 1 "$GITHUB_REF_NAME")
+            if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+              echo "tag $GITHUB_REF_NAME does not point at workflow revision $GITHUB_SHA" >&2
+              exit 1
+            fi
+            if [[ "$GITHUB_REF_NAME" != "v${crate_version}" ]]; then
+              echo "tag $GITHUB_REF_NAME does not match Cargo version ${crate_version}" >&2
+              exit 1
+            fi
+          else
+            echo "workflow_dispatch is verification-only; no publish will run"
           fi
           echo "RWML_VERSION=${crate_version}" >> "$GITHUB_ENV"
+          echo "version=${crate_version}" >> "$GITHUB_OUTPUT"
+          echo "rehearse=${REQUEST_REHEARSAL}" >> "$GITHUB_OUTPUT"
+          echo "source_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
 
       # Runs before anything is published: a missing or undated changelog section
       # must stop the release, not leave published crates without release notes.
@@ -137,11 +186,245 @@ jobs:
             --min-scored 3 --max-scored 3 --min-lo-scored 3 --max-lo-scored 3 \
             --output "$evidence_dir/extract-benchmark.json"
           python3 -m json.tool "$evidence_dir/extract-benchmark.json" > /dev/null
+          cargo build --release --locked --bin rwml
+          python3 scripts/measure-performance.py \
+            --bin target/release/rwml \
+            --operation diagnose \
+            --case comments=corpus/public/synthetic/comments.docx \
+            --case kitchen-sink=corpus/public/synthetic/kitchen_sink.docx \
+            --repeat 3 --max-seconds 2 --max-rss-mib 128 \
+            --output "$evidence_dir/release-performance-diagnose.json"
+          python3 scripts/generate-sbom.py \
+            --manifest-path Cargo.toml \
+            --manifest-path bindings/wasm/Cargo.toml \
+            --output "$evidence_dir/rwml-sbom.cdx.json"
+          python3 -m json.tool "$evidence_dir/rwml-sbom.cdx.json" > /dev/null
 
-      - name: Publish bundled font crate dependency
+      - name: Package candidate crates, audit archives, and smoke distribution
+        run: |
+          set -euo pipefail
+          evidence_dir="$RUNNER_TEMP/rwml-release-evidence"
+          candidate_dir="$RUNNER_TEMP/rwml-candidate-assets"
+          mkdir -p target/release-evidence "$candidate_dir"
+          cargo package --locked --config 'patch.crates-io.rwml-fonts.path="rwml-fonts"'
+          python3 scripts/check_core_package.py "target/package/rwml-${RWML_VERSION}.crate"
+          python3 scripts/public_hygiene_audit.py \
+            --archive "target/package/rwml-${RWML_VERSION}.crate" \
+            --archive "rwml-fonts/target/package/rwml-fonts-${RWML_VERSION}.crate"
+          python3 scripts/smoke_crate_distribution.py \
+            --crate "target/package/rwml-${RWML_VERSION}.crate" \
+            --fonts-crate "rwml-fonts/target/package/rwml-fonts-${RWML_VERSION}.crate" \
+            --write-report "$evidence_dir/rwml-crate-distribution-smoke.json"
+          install -m 0644 "$evidence_dir/render-validation.json" target/release-evidence/render-validation.json
+          install -m 0644 "$evidence_dir/extract-benchmark.json" target/release-evidence/extract-benchmark.json
+          install -m 0644 "$evidence_dir/rwml-sbom.cdx.json" target/release-evidence/rwml-sbom.cdx.json
+          install -m 0644 "$evidence_dir/release-performance-diagnose.json" target/release-evidence/release-performance-diagnose.json
+          install -m 0644 "$evidence_dir/rwml-crate-distribution-smoke.json" target/release-evidence/rwml-crate-distribution-smoke.json
+          python3 scripts/public_hygiene_audit.py --json > target/release-evidence/public-hygiene.json
+          python3 scripts/release_manifest.py \
+            --version "$RWML_VERSION" \
+            --git-rev "$GITHUB_SHA" \
+            --release-policy public-release \
+            --enforce-policy-inputs \
+            --hygiene-report target/release-evidence/public-hygiene.json \
+            --validation-report target/release-evidence/render-validation.json \
+            --benchmark-report target/release-evidence/extract-benchmark.json \
+            --corpus-manifest corpus/public/MANIFEST.tsv \
+            --corpus-manifest corpus/public/RENDER_MANIFEST.tsv \
+            --output target/release-evidence/rwml-release-manifest.json \
+            "target/package/rwml-${RWML_VERSION}.crate" \
+            "rwml-fonts/target/package/rwml-fonts-${RWML_VERSION}.crate" \
+            target/release-evidence/rwml-sbom.cdx.json \
+            target/release-evidence/release-performance-diagnose.json \
+            target/release-evidence/rwml-crate-distribution-smoke.json
+          for asset in \
+            "target/package/rwml-${RWML_VERSION}.crate" \
+            "rwml-fonts/target/package/rwml-fonts-${RWML_VERSION}.crate" \
+            target/release-evidence/public-hygiene.json \
+            target/release-evidence/render-validation.json \
+            target/release-evidence/extract-benchmark.json \
+            target/release-evidence/rwml-sbom.cdx.json \
+            target/release-evidence/release-performance-diagnose.json \
+            target/release-evidence/rwml-crate-distribution-smoke.json \
+            target/release-evidence/rwml-release-manifest.json \
+            "$RUNNER_TEMP/rwml-release-notes.md"; do
+            install -m 0644 "$asset" "$candidate_dir/"
+          done
+          sha256sum "$candidate_dir"/*
+
+      - name: Upload verified candidate bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-${{ steps.release.outputs.version }}-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rwml-candidate-assets/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Compare clean release candidates
+        if: github.event_name == 'workflow_dispatch' && inputs.baseline_run_id != ''
+        env:
+          BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          baseline_run_id="$BASELINE_RUN_ID"
+          [[ "$baseline_run_id" =~ ^[0-9]+$ ]] || {
+            echo "baseline_run_id must be a numeric GitHub Actions run ID" >&2
+            exit 1
+          }
+          baseline_sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$baseline_run_id" --jq .head_sha)
+          baseline_event=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$baseline_run_id" --jq .event)
+          baseline_conclusion=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$baseline_run_id" --jq .conclusion)
+          baseline_path=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$baseline_run_id" --jq .path)
+          baseline_attempt=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$baseline_run_id" --jq .run_attempt)
+          [[ "$baseline_sha" == "$GITHUB_SHA" ]] || {
+            echo "baseline run $baseline_run_id targets $baseline_sha, not $GITHUB_SHA" >&2
+            exit 1
+          }
+          [[ "$baseline_event" == "workflow_dispatch" && \
+            "$baseline_conclusion" == "success" && \
+            "$baseline_path" == ".github/workflows/release.yml" ]] || {
+            echo "baseline must be a successful verification-only Release workflow run" >&2
+            exit 1
+          }
+          mkdir -p target/baseline-release target/reproducibility
+          gh run download "$baseline_run_id" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name "rwml-${RWML_VERSION}-candidate-${baseline_attempt}" \
+            --dir target/baseline-release
+          python3 scripts/compare_release_bundles.py \
+            target/baseline-release "$RUNNER_TEMP/rwml-candidate-assets" \
+            --output target/reproducibility/rwml-release-reproducibility.json
+
+      - name: Upload reproducibility comparison
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.baseline_run_id != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-${{ steps.release.outputs.version }}-reproducibility-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/reproducibility/rwml-release-reproducibility.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Require successful exact-SHA CI and CodeQL runs
+        if: github.event_name == 'push' || steps.release.outputs.rehearse == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          require_successful_push() {
+            local workflow_file="$1"
+            local expected_path="$2"
+            local label="$3"
+            local selected=""
+            mapfile -t runs < <(gh run list \
+              --repo "$GITHUB_REPOSITORY" \
+              --workflow "$workflow_file" \
+              --commit "$GITHUB_SHA" \
+              --status success \
+              --limit 100 \
+              --json databaseId,conclusion,event,headSha \
+              --jq '.[] | [.databaseId, .headSha, .conclusion, .event] | @tsv')
+            for row in "${runs[@]}"; do
+              IFS=$'\t' read -r run_id head_sha conclusion event <<< "$row"
+              [[ "$head_sha" == "$GITHUB_SHA" && \
+                "$conclusion" == "success" && "$event" == "push" ]] || continue
+              run_path=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .path)
+              [[ "$run_path" == "$expected_path" ]] || continue
+              selected="$run_id"
+              break
+            done
+            [[ -n "$selected" ]] || {
+              echo "$label has no successful push run for exact SHA $GITHUB_SHA" >&2
+              exit 1
+            }
+            echo "$label exact-SHA gate passed in run $selected"
+          }
+          require_successful_push ci.yml .github/workflows/ci.yml CI
+          require_successful_push codeql.yml .github/workflows/codeql.yml CodeQL
+
+      # rust-cache v2 misclassifies transient package/semver `tests/` trees
+      # during post-save cleanup: https://github.com/Swatinem/rust-cache/issues/193
+      - name: Remove transient Cargo sources before cache save
+        if: always()
+        run: rm -rf -- target/package target/semver-checks target/semver-locked
+
+  rehearse:
+    name: Rehearse publication handoff (read-only)
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && needs.verify.outputs.rehearse == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    env:
+      RWML_VERSION: ${{ needs.verify.outputs.version }}
+      SOURCE_ATTEMPT: ${{ needs.verify.outputs.source_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: "1.92.0"
+      - name: Download verified candidate bundle
+        uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: rwml-${{ needs.verify.outputs.version }}-candidate-${{ needs.verify.outputs.source_attempt }}
+          path: target/rehearsal-bundle
+      - name: Rehearse handoff verification without publishing
+        run: |
+          set -euo pipefail
+          python3 scripts/check_core_package.py "target/rehearsal-bundle/rwml-${RWML_VERSION}.crate"
+          python3 scripts/public_hygiene_audit.py \
+            --archive "target/rehearsal-bundle/rwml-${RWML_VERSION}.crate" \
+            --archive "target/rehearsal-bundle/rwml-fonts-${RWML_VERSION}.crate"
+          python3 scripts/smoke_crate_distribution.py \
+            --crate "target/rehearsal-bundle/rwml-${RWML_VERSION}.crate" \
+            --fonts-crate "target/rehearsal-bundle/rwml-fonts-${RWML_VERSION}.crate" \
+            --write-report target/rehearsal-receipt.json
+      - name: Upload rehearsal receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-${{ needs.verify.outputs.version }}-rehearsal-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/rehearsal-receipt.json
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish to crates.io
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: write
+    env:
+      RWML_VERSION: ${{ needs.verify.outputs.version }}
+      SOURCE_ATTEMPT: ${{ needs.verify.outputs.source_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: "1.92.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Download verified candidate evidence
+        uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: rwml-${{ needs.verify.outputs.version }}-candidate-${{ needs.verify.outputs.source_attempt }}
+          path: ${{ runner.temp }}/rwml-release-evidence
+      - name: Package and publish bundled font crate dependency
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
+          set -euo pipefail
           font_version=$(cargo metadata --manifest-path rwml-fonts/Cargo.toml \
             --no-deps --format-version 1 \
             | python3 -c "import sys,json;print(json.load(sys.stdin)['packages'][0]['version'])")
@@ -149,6 +432,9 @@ jobs:
             echo "rwml-fonts ${font_version} does not match rwml ${RWML_VERSION}" >&2
             exit 1
           fi
+          cargo package --manifest-path rwml-fonts/Cargo.toml
+          python3 scripts/public_hygiene_audit.py \
+            --archive "rwml-fonts/target/package/rwml-fonts-${font_version}.crate"
           python3 scripts/publish_crate.py \
             --name rwml-fonts \
             --version "$font_version" \
@@ -157,19 +443,19 @@ jobs:
 
       - name: Package main crate
         run: |
-          registry_visible=false
-          for attempt in {1..12}; do
-            if cargo info "rwml-fonts@${RWML_VERSION}" >/dev/null 2>&1; then
-              registry_visible=true
-              break
-            fi
-            sleep 10
-          done
-          if [[ "$registry_visible" != true ]]; then
-            echo "rwml-fonts ${RWML_VERSION} did not become registry-visible" >&2
-            exit 1
-          fi
+          set -euo pipefail
+          python3 scripts/publish_crate.py \
+            --name rwml-fonts \
+            --version "$RWML_VERSION" \
+            --artifact "rwml-fonts/target/package/rwml-fonts-${RWML_VERSION}.crate" \
+            --wait-visible \
+            --poll-attempts 18 \
+            --poll-interval 10
           cargo package
+          python3 scripts/check_core_package.py "target/package/rwml-${RWML_VERSION}.crate"
+          python3 scripts/public_hygiene_audit.py \
+            --archive "target/package/rwml-${RWML_VERSION}.crate" \
+            --archive "rwml-fonts/target/package/rwml-fonts-${RWML_VERSION}.crate"
 
       - name: Verify main crate registry identity
         run: |
@@ -181,17 +467,26 @@ jobs:
 
       - name: Generate release manifest
         run: |
+          set -euo pipefail
           assets_dir="$RUNNER_TEMP/rwml-release-assets"
           mkdir -p target/release-evidence "$assets_dir"
           install -m 0644 "$RUNNER_TEMP/rwml-release-evidence/render-validation.json" \
             target/release-evidence/render-validation.json
           install -m 0644 "$RUNNER_TEMP/rwml-release-evidence/extract-benchmark.json" \
             target/release-evidence/extract-benchmark.json
+          install -m 0644 "$RUNNER_TEMP/rwml-release-evidence/rwml-sbom.cdx.json" \
+            target/release-evidence/rwml-sbom.cdx.json
+          install -m 0644 "$RUNNER_TEMP/rwml-release-evidence/release-performance-diagnose.json" \
+            target/release-evidence/release-performance-diagnose.json
+          install -m 0644 "$RUNNER_TEMP/rwml-release-evidence/rwml-release-notes.md" \
+            "$RUNNER_TEMP/rwml-release-notes.md"
           python3 scripts/public_hygiene_audit.py --json > target/release-evidence/public-hygiene.json
           for report in \
             target/release-evidence/public-hygiene.json \
             target/release-evidence/render-validation.json \
-            target/release-evidence/extract-benchmark.json; do
+            target/release-evidence/extract-benchmark.json \
+            target/release-evidence/rwml-sbom.cdx.json \
+            target/release-evidence/release-performance-diagnose.json; do
             if [[ ! -s "$report" ]]; then
               echo "release evidence is empty: $report" >&2
               exit 1
@@ -209,8 +504,10 @@ jobs:
             --corpus-manifest corpus/public/MANIFEST.tsv \
             --corpus-manifest corpus/public/RENDER_MANIFEST.tsv \
             --output target/release-evidence/rwml-release-manifest.json \
-            target/package/rwml-${RWML_VERSION}.crate \
-            rwml-fonts/target/package/rwml-fonts-${RWML_VERSION}.crate
+            "target/package/rwml-${RWML_VERSION}.crate" \
+            "rwml-fonts/target/package/rwml-fonts-${RWML_VERSION}.crate" \
+            target/release-evidence/rwml-sbom.cdx.json \
+            target/release-evidence/release-performance-diagnose.json
           python3 -m json.tool target/release-evidence/rwml-release-manifest.json > /dev/null
           release_assets=(
             "target/package/rwml-${RWML_VERSION}.crate"
@@ -218,6 +515,8 @@ jobs:
             "target/release-evidence/public-hygiene.json"
             "target/release-evidence/render-validation.json"
             "target/release-evidence/extract-benchmark.json"
+            "target/release-evidence/rwml-sbom.cdx.json"
+            "target/release-evidence/release-performance-diagnose.json"
             "target/release-evidence/rwml-release-manifest.json"
           )
           for asset in "${release_assets[@]}"; do
@@ -234,6 +533,8 @@ jobs:
             ${{ runner.temp }}/rwml-release-assets/rwml-release-manifest.json
             ${{ runner.temp }}/rwml-release-assets/render-validation.json
             ${{ runner.temp }}/rwml-release-assets/extract-benchmark.json
+            ${{ runner.temp }}/rwml-release-assets/rwml-sbom.cdx.json
+            ${{ runner.temp }}/rwml-release-assets/release-performance-diagnose.json
             ${{ runner.temp }}/rwml-release-assets/rwml-${{ env.RWML_VERSION }}.crate
             ${{ runner.temp }}/rwml-release-assets/rwml-fonts-${{ env.RWML_VERSION }}.crate
           if-no-files-found: error
@@ -249,6 +550,54 @@ jobs:
             --version "$RWML_VERSION" \
             --artifact "target/package/rwml-${RWML_VERSION}.crate"
 
+      - name: Verify published crates.io distribution and docs.rs
+        run: |
+          set -euo pipefail
+          python3 scripts/publish_crate.py \
+            --name rwml \
+            --version "$RWML_VERSION" \
+            --artifact "target/package/rwml-${RWML_VERSION}.crate" \
+            --wait-visible \
+            --poll-attempts 18 \
+            --poll-interval 10
+          smoke_passed=false
+          for attempt in $(seq 1 12); do
+            if python3 scripts/smoke_crate_distribution.py \
+              --registry-version "$RWML_VERSION" \
+              --write-report "$RUNNER_TEMP/rwml-release-assets/rwml-crates-io-smoke.json"; then
+              smoke_passed=true
+              break
+            fi
+            sleep 10
+          done
+          [[ "$smoke_passed" == "true" ]] || {
+            echo "published rwml ${RWML_VERSION} crates.io smoke failed" >&2
+            exit 1
+          }
+          docs_ready=false
+          for attempt in $(seq 1 30); do
+            status=$(curl --retry 3 --retry-all-errors -sS -o /dev/null \
+              -w "%{http_code}" "https://docs.rs/rwml/${RWML_VERSION}/rwml/")
+            if [[ "$status" == "200" ]]; then
+              docs_ready=true
+              break
+            fi
+            sleep 20
+          done
+          [[ "$docs_ready" == "true" ]] || {
+            echo "docs.rs did not publish rwml ${RWML_VERSION} within the verification window" >&2
+            exit 1
+          }
+
+      - name: Upload published crates.io smoke evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-${{ env.RWML_VERSION }}-crates-io-smoke-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rwml-release-assets/rwml-crates-io-smoke.json
+          if-no-files-found: warn
+          retention-days: 30
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -260,6 +609,8 @@ jobs:
             "$assets_dir/public-hygiene.json"
             "$assets_dir/render-validation.json"
             "$assets_dir/extract-benchmark.json"
+            "$assets_dir/rwml-sbom.cdx.json"
+            "$assets_dir/release-performance-diagnose.json"
             "$assets_dir/rwml-release-manifest.json"
           )
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then

@@ -147,7 +147,9 @@ class CiWorkflowTests(unittest.TestCase):
             "cargo test --doc --all-features --locked",
             'RUSTDOCFLAGS: "-D warnings"',
             "cargo doc --no-deps --all-features --locked",
+            "python3 scripts/generate-sbom.py",
             "python3 scripts/check_core_package.py",
+            "python3 scripts/public_hygiene_audit.py --archive",
         ]:
             self.assertIn(expected, check_job)
 

@@ -271,6 +271,69 @@ class PublishCrateTests(unittest.TestCase):
                         "rwml", "0.1.1", artifact, None, poll_attempts=2, poll_interval=0
                     )
 
+    def test_sparse_index_path_follows_cargo_layout(self):
+        self.assertEqual(publish_crate.sparse_index_path("a"), "1/a")
+        self.assertEqual(publish_crate.sparse_index_path("ab"), "2/ab")
+        self.assertEqual(publish_crate.sparse_index_path("abc"), "3/a/abc")
+        self.assertEqual(publish_crate.sparse_index_path("rwml"), "rw/ml/rwml")
+        self.assertEqual(
+            publish_crate.sparse_index_path("rwml-fonts"), "rw/ml/rwml-fonts"
+        )
+
+    def test_wait_for_registry_visibility_checks_both_api_and_sparse_index(self):
+        with tempfile.TemporaryDirectory() as root:
+            artifact, checksum = self.artifact(root)
+            index_line = (
+                json.dumps(
+                    {
+                        "name": "rwml-fonts",
+                        "vers": "0.1.8",
+                        "cksum": checksum,
+                        "yanked": False,
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+            responses = [
+                self.response(checksum),
+                missing_version(),
+                self.response(checksum),
+                FakeResponse(index_line),
+            ]
+            with mock.patch.object(
+                publish_crate.request, "urlopen", side_effect=responses
+            ), mock.patch.object(publish_crate.time, "sleep"):
+                with redirect_stdout(io.StringIO()):
+                    seen = publish_crate.wait_for_registry_visibility(
+                        "rwml-fonts", "0.1.8", artifact, attempts=2, interval=0
+                    )
+
+        self.assertEqual(seen, checksum)
+
+    def test_wait_for_registry_visibility_rejects_mismatched_sparse_index_checksum(self):
+        with tempfile.TemporaryDirectory() as root:
+            artifact, checksum = self.artifact(root)
+            bad_index = (
+                json.dumps(
+                    {
+                        "name": "rwml-fonts",
+                        "vers": "0.1.8",
+                        "cksum": "f" * 64,
+                        "yanked": False,
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+            with mock.patch.object(
+                publish_crate.request,
+                "urlopen",
+                side_effect=[self.response(checksum), FakeResponse(bad_index)],
+            ):
+                with self.assertRaisesRegex(publish_crate.PublishError, "does not match"):
+                    publish_crate.wait_for_registry_visibility(
+                        "rwml-fonts", "0.1.8", artifact, attempts=2, interval=0
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

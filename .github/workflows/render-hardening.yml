@@ -1,0 +1,149 @@
+name: Render Hardening
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - ".github/workflows/render-hardening.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/**"
+      - "rwml-fonts/**"
+      - "corpus/public/**"
+      - "scripts/binary_process.py"
+      - "scripts/check_workflow_policy.py"
+      - "scripts/measure-performance.py"
+      - "scripts/render_hardening_smoke.py"
+      - "tests/fixed_font_pdf.rs"
+      - "tests/bundled_fonts.rs"
+      - "tests/performance.rs"
+      - "tests/test_measure_performance.py"
+      - "tests/test_render_hardening_smoke.py"
+  schedule:
+    - cron: "30 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-hardening-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RENDER_RUST_VERSION: "1.92.0"
+
+jobs:
+  pdf:
+    name: Poppler PDF reopen and text extraction smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify exact source revision
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RENDER_RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Enforce hosted workflow policy
+        run: python3 scripts/check_workflow_policy.py
+      - name: Install fontconfig and Poppler PDF inspection tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev pkg-config poppler-utils
+          pdfinfo -v 2>&1 | head -n 1
+          pdftotext -v 2>&1 | head -n 1
+      - name: Test fixed-font and bundled-font PDF rendering
+        run: cargo test --locked --features bundled-fonts --test fixed_font_pdf --test bundled_fonts
+      - name: Build bundled-fonts rwml CLI
+        run: cargo build --release --locked --features bundled-fonts --bin rwml
+      - name: Reopen deterministic PDFs with Poppler and verify text extraction
+        run: |
+          python3 scripts/render_hardening_smoke.py \
+            --bin target/release/rwml \
+            --output target/render-hardening-pdf.json
+          python3 -m json.tool target/render-hardening-pdf.json > /dev/null
+      - name: Upload Poppler PDF verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: render-hardening-pdf-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/render-hardening-pdf.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  performance:
+    name: Render and CLI Peak RSS / wall-time gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify exact source revision
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RENDER_RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Enforce hosted workflow policy and test performance tooling
+        run: |
+          python3 scripts/check_workflow_policy.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
+            tests/test_measure_performance.py \
+            tests/test_render_hardening_smoke.py
+      - name: Install fontconfig for bundled-fonts renderer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev pkg-config
+      - name: Build release rwml CLI with bundled fonts
+        run: cargo build --release --locked --features bundled-fonts --bin rwml
+      - name: Enforce CLI diagnose wall-time and Peak RSS budgets
+        run: |
+          python3 scripts/measure-performance.py \
+            --bin target/release/rwml \
+            --operation diagnose \
+            --case comments=corpus/public/synthetic/comments.docx \
+            --case kitchen-sink=corpus/public/synthetic/kitchen_sink.docx \
+            --repeat 3 --max-seconds 2 --max-rss-mib 128 \
+            --output target/render-performance-diagnose.json
+      - name: Enforce CLI to-docx wall-time and Peak RSS budgets
+        run: |
+          python3 scripts/measure-performance.py \
+            --bin target/release/rwml \
+            --operation to-docx \
+            --case kitchen-sink=corpus/public/synthetic/kitchen_sink.docx \
+            --repeat 3 --max-seconds 3 --max-rss-mib 192 \
+            --output target/render-performance-to-docx.json
+      - name: Enforce PDF renderer wall-time and Peak RSS budgets
+        run: |
+          python3 scripts/measure-performance.py \
+            --bin target/release/rwml \
+            --operation to-pdf \
+            --case comments=corpus/public/synthetic/comments.docx \
+            --case kitchen-sink=corpus/public/synthetic/kitchen_sink.docx \
+            --repeat 3 --max-seconds 10 --max-rss-mib 512 \
+            --output target/render-performance-pdf.json
+      - name: Run release-mode corpus throughput smoke
+        run: cargo test --release --test performance --locked -- --ignored --nocapture
+      - name: Upload render performance and RSS evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: render-performance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/render-performance-*.json
+          if-no-files-found: warn
+          retention-days: 14
