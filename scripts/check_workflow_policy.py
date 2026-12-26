@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""Enforce GitHub Actions SHA pinning, least-privilege permissions, and workflow integrity."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import re
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW_DIR = ".github/workflows"
+EXPECTED_WORKFLOWS = (
+    "ci.yml",
+    "codeql.yml",
+    "fuzz.yml",
+    "release.yml",
+    "render-oracle.yml",
+    "wasm-package.yml",
+)
+
+ACTION_RE = re.compile(
+    r"^\s*(?:-\s*)?uses:\s*[\"']?(?P<spec>[^\s\"'#]+)[\"']?"
+    r"(?:\s+#\s*(?P<comment>.+?))?\s*$"
+)
+FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
+REMOTE_ACTION_RE = re.compile(r"[^/\s]+/[^@\s]+@.+")
+
+FUZZ_NIGHTLY_VERSION = "nightly-2026-12-15"
+CARGO_FUZZ_VERSION = "0.13.2"
+FUZZ_TARGETS = ("parse", "author", "edit", "field", "render")
+
+REVIEWED_ACTION_PINS: dict[str, set[tuple[str, str]]] = {
+    "actions/checkout": {
+        ("3d3c42e5aac5ba805825da76410c181273ba90b1", "v7.0.1"),
+    },
+    "actions/setup-python": {
+        ("6d4fd22b20465ccc0f7354476588e8df7c9ca0e0", "v7.1.0"),
+    },
+    "actions/setup-node": {
+        ("820762786026740c76f36085b0efc47a31fe5020", "v7.0.0"),
+    },
+    "actions/upload-artifact": {
+        ("cf430e030ddbb5b0abf93d22962f4752f3646cd9", "v7.0.2"),
+    },
+    "Swatinem/rust-cache": {
+        ("d1527c8f67ef9af357290475d4af4b0fab8f12e0", "v2.9.3"),
+    },
+    "dtolnay/rust-toolchain": {
+        ("d915a31d3cb64096b97269d1c7dd6373c82e7d31", "master (2026-12-10)"),
+        ("3da603d4464771f1a8c3dd4acb41f03bc8107551", "1.92.0"),
+    },
+    "EmbarkStudios/cargo-deny-action": {
+        ("3c6349835b2b7b196a839186cb8b78e02f7b5f25", "v2.1.1"),
+    },
+    "github/codeql-action/init": {
+        ("536ab0cf61cdc964bbc218ac93b5274e7c297b2c", "v4.39.7"),
+    },
+    "github/codeql-action/analyze": {
+        ("536ab0cf61cdc964bbc218ac93b5274e7c297b2c", "v4.39.7"),
+    },
+    "docker/setup-buildx-action": {
+        ("f87e5991a6d7451dcb8d9637bfbc97413f497069", "v4.4.1"),
+    },
+}
+
+
+def _without_commented_lines(text: str) -> str:
+    return "\n".join(
+        "" if line.lstrip().startswith("#") else line for line in text.splitlines()
+    )
+
+
+def _strip_yaml_inline_comment(text: str) -> str:
+    quote: str | None = None
+    escaped = False
+    for index, character in enumerate(text):
+        if quote == '"':
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == quote:
+                quote = None
+        elif quote == "'":
+            if character == quote:
+                if index + 1 < len(text) and text[index + 1] == quote:
+                    continue
+                quote = None
+        elif character in {"'", '"'}:
+            quote = character
+        elif character == "#" and (index == 0 or text[index - 1].isspace()):
+            return text[:index].rstrip()
+    return text.rstrip()
+
+
+def _yaml_scalar_name(text: str) -> str | None:
+    value = _strip_yaml_inline_comment(text).strip()
+    if not value:
+        return None
+    if value.startswith("'") and value.endswith("'") and len(value) >= 2:
+        return value[1:-1].replace("''", "'")
+    if value.startswith('"') and value.endswith('"') and len(value) >= 2:
+        inner = value[1:-1]
+        if "\\" in inner:
+            return None
+        return inner
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", value):
+        return value
+    return None
+
+
+def _yaml_top_level_parts(text: str, separator: str) -> list[str] | None:
+    parts: list[str] = []
+    start = 0
+    stack: list[str] = []
+    quote: str | None = None
+    escaped = False
+    pairs = {"]": "[", "}": "{"}
+    for index, character in enumerate(text):
+        if quote == '"':
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == quote:
+                quote = None
+            continue
+        if quote == "'":
+            if character == quote:
+                if index + 1 < len(text) and text[index + 1] == quote:
+                    continue
+                quote = None
+            continue
+        if character in {"'", '"'}:
+            quote = character
+        elif character in "[{":
+            stack.append(character)
+        elif character in "]}":
+            if not stack or stack.pop() != pairs[character]:
+                return None
+        elif character == separator and not stack:
+            parts.append(text[start:index].strip())
+            start = index + 1
+    if quote is not None or stack:
+        return None
+    parts.append(text[start:].strip())
+    return parts
+
+
+def _yaml_mapping_entry(text: str) -> tuple[str, str] | None:
+    parts = _yaml_top_level_parts(text, ":")
+    if parts is None or len(parts) < 2:
+        return None
+    key = _yaml_scalar_name(parts[0])
+    if key is None:
+        return None
+    return key, ":".join(parts[1:]).strip()
+
+
+def _trigger_names_from_value(value: str) -> set[str] | None:
+    value = _strip_yaml_inline_comment(value).strip()
+    if value in {"", "~", "null", "Null", "NULL"}:
+        return set()
+    if value.startswith("[") and value.endswith("]"):
+        parts = _yaml_top_level_parts(value[1:-1], ",")
+        if parts is None:
+            return None
+        names = {_yaml_scalar_name(part) for part in parts if part}
+        return None if None in names else {name for name in names if name is not None}
+    if value.startswith("{") and value.endswith("}"):
+        parts = _yaml_top_level_parts(value[1:-1], ",")
+        if parts is None:
+            return None
+        names: set[str] = set()
+        for part in parts:
+            if not part:
+                continue
+            entry = _yaml_mapping_entry(part)
+            if entry is None:
+                return None
+            names.add(entry[0])
+        return names
+    name = _yaml_scalar_name(value)
+    return None if name is None else {name}
+
+
+def _workflow_trigger_names(text: str) -> tuple[set[str], list[str]]:
+    lines = text.splitlines()
+    on_entries: list[tuple[int, str]] = []
+    for index, line in enumerate(lines):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if len(line) != len(line.lstrip(" ")):
+            continue
+        entry = _yaml_mapping_entry(_strip_yaml_inline_comment(line))
+        if entry is not None and entry[0] == "on":
+            on_entries.append((index, entry[1]))
+    if not on_entries:
+        return set(), ["workflow is missing a top-level on trigger"]
+    if len(on_entries) != 1:
+        return set(), ["workflow must contain exactly one top-level on trigger"]
+
+    start, value = on_entries[0]
+    if value:
+        names = _trigger_names_from_value(value)
+        if names is None:
+            return set(), ["workflow on trigger uses an unsupported YAML value"]
+        return names, []
+
+    body: list[tuple[int, str]] = []
+    for line in lines[start + 1 :]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            break
+        body.append((indent, _strip_yaml_inline_comment(line.lstrip(" "))))
+    if not body:
+        return set(), []
+
+    event_indent = min(indent for indent, line in body if line)
+    event_lines = [line for indent, line in body if indent == event_indent and line]
+    sequence = all(line.startswith("- ") for line in event_lines)
+    names: set[str] = set()
+    for line in event_lines:
+        if sequence:
+            name = _yaml_scalar_name(line[2:])
+        else:
+            entry = _yaml_mapping_entry(line)
+            name = None if entry is None else entry[0]
+        if name is None:
+            return set(), [
+                "workflow on trigger block is not a supported YAML collection"
+            ]
+        names.add(name)
+    return names, []
+
+
+def _top_level_block(text: str, key: str) -> tuple[str | None, list[tuple[str, str]]]:
+    """Extract a top-level YAML mapping block's inline value or child key/value pairs."""
+
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if len(line) != len(line.lstrip(" ")):
+            continue
+        entry = _yaml_mapping_entry(_strip_yaml_inline_comment(line))
+        if entry is not None and entry[0] == key:
+            if entry[1]:
+                return entry[1], []
+            children: list[tuple[str, str]] = []
+            for child in lines[index + 1 :]:
+                if not child.strip() or child.lstrip().startswith("#"):
+                    continue
+                indent = len(child) - len(child.lstrip(" "))
+                if indent == 0:
+                    break
+                child_entry = _yaml_mapping_entry(
+                    _strip_yaml_inline_comment(child.lstrip(" "))
+                )
+                if child_entry is not None:
+                    children.append(child_entry)
+            return "", children
+    return None, []
+
+
+def audit_action_pins(path: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    seen_codeql: dict[str, tuple[str, str]] = {}
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        if line.lstrip().startswith("#"):
+            continue
+        match = ACTION_RE.match(line)
+        if match is None:
+            continue
+        spec = match.group("spec")
+        comment = (match.group("comment") or "").strip()
+        if spec.startswith("./"):
+            continue
+        if REMOTE_ACTION_RE.fullmatch(spec) is None:
+            errors.append(f"{path}:{line_no}: unsupported action reference {spec!r}")
+            continue
+        action, ref = spec.rsplit("@", 1)
+        if FULL_SHA_RE.fullmatch(ref) is None:
+            errors.append(
+                f"{path}:{line_no}: {spec} must be pinned to a full immutable commit SHA"
+            )
+            continue
+        if not comment:
+            errors.append(f"{path}:{line_no}: {spec} needs a version comment")
+            continue
+        allowed = REVIEWED_ACTION_PINS.get(action)
+        if allowed is not None and (ref, comment) not in allowed:
+            errors.append(
+                f"{path}:{line_no}: {action}@{ref} # {comment} does not match reviewed pins"
+            )
+        if action in {"github/codeql-action/init", "github/codeql-action/analyze"}:
+            seen_codeql[action] = (ref, comment)
+
+    if len(seen_codeql) == 2 and len(set(seen_codeql.values())) != 1:
+        errors.append(
+            f"{path}: github/codeql-action/init and analyze must share the exact same pinned SHA and version"
+        )
+    return errors
+
+
+def audit_permissions(path: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    inline_value, children = _top_level_block(text, "permissions")
+    if inline_value is None:
+        errors.append(f"{path}: missing top-level least-privilege permissions block")
+        return errors
+
+    if inline_value:
+        normalized = inline_value.strip()
+        if normalized not in {"{}", "read-all"}:
+            errors.append(
+                f"{path}: top-level permissions must be explicit least-privilege (got {normalized!r})"
+            )
+        elif normalized == "read-all":
+            errors.append(
+                f"{path}: top-level permissions must explicitly scope contents: read instead of read-all"
+            )
+        return errors
+
+    if not children:
+        errors.append(f"{path}: top-level permissions block is empty")
+        return errors
+
+    for scope, access in children:
+        if access != "read" or scope != "contents":
+            errors.append(
+                f"{path}: top-level permissions may only grant contents: read (found {scope}: {access})"
+            )
+
+    active = _without_commented_lines(text)
+    if re.search(r"^\s*permissions:\s*write-all\b", active, re.MULTILINE):
+        errors.append(f"{path}: permissions: write-all is forbidden")
+    return errors
+
+
+def audit_triggers(path: Path, text: str) -> list[str]:
+    triggers, errors = _workflow_trigger_names(text)
+    if errors:
+        return [f"{path}: {error}" for error in errors]
+    if "pull_request_target" in triggers:
+        return [f"{path}: pull_request_target is forbidden"]
+    return []
+
+
+def audit_ci_workflow(path: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    triggers, trigger_errors = _workflow_trigger_names(text)
+    errors.extend(f"{path}: {err}" for err in trigger_errors)
+    for required in ("push", "pull_request"):
+        if required not in triggers:
+            errors.append(f"{path}: CI workflow must trigger on {required}")
+
+    active = _without_commented_lines(text)
+    required_snippets = {
+        "python3 scripts/check_workflow_policy.py": "workflow policy linter step",
+        "python3 scripts/check_release_identity.py": "release identity gate step",
+        "python3 scripts/public_hygiene_audit.py": "public hygiene audit step",
+        "python3 scripts/check_core_package.py": "core package gate step",
+        "cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked": "fuzz target compilation check",
+        "EmbarkStudios/cargo-deny-action@": "cargo-deny security/license gate",
+        "cargo audit": "RustSec cargo-audit check",
+        "python3 scripts/semver_check.py": "semver compatibility check",
+        "installed-product:": "3-OS installed-product smoke job",
+        "ubuntu-latest": "Linux installed-product runner",
+        "macos-latest": "macOS installed-product runner",
+        "windows-latest": "Windows installed-product runner",
+        "cargo test --test cli --locked": "CLI integration test in installed-product",
+        "cargo package --locked": "packaged crate verification in installed-product",
+        "cargo install --path": "packaged crate CLI installation smoke",
+    }
+    for snippet, label in required_snippets.items():
+        if snippet not in active:
+            errors.append(f"{path}: missing required {label} ({snippet!r})")
+    return errors
+
+
+def audit_codeql_workflow(path: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    triggers, trigger_errors = _workflow_trigger_names(text)
+    errors.extend(f"{path}: {err}" for err in trigger_errors)
+    for required in ("push", "pull_request", "schedule", "workflow_dispatch"):
+        if required not in triggers:
+            errors.append(f"{path}: CodeQL workflow must trigger on {required}")
+
+    active = _without_commented_lines(text)
+    for snippet, label in (
+        ("security-events: write", "job security-events: write permission"),
+        (
+            "cargo build --all-targets --all-features --locked",
+            "locked all-targets all-features CodeQL build",
+        ),
+        ("github/codeql-action/init@", "CodeQL init step"),
+        ("github/codeql-action/analyze@", "CodeQL analyze step"),
+    ):
+        if snippet not in active:
+            errors.append(f"{path}: missing {label}")
+    return errors
+
+
+def audit_fuzz_workflow(path: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    triggers, trigger_errors = _workflow_trigger_names(text)
+    errors.extend(f"{path}: {err}" for err in trigger_errors)
+    for required in ("pull_request", "schedule", "workflow_dispatch"):
+        if required not in triggers:
+            errors.append(f"{path}: fuzz workflow must trigger on {required}")
+
+    active = _without_commented_lines(text)
+    required_snippets = [
+        (f'FUZZ_NIGHTLY_VERSION: "{FUZZ_NIGHTLY_VERSION}"', "pinned FUZZ_NIGHTLY_VERSION"),
+        (f'CARGO_FUZZ_VERSION: "{CARGO_FUZZ_VERSION}"', "pinned CARGO_FUZZ_VERSION"),
+        (
+            'cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked',
+            "pinned locked cargo-fuzz install",
+        ),
+        ("python3 scripts/check_workflow_policy.py", "workflow policy check"),
+        ("python3 scripts/fuzz_seeds.py materialize", "seed materialization step"),
+        ("python3 scripts/fuzz_seeds.py replay", "seed replay step"),
+        ("actions/upload-artifact@", "fuzz crash/log artifact upload"),
+        ("fuzz/artifacts/**", "fuzz crash artifact upload path"),
+        ("if: always()", "always-run artifact upload condition"),
+    ]
+    for snippet, label in required_snippets:
+        if snippet not in active:
+            errors.append(f"{path}: missing {label}")
+
+    if "cargo install cargo-fuzz --locked" in active:
+        errors.append(f"{path}: cargo-fuzz install must pin --version")
+
+    for target in FUZZ_TARGETS:
+        expected = f'cargo +"$FUZZ_NIGHTLY_VERSION" fuzz run {target} target/fuzz-seeds/{target} -- '
+        if expected not in active:
+            errors.append(f"{path}: missing pinned fuzz smoke invocation for target {target!r}")
+    return errors
+
+
+def audit_release_workflow(path: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    triggers, trigger_errors = _workflow_trigger_names(text)
+    errors.extend(f"{path}: {err}" for err in trigger_errors)
+    if triggers != {"push"}:
+        errors.append(f"{path}: release workflow must be tag-push only (got {sorted(triggers)})")
+
+    active = _without_commented_lines(text)
+    if "--token" in active:
+        errors.append(f"{path}: release workflow must not pass tokens via --token CLI flags")
+    for snippet, label in (
+        ("python3 scripts/check_workflow_policy.py", "workflow policy gate"),
+        ("python3 scripts/check_release_identity.py", "release identity gate"),
+    ):
+        if snippet not in active:
+            errors.append(f"{path}: missing {label}")
+    return errors
+
+
+def audit_repository(root: Path = ROOT) -> list[str]:
+    workflow_dir = root / WORKFLOW_DIR
+    if not workflow_dir.is_dir():
+        return [f"{WORKFLOW_DIR}: directory is missing"]
+
+    found = sorted(
+        path
+        for path in workflow_dir.iterdir()
+        if path.is_file() and path.suffix in {".yml", ".yaml"}
+    )
+    found_names = {path.name for path in found}
+    errors: list[str] = []
+    for expected in EXPECTED_WORKFLOWS:
+        if expected not in found_names:
+            errors.append(f"{WORKFLOW_DIR}/{expected}: required workflow is missing")
+
+    for path in found:
+        rel = path.relative_to(root)
+        text = path.read_text(encoding="utf-8")
+        errors.extend(audit_action_pins(rel, text))
+        errors.extend(audit_permissions(rel, text))
+        errors.extend(audit_triggers(rel, text))
+        if path.name == "ci.yml":
+            errors.extend(audit_ci_workflow(rel, text))
+        elif path.name == "codeql.yml":
+            errors.extend(audit_codeql_workflow(rel, text))
+        elif path.name == "fuzz.yml":
+            errors.extend(audit_fuzz_workflow(rel, text))
+        elif path.name == "release.yml":
+            errors.extend(audit_release_workflow(rel, text))
+
+    return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=ROOT)
+    args = parser.parse_args(argv)
+    errors = audit_repository(args.root)
+    if errors:
+        for error in errors:
+            print(f"workflow policy: {error}", file=sys.stderr)
+        return 1
+    print(f"workflow policy: ok ({len(EXPECTED_WORKFLOWS)} workflows verified)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

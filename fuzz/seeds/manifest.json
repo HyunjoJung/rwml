@@ -1,0 +1,152 @@
+{
+  "schema": "rwml.fuzz-seeds.v1",
+  "seeds": [
+    {
+      "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "id": "bounded-authoring",
+      "name": "bounded-authoring.bin",
+      "sha256": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd"
+    },
+    {
+      "id": "doc-floating-text",
+      "name": "floating_text_bearing.doc",
+      "sha256": "6a60920d650d9ec55372eef7607f708dfe5d856875c4d0162273856c1caefdf4",
+      "source": "corpus/public/benchmark/sample/floating_text_bearing.doc"
+    },
+    {
+      "id": "doc-floating-wrap",
+      "name": "floating_wrap_policy.doc",
+      "sha256": "65965d61822fdc4377ecc1754506494b9daf7b63572c39d68d5eac008e9f74f1",
+      "source": "corpus/public/benchmark/sample/floating_wrap_policy.doc"
+    },
+    {
+      "id": "doc-nested-tables",
+      "name": "nested_tables.doc",
+      "sha256": "9997f2b1eaa132c23e96d133c8b1e26f5df0f86702ae96e5655a3edf56e238fd",
+      "source": "corpus/public/benchmark/sample/nested_tables.doc"
+    },
+    {
+      "id": "docx-comments",
+      "name": "comments.docx",
+      "sha256": "604862b8d887e5402800650771529b6c1670a7c7d781eaabde79dbf4afa64dda",
+      "source": "corpus/public/synthetic/comments.docx"
+    },
+    {
+      "id": "docx-fields",
+      "name": "fields.docx",
+      "sha256": "1e1a87ebab2b5633c8812c5f69190943937e1dfb80d8111146ce6bf56d64d182",
+      "source": "corpus/public/synthetic/fields.docx"
+    },
+    {
+      "id": "docx-hyperlinks",
+      "name": "hyperlinks.docx",
+      "sha256": "def67e7ed8f4ea271b24edbcd81417042d37d2993200f55b4151f44c575ec75b",
+      "source": "corpus/public/synthetic/hyperlinks.docx"
+    },
+    {
+      "id": "docx-kitchen-sink",
+      "name": "kitchen_sink.docx",
+      "sha256": "57d7dd90c53799eacdd486509ac351c3ab9af2120774e2633b5b31563624dcf8",
+      "source": "corpus/public/synthetic/kitchen_sink.docx"
+    },
+    {
+      "id": "docx-nested-tables",
+      "name": "nested_tables.docx",
+      "sha256": "77bb54f41e5f6148bffb29238985898a62cb14dbc5004f1a2bbe408307f719c0",
+      "source": "corpus/public/synthetic/nested_tables.docx"
+    },
+    {
+      "id": "docx-revisions",
+      "name": "revisions.docx",
+      "sha256": "43deb35d81418c826f8d636fdce019cffd96a4c29949b7535a59a058ec9bddf0",
+      "source": "corpus/public/synthetic/revisions.docx"
+    },
+    {
+      "id": "docx-rtl-table",
+      "name": "rtl-table.docx",
+      "sha256": "d9d3b7e64e517b0a947a040a28a20d77df1f5cd2a9cfa56b4e72c22bca37855c",
+      "source": "corpus/public/synthetic/rtl-table.docx"
+    },
+    {
+      "id": "docx-two-columns",
+      "name": "two-columns.docx",
+      "sha256": "66d7bca9ea3ba9286d9b359b993d23a19b802a0d8e7c077c2bee1fbf0291000b",
+      "source": "corpus/public/synthetic/two-columns.docx"
+    },
+    {
+      "id": "docx-unsupported-objects",
+      "name": "unsupported_objects.docx",
+      "sha256": "a07a41d7a114dc1a67f0e9b33423f41f9a3ea39d9e78d23dfbab3edd659f4bf0",
+      "source": "corpus/public/synthetic/unsupported_objects.docx"
+    },
+    {
+      "hex": "3d2053554d2841424f564529205c232022232c2323302e303022",
+      "id": "field-expression",
+      "name": "field-expression.bin",
+      "sha256": "40b7b1ec647d2ab41e30511b474a3ecb605c9cadd9202ff0b5d971524f22f152"
+    },
+    {
+      "hex": "504b030414000000",
+      "id": "truncated-zip",
+      "name": "truncated-zip.bin",
+      "sha256": "4bc961e8ca5ed1566ca76e0986ba99290b4fe8fbc177eaa9c99761dc2bb74cc1"
+    }
+  ],
+  "targets": [
+    {
+      "seeds": [
+        "doc-floating-text",
+        "doc-floating-wrap",
+        "doc-nested-tables",
+        "docx-comments",
+        "docx-fields",
+        "docx-hyperlinks",
+        "docx-kitchen-sink",
+        "docx-nested-tables",
+        "docx-revisions",
+        "docx-rtl-table",
+        "docx-two-columns",
+        "docx-unsupported-objects",
+        "truncated-zip"
+      ],
+      "target": "parse"
+    },
+    {
+      "seeds": [
+        "bounded-authoring"
+      ],
+      "target": "author"
+    },
+    {
+      "seeds": [
+        "docx-comments",
+        "docx-fields",
+        "docx-hyperlinks",
+        "docx-kitchen-sink",
+        "docx-revisions",
+        "truncated-zip"
+      ],
+      "target": "edit"
+    },
+    {
+      "seeds": [
+        "field-expression",
+        "docx-fields",
+        "docx-kitchen-sink",
+        "doc-nested-tables"
+      ],
+      "target": "field"
+    },
+    {
+      "seeds": [
+        "doc-floating-text",
+        "docx-kitchen-sink",
+        "docx-nested-tables",
+        "docx-rtl-table",
+        "docx-two-columns",
+        "docx-unsupported-objects"
+      ],
+      "target": "render"
+    }
+  ]
+}

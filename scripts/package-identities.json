@@ -1,0 +1,54 @@
+{
+  "schema": "rwml.package-identities.v1",
+  "rust_floors": {
+    "core": "1.88",
+    "render": "1.92",
+    "fonts": "1.74"
+  },
+  "cargo": {
+    "rwml": {
+      "manifest": "Cargo.toml",
+      "lockfile": "Cargo.lock",
+      "rust_floor": "core",
+      "dependencies": [],
+      "optional_dependencies": ["rwml-fonts"],
+      "dev_dependencies": ["rwml-fonts"]
+    },
+    "rwml-fonts": {
+      "manifest": "rwml-fonts/Cargo.toml",
+      "rust_floor": "fonts",
+      "version_from": "rwml",
+      "dependencies": []
+    },
+    "rwml-wasm": {
+      "manifest": "bindings/wasm/Cargo.toml",
+      "lockfile": "bindings/wasm/Cargo.lock",
+      "rust_floor": "core",
+      "version_from": "rwml",
+      "publish": false,
+      "dependencies": ["rwml"]
+    }
+  },
+  "lockfiles": {
+    "fuzz": {
+      "manifest": "fuzz/Cargo.toml",
+      "lockfile": "fuzz/Cargo.lock",
+      "packages": ["rwml"]
+    }
+  },
+  "npm": {
+    "rwml-wasm": {
+      "manifest": "bindings/wasm/npm/package.json",
+      "version_from": "rwml"
+    }
+  },
+  "wasm_bindgen": {
+    "version": "0.2.126",
+    "packages": ["rwml-wasm"],
+    "lockfiles": [
+      "Cargo.lock",
+      "bindings/wasm/Cargo.lock",
+      "fuzz/Cargo.lock"
+    ]
+  }
+}

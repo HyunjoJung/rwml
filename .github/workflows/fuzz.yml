@@ -1,29 +1,96 @@
 name: fuzz
 
-# Manual-only (weekly schedule disabled to avoid consuming GitHub Actions minutes the repo
-# budget does not cover). Run on demand from the Actions tab; restore the schedule when budget
-# is available. Local fuzzing: `cargo +nightly fuzz run parse` / `... edit` / `... render`.
+# Continuous libFuzzer gate: bounded 20s smoke per target on pull requests and
+# 120s weekly/manual campaigns, with deterministic seed replay before fuzzing.
 on:
+  pull_request:
+  schedule:
+    - cron: "0 4 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  FUZZ_NIGHTLY_VERSION: "nightly-2026-12-15"
+  CARGO_FUZZ_VERSION: "0.13.2"
+
 jobs:
   fuzz:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '20' || '120' }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.FUZZ_NIGHTLY_VERSION }}
+      - name: Enforce hosted workflow policy
+        run: python3 scripts/check_workflow_policy.py
       - name: Install system libraries (fontconfig for the render target)
         run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev pkg-config
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
+        run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      - name: Materialize deterministic fuzz seeds
+        run: |
+          python3 scripts/fuzz_seeds.py materialize \
+            --corpus-root target/fuzz-seeds \
+            --report target/fuzz-seed-manifest.json
       - name: Build fuzz targets
-        run: cargo +nightly fuzz build
-      - name: Fuzz the parser/writer (smoke — extend in OSS-Fuzz / longer jobs)
-        run: cargo +nightly fuzz run parse corpus/public/synthetic -- -max_total_time=120 -rss_limit_mb=2048
-      - name: Fuzz the edit surface (smoke)
-        run: cargo +nightly fuzz run edit corpus/public/synthetic -- -max_total_time=120 -rss_limit_mb=2048
-      - name: Fuzz the renderer (smoke)
-        run: cargo +nightly fuzz run render corpus/public/synthetic -- -max_total_time=120 -rss_limit_mb=2048
+        id: build
+        shell: bash
+        run: |
+          mkdir -p target
+          set -o pipefail
+          cargo +"$FUZZ_NIGHTLY_VERSION" fuzz build 2>&1 | tee target/fuzz-build.log
+      - name: Replay deterministic fuzz seeds
+        id: replay
+        if: ${{ always() && steps.build.outcome == 'success' }}
+        run: |
+          python3 scripts/fuzz_seeds.py replay \
+            --corpus-root target/fuzz-seeds \
+            --toolchain "$FUZZ_NIGHTLY_VERSION" \
+            --cargo-fuzz-version "$CARGO_FUZZ_VERSION" \
+            --report target/fuzz-seed-replay.json
+      - name: Fuzz the parser/writer
+        if: ${{ always() && steps.replay.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo +"$FUZZ_NIGHTLY_VERSION" fuzz run parse target/fuzz-seeds/parse -- -seed=1 -max_total_time="$FUZZ_SECONDS" -timeout=10 -rss_limit_mb=2048 2>&1 | tee target/fuzz-parse.log
+      - name: Fuzz the authoring path
+        if: ${{ always() && steps.replay.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo +"$FUZZ_NIGHTLY_VERSION" fuzz run author target/fuzz-seeds/author -- -seed=1 -max_total_time="$FUZZ_SECONDS" -timeout=10 -rss_limit_mb=2048 2>&1 | tee target/fuzz-author.log
+      - name: Fuzz the edit surface
+        if: ${{ always() && steps.replay.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo +"$FUZZ_NIGHTLY_VERSION" fuzz run edit target/fuzz-seeds/edit -- -seed=1 -max_total_time="$FUZZ_SECONDS" -timeout=10 -rss_limit_mb=2048 2>&1 | tee target/fuzz-edit.log
+      - name: Fuzz field and formula evaluation
+        if: ${{ always() && steps.replay.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo +"$FUZZ_NIGHTLY_VERSION" fuzz run field target/fuzz-seeds/field -- -seed=1 -max_total_time="$FUZZ_SECONDS" -timeout=10 -rss_limit_mb=2048 2>&1 | tee target/fuzz-field.log
+      - name: Fuzz the renderer
+        if: ${{ always() && steps.replay.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo +"$FUZZ_NIGHTLY_VERSION" fuzz run render target/fuzz-seeds/render -- -seed=1 -max_total_time="$FUZZ_SECONDS" -timeout=10 -rss_limit_mb=2048 2>&1 | tee target/fuzz-render.log
+      - name: Upload fuzz diagnostics and crash artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/fuzz-*.log
+            target/fuzz-*.json
+            fuzz/artifacts/**
+          if-no-files-found: warn
+          retention-days: 14
