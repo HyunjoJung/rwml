@@ -391,6 +391,12 @@ pub enum ContentWarning {
         /// Number of affected places where a picture is shown.
         count: usize,
     },
+    /// The streams inside a `.doc` file overlap or are cut short. The parts rwml needs
+    /// could be read, but text or pictures may be missing or wrong.
+    DamagedStream {
+        /// The first stream that cannot be read in full, such as `ObjectPool/_1/Data`.
+        stream: String,
+    },
 }
 
 impl std::fmt::Display for ContentWarning {
@@ -423,6 +429,11 @@ impl std::fmt::Display for ContentWarning {
                 f,
                 "{count} picture(s) are missing, because the document holds or repeats \
                  more picture data than rwml loads"
+            ),
+            ContentWarning::DamagedStream { stream } => write!(
+                f,
+                "the file is damaged: its stream {stream} cannot be read in full; text or \
+                 pictures may be missing or wrong"
             ),
             ContentWarning::UnmappedSymbolCharacters { count } => write!(
                 f,
@@ -1550,6 +1561,11 @@ fn content_warning_json(out: &mut String, warning: &ContentWarning) {
             json_field_str(out, "kind", "OmittedPictures");
             out.push(',');
             json_field_num(out, "count", count);
+        }
+        ContentWarning::DamagedStream { stream } => {
+            json_field_str(out, "kind", "DamagedStream");
+            out.push(',');
+            json_field_str(out, "stream", stream);
         }
         ContentWarning::UnmappedSymbolCharacters { count } => {
             json_field_str(out, "kind", "UnmappedSymbolCharacters");

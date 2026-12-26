@@ -12,9 +12,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `OmittedRepeatedHeadersFooters` gives the number of sections that lack a header or
   footer an earlier section shows, and `OmittedPictures` the number of pictures that
   are in the model without their bytes.
+- A `DamagedStream` content warning names the first stream of a `.doc` file that cannot be
+  read in full, for example because it overlaps another one. Text or pictures of such a
+  file may be missing or wrong.
 
 ### Changed
 
+- `cfb`, which opens the container of legacy `.doc` files, is updated from 0.10 to 0.17.
+  Some damaged `.doc` files that were refused now open, with a `DamagedStream` warning when
+  a stream cannot be read in full. A file is still refused when that is one of the streams
+  rwml needs.
 - `DocModel` holds its own copy of a header or footer for every section that shows it,
   and of a picture for every place that shows it. These copies are now limited to about
   128 MiB of header and footer content and 512 MiB of picture data per document. The

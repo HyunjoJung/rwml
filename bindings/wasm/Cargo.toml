@@ -17,7 +17,7 @@ rwml = { path = "../..", version = "0.1.7", default-features = false, features =
 wasm-bindgen = "=0.2.126"
 
 [dev-dependencies]
-cfb = "0.10"
+cfb = "0.17"
 encoding_rs = "0.8"
 
 [profile.release]

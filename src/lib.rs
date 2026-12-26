@@ -612,6 +612,8 @@ struct DocState {
     unmapped_symbols: std::sync::OnceLock<usize>,
     /// [`assemble::LegacyBuildOutput::omitted_header_sections`], kept for the same reason.
     omitted_header_sections: std::sync::OnceLock<usize>,
+    /// The first stream of the file that cannot be read in full.
+    damaged_stream: Option<String>,
 }
 
 fn doc_model_from_doc_state(state: &DocState) -> DocModel {
@@ -973,6 +975,11 @@ impl Document {
         let mut warnings = Vec::new();
         let count = match &self.backend {
             Backend::Doc(d) => {
+                if let Some(stream) = &d.damaged_stream {
+                    warnings.push(ContentWarning::DamagedStream {
+                        stream: stream.clone(),
+                    });
+                }
                 let sections = omitted_header_sections_from_doc_state(d);
                 if sections > 0 {
                     warnings.push(ContentWarning::OmittedRepeatedHeadersFooters { sections });
@@ -6244,6 +6251,7 @@ impl DocState {
         let annotation_metadata = annotation::legacy_doc_comment_metadata(&fib, &table);
         // The Data stream holds inline pictures and binary field operands.
         let data = container.stream("Data")?.unwrap_or_default();
+        let damaged_stream = container.damaged_stream();
         // List tables for autonumber reconstruction.
         let lists = list::parse(
             &table,
@@ -6276,6 +6284,7 @@ impl DocState {
             enc,
             unmapped_symbols: std::sync::OnceLock::new(),
             omitted_header_sections: std::sync::OnceLock::new(),
+            damaged_stream,
         })
     }
 }
@@ -11727,6 +11736,108 @@ mod tests {
         assert!(model_only_parts.iter().all(|(_, xml)| {
             !xml.contains(r#"<w:br w:type="column"/>"#) && xml.matches("<w:br/>").count() == 1
         }));
+    }
+
+    /// A `.doc` with an unused stream `Other`, and the offset and sector numbers of its
+    /// sector allocation table.
+    fn doc_with_another_stream(sectors: usize) -> (Vec<u8>, usize, [usize; 2]) {
+        const SECTOR: usize = 4096;
+        let text = "Letter text. ".repeat(700) + "\r";
+        let mut file = cfb::CompoundFile::open(Cursor::new(synth_doc(&text, ""))).unwrap();
+        file.create_stream("/\u{1}Other")
+            .unwrap()
+            .write_all(&vec![0xAB; sectors * SECTOR])
+            .unwrap();
+        file.flush().unwrap();
+        let bytes = file.into_inner().into_inner();
+        let fat = u32::from_le_bytes(bytes[76..80].try_into().unwrap()) as usize;
+        let find = |start: &[u8]| {
+            let mut sectors = bytes.chunks(SECTOR).skip(1);
+            sectors
+                .position(|sector| sector.starts_with(start))
+                .unwrap()
+        };
+        let sectors = [find(&0xA5ECu16.to_le_bytes()), find(&[0xAB; SECTOR])];
+        (bytes, (fat + 1) * SECTOR, sectors)
+    }
+
+    #[test]
+    fn a_doc_with_a_short_stream_is_refused_or_reported() {
+        let (bytes, fat, [word, other]) = doc_with_another_stream(3);
+        let document = Document::open(&bytes).unwrap();
+        assert_eq!(document.content_warnings(), []);
+        let end_after = |sector: usize| {
+            let mut bytes = bytes.clone();
+            bytes[fat + 4 * sector..][..4].copy_from_slice(&5000u32.to_le_bytes());
+            Document::open(&bytes)
+        };
+
+        assert!(matches!(end_after(word), Err(Error::Cfb(_))));
+
+        let damaged = end_after(other).unwrap();
+        assert_eq!(damaged.text(), document.text());
+        let warning = ContentWarning::DamagedStream {
+            stream: "Other".to_string(),
+        };
+        assert!(warning.to_string().contains("its stream Other cannot"));
+        assert_eq!(damaged.content_warnings(), [warning]);
+        assert!(damaged
+            .report()
+            .to_json_with_content_warnings(&damaged.content_warnings())
+            .contains(r#""kind":"DamagedStream","stream":"Other""#));
+    }
+
+    #[test]
+    fn a_doc_whose_directory_loses_a_stream_is_reported() {
+        let (bytes, _, _) = doc_with_another_stream(3);
+        let name: Vec<u8> = "\u{1}Other"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let entry = bytes.windows(name.len()).position(|w| w == name).unwrap();
+        let directory = entry - entry % 4096;
+        let id = ((entry - directory) / 128) as u32;
+        let links = (directory..directory + 4096)
+            .step_by(128)
+            .flat_map(|entry| [entry + 68, entry + 72, entry + 76]);
+
+        // The reserved value END_OF_CHAIN replaces the link to the stream.
+        let mut lost = bytes.clone();
+        for link in links.clone() {
+            if bytes[link..link + 4] == id.to_le_bytes() {
+                lost[link..link + 4].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+            }
+        }
+        assert_ne!(lost, bytes);
+        assert_eq!(
+            Document::open(&lost).unwrap().content_warnings(),
+            [ContentWarning::DamagedStream {
+                stream: "Other".to_string()
+            }]
+        );
+
+        // The same value where there is nothing to link to loses nothing.
+        let mut unused = bytes.clone();
+        for link in [entry + 68, entry + 72] {
+            if bytes[link..link + 4] == [0xFF; 4] {
+                unused[link..link + 4].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+            }
+        }
+        assert_ne!(unused, bytes);
+        assert_eq!(Document::open(&unused).unwrap().content_warnings(), []);
+    }
+
+    #[test]
+    fn a_doc_that_lists_an_allocation_sector_twice_is_refused() {
+        // Large enough for a second allocation sector: a repeated sector 0 counts as
+        // padding and is skipped.
+        let (mut bytes, _, _) = doc_with_another_stream(1100);
+        assert!(Document::open(&bytes).is_ok());
+        let second = bytes[80..84].to_vec();
+        assert_ne!(second, [0xFF; 4]);
+        bytes[84..88].copy_from_slice(&second);
+        let error = Document::open(&bytes).unwrap_err().to_string();
+        assert!(error.contains("more than once"), "{error}");
     }
 
     /// Six sections and a header story without a usable index, which all sections show.
