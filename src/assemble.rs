@@ -17,12 +17,12 @@ use crate::clx::Piece;
 use crate::fib::{self, Fib};
 use crate::list::{Lists, Numberer};
 use crate::model::{
-    normalize_field_instruction, Align, Block, CharProps, DocGrid, DocGridType, DocMeta, DocModel,
-    DocSetup, FieldRole, FieldUnsupportedReason, Image, Indent, LineSpacingHint, ListInfo,
-    PageNumberFormat, PageSetup, PaginationHint, ParaProps, Paragraph, RunningSurfaceDistanceHints,
-    SectionBreakKind, SectionColumnHint, SectionColumnLayoutHints, SectionSetup, SourceRegion,
-    SourceRegionKind, Spacing, Stats, TableCellLineSpacingHints, TableCellPaginationHints,
-    TableRowPaginationHint, TextDirection,
+    for_each_image_mut, normalize_field_instruction, repeat_limits, Align, Block, CharProps,
+    DocGrid, DocGridType, DocMeta, DocModel, DocSetup, FieldRole, FieldUnsupportedReason, Image,
+    Indent, LineSpacingHint, ListInfo, PageNumberFormat, PageSetup, PaginationHint, ParaProps,
+    Paragraph, RunningSurfaceDistanceHints, SectionBreakKind, SectionColumnHint,
+    SectionColumnLayoutHints, SectionSetup, SourceRegion, SourceRegionKind, Spacing, Stats,
+    TableCellLineSpacingHints, TableCellPaginationHints, TableRowPaginationHint, TextDirection,
 };
 #[cfg(feature = "docx")]
 use crate::model::{
@@ -128,6 +128,9 @@ pub(crate) struct LegacyBuildOutput {
     #[cfg(feature = "docx")]
     pub(crate) running_surface_parts: Vec<RunningSurfaceParts>,
     pub(crate) running_surface_distances: Vec<RunningSurfaceDistanceHints>,
+    /// Sections without the header they share with the others, because copying it for
+    /// them would exceed [`crate::model::repeat_limits`].
+    pub(crate) omitted_header_sections: usize,
 }
 
 #[cfg(feature = "docx")]
@@ -203,11 +206,21 @@ pub(crate) fn build_model_with_render_hints(
         text_start: _,
     } = build_legacy_region_blocks(&src, numberer, fib, table, &section_spans);
     #[cfg(any(feature = "docx", feature = "render"))]
+    let shared_tab_size = running_tab_regions
+        .iter()
+        .filter(|region| region.source_story_index.is_none())
+        .map(|region| crate::util::debug_size(&(&region.tab_stops, &region.table_cell_tab_stops)))
+        .sum();
+    #[cfg(not(any(feature = "docx", feature = "render")))]
+    let shared_tab_size = 0;
+    let shared_header_sections = legacy_shared_header_sections(&blocks, &regions, shared_tab_size);
+    #[cfg(any(feature = "docx", feature = "render"))]
     let running_line_spacing_hints = legacy_running_line_spacing_from_regions(
         &blocks,
         &regions,
         &line_spacing_hints,
         &table_cell_line_spacing,
+        shared_header_sections,
     );
     #[cfg(feature = "docx")]
     let running_pagination_hints = legacy_running_pagination_from_regions(
@@ -216,12 +229,17 @@ pub(crate) fn build_model_with_render_hints(
         &pagination_hints,
         &table_row_pagination,
         &table_cell_pagination,
+        shared_header_sections,
     );
     #[cfg(feature = "docx")]
-    let running_column_break_offsets =
-        legacy_running_column_breaks_from_regions(&blocks, &running_column_break_regions);
+    let running_column_break_offsets = legacy_running_column_breaks_from_regions(
+        &blocks,
+        &running_column_break_regions,
+        shared_header_sections,
+    );
     #[cfg(feature = "docx")]
-    let running_surface_parts = legacy_running_surface_parts_from_regions(&blocks, &regions);
+    let running_surface_parts =
+        legacy_running_surface_parts_from_regions(&blocks, &regions, shared_header_sections);
     clear_legacy_running_layout_hints(
         &blocks,
         &regions,
@@ -232,8 +250,11 @@ pub(crate) fn build_model_with_render_hints(
         &mut table_cell_line_spacing,
     );
     #[cfg(any(feature = "docx", feature = "render"))]
-    let (running_tab_stops, running_table_cell_tab_stops) =
-        legacy_running_tab_stops_from_regions(&blocks, &running_tab_regions);
+    let (running_tab_stops, running_table_cell_tab_stops) = legacy_running_tab_stops_from_regions(
+        &blocks,
+        &running_tab_regions,
+        shared_header_sections,
+    );
     #[cfg(feature = "render")]
     let render_tab_stops = overlay_aligned_nonempty(&tab_stops, &note_tab_stops);
     #[cfg(feature = "render")]
@@ -241,8 +262,12 @@ pub(crate) fn build_model_with_render_hints(
         overlay_aligned_nonempty(&table_cell_tab_stops, &note_table_cell_tab_stops);
     let mut blocks = blocks;
     let stats = compute_stats(&blocks);
-    let (setup, promoted_running_block_ranges) =
-        legacy_doc_setup_from_regions(&mut blocks, &regions, &section_spans);
+    let (setup, promoted_running_block_ranges) = legacy_doc_setup_from_regions(
+        &mut blocks,
+        &regions,
+        &section_spans,
+        shared_header_sections,
+    );
     #[cfg(not(feature = "docx"))]
     let _ = promoted_running_block_ranges;
     let (section_column_gap_pt, final_section_column_gap_pt) =
@@ -254,7 +279,9 @@ pub(crate) fn build_model_with_render_hints(
     let (section_column_rtl, final_section_column_rtl) =
         legacy_section_column_rtl_hints(&blocks, &section_spans);
     let running_surface_distances = legacy_running_surface_distance_hints(&section_spans);
+    let section_count = legacy_section_count(&blocks);
     LegacyBuildOutput {
+        omitted_header_sections: section_count.saturating_sub(shared_header_sections),
         model: DocModel {
             blocks,
             regions,
@@ -398,6 +425,7 @@ fn legacy_doc_setup_from_regions(
     blocks: &mut [Block],
     regions: &[SourceRegion],
     section_spans: &[LegacySectionSpan],
+    shared_header_sections: usize,
 ) -> (DocSetup, Vec<(usize, usize)>) {
     let section_count = blocks
         .iter()
@@ -410,6 +438,7 @@ fn legacy_doc_setup_from_regions(
             regions,
             section_count,
             section_spans,
+            shared_header_sections,
         );
     }
     let (mut setup, promoted_ranges) = legacy_doc_flat_setup_from_regions(blocks, regions);
@@ -423,6 +452,50 @@ fn legacy_doc_setup_from_regions(
         setup.doc_grid = span.doc_grid;
     }
     (setup, promoted_ranges)
+}
+
+/// Whether the document has several sections and a header story that all of them show.
+pub(crate) fn sections_may_share_header(word: &[u8], table: &[u8], fib: &Fib) -> bool {
+    fib.ccp_hdd > 0
+        && !has_header_footer_setup_stories(&header_footer_story_ranges(fib, table))
+        && legacy_section_spans(word, table, fib.ccp_text as usize).len() > 1
+}
+
+fn legacy_section_count(blocks: &[Block]) -> usize {
+    blocks
+        .iter()
+        .filter(|block| matches!(block, Block::SectionBreak(_)))
+        .count()
+        .saturating_add(1)
+}
+
+/// How many sections, from the first, get their own copy of the header story that has no
+/// section of its own. All of them, unless that exceeds [`repeat_limits`]. `hints_size`
+/// is the size of the layout values copied along with the blocks.
+fn legacy_shared_header_sections(
+    blocks: &[Block],
+    regions: &[SourceRegion],
+    hints_size: usize,
+) -> usize {
+    let shared = regions.iter().find(|region| {
+        region.kind == SourceRegionKind::HeaderFooter
+            && region.source_story_index.is_none()
+            && region.block_start < region.block_end
+    });
+    let section_count = legacy_section_count(blocks);
+    let Some(shared) = shared.filter(|_| section_count > 1) else {
+        return section_count;
+    };
+    let end = shared.block_end.min(blocks.len());
+    let mut header = blocks[shared.block_start.min(end)..end].to_vec();
+    let mut picture_bytes = 0usize;
+    for_each_image_mut(&mut header, &mut |image| {
+        picture_bytes += image.bytes.take().map_or(0, |bytes| bytes.len());
+    });
+    let size = crate::util::debug_size(&header).saturating_add(hints_size);
+    let limits = repeat_limits();
+    let copies = (limits.header_footer / size.max(1)).min(limits.pictures / picture_bytes.max(1));
+    section_count.min(copies.saturating_add(1))
 }
 
 fn legacy_doc_flat_setup_from_regions(
@@ -452,6 +525,7 @@ fn legacy_doc_section_setups_from_regions(
     regions: &[SourceRegion],
     section_count: usize,
     section_spans: &[LegacySectionSpan],
+    shared_header_sections: usize,
 ) -> (DocSetup, Vec<(usize, usize)>) {
     let mut section_setups = vec![SectionSetup::default(); section_count];
     let mut promoted_ranges = Vec::new();
@@ -475,7 +549,7 @@ fn legacy_doc_section_setups_from_regions(
         }
         if region.source_story_index.is_none() {
             let mut promoted = false;
-            for section_setup in &mut section_setups {
+            for section_setup in section_setups.iter_mut().take(shared_header_sections) {
                 if section_setup.header.is_empty() {
                     section_setup.header = blocks[start..end].to_vec();
                     promoted = true;
@@ -504,21 +578,16 @@ fn legacy_doc_section_setups_from_regions(
         }
     }
 
-    let mut section_index = 0usize;
-    for block in blocks {
-        let Block::SectionBreak(setup) = block else {
-            continue;
-        };
-        let Some(section_setup) = section_setups.get(section_index) else {
-            break;
-        };
-        *setup = section_setup.clone();
-        section_index = section_index.saturating_add(1);
-    }
-
     let mut setup = DocSetup::default();
     if let Some(final_section) = section_setups.last() {
         apply_legacy_section_setup_to_doc_setup(final_section, &mut setup);
+    }
+    let section_breaks = blocks.iter_mut().filter_map(|block| match block {
+        Block::SectionBreak(setup) => Some(setup),
+        _ => None,
+    });
+    for (setup, section_setup) in section_breaks.zip(section_setups) {
+        *setup = section_setup;
     }
     (setup, promoted_ranges)
 }
@@ -549,9 +618,7 @@ fn build_legacy_region_blocks(
     let mut output = LegacyRegionOutput::default();
     let mut source_start_cp = 0usize;
     let header_stories = header_footer_story_ranges(fib, table);
-    let has_header_footer_setup_stories = header_stories
-        .iter()
-        .any(|story| story.story_index >= HEADER_FOOTER_STORY_BASE);
+    let has_setup_stories = has_header_footer_setup_stories(&header_stories);
 
     for (kind, source_len_cp) in legacy_region_specs(fib) {
         if kind == SourceRegionKind::Main && section_spans.len() > 1 {
@@ -562,7 +629,7 @@ fn build_legacy_region_blocks(
                 source_start_cp,
                 section_spans,
             );
-        } else if kind == SourceRegionKind::HeaderFooter && has_header_footer_setup_stories {
+        } else if kind == SourceRegionKind::HeaderFooter && has_setup_stories {
             for story in header_stories
                 .iter()
                 .filter(|story| story.story_index >= HEADER_FOOTER_STORY_BASE)
@@ -977,6 +1044,7 @@ fn legacy_running_pagination_from_regions(
     pagination_hints: &[PaginationHint],
     table_row_pagination: &[Vec<TableRowPaginationHint>],
     table_cell_pagination: &[TableCellPaginationHints],
+    shared_header_sections: usize,
 ) -> Vec<RunningSurfacePaginationHints> {
     debug_assert_eq!(blocks.len(), pagination_hints.len());
     debug_assert_eq!(blocks.len(), table_row_pagination.len());
@@ -1025,7 +1093,7 @@ fn legacy_running_pagination_from_regions(
             continue;
         }
         if region.source_story_index.is_none() {
-            for section in &mut sections {
+            for section in sections.iter_mut().take(shared_header_sections) {
                 if section.header.paragraphs.is_empty() {
                     section.header = captured.clone();
                 }
@@ -1085,6 +1153,7 @@ fn legacy_running_pagination_section_slot(
 fn legacy_running_column_breaks_from_regions(
     blocks: &[Block],
     regions: &[LegacyRunningColumnBreakRegion],
+    shared_header_sections: usize,
 ) -> Vec<RunningSurfaceColumnBreakHints> {
     let section_count = blocks
         .iter()
@@ -1106,7 +1175,7 @@ fn legacy_running_column_breaks_from_regions(
             continue;
         }
         if region.source_story_index.is_none() {
-            for section in &mut sections {
+            for section in sections.iter_mut().take(shared_header_sections) {
                 if section.header.is_empty() {
                     section.header = region.column_break_offsets.clone();
                 }
@@ -1141,6 +1210,7 @@ fn legacy_running_column_breaks_from_regions(
 fn legacy_running_surface_parts_from_regions(
     blocks: &[Block],
     regions: &[SourceRegion],
+    shared_header_sections: usize,
 ) -> Vec<RunningSurfaceParts> {
     const DEFAULT_HEADER: usize = 0;
     let section_count = blocks
@@ -1154,7 +1224,7 @@ fn legacy_running_surface_parts_from_regions(
     }) {
         let id = format!("story:{}", region.block_start);
         if region.source_story_index.is_none() {
-            for section in &mut sections {
+            for section in sections.iter_mut().take(shared_header_sections) {
                 if section[DEFAULT_HEADER].is_empty() {
                     section[DEFAULT_HEADER].push(id.clone());
                 }
@@ -1258,6 +1328,7 @@ fn legacy_running_line_spacing_from_regions(
     regions: &[SourceRegion],
     line_spacing_hints: &[Option<LineSpacingHint>],
     table_cell_line_spacing: &[TableCellLineSpacingHints],
+    shared_header_sections: usize,
 ) -> Vec<RunningSurfaceLineSpacingHints> {
     debug_assert_eq!(blocks.len(), line_spacing_hints.len());
     debug_assert_eq!(blocks.len(), table_cell_line_spacing.len());
@@ -1299,7 +1370,7 @@ fn legacy_running_line_spacing_from_regions(
             continue;
         }
         if region.source_story_index.is_none() {
-            for section in &mut sections {
+            for section in sections.iter_mut().take(shared_header_sections) {
                 if section.header.is_empty() {
                     section.header = spacing.clone();
                     section.header_table_cells = table_cell_spacing.clone();
@@ -1371,6 +1442,7 @@ fn legacy_running_line_spacing_section_slots(
 fn legacy_running_tab_stops_from_regions(
     blocks: &[Block],
     regions: &[LegacyRunningTabRegion],
+    shared_header_sections: usize,
 ) -> (
     Vec<RunningSurfaceTabStopHints>,
     Vec<RunningSurfaceTableCellTabStopHints>,
@@ -1399,7 +1471,11 @@ fn legacy_running_tab_stops_from_regions(
         }
 
         if region.source_story_index.is_none() {
-            for (paragraph, table) in paragraph_sections.iter_mut().zip(&mut table_sections) {
+            for (paragraph, table) in paragraph_sections
+                .iter_mut()
+                .zip(&mut table_sections)
+                .take(shared_header_sections)
+            {
                 if paragraph.header.is_empty() {
                     paragraph.header = region.tab_stops.clone();
                     table.header = region.table_cell_tab_stops.clone();
@@ -1468,6 +1544,13 @@ fn legacy_running_tab_section_slots<'a>(
         4 => Some((&mut paragraph.first_header, &mut table.first_header)),
         _ => Some((&mut paragraph.first_footer, &mut table.first_footer)),
     }
+}
+
+/// Whether the header story is indexed by section and surface.
+fn has_header_footer_setup_stories(stories: &[HeaderStoryRange]) -> bool {
+    stories
+        .iter()
+        .any(|story| story.story_index >= HEADER_FOOTER_STORY_BASE)
 }
 
 fn header_footer_story_ranges(fib: &Fib, table: &[u8]) -> Vec<HeaderStoryRange> {
@@ -3354,13 +3437,13 @@ fn discardable_paragraph(para: &Paragraph) -> bool {
 
 /// Aggregate paragraph/table/figure/character counts over a block tree. Shared
 /// with the `.docx` path so both backends report stats identically.
-pub(crate) fn compute_stats(blocks: &[Block]) -> Stats {
+pub(crate) fn compute_stats<'a>(blocks: impl IntoIterator<Item = &'a Block>) -> Stats {
     let mut s = Stats::default();
     count_blocks(blocks, &mut s);
     s
 }
 
-fn count_blocks(blocks: &[Block], s: &mut Stats) {
+fn count_blocks<'a>(blocks: impl IntoIterator<Item = &'a Block>, s: &mut Stats) {
     for b in blocks {
         match b {
             Block::Paragraph(p) => {
@@ -4851,6 +4934,7 @@ mod tests {
             &regions,
             &line_spacing,
             &table_cell_line_spacing,
+            usize::MAX,
         );
         let values = |hints: &RunningSurfaceLineSpacingHints| {
             [
@@ -4949,6 +5033,7 @@ mod tests {
             &regions,
             &line_spacing,
             &table_cell_line_spacing,
+            usize::MAX,
         );
 
         assert_eq!(mapped.len(), 2);
@@ -4990,7 +5075,7 @@ mod tests {
             column_break_offsets: vec![vec![999]],
         });
 
-        let mapped = legacy_running_column_breaks_from_regions(&blocks, &regions);
+        let mapped = legacy_running_column_breaks_from_regions(&blocks, &regions, usize::MAX);
         let values = |hints: &RunningSurfaceColumnBreakHints| {
             [
                 &hints.even_header,
@@ -5020,7 +5105,7 @@ mod tests {
             column_break_offsets: vec![vec![4]],
         }];
 
-        let mapped = legacy_running_column_breaks_from_regions(&blocks, &regions);
+        let mapped = legacy_running_column_breaks_from_regions(&blocks, &regions, usize::MAX);
 
         assert_eq!(mapped.len(), 2);
         for section in mapped {
@@ -5061,7 +5146,8 @@ mod tests {
             table_cell_tab_stops: vec![vec![vec![vec![vec![tab(1_999.0)]]]]],
         });
 
-        let (paragraphs, tables) = legacy_running_tab_stops_from_regions(&blocks, &regions);
+        let (paragraphs, tables) =
+            legacy_running_tab_stops_from_regions(&blocks, &regions, usize::MAX);
         let paragraph_values = |hints: &RunningSurfaceTabStopHints| {
             [
                 &hints.even_header,
@@ -5131,7 +5217,8 @@ mod tests {
             ],
         }];
 
-        let (paragraphs, tables) = legacy_running_tab_stops_from_regions(&blocks, &regions);
+        let (paragraphs, tables) =
+            legacy_running_tab_stops_from_regions(&blocks, &regions, usize::MAX);
         assert_eq!(paragraphs.len(), 2);
         assert_eq!(tables.len(), 2);
         for (paragraph, table) in paragraphs.iter().zip(tables) {
@@ -5267,7 +5354,7 @@ mod tests {
             assert_eq!(running_tab_regions[0].tab_stops[0][0].position_pt, 36.0);
 
             let (running_tabs, running_table_tabs) =
-                legacy_running_tab_stops_from_regions(&blocks, &running_tab_regions);
+                legacy_running_tab_stops_from_regions(&blocks, &running_tab_regions, usize::MAX);
             assert_eq!(running_tabs.len(), 1);
             assert_eq!(running_tabs[0].header, running_tab_regions[0].tab_stops);
             assert_eq!(running_table_tabs.len(), 1);

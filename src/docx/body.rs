@@ -116,7 +116,7 @@ pub(crate) struct BodySectionColumnHints {
     pub(crate) rtl: Vec<bool>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct BodyLayoutHints {
     pub(crate) pagination: Vec<PaginationHint>,
     pub(crate) line_spacing: Vec<Option<LineSpacingHint>>,
@@ -129,6 +129,40 @@ pub(crate) struct BodyLayoutHints {
     pub(crate) table_nested: Vec<TableCellNestedPaginationHints>,
     pub(crate) table_cell_tabs: Vec<TableCellTabStopHints>,
     pub(super) source_block_anchors: Vec<Option<usize>>,
+}
+
+impl BodyLayoutHints {
+    /// Append a copy of `other`, for blocks that follow the ones described so far.
+    pub(super) fn extend_from(&mut self, other: &Self) {
+        let Self {
+            pagination,
+            line_spacing,
+            tab_stops,
+            column_break_offsets,
+            table_rows,
+            table_cells,
+            table_cell_line_spacing,
+            table_cell_column_breaks,
+            table_nested,
+            table_cell_tabs,
+            source_block_anchors,
+        } = other;
+        self.pagination.extend_from_slice(pagination);
+        self.line_spacing.extend_from_slice(line_spacing);
+        self.tab_stops.extend_from_slice(tab_stops);
+        self.column_break_offsets
+            .extend_from_slice(column_break_offsets);
+        self.table_rows.extend_from_slice(table_rows);
+        self.table_cells.extend_from_slice(table_cells);
+        self.table_cell_line_spacing
+            .extend_from_slice(table_cell_line_spacing);
+        self.table_cell_column_breaks
+            .extend_from_slice(table_cell_column_breaks);
+        self.table_nested.extend_from_slice(table_nested);
+        self.table_cell_tabs.extend_from_slice(table_cell_tabs);
+        self.source_block_anchors
+            .extend_from_slice(source_block_anchors);
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -5312,7 +5346,8 @@ fn append_blocks_text(out: &mut String, blocks: &[Block]) {
 }
 
 /// `<a:blip r:embed>` (DrawingML) or `<v:imagedata r:id>` (VML) → the extracted
-/// image for that relationship id, if it is one we extracted.
+/// image for that relationship id, if it is one we extracted. When opening a document it
+/// carries a key instead of its bytes; see [`super::pictures`].
 fn blip_image(e: &BytesStart<'_>, ctx: &Ctx<'_>) -> Option<Image> {
     let id = match local(e.name().as_ref()) {
         b"blip" => attr_local(e, b"embed")?,

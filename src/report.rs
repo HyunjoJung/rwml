@@ -378,6 +378,19 @@ pub enum ContentWarning {
         /// Number of affected characters.
         count: usize,
     },
+    /// The document shows the same headers and footers in so many sections that rwml
+    /// stopped copying them. Every header and footer is present in the first section
+    /// that shows it; the later sections counted here lack one, or its field entries.
+    OmittedRepeatedHeadersFooters {
+        /// Number of affected sections.
+        sections: usize,
+    },
+    /// The document holds or repeats more picture data than rwml loads. These pictures
+    /// are in the model without their bytes, and a PDF shows a placeholder for them.
+    OmittedPictures {
+        /// Number of affected places where a picture is shown.
+        count: usize,
+    },
 }
 
 impl std::fmt::Display for ContentWarning {
@@ -400,6 +413,16 @@ impl std::fmt::Display for ContentWarning {
             ContentWarning::TooDeepPart { part } => write!(
                 f,
                 "{part} holds content nested too deep to read; that content is missing"
+            ),
+            ContentWarning::OmittedRepeatedHeadersFooters { sections } => write!(
+                f,
+                "{sections} section(s) lack a header or footer that an earlier section \
+                 shows, because the document repeats more than rwml copies"
+            ),
+            ContentWarning::OmittedPictures { count } => write!(
+                f,
+                "{count} picture(s) are missing, because the document holds or repeats \
+                 more picture data than rwml loads"
             ),
             ContentWarning::UnmappedSymbolCharacters { count } => write!(
                 f,
@@ -1517,6 +1540,16 @@ fn content_warning_json(out: &mut String, warning: &ContentWarning) {
             json_field_str(out, "kind", "TooDeepPart");
             out.push(',');
             json_field_str(out, "part", part);
+        }
+        ContentWarning::OmittedRepeatedHeadersFooters { sections } => {
+            json_field_str(out, "kind", "OmittedRepeatedHeadersFooters");
+            out.push(',');
+            json_field_num(out, "sections", sections);
+        }
+        ContentWarning::OmittedPictures { count } => {
+            json_field_str(out, "kind", "OmittedPictures");
+            out.push(',');
+            json_field_num(out, "count", count);
         }
         ContentWarning::UnmappedSymbolCharacters { count } => {
             json_field_str(out, "kind", "UnmappedSymbolCharacters");

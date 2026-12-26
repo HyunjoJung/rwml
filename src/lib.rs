@@ -610,6 +610,8 @@ struct DocState {
     /// Result of [`report::unmapped_symbol_characters`], kept because the model it
     /// comes from is expensive to build.
     unmapped_symbols: std::sync::OnceLock<usize>,
+    /// [`assemble::LegacyBuildOutput::omitted_header_sections`], kept for the same reason.
+    omitted_header_sections: std::sync::OnceLock<usize>,
 }
 
 fn doc_model_from_doc_state(state: &DocState) -> DocModel {
@@ -656,6 +658,7 @@ fn doc_model_from_doc_state(state: &DocState) -> DocModel {
         #[cfg(feature = "docx")]
             running_surface_parts: _running_surface_parts,
         running_surface_distances: _running_surface_distances,
+        omitted_header_sections: _omitted_header_sections,
     } = legacy_build_output_from_doc_state(state);
     model
 }
@@ -685,7 +688,27 @@ fn legacy_build_output_from_doc_state(state: &DocState) -> assemble::LegacyBuild
         *unmapped == 0 || may_have_unmapped_symbols(state),
         "the quick check missed {unmapped} unmapped symbol characters"
     );
+    let omitted = output.omitted_header_sections;
+    debug_assert!(omitted == 0 || sections_may_share_header(state));
+    state.omitted_header_sections.get_or_init(|| omitted);
     output
+}
+
+fn sections_may_share_header(state: &DocState) -> bool {
+    assemble::sections_may_share_header(&state.word, &state.table, &state.fib)
+}
+
+/// Count sections left without a header by the limit on repeated content, building the
+/// model only for a document whose sections share one.
+fn omitted_header_sections_from_doc_state(state: &DocState) -> usize {
+    if let Some(count) = state.omitted_header_sections.get() {
+        return *count;
+    }
+    if sections_may_share_header(state) {
+        // Building the model stores the count.
+        drop(legacy_build_output_from_doc_state(state));
+    }
+    *state.omitted_header_sections.get_or_init(|| 0)
 }
 
 fn may_have_unmapped_symbols(state: &DocState) -> bool {
@@ -949,7 +972,13 @@ impl Document {
     pub fn content_warnings(&self) -> Vec<ContentWarning> {
         let mut warnings = Vec::new();
         let count = match &self.backend {
-            Backend::Doc(d) => unmapped_symbols_from_doc_state(d),
+            Backend::Doc(d) => {
+                let sections = omitted_header_sections_from_doc_state(d);
+                if sections > 0 {
+                    warnings.push(ContentWarning::OmittedRepeatedHeadersFooters { sections });
+                }
+                unmapped_symbols_from_doc_state(d)
+            }
             #[cfg(feature = "docx")]
             Backend::Docx(d) => {
                 warnings.extend_from_slice(&d.part_warnings);
@@ -6246,6 +6275,7 @@ impl DocState {
             data,
             enc,
             unmapped_symbols: std::sync::OnceLock::new(),
+            omitted_header_sections: std::sync::OnceLock::new(),
         })
     }
 }
@@ -11699,6 +11729,69 @@ mod tests {
         }));
     }
 
+    /// Six sections and a header story without a usable index, which all sections show.
+    fn legacy_doc_with_a_header_for_all_sections() -> Vec<u8> {
+        synth_doc_with_ccp_plcfhdd_and_plcfsed(
+            "a\rb\rc\rd\re\rf\rLetterhead\r",
+            [12, 0, 11, 0, 0, 0],
+            &[0, 11],
+            &[0, 2, 4, 6, 8, 10, 12],
+            None,
+        )
+    }
+
+    #[test]
+    fn legacy_sections_over_the_header_limit_are_reported() {
+        use crate::model::{RepeatLimits, TEST_REPEAT_LIMITS};
+
+        let bytes = legacy_doc_with_a_header_for_all_sections();
+        let document = Document::open(&bytes).unwrap();
+        let headers = |document: &Document| {
+            let model = document.model();
+            let mut headers: Vec<Vec<Block>> = Vec::new();
+            for block in model.blocks {
+                if let Block::SectionBreak(setup) = block {
+                    headers.push(setup.header);
+                }
+            }
+            headers.push(model.setup.header);
+            headers
+        };
+        let all = headers(&document);
+        assert_eq!(all.len(), 6);
+        assert!(all
+            .iter()
+            .all(|header| single_paragraph_text(header) == "Letterhead"));
+        assert_eq!(document.content_warnings(), []);
+        let text = document.text();
+
+        let size = crate::util::debug_size(&all[0]);
+        let before = TEST_REPEAT_LIMITS.replace(RepeatLimits {
+            header_footer: 3 * size,
+            pictures: usize::MAX,
+        });
+        let document = Document::open(&bytes).unwrap();
+        let warnings = document.content_warnings();
+        let limited = headers(&document);
+        let kept = limited.iter().filter(|header| !header.is_empty()).count();
+        assert!((2..=4).contains(&kept), "{kept}");
+        assert_eq!(limited[..kept], all[..kept]);
+        assert!(limited[kept..].iter().all(Vec::is_empty));
+        assert_eq!(
+            warnings,
+            [ContentWarning::OmittedRepeatedHeadersFooters { sections: 6 - kept }]
+        );
+        assert_eq!(document.text(), text);
+        #[cfg(feature = "docx")]
+        assert_eq!(
+            Document::open(&document.to_docx()).unwrap().main_text(),
+            document.main_text()
+        );
+        #[cfg(feature = "render")]
+        assert!(document.to_pdf().starts_with(b"%PDF"));
+        TEST_REPEAT_LIMITS.set(before);
+    }
+
     #[test]
     fn legacy_doc_truncated_plcfsed_keeps_single_section_setup() {
         let bytes = two_section_legacy_header_footer_doc(Some(8));
@@ -12174,7 +12267,7 @@ mod tests {
     /// A genuinely valid 2×3 RGB PNG (correct chunk CRCs + a real zlib `IDAT`) for
     /// image-insertion tests — passes [`is_png`]'s full CRC-checked validation.
     #[cfg(feature = "docx")]
-    fn tiny_png() -> Vec<u8> {
+    pub(crate) fn tiny_png() -> Vec<u8> {
         vec![
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
             0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x08, 0x02, 0x00, 0x00,

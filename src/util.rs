@@ -14,6 +14,21 @@ pub(crate) fn u32le(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
+/// The length of a value's `Debug` form: a measure of its size that covers every string,
+/// run and layout value inside it, and any field added later.
+pub(crate) fn debug_size(value: &impl std::fmt::Debug) -> usize {
+    struct Count(usize);
+    impl std::fmt::Write for Count {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0 += text.len();
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = std::fmt::write(&mut count, format_args!("{value:?}"));
+    count.0
+}
+
 /// Units of work done on this thread, so tests can check how a reader's cost grows
 /// without measuring time.
 #[cfg(test)]
@@ -26,9 +41,13 @@ pub(crate) mod work {
         MeasuredRows,
         /// Cells counted against the table formula limits.
         FormulaCells,
+        /// Header and footer parts parsed.
+        HeaderFooterParts,
+        /// Bytes of pictures copied into the model.
+        PictureBytes,
     }
 
-    const KINDS: usize = 2;
+    const KINDS: usize = 4;
 
     thread_local! {
         static DONE: [Cell<usize>; KINDS] = const { [const { Cell::new(0) }; KINDS] };

@@ -260,6 +260,57 @@ pub(crate) fn table_nesting_is_bounded(model: &DocModel) -> bool {
     true
 }
 
+/// How much content the public model may hold more than once. It owns all of its data,
+/// so every section has its own copy of a shared header, and every reference its own copy
+/// of a picture. The first copy is always made and does not count.
+#[derive(Clone, Copy)]
+pub(crate) struct RepeatLimits {
+    /// Headers and footers without their pictures, in units of
+    /// [`crate::util::debug_size`], about a byte each.
+    pub(crate) header_footer: usize,
+    /// Picture bytes.
+    pub(crate) pictures: usize,
+}
+
+const REPEAT_LIMITS: RepeatLimits = RepeatLimits {
+    header_footer: 128 << 20,
+    pictures: 512 << 20,
+};
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_REPEAT_LIMITS: std::cell::Cell<RepeatLimits> =
+        const { std::cell::Cell::new(REPEAT_LIMITS) };
+}
+
+pub(crate) fn repeat_limits() -> RepeatLimits {
+    #[cfg(test)]
+    return TEST_REPEAT_LIMITS.get();
+    #[cfg(not(test))]
+    REPEAT_LIMITS
+}
+
+/// Call `visit` for every image in `blocks`, including tables but not the headers and
+/// footers of section breaks.
+pub(crate) fn for_each_image_mut(blocks: &mut [Block], visit: &mut impl FnMut(&mut Image)) {
+    for block in blocks {
+        match block {
+            Block::Paragraph(paragraph) => paragraph
+                .runs
+                .iter_mut()
+                .filter_map(|run| run.image.as_mut())
+                .for_each(&mut *visit),
+            Block::Image(image) => visit(image),
+            Block::Table(table) => {
+                for cell in table.rows.iter_mut().flat_map(|row| &mut row.cells) {
+                    for_each_image_mut(&mut cell.blocks, visit);
+                }
+            }
+            Block::Chart(_) | Block::PageBreak | Block::SectionBreak(_) => {}
+        }
+    }
+}
+
 /// Document-level metadata.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DocMeta {
