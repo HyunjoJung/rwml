@@ -6730,6 +6730,19 @@ fn read_table(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> (Table, TablePagina
     if !props.bidi_visual_declared {
         props.bidi_visual = style_geometry.bidi_visual.unwrap_or(props.bidi_visual);
     }
+    let widest_row = rows
+        .iter()
+        .map(|row| {
+            #[cfg(test)]
+            crate::util::work::add(crate::util::work::Work::MeasuredRows, 1);
+            row.cells
+                .iter()
+                .map(|cell| cell.col_span as usize)
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0);
+    let column_count = grid_widths.len().max(widest_row);
     let row_regions: Vec<_> = rows
         .iter()
         .enumerate()
@@ -6740,17 +6753,7 @@ fn read_table(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> (Table, TablePagina
                     row_count,
                     row_band_size,
                     col_band_size,
-                    grid_widths.len().max(
-                        rows.iter()
-                            .map(|row| {
-                                row.cells
-                                    .iter()
-                                    .map(|cell| cell.col_span as usize)
-                                    .sum::<usize>()
-                            })
-                            .max()
-                            .unwrap_or(0),
-                    ),
+                    column_count,
                     row.props.header.unwrap_or(false),
                     props.bidi_visual,
                 )
@@ -8894,6 +8897,22 @@ mod tests {
             table_nested,
             table_cell_line_spacing,
         )
+    }
+
+    #[test]
+    fn reading_a_table_measures_each_row_once() {
+        use crate::util::work::{during, Work};
+
+        for rows in [10, 40] {
+            let table = format!(
+                "<w:document><w:body><w:tbl>{}<w:tr><w:tc><w:tcPr><w:gridSpan w:val=\"3\"/></w:tcPr>\
+                 <w:p/></w:tc></w:tr></w:tbl></w:body></w:document>",
+                "<w:tr><w:tc><w:p/></w:tc></w:tr>".repeat(rows - 1)
+            );
+            let (measured, blocks) = during(Work::MeasuredRows, || parse(&table));
+            assert_eq!(measured, rows);
+            assert!(matches!(&blocks[..], [Block::Table(table)] if table.rows.len() == rows));
+        }
     }
 
     #[test]
