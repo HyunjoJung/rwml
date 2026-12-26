@@ -6,6 +6,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Two content warnings report what the new limits below leave out:
+  `OmittedRepeatedHeadersFooters` gives the number of sections that lack a header or
+  footer an earlier section shows, and `OmittedPictures` the number of pictures that
+  are in the model without their bytes.
+
+### Changed
+
+- `DocModel` holds its own copy of a header or footer for every section that shows it,
+  and of a picture for every place that shows it. These copies are now limited to about
+  128 MiB of header and footer content and 512 MiB of picture data per document. The
+  first copy of each is always kept and does not count. A mail merge with 1,000 letters
+  and a 490 KB logo stays below both limits.
+- The 256 MiB limit on embedded picture data applies to the whole DOCX instead of the
+  body and each header, footer and note part separately, and counts a picture shared by
+  several parts once. A picture over the limit stays in the model without its bytes and
+  is reported; it was left out without notice before.
+- A table formula reads at most about one million cells, and the formulas of one document
+  about 16 million together. A formula over a limit keeps its stored result and is
+  reported as unsupported.
+
 ### Fixed
 
 - Large text-heavy documents no longer take more CPU time and memory than in 0.1.6.
@@ -17,6 +39,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   model to count those without a Unicode equivalent, as `Document::content_warnings`
   does. For 6 MB files that took about 0.4 to 1 s instead of 0.2 s, with up to about
   3.5 times the memory; 0.1.7 took about 1 to 2.4 s.
+- Reading a DOCX table takes time in proportion to its rows. Reading one with
+  20,000 rows took 5.5 s of CPU time and now takes 1.4 s.
+- Opening a DOCX whose sections share headers, footers or a logo is faster and uses less
+  memory, because each part is read once.
+
+### Security
+
+- Opening a crafted `.docx` or `.doc` file could take unbounded time or memory. All
+  versions of `rwml` and `rwml-wasm` before this one are affected. Upgrade if you open
+  files from untrusted sources.
 
 ## [0.1.7] - 2026-12-26
 
@@ -61,6 +93,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - PDF output draws the text of up to 64 nested tables; it stopped at 33 before.
+- Text in the innermost of 64 nested DOCX tables is no longer missing from text,
+  Markdown and HTML output.
 - Text extraction no longer drops a line that repeats the line before it.
   `extract_text`, `Document::text`, `Document::main_text`, the note, header and
   text-box text views, revision text, `rwml extract`, `rwml convert ... txt` and
@@ -128,6 +162,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In 0.1.6 most `w:sym` characters from the Symbol and Wingdings fonts, for example
   ≥ ≤ × ± → °, were missing from text, Markdown, HTML and PDF output without a
   warning. They are now kept. Extract affected documents again.
+- `SYMBOL` fields give the Unicode character in text, Markdown and HTML output too. For
+  example, code 179 in the Symbol font gives ≥; 0.1.6 gave the field's stored result, or
+  nothing when it had none.
 - `w:sym` characters without a known equivalent, such as Webdings, no longer
   disappear or turn into letters. They are kept as stored and counted by an
   `UnmappedSymbolCharacters` content warning.
