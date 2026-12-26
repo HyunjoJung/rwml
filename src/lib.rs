@@ -678,10 +678,25 @@ fn legacy_build_output_from_doc_state(state: &DocState) -> assemble::LegacyBuild
         },
         &mut numberer,
     );
-    state.unmapped_symbols.get_or_init(|| {
+    let unmapped = state.unmapped_symbols.get_or_init(|| {
         report::unmapped_symbol_characters(&[&output.model.blocks], &output.model.setup)
     });
+    debug_assert!(
+        *unmapped == 0 || may_have_unmapped_symbols(state),
+        "the quick check missed {unmapped} unmapped symbol characters"
+    );
     output
+}
+
+fn may_have_unmapped_symbols(state: &DocState) -> bool {
+    assemble::may_have_unmapped_symbols(
+        &state.word,
+        &state.pieces,
+        state.enc,
+        &state.chpx,
+        &state.fonts,
+        &state.lists,
+    )
 }
 
 /// Count symbol-font characters without a Unicode equivalent, building the model
@@ -690,15 +705,7 @@ fn unmapped_symbols_from_doc_state(state: &DocState) -> usize {
     if let Some(count) = state.unmapped_symbols.get() {
         return *count;
     }
-    let possible = assemble::may_have_unmapped_symbols(
-        &state.word,
-        &state.pieces,
-        state.enc,
-        &state.chpx,
-        &state.fonts,
-        &state.lists,
-    );
-    if possible {
+    if may_have_unmapped_symbols(state) {
         // Building the model stores the count.
         drop(legacy_build_output_from_doc_state(state));
     }
@@ -6760,56 +6767,103 @@ mod tests {
             )
         };
         let arial = |cp_lim| vec![font_run(cp_lim, 0, false)];
-        // Text, 8-bit text, runs, unmapped characters, models needed to count them.
-        for (text, ansi, runs, expected, builds) in [
+        // An 8-bit piece can hold a private-use character only as four GB18030 bytes.
+        let gb18030 = |text: &str| {
+            let (encoded, _, unmappable) = encoding_rs::GB18030.encode("\u{F0B7}");
+            assert!(!unmappable && encoded.len() == 4);
+            let ccp = [(text.encode_utf16().count() + 5) as u32, 0, 0, 0, 0, 0];
+            let mut bytes = synth_doc_with_ccp(text, "####\r", 0x00C1, 0x0804, 0, ccp);
+            let at = bytes.windows(4).position(|window| window == b"####");
+            let at = at.expect("placeholder in the 8-bit piece");
+            bytes[at..at + 4].copy_from_slice(&encoded);
+            bytes
+        };
+        // The seventh header story and later belong to sections; this is the first
+        // section's odd-page header.
+        let header = synth_doc_with_ccp_and_plcfhdd(
+            "Body\rHead \u{F0B7}\r",
+            "",
+            0x00C1,
+            0,
+            0,
+            [5, 0, 7, 0, 0, 0],
+            Some(&[0, 0, 0, 0, 0, 0, 0, 0, 7, 7, 7, 7, 7, 7]),
+        );
+        // Document, unmapped characters, models needed to count them.
+        for (name, bytes, expected, builds) in [
             // Symbol is only listed in the font table, as in most Word documents.
-            ("Plain 본문\r", "tail\r", arial(9), 0, 0),
-            ("Arial \u{F0B7}\r", "", arial(8), 1, 1),
+            ("plain", doc("Plain 본문\r", "tail\r", &arial(9)), 0, 0),
+            ("private use", doc("Arial \u{F0B7}\r", "", &arial(8)), 1, 1),
             (
-                "ab\u{F061}\r",
-                "",
-                vec![font_run(2, 0, false), font_run(4, 2, false)],
+                "private use in Webdings",
+                doc(
+                    "ab\u{F061}\r",
+                    "",
+                    &[font_run(2, 0, false), font_run(4, 2, false)],
+                ),
                 1,
                 1,
             ),
             (
-                "ab\r",
-                "",
-                vec![font_run(1, 0, false), font_run(3, 2, false)],
+                "letter in Webdings",
+                doc("ab\r", "", &[font_run(1, 0, false), font_run(3, 2, false)]),
                 1,
                 1,
             ),
+            (
+                "number label",
+                numbered_legacy_doc("a\rb\r", '\u{F0B7}'),
+                2,
+                1,
+            ),
+            (
+                "ordinary number label",
+                numbered_legacy_doc("a\rb\r", '.'),
+                0,
+                0,
+            ),
+            ("8-bit piece", gb18030(""), 1, 1),
+            ("second of two pieces", gb18030("Plain\r"), 1, 1),
+            // The model of a `.doc` holds a header both as blocks and as the running
+            // surface, so one lost character has always counted twice.
+            ("header", header, 2, 1),
             // These have to be checked, but nothing is lost.
             (
-                "ab\r",
-                "",
-                vec![font_run(1, 0, false), font_run(3, 1, false)],
+                "letter in Symbol",
+                doc("ab\r", "", &[font_run(1, 0, false), font_run(3, 1, false)]),
                 0,
                 1,
             ),
             (
-                "ab\u{F061}\r",
-                "",
-                vec![font_run(2, 0, false), font_run(4, 0, true)],
+                "hidden",
+                doc(
+                    "ab\u{F061}\r",
+                    "",
+                    &[font_run(2, 0, false), font_run(4, 0, true)],
+                ),
                 0,
                 1,
             ),
-            ("\u{13} X \u{F061} \u{14}ok\u{15}\r", "", arial(11), 0, 1),
+            (
+                "field instruction",
+                doc("\u{13} X \u{F061} \u{14}ok\u{15}\r", "", &arial(11)),
+                0,
+                1,
+            ),
         ] {
-            let bytes = doc(text, ansi, &runs);
             let opened = Document::open(&bytes).unwrap();
             let (count, built) = count_during(&MODEL_BUILDS, || unmapped_symbols(&opened));
-            assert_eq!((count, built), (expected, builds), "{text:?}");
+            assert_eq!((count, built), (expected, builds), "{name}");
             let (again, built) = count_during(&MODEL_BUILDS, || unmapped_symbols(&opened));
-            assert_eq!((again, built), (expected, 0), "{text:?}");
+            assert_eq!((again, built), (expected, 0), "{name}");
 
             // The model is the reference, and converting first makes the count free.
             let opened = Document::open(&bytes).unwrap();
             let model = opened.model();
             let reference = report::unmapped_symbol_characters(&[&model.blocks], &model.setup);
             let (count, built) = count_during(&MODEL_BUILDS, || unmapped_symbols(&opened));
-            assert_eq!((count, built), (reference, 0), "{text:?}");
-            assert_eq!(reference, expected, "{text:?}");
+            assert_eq!((count, built), (reference, 0), "{name}");
+            assert_eq!(reference, expected, "{name}");
         }
     }
 
@@ -11768,9 +11822,9 @@ mod tests {
         assert!(matches!(extract_text(b"not a doc"), Err(Error::NotOle2)));
     }
 
-    #[test]
-    fn opened_legacy_doc_uses_lfolvl_start_override() {
-        let text = "alpha\rbeta\r";
+    /// A `.doc` whose paragraphs are all numbered from 5, each number followed by
+    /// `suffix` and a space.
+    fn numbered_legacy_doc(text: &str, suffix: char) -> Vec<u8> {
         let text_end = text.encode_utf16().count() as u32;
         let runs = [SyntheticPapxRun {
             cp_lim: text_end,
@@ -11793,7 +11847,7 @@ mod tests {
         list_level[15] = 1;
         list_level.extend_from_slice(&2u16.to_le_bytes());
         list_level.extend_from_slice(&0u16.to_le_bytes());
-        list_level.extend_from_slice(&('.' as u16).to_le_bytes());
+        list_level.extend_from_slice(&(suffix as u16).to_le_bytes());
 
         let mut list_overrides = Vec::new();
         list_overrides.extend_from_slice(&1u32.to_le_bytes());
@@ -11805,7 +11859,7 @@ mod tests {
         list_overrides.extend_from_slice(&5i32.to_le_bytes());
         list_overrides.extend_from_slice(&(1u32 << 4).to_le_bytes());
 
-        let bytes = synth_doc_with_ccp_and_tables(
+        synth_doc_with_ccp_and_tables(
             text,
             "",
             0x00C1,
@@ -11818,7 +11872,12 @@ mod tests {
                 list_overrides: Some(&list_overrides),
                 ..SyntheticDocTables::default()
             },
-        );
+        )
+    }
+
+    #[test]
+    fn opened_legacy_doc_uses_lfolvl_start_override() {
+        let bytes = numbered_legacy_doc("alpha\rbeta\r", '.');
         let document = Document::open(&bytes).expect("synthetic legacy list document opens");
 
         assert_eq!(document.text(), "5. alpha\n6. beta");

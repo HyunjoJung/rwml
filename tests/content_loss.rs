@@ -683,3 +683,58 @@ fn unmapped_symbol_characters_are_counted_once_each() {
         .to_json_with_content_warnings(&warnings)
         .ends_with(r#"{"kind":"UnmappedSymbolCharacters","count":3}]}"#));
 }
+
+#[test]
+fn unmapped_symbols_in_headers_footers_and_notes_are_counted_once_per_surface() {
+    // Each place holds a different power of two, so the total names any place that is
+    // left out or counted twice.
+    let lost = |count: usize| paragraph(&"\u{F0B7}".repeat(count));
+    let part = |root: &str, count| format!("<w:{root} {W}>{}</w:{root}>", lost(count));
+    let relationships: String = ["header1", "header2", "header3", "header4", "footer1", "footnotes"]
+        .iter()
+        .map(|name| {
+            let kind = name.trim_end_matches(|ch: char| ch.is_ascii_digit());
+            format!(
+                r#"<Relationship Id="{name}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{name}.xml"/>"#
+            )
+        })
+        .collect();
+    let body = format!(
+        r#"{}<w:p><w:r><w:footnoteReference w:id="2"/></w:r></w:p><w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="header1"/><w:headerReference w:type="first" r:id="header3"/><w:headerReference w:type="even" r:id="header4"/><w:titlePg/></w:sectPr></w:pPr></w:p>{}<w:sectPr><w:headerReference w:type="default" r:id="header2"/><w:footerReference w:type="default" r:id="footer1"/></w:sectPr>"#,
+        lost(1),
+        paragraph("Second section"),
+    );
+    let doc = Document::open(&package(&[
+        ("word/document.xml", document(&body)),
+        (
+            "word/_rels/document.xml.rels",
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{relationships}</Relationships>"#
+            ),
+        ),
+        // Both sections show an equal default header.
+        ("word/header1.xml", part("hdr", 2)),
+        ("word/header2.xml", part("hdr", 2)),
+        // Only the first section has these two, and they are equal.
+        ("word/header3.xml", part("hdr", 8)),
+        ("word/header4.xml", part("hdr", 8)),
+        // Only the last section has a footer.
+        ("word/footer1.xml", part("ftr", 4)),
+        (
+            "word/footnotes.xml",
+            format!(
+                r#"<w:footnotes {W}><w:footnote w:id="2">{}</w:footnote></w:footnotes>"#,
+                lost(16)
+            ),
+        ),
+    ]))
+    .unwrap();
+    let warnings = doc.content_warnings();
+    assert!(
+        matches!(
+            warnings[..],
+            [ContentWarning::UnmappedSymbolCharacters { count: 31 }]
+        ),
+        "{warnings:?}"
+    );
+}

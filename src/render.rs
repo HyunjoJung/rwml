@@ -7760,18 +7760,19 @@ mod tests {
     use std::rc::Rc;
 
     use super::{
-        assign_section_to_render_pages, cell_insets, cell_line_origin, count_missing_image_bytes,
-        display_page_numbers, display_text, dynamic_page_number_text, dynamic_text_for_field,
-        first_row_fragment_height, fit_chart_layout_to_box, fit_image_layout_to_box,
-        font_mapped_text, image_layout, image_paint_transform, layout_page_number_line,
-        layout_paragraph, layout_table, layout_table_with_row_pagination, page_field_text,
-        paginate, paginate_with_column_gap, render_pdf, rgb, running_footer_vertical_bounds,
-        running_header_footer_blocks_for_page, running_header_vertical_bounds,
-        running_surface_tab_stops, shape, shape_cell, shape_cell_with_pagination, split_row,
-        unsupported_placeholder_texts, ColumnLayout, FlowItem, Geom, LayoutCapture, LineLayout,
-        PageDisplayNumber, ParagraphFlowRequest, RunningSurfaceDistanceHints,
-        RunningSurfaceTabStopHints, RunningSurfaceVariant, SourceRenderHints, StyledText,
-        TablePaginationView, TextCx, DEFAULT_TAB_STOP_PT,
+        add_symbol_fallbacks, assign_section_to_render_pages, cell_insets, cell_line_origin,
+        count_missing_image_bytes, display_page_numbers, display_text, dynamic_page_number_text,
+        dynamic_text_for_field, first_row_fragment_height, fit_chart_layout_to_box,
+        fit_image_layout_to_box, font_mapped_text, font_stack, image_layout, image_paint_transform,
+        layout_page_number_line, layout_paragraph, layout_table, layout_table_with_row_pagination,
+        page_field_text, paginate, paginate_with_column_gap, render_pdf, rgb,
+        running_footer_vertical_bounds, running_header_footer_blocks_for_page,
+        running_header_vertical_bounds, running_surface_tab_stops, shape, shape_cell,
+        shape_cell_with_pagination, split_row, unsupported_placeholder_texts, ColumnLayout,
+        FlowItem, Geom, LayoutCapture, LineLayout, PageDisplayNumber, ParagraphFlowRequest,
+        RunningSurfaceDistanceHints, RunningSurfaceTabStopHints, RunningSurfaceVariant,
+        SourceRenderHints, StyleProperty, StyledText, TablePaginationView, TextCx,
+        DEFAULT_TAB_STOP_PT,
     };
     use crate::model::{
         Align, Block, Cell, CellMargins, CharProps, Chart, ChartSeries, ChartShape, Color,
@@ -15886,6 +15887,73 @@ mod tests {
             "\u{F0A7}✌",
             "an installed font draws its own private-use codes"
         );
+    }
+
+    #[test]
+    fn symbol_fallback_covers_exactly_the_symbol_font_text() {
+        use parley::fontique::FontInfoOverride;
+
+        // The normal font has no Hangul and only a symbol fallback has, so a character
+        // gets a glyph exactly when the fallback was added for it.
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        for (name, font) in [
+            ("Malgun Gothic", rwml_fonts::noto_sans_arabic_subset()),
+            ("Noto Sans Symbols 2", rwml_fonts::noto_sans_kr_subset()),
+        ] {
+            collection.register_fonts(
+                Blob::from(font.to_vec()),
+                Some(FontInfoOverride {
+                    family_name: Some(name),
+                    ..FontInfoOverride::default()
+                }),
+            );
+        }
+        let mut font_cx = FontContext {
+            collection,
+            source_cache: SourceCache::default(),
+        };
+
+        let mut text = String::new();
+        let mut ranges = Vec::new();
+        let mut expected = Vec::new();
+        for (font, covered) in [
+            (Some("Webdings"), true),
+            (None, false),
+            (Some("Webdings"), true),
+            (Some("Batang"), false),
+            (Some("Symbol"), true),
+            (Some(""), false),
+        ] {
+            let start = text.len();
+            text.push_str("가나");
+            let props = CharProps {
+                font: font.map(str::to_string),
+                ..CharProps::default()
+            };
+            ranges.push((start, text.len(), props));
+            expected.extend([covered; 2]);
+        }
+
+        let mut layout_cx: LayoutContext<rgb::Color> = LayoutContext::new();
+        let mut builder = layout_cx.ranged_builder(&mut font_cx, &text, 1.0, false);
+        builder.push_default(StyleProperty::FontFamily(font_stack()));
+        add_symbol_fallbacks(&mut builder, &text, &ranges);
+        let mut layout = builder.build(&text);
+        layout.break_all_lines(None);
+        let mut covered = vec![false; expected.len()];
+        for run in layout
+            .lines()
+            .flat_map(|line| line.runs().collect::<Vec<_>>())
+        {
+            for cluster in run.clusters() {
+                let index = cluster.text_range().start / "가".len();
+                covered[index] = cluster.glyphs().any(|glyph| glyph.id != 0);
+            }
+        }
+        assert_eq!(covered, expected);
     }
 
     #[test]

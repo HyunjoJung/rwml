@@ -169,9 +169,10 @@ fn open_document(path: &str) -> rwml::Result<rwml::Document> {
     read_file(path).and_then(|bytes| rwml::Document::open(&bytes))
 }
 
-/// Name any content the output will lack. Call this after converting `doc`: for a
-/// legacy `.doc` the conversion already finds the warnings, and asking first can
-/// read the document twice.
+/// Name any content the output will lack. A conversion that builds the document model
+/// of a legacy `.doc` finds the warnings on the way, so call this after it: asking first
+/// can build the model twice. Plain text needs no model, so `extract` and `convert ...
+/// txt` ask first and do not hold the text while a model is built for the warnings.
 fn print_content_warnings(path: &str, doc: &rwml::Document) {
     for warning in doc.content_warnings() {
         eprintln!("{path}: warning: {warning}");
