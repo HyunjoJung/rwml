@@ -27,10 +27,22 @@ fn wasm_read_api_uses_core_document_surface() {
     );
 
     let report_json = rwml::wasm::report_json(&bytes).expect("wasm report json");
-    assert!(report_json.contains(r#""format":"docx""#), "{report_json}");
+    assert!(
+        report_json.starts_with(r#"{"schema_version":1,"format":"docx","#),
+        "{report_json}"
+    );
     assert!(report_json.contains(r#""paragraphs":2"#), "{report_json}");
 
     let report = rwml::wasm::report(&bytes).expect("wasm report");
+    assert_eq!(
+        report.schema_version(),
+        rwml::DOCUMENT_REPORT_SCHEMA_VERSION
+    );
     assert_eq!(report.format, DocumentFormat::Docx);
     assert_eq!(report.stats.paragraphs, 2);
+    assert_eq!(rwml::wasm::MAX_EXPORT_OUTPUT_BYTES, 16 * 1024 * 1024);
+    assert_eq!(
+        rwml::wasm::max_export_output_bytes(),
+        rwml::wasm::MAX_EXPORT_OUTPUT_BYTES
+    );
 }

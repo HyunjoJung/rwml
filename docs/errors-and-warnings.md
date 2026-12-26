@@ -33,10 +33,17 @@ In `rwml-wasm`, errors are thrown as JavaScript `Error` objects implementing
 | `Error::Encrypted { obfuscated: bool }` | `"encrypted"` | `"document"` | Legacy `.doc` has `fEncrypted` set (`obfuscated = true` for XOR obfuscation, `false` for RC4/CryptoAPI); refused instead of emitting ciphertext. |
 | `Error::UnsupportedVersion(u16)` | `"unsupported_version"` | `"document"` | Pre-Word-97 `.doc` (`nFib < 0x00C1`, Word 6/95). |
 | `Error::NoText` | `"no_text"` | `"document"` | `extract_text` or `rwml extract` parsed the document but found no alphanumeric text. |
-| `Error::Docx(String)` | `"docx"` | `"document"` | Malformed/oversized ZIP, missing `word/document.xml`, XML nesting > 512 in required `.docx` parts, `.docx` feature disabled, invalid edit/save operation, or `try_write_docx` failure (including > 64 nested tables). |
-| `Error::Render(String)` | `"render"` | `"output"` | PDF rendering failed (`try_render_pdf*`, `try_to_pdf*`, `layout_pages_with_fonts`), such as > 64 nested tables, no registered fixed font, unembeddable face, or missing visible glyph in fixed-font mode. |
+| `Error::Docx(String)` | `"docx"` | `"document"` | Malformed/oversized ZIP, unsupported ZIP compression method, missing `word/document.xml`, XML nesting > 512 in required `.docx` parts, exceeded `DocumentLimits` (decompression, entry count, XML general refs, extracted text), `.docx` feature disabled, invalid edit/save operation (including saving a document opened with `skip_image_bytes`), or `try_write_docx` failure (including > 64 nested tables). |
+| `Error::Render(String)` (export byte cap) | `"output_too_large"` | `"output"` | Markdown or HTML export exceeded a configured `*_with_max_bytes` limit or WASM `maxExportOutputBytes()` (`16,777,216` bytes / 16 MiB). Detectable in Rust with `Error::is_export_output_limit_exceeded()` and `Error::is_limit_exceeded()`. |
+| `Error::Render(String)` (PDF render) | `"render"` | `"output"` | PDF rendering failed (`try_render_pdf*`, `try_to_pdf*`, `*_with_options*`, `layout_pages_with_fonts`), such as exceeded `RenderLimits` (`max_pages`, `max_pdf_bytes`, `max_table_depth`), no registered fixed font, unembeddable face, or missing visible glyph in fixed-font mode. |
 | *(WASM guard only)* | `"input_type"` | `"input"` | Argument passed to `rwml-wasm` is not a `Uint8Array`. |
 | *(WASM guard only)* | `"input_too_large"` | `"input"` | Input passed to `rwml-wasm` exceeds `maxInputBytes()` (`33,554,432` bytes / 32 MiB). |
+
+Host callers that want to distinguish resource-budget rejections from malformed
+files without parsing error strings can call `error.is_limit_exceeded()` (all
+`DocumentLimits`, `RenderLimits`, and bounded export limits) or
+`error.is_export_output_limit_exceeded()` (specifically `*_with_max_bytes`
+Markdown/HTML export rejections).
 
 ## Content warnings (`ContentWarning` — all 9 variants)
 
@@ -68,6 +75,12 @@ is handled in two ways depending on the part:
 - **Active headers, footers, footnotes, endnotes, or comments:**
   `Document::open` succeeds and records `ContentWarning::UnreadablePart` with
   that part name and reason while still returning the readable body.
+
+In contrast, exceeding `DocumentLimits::max_xml_general_refs` or
+`DocumentLimits::max_decompressed_bytes` always fails `Document::open*` with
+`Error::Docx` across all `.docx` parts (including `[Content_Types].xml`,
+`.rels`, headers/footers, notes, comments, charts, properties, and customXml)
+so budget enforcement never degrades into silent content loss.
 
 ## Document feature warnings (`DocumentWarning`)
 

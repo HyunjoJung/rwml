@@ -8,6 +8,9 @@ use wasm_bindgen::prelude::*;
 /// Maximum accepted synchronous input size: 32 MiB.
 pub const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 
+/// Maximum Markdown or HTML output size returned by one export call: 16 MiB.
+pub const MAX_EXPORT_OUTPUT_BYTES: usize = rwml::wasm::MAX_EXPORT_OUTPUT_BYTES;
+
 #[wasm_bindgen(typescript_custom_section)]
 const ERROR_TYPES: &str = r#"
 /** Stable error shape thrown by rwml-wasm read functions. */
@@ -31,6 +34,9 @@ fn error_details(error: &rwml::Error) -> (&'static str, &'static str, Option<Str
         Error::UnsupportedVersion(_) => ("unsupported_version", "document", None),
         Error::NoText => ("no_text", "document", None),
         Error::Docx(cause) => ("docx", "document", Some(cause.clone())),
+        Error::Render(cause) if error.is_export_output_limit_exceeded() => {
+            ("output_too_large", "output", Some(cause.clone()))
+        }
         Error::Render(cause) => ("render", "output", Some(cause.clone())),
     }
 }
@@ -82,6 +88,12 @@ pub fn max_input_bytes() -> usize {
     MAX_INPUT_BYTES
 }
 
+/// Return the maximum Markdown or HTML export output size in UTF-8 bytes.
+#[wasm_bindgen(js_name = maxExportOutputBytes)]
+pub fn max_export_output_bytes() -> usize {
+    MAX_EXPORT_OUTPUT_BYTES
+}
+
 /// Extract normalized plain text from legacy `.doc` or modern `.docx` bytes.
 #[wasm_bindgen(js_name = extractText)]
 pub fn extract_text(bytes: &js_sys::Uint8Array) -> Result<String, JsValue> {
@@ -124,5 +136,21 @@ mod tests {
             error_details(&rwml::Error::Encrypted { obfuscated: true }),
             ("encrypted", "document", None)
         );
+        assert_eq!(
+            error_details(&rwml::Error::Render(
+                "Markdown export output exceeds the configured 16-byte limit".into()
+            )),
+            (
+                "output_too_large",
+                "output",
+                Some("Markdown export output exceeds the configured 16-byte limit".into())
+            )
+        );
+    }
+
+    #[test]
+    fn browser_limits_are_fixed_and_conservative() {
+        assert_eq!(max_input_bytes(), 32 * 1024 * 1024);
+        assert_eq!(max_export_output_bytes(), 16 * 1024 * 1024);
     }
 }

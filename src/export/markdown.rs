@@ -6,65 +6,75 @@
 //! merged cells or block content fall back to embedded HTML `<table>` (which GFM
 //! permits), so nothing is silently lost.
 
+use super::{estimated_data_uri_len, BoundedString};
+use crate::error::Result;
 use crate::model::{Block, DocModel, FieldRole, Paragraph, Run, Table};
 
 pub(crate) fn render(doc: &DocModel) -> String {
-    let mut out = String::new();
+    render_with_max_bytes(doc, usize::MAX).unwrap_or_default()
+}
+
+pub(crate) fn render_with_max_bytes(doc: &DocModel, max_bytes: usize) -> Result<String> {
+    let mut out = BoundedString::new(max_bytes, "Markdown");
     let mut first = true;
     for block in &doc.blocks {
-        let chunk = render_block(block);
+        let mut chunk = BoundedString::with_reported_limit(out.remaining(), max_bytes, "Markdown");
+        write_block(block, &mut chunk)?;
+        let chunk = chunk.into_inner();
         if chunk.is_empty() {
             continue;
         }
         if matches!(block, Block::Paragraph(p) if p.props.page_break_before) && !first {
-            out.push_str("\n\n\\pagebreak");
+            out.push_str("\n\n\\pagebreak")?;
         }
         if !first {
-            out.push_str("\n\n");
+            out.push_str("\n\n")?;
         }
-        out.push_str(&chunk);
+        out.push_str(&chunk)?;
         first = false;
     }
-    out
+    Ok(out.into_inner())
 }
 
-fn render_block(block: &Block) -> String {
+fn write_block(block: &Block, out: &mut BoundedString) -> Result<()> {
     match block {
-        Block::Paragraph(p) => render_paragraph(p),
-        Block::Table(t) => render_table(t),
-        Block::Image(img) => render_image(img),
-        Block::Chart(chart) => format!(
-            "![{}]()",
-            chart
-                .alt
-                .as_deref()
-                .or(chart.title.as_deref())
-                .unwrap_or("chart")
-        ),
-        Block::PageBreak => "\\pagebreak".to_string(),
-        Block::SectionBreak(_) => "\\pagebreak".to_string(),
+        Block::Paragraph(p) => write_paragraph(p, out),
+        Block::Table(t) => write_table(t, out),
+        Block::Image(img) => write_image(img, out),
+        Block::Chart(chart) => {
+            out.push_str("![")?;
+            out.push_str(
+                chart
+                    .alt
+                    .as_deref()
+                    .or(chart.title.as_deref())
+                    .unwrap_or("chart"),
+            )?;
+            out.push_str("]()")
+        }
+        Block::PageBreak | Block::SectionBreak(_) => out.push_str("\\pagebreak"),
     }
 }
 
-fn render_paragraph(p: &Paragraph) -> String {
-    let inline = render_runs(&p.runs);
+fn write_paragraph(p: &Paragraph, out: &mut BoundedString) -> Result<()> {
     if let Some(level) = p.props.heading_level {
-        let hashes = "#".repeat(level.clamp(1, 6) as usize);
-        return format!("{hashes} {inline}");
+        for _ in 0..level.clamp(1, 6) {
+            out.push('#')?;
+        }
+        out.push(' ')?;
+    } else if let Some(list) = &p.props.list {
+        for _ in 0..list.level {
+            out.push_str("  ")?;
+        }
+        out.push_str(if list.ordered { "1. " } else { "- " })?;
     }
-    if let Some(list) = &p.props.list {
-        let indent = "  ".repeat(list.level as usize);
-        let marker = if list.ordered { "1. " } else { "- " };
-        return format!("{indent}{marker}{inline}");
-    }
-    inline
+    write_runs(&p.runs, out)
 }
 
-fn render_runs(runs: &[Run]) -> String {
-    let mut out = String::new();
+fn write_runs(runs: &[Run], out: &mut BoundedString) -> Result<()> {
     for run in runs {
         if let Some(image) = &run.image {
-            out.push_str(&render_image(image));
+            write_image(image, out)?;
             continue;
         }
         if run.text.is_empty() {
@@ -79,12 +89,16 @@ fn render_runs(runs: &[Run]) -> String {
         };
         match &run.field {
             FieldRole::Hyperlink { url } => {
-                out.push_str(&format!("[{}]({})", styled, escape_url(url)))
+                out.push('[')?;
+                out.push_str(&styled)?;
+                out.push_str("](")?;
+                out.push_str(&escape_url(url))?;
+                out.push(')')?;
             }
-            _ => out.push_str(&styled),
+            _ => out.push_str(&styled)?,
         }
     }
-    out
+    Ok(())
 }
 
 fn escaped_image_alt(image: &crate::model::Image) -> String {
@@ -99,12 +113,33 @@ fn escaped_image_alt(image: &crate::model::Image) -> String {
     )
 }
 
-fn render_image(image: &crate::model::Image) -> String {
+fn write_image(image: &crate::model::Image, out: &mut BoundedString) -> Result<()> {
     let alt = escaped_image_alt(image);
-    match crate::image::data_uri(image) {
-        Some(src) => format!("![{alt}]({src})"),
-        None => format!("\\[image unavailable: {alt}\\]"),
+    if let Some(est) = estimated_data_uri_len(image) {
+        // Avoid base64-encoding a large image when the result would exceed the cap.
+        out.check_additional(alt.len().saturating_add(est).saturating_add(5))?;
     }
+    match crate::image::data_uri(image) {
+        Some(src) => {
+            out.push_str("![")?;
+            out.push_str(&alt)?;
+            out.push_str("](")?;
+            out.push_str(&src)?;
+            out.push(')')
+        }
+        None => {
+            out.push_str("\\[image unavailable: ")?;
+            out.push_str(&alt)?;
+            out.push_str("\\]")
+        }
+    }
+}
+
+#[cfg(test)]
+fn render_image(image: &crate::model::Image) -> String {
+    let mut out = BoundedString::new(usize::MAX, "Markdown");
+    let _ = write_image(image, &mut out);
+    out.into_inner()
 }
 
 fn emphasis(text: String, run: &Run) -> String {
@@ -122,7 +157,7 @@ fn emphasis(text: String, run: &Run) -> String {
     t
 }
 
-fn render_table(t: &Table) -> String {
+fn write_table(t: &Table, out: &mut BoundedString) -> Result<()> {
     let has_inline_image = t.rows.iter().any(|row| {
         row.cells.iter().any(|cell| {
             cell.blocks.iter().any(|block| {
@@ -133,7 +168,7 @@ fn render_table(t: &Table) -> String {
     if !t.is_simple_grid() || t.rows.is_empty() || has_inline_image {
         // Merges, block content, or images: preserve rich cell content and
         // text/image order rather than reducing the cell to its plain text.
-        return super::html::render_table_fragment(t);
+        return super::html::write_table_fragment(t, out);
     }
     // Cap the column count: every row is padded to `ncols`, so an unbounded `ncols` makes a
     // crafted table O(rows × cols) (both attacker-sized). Word allows at most 63 columns, so
@@ -147,35 +182,44 @@ fn render_table(t: &Table) -> String {
         .unwrap_or(0)
         .min(MAX_MD_COLS);
     if ncols == 0 {
-        return super::html::render_table_fragment(t);
+        return super::html::write_table_fragment(t, out);
     }
-    let cell_text = |row: &crate::model::Row, c: usize| -> String {
-        row.cells
-            .get(c)
-            .map(|cell| cell.text().replace('|', "\\|").replace('\n', "<br>"))
-            .unwrap_or_default()
+    let write_row = |row: &crate::model::Row, out: &mut BoundedString| -> Result<()> {
+        out.push_str("| ")?;
+        for c in 0..ncols {
+            if c > 0 {
+                out.push_str(" | ")?;
+            }
+            if let Some(cell) = row.cells.get(c) {
+                let text = cell.text().replace('|', "\\|").replace('\n', "<br>");
+                out.push_str(&text)?;
+            }
+        }
+        out.push_str(" |")
     };
-    let mut lines = Vec::new();
     // GFM requires a header row + separator; use the first row as the header.
-    let header = &t.rows[0];
-    lines.push(format!(
-        "| {} |",
-        (0..ncols)
-            .map(|c| cell_text(header, c))
-            .collect::<Vec<_>>()
-            .join(" | ")
-    ));
-    lines.push(format!("| {} |", vec!["---"; ncols].join(" | ")));
-    for row in &t.rows[1..] {
-        lines.push(format!(
-            "| {} |",
-            (0..ncols)
-                .map(|c| cell_text(row, c))
-                .collect::<Vec<_>>()
-                .join(" | ")
-        ));
+    write_row(&t.rows[0], out)?;
+    out.push('\n')?;
+    out.push_str("| ")?;
+    for c in 0..ncols {
+        if c > 0 {
+            out.push_str(" | ")?;
+        }
+        out.push_str("---")?;
     }
-    lines.join("\n")
+    out.push_str(" |")?;
+    for row in &t.rows[1..] {
+        out.push('\n')?;
+        write_row(row, out)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn render_table(t: &Table) -> String {
+    let mut out = BoundedString::new(usize::MAX, "Markdown");
+    let _ = write_table(t, &mut out);
+    out.into_inner()
 }
 
 /// Escape Markdown inline metacharacters in run text.

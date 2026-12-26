@@ -46,6 +46,7 @@ pub(crate) struct Decoded {
 /// and a newline at the row terminator; each list paragraph gets its computed
 /// autonumber (`numberer`) prefixed — in `labeled` only, so `raw` stays aligned
 /// with Word's CP counts for sub-document slicing.
+#[cfg(test)]
 pub(crate) fn decode_pieces(
     word: &[u8],
     pieces: &[Piece],
@@ -53,11 +54,35 @@ pub(crate) fn decode_pieces(
     papx: &PapxTable,
     numberer: &mut Numberer<'_>,
 ) -> Decoded {
+    decode_pieces_with_limit(
+        word,
+        pieces,
+        enc,
+        papx,
+        numberer,
+        crate::limits::DEFAULT_MAX_TEXT_BYTES,
+    )
+    .0
+}
+
+/// Like [`decode_pieces`], stopping early and returning `true` when the visible
+/// text clearly exceeds `max_text_bytes`. Callers still check the exact byte
+/// length after [`finalize`] for boundary accuracy.
+pub(crate) fn decode_pieces_with_limit(
+    word: &[u8],
+    pieces: &[Piece],
+    enc: &'static Encoding,
+    papx: &PapxTable,
+    numberer: &mut Numberer<'_>,
+    max_text_bytes: usize,
+) -> (Decoded, bool) {
     let mut d = Decoded {
         raw: String::new(),
         labeled: String::new(),
     };
     let mut para_start = 0usize; // byte index in `labeled` of the current paragraph
+    let mut visible_non_ws = 0usize;
+    let raw_ceiling = max_text_bytes.saturating_mul(4).saturating_add(64 << 10);
 
     // Bound cumulative decoded bytes: valid pieces partition the stream (total ≤ word.len()),
     // but a crafted table with overlapping pieces re-decodes it per piece — O(pieces × word.len())
@@ -80,7 +105,7 @@ pub(crate) fn decode_pieces(
             let mut buf: Vec<u8> = Vec::new();
             for (j, &b) in slice.iter().enumerate() {
                 if b == 0x07 || b == 0x0D {
-                    flush_bytes(&mut d, &mut buf, enc);
+                    flush_bytes(&mut d, &mut buf, enc, &mut visible_non_ws);
                     emit_mark(
                         &mut d,
                         &mut para_start,
@@ -89,11 +114,17 @@ pub(crate) fn decode_pieces(
                         (p.fc + j) as u32,
                         b,
                     );
+                    if visible_non_ws > max_text_bytes || d.labeled.len() > raw_ceiling {
+                        return (d, true);
+                    }
                 } else {
                     buf.push(b);
                 }
             }
-            flush_bytes(&mut d, &mut buf, enc);
+            flush_bytes(&mut d, &mut buf, enc, &mut visible_non_ws);
+            if visible_non_ws > max_text_bytes || d.labeled.len() > raw_ceiling {
+                return (d, true);
+            }
         } else {
             let byte_len = p.cch.saturating_mul(2);
             let end = p.fc.saturating_add(byte_len).min(word.len());
@@ -105,7 +136,7 @@ pub(crate) fn decode_pieces(
             for (i, c) in slice.chunks_exact(2).enumerate() {
                 let u = u16::from_le_bytes([c[0], c[1]]);
                 if u == 0x0007 || u == 0x000D {
-                    flush_units(&mut d, &mut buf);
+                    flush_units(&mut d, &mut buf, &mut visible_non_ws);
                     emit_mark(
                         &mut d,
                         &mut para_start,
@@ -114,28 +145,51 @@ pub(crate) fn decode_pieces(
                         (p.fc + i * 2) as u32,
                         u as u8,
                     );
+                    if visible_non_ws > max_text_bytes || d.labeled.len() > raw_ceiling {
+                        return (d, true);
+                    }
                 } else {
                     buf.push(u);
                 }
             }
-            flush_units(&mut d, &mut buf);
+            flush_units(&mut d, &mut buf, &mut visible_non_ws);
+            if visible_non_ws > max_text_bytes || d.labeled.len() > raw_ceiling {
+                return (d, true);
+            }
         }
     }
-    d
+    (d, false)
 }
 
-fn flush_bytes(d: &mut Decoded, buf: &mut Vec<u8>, enc: &'static Encoding) {
+fn count_visible_non_ws(s: &str) -> usize {
+    let mut n = 0usize;
+    for ch in s.chars() {
+        if !ch.is_whitespace() && !ch.is_control() {
+            n = n.saturating_add(ch.len_utf8());
+        }
+    }
+    n
+}
+
+fn flush_bytes(
+    d: &mut Decoded,
+    buf: &mut Vec<u8>,
+    enc: &'static Encoding,
+    visible_non_ws: &mut usize,
+) {
     if !buf.is_empty() {
         let s = enc.decode(buf).0;
+        *visible_non_ws = visible_non_ws.saturating_add(count_visible_non_ws(&s));
         d.raw.push_str(&s);
         d.labeled.push_str(&s);
         buf.clear();
     }
 }
 
-fn flush_units(d: &mut Decoded, buf: &mut Vec<u16>) {
+fn flush_units(d: &mut Decoded, buf: &mut Vec<u16>, visible_non_ws: &mut usize) {
     if !buf.is_empty() {
         let s = String::from_utf16_lossy(buf);
+        *visible_non_ws = visible_non_ws.saturating_add(count_visible_non_ws(&s));
         d.raw.push_str(&s);
         d.labeled.push_str(&s);
         buf.clear();

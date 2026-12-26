@@ -29,6 +29,7 @@ use crate::annotation::{
 };
 use crate::assemble;
 use crate::error::{Error, Result};
+use crate::limits::{check_xml_general_refs, DecompressionBudget, DocumentLimits};
 use crate::model::{
     AuthoredNote, Block, Color, CustomXmlItem, DocMeta, DocModel, NoteWritePayload, TakenContent,
 };
@@ -51,6 +52,11 @@ mod styles;
 mod xml_text;
 
 /// The fields of `xml` on its own. Formulas over table cells get no computed result.
+#[cfg(test)]
+pub(crate) fn test_max_total_media() -> u64 {
+    pictures::test_max_total_media()
+}
+
 pub(crate) fn parse_fields(xml: &str) -> Vec<Field> {
     let core_properties = CoreProperties::default();
     let custom_properties = HashMap::new();
@@ -460,6 +466,8 @@ pub(crate) struct DocxState {
     /// package-preserving `save()`. Element-tree edits mutate its `document.xml` in
     /// place; the lossy `model` above is the read/render view.
     pub package: crate::opc::Package,
+    /// Resource limits this document was opened with, reused on read-view refresh.
+    pub limits: DocumentLimits,
     source_size_bytes: usize,
     /// Damage found in the parts that hold document content.
     pub part_warnings: Vec<ContentWarning>,
@@ -479,48 +487,113 @@ impl std::fmt::Debug for DocxState {
     }
 }
 
-/// Open and decode a `.docx` from its raw bytes.
+/// Open and decode a `.docx` from its raw bytes using crate defaults.
 pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
+    open_with_limits(bytes, &DocumentLimits::for_default_open())
+}
+
+/// Open and decode a `.docx` from its raw bytes under caller-specified resource limits.
+pub(crate) fn open_with_limits(bytes: &[u8], limits: &DocumentLimits) -> Result<DocxState> {
     // Bound the entry count BEFORE `ZipArchive::new` (which eagerly collects the whole
     // central directory) — same authoritative limit the package layer enforces, so a
     // hostile archive can't amplify on the read path either.
-    crate::opc::check_zip_entry_budget(bytes)?;
+    crate::opc::check_zip_entry_budget_with_limit(bytes, limits.max_archive_entries)?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| Error::Docx(format!("not a valid .docx (zip) container: {e}")))?;
+    if zip.len() > limits.max_archive_entries {
+        return Err(Error::Docx(format!(
+            "package has too many entries ({} > {})",
+            zip.len(),
+            limits.max_archive_entries
+        )));
+    }
+    crate::opc::validate_zip_compression(&mut zip)?;
 
-    // All supplementary parts are best-effort: a missing styles/numbering/rels
-    // part just means fewer headings/lists/links, never a failure.
-    let rels = part(&mut zip, "word/_rels/document.xml.rels")
-        .map(|s| parse_rels(&s))
-        .unwrap_or_default();
-    let styles = wml_part(&mut zip, "word/styles.xml")?
-        .map(|s| styles::parse(&s))
-        .unwrap_or_default();
-    let numbering = wml_part(&mut zip, "word/numbering.xml")?
-        .map(|s| numbering::parse(&s))
-        .unwrap_or_default();
-    let mut store = pictures::PictureStore::default();
-    let media = store.read(&mut zip, &rels);
-    let charts = store.read_charts(&mut zip, &rels);
+    let mut content_parts = ContentParts::new(
+        limits.max_part_bytes,
+        limits.max_decompressed_bytes,
+        limits.max_xml_general_refs,
+    );
+
+    // Supplementary parts are best-effort when absent or malformed, while explicit
+    // caller resource limits (`max_decompressed_bytes`, `max_xml_general_refs`)
+    // always propagate as errors rather than silently dropping content.
+    let rels = part_with_budget(
+        &mut zip,
+        "word/_rels/document.xml.rels",
+        &mut content_parts.decomp,
+        limits.max_xml_general_refs,
+    )?
+    .map(|s| parse_rels(&s))
+    .unwrap_or_default();
+    let styles = wml_part_with_budget(
+        &mut zip,
+        "word/styles.xml",
+        &mut content_parts.decomp,
+        limits.max_xml_general_refs,
+    )?
+    .map(|s| styles::parse(&s))
+    .unwrap_or_default();
+    let numbering = wml_part_with_budget(
+        &mut zip,
+        "word/numbering.xml",
+        &mut content_parts.decomp,
+        limits.max_xml_general_refs,
+    )?
+    .map(|s| numbering::parse(&s))
+    .unwrap_or_default();
+    let mut store =
+        pictures::PictureStore::new(limits.max_total_media_bytes, limits.skip_image_bytes);
+    let media = store.read(&mut zip, &rels, &mut content_parts.decomp);
+    content_parts.decomp.ensure_within_limit()?;
+    let charts = store.read_charts(
+        &mut zip,
+        &rels,
+        &mut content_parts.decomp,
+        limits.max_xml_general_refs,
+    )?;
 
     // The body is the one required part.
-    let mut content_parts = ContentParts::default();
     let doc_xml = content_parts.main(&mut zip)?;
-    let core_properties = part(&mut zip, "docProps/core.xml")
-        .map(|s| parse_core_properties(&s))
-        .unwrap_or_default();
-    let custom_properties = part(&mut zip, "docProps/custom.xml")
-        .map(|s| parse_custom_properties(&s))
-        .unwrap_or_default();
+    let core_properties = part_with_budget(
+        &mut zip,
+        "docProps/core.xml",
+        &mut content_parts.decomp,
+        limits.max_xml_general_refs,
+    )?
+    .map(|s| parse_core_properties(&s))
+    .unwrap_or_default();
+    let custom_properties = part_with_budget(
+        &mut zip,
+        "docProps/custom.xml",
+        &mut content_parts.decomp,
+        limits.max_xml_general_refs,
+    )?
+    .map(|s| parse_custom_properties(&s))
+    .unwrap_or_default();
     let custom_property_fields = custom_properties
         .iter()
         .map(|(key, value)| (document_property_key(key), value.clone()))
         .collect::<HashMap<_, _>>();
-    let custom_xml_items = read_custom_xml_items(&mut zip);
-    let extended_properties = part(&mut zip, "docProps/app.xml")
-        .map(|s| parse_extended_properties(&s))
-        .unwrap_or_default();
-    let settings_xml = wml_part(&mut zip, "word/settings.xml")?;
+    let custom_xml_items = read_custom_xml_items(
+        &mut zip,
+        &mut content_parts.decomp,
+        limits.max_xml_general_refs,
+    )?;
+    let extended_properties = part_with_budget(
+        &mut zip,
+        "docProps/app.xml",
+        &mut content_parts.decomp,
+        limits.max_xml_general_refs,
+    )?
+    .map(|s| parse_extended_properties(&s))
+    .unwrap_or_default();
+    let settings_xml = wml_part_with_budget(
+        &mut zip,
+        "word/settings.xml",
+        &mut content_parts.decomp,
+        limits.max_xml_general_refs,
+    )?;
     let document_variables = settings_xml
         .as_deref()
         .map(parse_document_variables)
@@ -554,6 +627,8 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     };
     let raw_ref_targets =
         fields::ref_targets_with_properties(&doc_xml, field_properties, preserve_legacy_form_cache);
+    fields::check_ref_expansion_budget(&doc_xml, &raw_ref_targets, limits.max_text_bytes)?;
+    let text_budget = crate::limits::TextBudget::new(limits.max_text_bytes);
     let ref_position_context = fields::ref_position_context(&doc_xml, &numbering);
     let ref_number_context = fields::ref_number_context(&doc_xml, &numbering);
     let note_ref_context = fields::note_ref_context_with_numbering(
@@ -658,6 +733,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         counters: Default::default(),
         paragraph_charts: Default::default(),
         content_too_deep: Default::default(),
+        text_budget: Some(&text_budget),
         section_column_capture: Default::default(),
         pagination_capture: Default::default(),
         #[cfg(feature = "render")]
@@ -666,11 +742,27 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         render_note_entry: Default::default(),
     };
     #[cfg(feature = "render")]
-    let render_ctx = note_ref_context.has_render_targets().then(|| ctx.clone());
+    let render_ctx = note_ref_context.has_render_targets().then(|| {
+        let mut render_ctx = ctx.clone();
+        render_ctx.text_budget = None;
+        render_ctx
+    });
     ctx.begin_section_column_capture();
     ctx.begin_pagination_capture();
     let mut blocks = body::parse_document(&doc_xml, &ctx); // body only
-    let mut placer = pictures::PicturePlacer::default();
+    text_budget.ensure_within_limit()?;
+    let body_non_ws_bytes = blocks_non_ws_text_bytes(&blocks);
+    if body_non_ws_bytes > limits.max_text_bytes {
+        return Err(Error::Docx(format!(
+            "extracted text exceeds limit ({} bytes)",
+            limits.max_text_bytes
+        )));
+    }
+    let mut placer = pictures::PicturePlacer::new(
+        limits.max_repeated_picture_bytes,
+        limits.max_repeated_chart_bytes,
+        limits.skip_image_bytes,
+    );
     placer.place(&store, &mut blocks);
     let body::BodySectionColumnHints {
         gaps: section_column_gap_pt,
@@ -699,6 +791,8 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         properties: document_properties,
         preserve_legacy_form_cache,
         formula_cells: &formula_cells,
+        max_xml_general_refs: limits.max_xml_general_refs,
+        text_budget: &text_budget,
     };
     let mut note_part = read_notes(
         &mut zip,
@@ -709,7 +803,9 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         part_env,
         #[cfg(feature = "render")]
         &note_ref_context,
-    );
+    )?;
+    content_parts.decomp.ensure_within_limit()?;
+    text_budget.ensure_within_limit()?;
     let mut endnote_part = read_notes(
         &mut zip,
         &mut content_parts,
@@ -719,7 +815,19 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         part_env,
         #[cfg(feature = "render")]
         &note_ref_context,
-    );
+    )?;
+    content_parts.decomp.ensure_within_limit()?;
+    text_budget.ensure_within_limit()?;
+    if body_non_ws_bytes
+        .saturating_add(blocks_non_ws_text_bytes(&note_part.blocks))
+        .saturating_add(blocks_non_ws_text_bytes(&endnote_part.blocks))
+        > limits.max_text_bytes
+    {
+        return Err(Error::Docx(format!(
+            "extracted text exceeds limit ({} bytes)",
+            limits.max_text_bytes
+        )));
+    }
     #[cfg(feature = "render")]
     let endnote_block_offset = note_part
         .render_blocks
@@ -824,12 +932,17 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     #[cfg(feature = "render")]
     let body_shape_count = floating_shapes.len();
     floating_shapes.extend(note_part.floating_shapes);
-    let mut text_boxes = read_text_boxes(&doc_xml, &ctx, &floating_shapes);
+    let mut text_box_ctx = ctx.clone();
+    text_box_ctx.text_budget = None;
+    let mut text_boxes = read_text_boxes(&doc_xml, &text_box_ctx, &floating_shapes);
+    if text_box_ctx.content_too_deep.get() {
+        ctx.content_too_deep.set(true);
+    }
     content_parts.record_depth("word/document.xml", &ctx);
     text_boxes.extend(note_part.text_boxes);
     // Running headers/footers referenced by the body's sectPr(s). `ctx` only holds
     // shared (&) borrows of rels/styles/numbering, so the &mut zip pass is fine.
-    let mut copies = HeaderFooterCopies::default();
+    let mut copies = HeaderFooterCopies::with_limit(limits.max_repeated_header_footer_bytes);
     let HeaderFooterRead {
         sections: section_header_footers,
         records: header_footers,
@@ -846,7 +959,9 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         &doc_xml,
         &rels,
         part_env,
-    );
+    )?;
+    content_parts.decomp.ensure_within_limit()?;
+    text_budget.ensure_within_limit()?;
     floating_shapes.extend(header_footer_floating_shapes);
     text_boxes.extend(header_footer_text_boxes);
     let running = ModelRunningSurfaces::new(
@@ -860,9 +975,16 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     let running_raw = running_surfaces_text(&running);
     let final_header_footer = apply_section_header_footers(&mut blocks, running.blocks);
     content_parts.record_copies(&copies, &placer);
-    let comments_xml = content_parts.optional(&mut zip, "word/comments.xml");
-    let comments_ext_xml = wml_part(&mut zip, "word/commentsExtended.xml")?;
+    let comments_xml = content_parts.optional(&mut zip, "word/comments.xml")?;
+    content_parts.decomp.ensure_within_limit()?;
+    let comments_ext_xml = wml_part_with_budget(
+        &mut zip,
+        "word/commentsExtended.xml",
+        &mut content_parts.decomp,
+        limits.max_xml_general_refs,
+    )?;
     let mut comments = if let Some(xml) = comments_xml.as_deref() {
+        fields::check_ref_expansion_budget(xml, &ref_targets, limits.max_text_bytes)?;
         let comments_section_context = fields::section_context_with_properties(
             xml,
             &ref_targets,
@@ -904,6 +1026,19 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     {
         comments::apply_extended_parent_ids(&mut comments, comments_xml, comments_ext_xml);
     }
+    let comments_text_bytes: usize = comments
+        .iter()
+        .fold(0usize, |acc, c| acc.saturating_add(c.text.len()));
+    if comments_text_bytes > limits.max_text_bytes {
+        return Err(Error::Docx(format!(
+            "extracted text exceeds limit ({} bytes)",
+            limits.max_text_bytes
+        )));
+    }
+    for comment in &comments {
+        text_budget.charge_str(&comment.text);
+    }
+    text_budget.ensure_within_limit()?;
     let field_resolution_context = fields::FieldResolutionContext {
         properties: field_properties,
         document_bookmarks: &ref_targets,
@@ -948,6 +1083,30 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     let mut revisions = revisions::parse(&doc_xml, &field_resolution_context);
     revisions.extend(note_part.revisions);
     revisions.extend(header_footer_revisions);
+    let deleted_revision_bytes: usize = revisions
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.kind,
+                crate::RevisionKind::Deletion | crate::RevisionKind::MoveFrom
+            )
+        })
+        .fold(0usize, |acc, r| acc.saturating_add(r.text.len()));
+    if deleted_revision_bytes > limits.max_text_bytes {
+        return Err(Error::Docx(format!(
+            "extracted text exceeds limit ({} bytes)",
+            limits.max_text_bytes
+        )));
+    }
+    for rev in revisions.iter().filter(|r| {
+        matches!(
+            r.kind,
+            crate::RevisionKind::Deletion | crate::RevisionKind::MoveFrom
+        )
+    }) {
+        text_budget.charge_str(&rev.text);
+    }
+    text_budget.ensure_within_limit()?;
     // Stats reflect the full visible content (body + notes).
     let stats = assemble::compute_stats(blocks.iter().chain(&note_part.blocks));
     #[cfg(feature = "render")]
@@ -1042,9 +1201,19 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         raw.push_str(&running_raw);
         text::finalize(&raw)
     };
+    let total_extracted_bytes = text
+        .len()
+        .saturating_add(comments_text_bytes)
+        .saturating_add(deleted_revision_bytes);
+    if total_extracted_bytes > limits.max_text_bytes {
+        return Err(Error::Docx(format!(
+            "extracted text exceeds limit ({} bytes)",
+            limits.max_text_bytes
+        )));
+    }
     // Retain the whole package verbatim for package-preserving editing/save. The
     // reader above is unchanged; this is an independent second pass over `bytes`.
-    let package = crate::opc::Package::from_zip(bytes)?;
+    let package = crate::opc::Package::from_zip_with_limits(bytes, limits)?;
     let final_section_columns = body::scan_final_section_column_hints(&doc_xml);
     Ok(DocxState {
         model,
@@ -1058,6 +1227,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         main_text,
         header_footer_text: text::finalize(&running_raw),
         package,
+        limits: limits.clone(),
         source_size_bytes: bytes.len(),
         part_warnings: content_parts.warnings,
         comments,
@@ -1185,6 +1355,7 @@ impl DocxState {
             main_text: String::new(),
             header_footer_text: String::new(),
             package: crate::opc::Package::empty(),
+            limits: DocumentLimits::default(),
             source_size_bytes: 0,
             part_warnings: Vec::new(),
             comments: Vec::new(),
@@ -1250,16 +1421,14 @@ struct HeaderFooterCopies {
     omitted_sections: HashSet<usize>,
 }
 
-impl Default for HeaderFooterCopies {
-    fn default() -> Self {
+impl HeaderFooterCopies {
+    fn with_limit(limit: usize) -> Self {
         Self {
-            left: crate::model::repeat_limits().header_footer,
+            left: limit,
             omitted_sections: HashSet::new(),
         }
     }
-}
 
-impl HeaderFooterCopies {
     fn allow(&mut self, section: usize, size: usize) -> bool {
         let left = self.left.checked_sub(size);
         match left {
@@ -1489,6 +1658,8 @@ struct PartParseEnv<'a> {
     preserve_legacy_form_cache: bool,
     /// Shared by all parts, because the limit is one per document.
     formula_cells: &'a fields::FormulaCellBudget,
+    max_xml_general_refs: usize,
+    text_budget: &'a crate::limits::TextBudget,
 }
 
 /// Read the header and footer parts referenced by the body's sectPr(s), each one once.
@@ -1500,7 +1671,7 @@ fn read_headers_footers(
     doc_xml: &str,
     rels: &Rels,
     part_env: PartParseEnv<'_>,
-) -> HeaderFooterRead {
+) -> Result<HeaderFooterRead> {
     let mut read = HeaderFooterRead::default();
     let mut parts: HashMap<String, Option<Rc<HeaderFooterPart>>> = HashMap::new();
     let mut seen_records = HashSet::new();
@@ -1523,7 +1694,7 @@ fn read_headers_footers(
                     Some(part) => part.clone(),
                     None => {
                         let part =
-                            read_header_footer_part(zip, content_parts, store, &path, part_env)
+                            read_header_footer_part(zip, content_parts, store, &path, part_env)?
                                 .map(Rc::new);
                         if let Some(part) = &part {
                             extend_missing_comment_anchors(
@@ -1606,7 +1777,7 @@ fn read_headers_footers(
             },
         });
     }
-    read
+    Ok(read)
 }
 
 fn extend_unique_revision_records(records: &mut Vec<Revision>, next: Vec<Revision>) {
@@ -1689,22 +1860,37 @@ fn read_header_footer_part(
     store: &mut pictures::PictureStore,
     path: &str,
     env: PartParseEnv<'_>,
-) -> Option<HeaderFooterPart> {
+) -> Result<Option<HeaderFooterPart>> {
     let PartParseEnv {
         styles,
         numbering,
         properties,
         preserve_legacy_form_cache,
         formula_cells,
+        max_xml_general_refs,
+        text_budget,
     } = env;
-    let xml = content_parts.referenced(zip, path)?;
+    let Some(xml) = content_parts.referenced(zip, path)? else {
+        return Ok(None);
+    };
     #[cfg(test)]
     crate::util::work::add(crate::util::work::Work::HeaderFooterParts, 1);
-    let part_rels = part(zip, &part_rels_path(path))
-        .map(|s| parse_rels(&s))
-        .unwrap_or_default();
-    let part_media = store.read(zip, &part_rels);
-    let part_charts = store.read_charts(zip, &part_rels);
+    let part_rels = part_with_budget(
+        zip,
+        &part_rels_path(path),
+        &mut content_parts.decomp,
+        max_xml_general_refs,
+    )?
+    .map(|s| parse_rels(&s))
+    .unwrap_or_default();
+    let part_media = store.read(zip, &part_rels, &mut content_parts.decomp);
+    content_parts.decomp.ensure_within_limit()?;
+    let part_charts = store.read_charts(
+        zip,
+        &part_rels,
+        &mut content_parts.decomp,
+        max_xml_general_refs,
+    )?;
     let field_properties = fields::FieldDocumentProperties {
         core: properties.core,
         custom: properties.custom,
@@ -1714,6 +1900,7 @@ fn read_header_footer_part(
     };
     let raw_ref_targets =
         fields::ref_targets_with_properties(&xml, field_properties, preserve_legacy_form_cache);
+    fields::check_ref_expansion_budget(&xml, &raw_ref_targets, text_budget.max_bytes())?;
     let ref_position_context = fields::ref_position_context(&xml, numbering);
     let ref_number_context = fields::ref_number_context(&xml, numbering);
     let page_ref_context = fields::PageRefContext::empty();
@@ -1820,6 +2007,7 @@ fn read_header_footer_part(
         counters: Default::default(),
         paragraph_charts: Default::default(),
         content_too_deep: Default::default(),
+        text_budget: Some(text_budget),
         section_column_capture: Default::default(),
         pagination_capture: Default::default(),
         #[cfg(feature = "render")]
@@ -1828,7 +2016,12 @@ fn read_header_footer_part(
         render_note_entry: Default::default(),
     };
     // Ids are completed with the part name and reference type where they are used.
-    let text_boxes = read_text_boxes_with_prefix(&xml, &hf_ctx, &[], "");
+    let mut hf_text_box_ctx = hf_ctx.clone();
+    hf_text_box_ctx.text_budget = None;
+    let text_boxes = read_text_boxes_with_prefix(&xml, &hf_text_box_ctx, &[], "");
+    if hf_text_box_ctx.content_too_deep.get() {
+        hf_ctx.content_too_deep.set(true);
+    }
     let floating_shapes = read_floating_shapes(
         &xml,
         ShapeFieldContext {
@@ -1863,8 +2056,9 @@ fn read_header_footer_part(
     );
     hf_ctx.begin_pagination_capture();
     let blocks = body::parse_hdrftr(&xml, &hf_ctx);
+    text_budget.ensure_within_limit()?;
     content_parts.record_depth(path, &hf_ctx);
-    Some(HeaderFooterPart {
+    Ok(Some(HeaderFooterPart {
         path: path.to_string(),
         text: blocks_text(&blocks),
         blocks,
@@ -1877,7 +2071,7 @@ fn read_header_footer_part(
         copied: Cell::new(false),
         copy_size: OnceCell::new(),
         fields_size: OnceCell::new(),
-    })
+    }))
 }
 
 fn extend_missing_comment_anchors(
@@ -1959,26 +2153,39 @@ fn read_notes(
     placer: &mut pictures::PicturePlacer,
     env: PartParseEnv<'_>,
     #[cfg(feature = "render")] render_note_context: &fields::NoteRefContext,
-) -> NotePartRead {
+) -> Result<NotePartRead> {
     let PartParseEnv {
         styles,
         numbering,
         properties,
         preserve_legacy_form_cache,
         formula_cells,
+        max_xml_general_refs,
+        text_budget,
     } = env;
     let (name, tag): (_, &[u8]) = match kind {
         NoteKind::Footnote => ("word/footnotes.xml", b"footnote"),
         NoteKind::Endnote => ("word/endnotes.xml", b"endnote"),
     };
-    let Some(xml) = content_parts.optional(zip, name) else {
-        return NotePartRead::default();
+    let Some(xml) = content_parts.optional(zip, name)? else {
+        return Ok(NotePartRead::default());
     };
-    let part_rels = part(zip, &part_rels_path(name))
-        .map(|s| parse_rels(&s))
-        .unwrap_or_default();
-    let part_media = store.read(zip, &part_rels);
-    let part_charts = store.read_charts(zip, &part_rels);
+    let part_rels = part_with_budget(
+        zip,
+        &part_rels_path(name),
+        &mut content_parts.decomp,
+        max_xml_general_refs,
+    )?
+    .map(|s| parse_rels(&s))
+    .unwrap_or_default();
+    let part_media = store.read(zip, &part_rels, &mut content_parts.decomp);
+    content_parts.decomp.ensure_within_limit()?;
+    let part_charts = store.read_charts(
+        zip,
+        &part_rels,
+        &mut content_parts.decomp,
+        max_xml_general_refs,
+    )?;
     let field_properties = fields::FieldDocumentProperties {
         core: properties.core,
         custom: properties.custom,
@@ -1988,6 +2195,7 @@ fn read_notes(
     };
     let raw_ref_targets =
         fields::ref_targets_with_properties(&xml, field_properties, preserve_legacy_form_cache);
+    fields::check_ref_expansion_budget(&xml, &raw_ref_targets, text_budget.max_bytes())?;
     let ref_position_context = fields::ref_position_context(&xml, numbering);
     let ref_number_context = fields::ref_number_context(&xml, numbering);
     let page_ref_context = fields::PageRefContext::empty();
@@ -2094,6 +2302,7 @@ fn read_notes(
         counters: Default::default(),
         paragraph_charts: Default::default(),
         content_too_deep: Default::default(),
+        text_budget: Some(text_budget),
         section_column_capture: Default::default(),
         pagination_capture: Default::default(),
         #[cfg(feature = "render")]
@@ -2133,7 +2342,17 @@ fn read_notes(
         None,
     );
     let text_box_id_prefix = format!("{name}-text-box");
-    let text_boxes = read_text_boxes_with_prefix(&xml, &ctx, &floating_shapes, &text_box_id_prefix);
+    let mut note_text_box_ctx = ctx.clone();
+    note_text_box_ctx.text_budget = None;
+    let text_boxes = read_text_boxes_with_prefix(
+        &xml,
+        &note_text_box_ctx,
+        &floating_shapes,
+        &text_box_id_prefix,
+    );
+    if note_text_box_ctx.content_too_deep.get() {
+        ctx.content_too_deep.set(true);
+    }
     let fields = fields::parse(
         &xml,
         styles,
@@ -2154,9 +2373,14 @@ fn read_notes(
     #[cfg(feature = "render")]
     let render_ctx = render_note_context
         .has_render_targets_for(kind == NoteKind::Endnote)
-        .then(|| ctx.clone());
+        .then(|| {
+            let mut render_ctx = ctx.clone();
+            render_ctx.text_budget = None;
+            render_ctx
+        });
     ctx.begin_pagination_capture();
     let note_entries = body::parse_note_entries(&xml, &ctx, tag);
+    text_budget.ensure_within_limit()?;
     content_parts.record_depth(name, &ctx);
     let layout_hints = ctx.take_layout_hints();
     let mut source_entries = Vec::with_capacity(note_entries.len());
@@ -2229,7 +2453,7 @@ fn read_notes(
     } else {
         (None, layout_hints, entry_starts)
     };
-    NotePartRead {
+    Ok(NotePartRead {
         blocks,
         #[cfg(feature = "render")]
         render_blocks,
@@ -2260,7 +2484,7 @@ fn read_notes(
         floating_shapes,
         text_boxes,
         fields,
-    }
+    })
 }
 
 fn note_write_payload(
@@ -4570,29 +4794,37 @@ fn parse_custom_properties(xml: &str) -> BTreeMap<String, String> {
     props
 }
 
-fn read_custom_xml_items(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>) -> Vec<CustomXmlItem> {
+fn read_custom_xml_items(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    decomp: &mut DecompressionBudget,
+    max_xml_general_refs: usize,
+) -> Result<Vec<CustomXmlItem>> {
     let mut names = Vec::new();
     for index in 0..zip.len() {
-        if let Ok(file) = zip.by_index(index) {
-            let Ok(name) = file.name() else {
-                continue;
-            };
+        if let Some(Ok(name)) = zip.name_for_index(index) {
             if let Some(number) = custom_xml_item_number(&name) {
                 names.push((number, name.into_owned()));
             }
         }
     }
     names.sort_by_key(|(number, _)| *number);
-    names
-        .into_iter()
-        .filter_map(|(number, name)| {
-            let xml = part(zip, &name)?;
-            let store_item_id = part(zip, &format!("customXml/itemProps{number}.xml"))
-                .and_then(|props| custom_xml_item_id(&props))
-                .unwrap_or_default();
-            Some(CustomXmlItem { store_item_id, xml })
-        })
-        .collect()
+    let mut items = Vec::new();
+    for (number, name) in names {
+        decomp.ensure_within_limit()?;
+        let Some(xml) = part_with_budget(zip, &name, decomp, max_xml_general_refs)? else {
+            continue;
+        };
+        let store_item_id = part_with_budget(
+            zip,
+            &format!("customXml/itemProps{number}.xml"),
+            decomp,
+            max_xml_general_refs,
+        )?
+        .and_then(|props| custom_xml_item_id(&props))
+        .unwrap_or_default();
+        items.push(CustomXmlItem { store_item_id, xml });
+    }
+    Ok(items)
 }
 
 fn custom_xml_item_number(name: &str) -> Option<usize> {
@@ -4781,14 +5013,6 @@ fn part_rels_path(part_path: &str) -> String {
     }
 }
 
-/// Largest accepted *decompressed* size for an XML part — orders of magnitude
-/// above any real document (a 64 MiB `document.xml` is a ~50,000-page doc), but
-/// bounds a zip bomb. We reject a part whose declared uncompressed size already
-/// exceeds this (rather than silently truncating it), and `take` still caps the
-/// actual read in case the ZIP's declared size lies.
-const MAX_XML_PART: u64 = 64 << 20;
-/// Largest accepted embedded media (image) entry.
-const MAX_MEDIA_PART: u64 = 64 << 20;
 /// Index of the entry whose decoded name is `name`. zip 9 matches names on their
 /// raw bytes, while `opc::Package::from_zip` keys parts by the decoded name (UTF-8,
 /// else CP437), so a non-ASCII miss falls back to comparing decoded names. That
@@ -4804,35 +5028,82 @@ fn entry_index(zip: &zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Opt
     })
 }
 
-/// Read a ZIP entry to a UTF-8 string, if present — bounded to guard against a
-/// zip bomb (a tiny entry that decompresses to gigabytes).
-fn part(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option<String> {
+/// Read a ZIP entry to a UTF-8 string under `budget`, without XML ref checking.
+fn part_raw_with_budget(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    name: &str,
+    budget: &mut DecompressionBudget,
+) -> Option<String> {
     let f = zip.by_index(entry_index(zip, name)?).ok()?;
-    if f.size() > MAX_XML_PART {
+    if f.size() > budget.max_part() {
         return None;
     }
-    let mut s = String::new();
-    f.take(MAX_XML_PART).read_to_string(&mut s).ok()?;
-    Some(s)
+    if !budget.check_declared_total(f.size()) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let read_res = f.take(budget.take_limit()).read_to_end(&mut bytes);
+    // Always charge actual decompressed bytes even if a later CRC/I/O check fails.
+    if !budget.charge(bytes.len() as u64) {
+        return None;
+    }
+    read_res.ok()?;
+    if bytes.len() as u64 > budget.max_part() {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
-/// Read a part that holds document content. Unlike [`part`], a failure names its
-/// actual cause, and a part cut inside its last character is read up to there.
-fn content_part(
+/// Read a ZIP entry to a UTF-8 string under `budget` and `max_xml_general_refs`.
+///
+/// Missing or unreadable supplementary parts yield `Ok(None)`, while exceeding
+/// `budget` or `max_xml_general_refs` returns an explicit [`Error::Docx`].
+fn part_with_budget(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    name: &str,
+    budget: &mut DecompressionBudget,
+    max_xml_general_refs: usize,
+) -> Result<Option<String>> {
+    let xml = part_raw_with_budget(zip, name, budget);
+    budget.ensure_within_limit()?;
+    if let Some(s) = &xml {
+        check_xml_general_refs(s.as_bytes(), max_xml_general_refs)
+            .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
+    }
+    Ok(xml)
+}
+
+/// Read a part that holds document content. Unlike [`part_with_budget`], a failure
+/// names its actual cause, and a part cut inside its last character is read up to there.
+fn content_part_with_budget(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     index: usize,
+    budget: &mut DecompressionBudget,
 ) -> std::result::Result<String, String> {
     let file = zip.by_index(index).map_err(|error| error.to_string())?;
-    if file.size() > MAX_XML_PART {
+    let max_part = budget.max_part();
+    if file.size() > max_part {
         return Err(format!(
-            "too large: {} bytes uncompressed, limit {MAX_XML_PART}",
+            "too large: {} bytes uncompressed, limit {max_part}",
             file.size()
         ));
     }
+    if !budget.check_declared_total(file.size()) {
+        return Err("decompressed package bytes exceed limit".to_string());
+    }
     let mut bytes = Vec::new();
-    file.take(MAX_XML_PART)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
+    let read_res = file.take(budget.take_limit()).read_to_end(&mut bytes);
+    // Always charge actual decompressed bytes even if a later CRC/I/O check fails.
+    if !budget.charge(bytes.len() as u64) {
+        return Err("decompressed package bytes exceed limit".to_string());
+    }
+    read_res.map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > max_part {
+        return Err(format!(
+            "too large: {} bytes uncompressed, limit {max_part}",
+            bytes.len()
+        ));
+    }
     String::from_utf8(bytes).or_else(|error| {
         let utf8 = error.utf8_error();
         let valid = utf8.valid_up_to();
@@ -4849,19 +5120,32 @@ fn content_part(
 
 /// Reads the parts that hold document content and collects one set of warnings
 /// per damaged part, however many sections refer to it.
-#[derive(Default)]
 struct ContentParts {
     checked: HashSet<String>,
     warnings: Vec<ContentWarning>,
+    decomp: DecompressionBudget,
+    max_xml_general_refs: usize,
 }
 
 impl ContentParts {
+    fn new(max_part_bytes: u64, max_decompressed_bytes: u64, max_xml_general_refs: usize) -> Self {
+        Self {
+            checked: HashSet::new(),
+            warnings: Vec::new(),
+            decomp: DecompressionBudget::new(max_part_bytes, max_decompressed_bytes),
+            max_xml_general_refs,
+        }
+    }
+
     /// The one required part: without it there is no document to return.
     fn main(&mut self, zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>) -> Result<String> {
         const NAME: &str = "word/document.xml";
         let index = entry_index(zip, NAME).ok_or_else(|| Error::Docx(format!("missing {NAME}")))?;
-        let xml = content_part(zip, index)
+        let xml = content_part_with_budget(zip, index, &mut self.decomp)
             .map_err(|reason| Error::Docx(format!("cannot read {NAME}: {reason}")))?;
+        self.decomp.ensure_within_limit()?;
+        check_xml_general_refs(xml.as_bytes(), self.max_xml_general_refs)
+            .map_err(|reason| Error::Docx(format!("{NAME}: {reason}")))?;
         check_xml_depth(&xml).map_err(|reason| Error::Docx(format!("{NAME}: {reason}")))?;
         self.warnings.extend(markup_warnings(NAME, &xml));
         Ok(xml)
@@ -4872,23 +5156,34 @@ impl ContentParts {
         &mut self,
         zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
         name: &str,
-    ) -> Option<String> {
-        entry_index(zip, name)?;
+    ) -> Result<Option<String>> {
+        if entry_index(zip, name).is_none() {
+            return Ok(None);
+        }
         self.referenced(zip, name)
     }
 
     /// A part the document points to; its absence is reported. So is element nesting
     /// the recursive readers cannot follow: the part is left out, and the body, which
-    /// does not depend on it, is still read.
+    /// does not depend on it, is still read. Caller-configured decompression and XML
+    /// general-reference budgets always propagate as explicit errors.
     fn referenced(
         &mut self,
         zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
         name: &str,
-    ) -> Option<String> {
-        let read = entry_index(zip, name)
+    ) -> Result<Option<String>> {
+        let raw = entry_index(zip, name)
             .ok_or_else(|| "the part is missing from the file".to_string())
-            .and_then(|index| content_part(zip, index))
-            .and_then(|xml| check_xml_depth(&xml).map(|()| xml));
+            .and_then(|index| content_part_with_budget(zip, index, &mut self.decomp));
+        self.decomp.ensure_within_limit()?;
+        let read = match raw {
+            Ok(xml) => {
+                check_xml_general_refs(xml.as_bytes(), self.max_xml_general_refs)
+                    .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
+                check_xml_depth(&xml).map(|()| xml)
+            }
+            Err(reason) => Err(reason),
+        };
         if self.checked.insert(name.to_string()) {
             match &read {
                 Ok(xml) => self.warnings.extend(markup_warnings(name, xml)),
@@ -4898,7 +5193,7 @@ impl ContentParts {
                 }),
             }
         }
-        read.ok()
+        Ok(read.ok())
     }
 
     /// Warn when a limit on repeated content left some of it out.
@@ -4997,29 +5292,88 @@ fn error_offset(reader: &Reader<&[u8]>) -> usize {
     usize::try_from(reader.error_position()).unwrap_or(usize::MAX)
 }
 
-/// Read a WordprocessingML part, rejecting element nesting the recursive readers
-/// cannot follow. An absent part is still `None`; an over-deep one is an error, not a
-/// silently missing part.
-fn wml_part(
+/// Read a WordprocessingML part, rejecting element nesting and entity reference
+/// work that exceed limits. An absent part is still `None`.
+fn wml_part_with_budget(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     name: &str,
+    budget: &mut DecompressionBudget,
+    max_xml_general_refs: usize,
 ) -> Result<Option<String>> {
-    let xml = part(zip, name);
+    let xml = part_raw_with_budget(zip, name, budget);
+    budget.ensure_within_limit()?;
     if let Some(xml) = &xml {
+        check_xml_general_refs(xml.as_bytes(), max_xml_general_refs)
+            .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
         check_xml_depth(xml).map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
     }
     Ok(xml)
 }
 
-/// Read a ZIP entry to raw bytes (for media), bounded like [`part`].
-fn part_bytes(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option<Vec<u8>> {
+/// Read a ZIP entry to raw bytes (for media), bounded by `budget`.
+fn part_bytes_with_budget(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    name: &str,
+    budget: &mut DecompressionBudget,
+) -> Option<Vec<u8>> {
     let f = zip.by_index(entry_index(zip, name)?).ok()?;
-    if f.size() > MAX_MEDIA_PART {
+    if f.size() > budget.max_part() {
+        return None;
+    }
+    if !budget.check_declared_total(f.size()) {
         return None;
     }
     let mut v = Vec::new();
-    f.take(MAX_MEDIA_PART).read_to_end(&mut v).ok()?;
+    let read_res = f.take(budget.take_limit()).read_to_end(&mut v);
+    // Always charge actual decompressed bytes even if a later CRC/I/O check fails.
+    if !budget.charge(v.len() as u64) {
+        return None;
+    }
+    read_res.ok()?;
+    if v.len() as u64 > budget.max_part() {
+        return None;
+    }
     Some(v)
+}
+
+#[cfg(test)]
+fn part_bytes(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option<Vec<u8>> {
+    let mut budget = DecompressionBudget::new(
+        crate::limits::DEFAULT_MAX_PART_BYTES,
+        crate::limits::DEFAULT_MAX_DECOMPRESSED_BYTES,
+    );
+    part_bytes_with_budget(zip, name, &mut budget)
+}
+
+/// Lower bound on the UTF-8 byte length that `text::finalize` will emit for `blocks`.
+fn blocks_non_ws_text_bytes(blocks: &[Block]) -> usize {
+    fn walk(blocks: &[Block], total: &mut usize) {
+        for block in blocks {
+            match block {
+                Block::Paragraph(paragraph) => {
+                    for run in &paragraph.runs {
+                        if run.props.hidden {
+                            continue;
+                        }
+                        for ch in run.text.chars() {
+                            if !ch.is_whitespace() && !ch.is_control() {
+                                *total = total.saturating_add(ch.len_utf8());
+                            }
+                        }
+                    }
+                }
+                Block::Table(table) => {
+                    for cell in table.rows.iter().flat_map(|row| &row.cells) {
+                        walk(&cell.blocks, total);
+                    }
+                }
+                Block::Image(_) | Block::Chart(_) | Block::PageBreak | Block::SectionBreak(_) => {}
+            }
+        }
+    }
+    let mut total = 0usize;
+    walk(blocks, &mut total);
+    total
 }
 
 /// Cap on relationships the lenient reader path collects from one `.rels` part — bounds

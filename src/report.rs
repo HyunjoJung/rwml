@@ -52,6 +52,12 @@ use crate::RevisionKind;
 use std::collections::HashMap;
 use std::collections::{BTreeMap, HashSet};
 
+/// Current JSON schema version emitted by [`DocumentReport::to_json`].
+pub const DOCUMENT_REPORT_SCHEMA_VERSION: u32 = 1;
+
+/// Current JSON schema version emitted by [`RenderReport::to_json`].
+pub const RENDER_REPORT_SCHEMA_VERSION: u32 = 1;
+
 /// Source document format detected by [`crate::Document::open`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentFormat {
@@ -76,8 +82,9 @@ pub enum EditReadOnlyReason {
     /// The source was a legacy binary `.doc`; rwml can convert it to `.docx`,
     /// but cannot preserve-edit the binary package in place.
     LegacyDoc,
-    /// The OPC ZIP contained one or more unreadable entries, so saving the
-    /// retained package would silently drop data.
+    /// The OPC ZIP contained one or more unreadable entries, or the document
+    /// was opened with [`crate::DocumentLimits::skip_image_bytes`] enabled, so
+    /// saving the retained package would silently drop parts.
     IncompletePackage,
     /// `[Content_Types].xml`, a `.rels` part, or case-colliding package metadata
     /// parsed lossily; edits that regenerate OPC metadata are therefore refused.
@@ -545,13 +552,18 @@ pub struct RenderedPdf {
 }
 
 impl DocumentReport {
+    /// Return the report JSON schema version ([`DOCUMENT_REPORT_SCHEMA_VERSION`]).
+    pub fn schema_version(&self) -> u32 {
+        DOCUMENT_REPORT_SCHEMA_VERSION
+    }
+
     /// Serialize this report as compact JSON without requiring a serde
     /// dependency.
     ///
     /// The schema is intentionally small and stable enough for examples, shell
     /// scripts, and future CLI output:
-    /// `format`, `stats`, `core_properties`, `custom_properties`, `edit`,
-    /// `edited_parts`, `features`, and `warnings`.
+    /// `schema_version`, `format`, `stats`, `core_properties`,
+    /// `custom_properties`, `edit`, `edited_parts`, `features`, and `warnings`.
     pub fn to_json(&self) -> String {
         self.to_json_with_content_warnings(&[])
     }
@@ -561,6 +573,12 @@ impl DocumentReport {
     pub fn to_json_with_content_warnings(&self, content: &[ContentWarning]) -> String {
         let mut out = String::new();
         out.push('{');
+        json_field_num(
+            &mut out,
+            "schema_version",
+            DOCUMENT_REPORT_SCHEMA_VERSION as usize,
+        );
+        out.push(',');
         json_field_str(&mut out, "format", self.format.as_json_str());
         out.push(',');
         out.push_str("\"stats\":{");
@@ -606,11 +624,16 @@ impl DocumentReport {
 }
 
 impl RenderReport {
+    /// Return the report JSON schema version ([`RENDER_REPORT_SCHEMA_VERSION`]).
+    pub fn schema_version(&self) -> u32 {
+        RENDER_REPORT_SCHEMA_VERSION
+    }
+
     /// Serialize this render report as compact JSON without requiring a serde
     /// dependency.
     ///
     /// The schema is intended for CLI and validation-script output:
-    /// `pages`, `unsupported`, and `warnings`.
+    /// `schema_version`, `pages`, `unsupported`, and `warnings`.
     pub fn to_json(&self) -> String {
         self.to_json_with_content_warnings(&[])
     }
@@ -620,6 +643,12 @@ impl RenderReport {
     pub fn to_json_with_content_warnings(&self, content: &[ContentWarning]) -> String {
         let mut out = String::new();
         out.push('{');
+        json_field_num(
+            &mut out,
+            "schema_version",
+            RENDER_REPORT_SCHEMA_VERSION as usize,
+        );
+        out.push(',');
         json_field_num(&mut out, "pages", self.pages);
         out.push(',');
         out.push_str("\"unsupported\":");

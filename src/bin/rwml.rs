@@ -1,6 +1,10 @@
 //! Command-line interface for extracting, converting, diagnosing, and rendering Word documents.
 
+use std::io::Read;
 use std::process::ExitCode;
+
+/// Maximum input file size the CLI will read into memory (512 MiB).
+const MAX_INPUT_BYTES: u64 = 512 << 20;
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -15,6 +19,12 @@ fn main() -> ExitCode {
                 eprintln!("usage: rwml extract <file.doc|.docx>");
                 return ExitCode::from(64);
             };
+            if let Some(extra) = args.next() {
+                eprintln!(
+                    "unexpected extra argument {extra:?}\nusage: rwml extract <file.doc|.docx>"
+                );
+                return ExitCode::from(64);
+            }
             let text = open_document(&path).and_then(|doc| {
                 print_content_warnings(&path, &doc);
                 indexable_text(&doc)
@@ -35,6 +45,12 @@ fn main() -> ExitCode {
                 eprintln!("usage: rwml diagnose <file.doc|.docx>");
                 return ExitCode::from(64);
             };
+            if let Some(extra) = args.next() {
+                eprintln!(
+                    "unexpected extra argument {extra:?}\nusage: rwml diagnose <file.doc|.docx>"
+                );
+                return ExitCode::from(64);
+            }
             match read_file(&path).and_then(|bytes| rwml::Document::open(&bytes)) {
                 Ok(doc) => {
                     let report = doc.report();
@@ -56,6 +72,10 @@ fn main() -> ExitCode {
                 return ExitCode::from(64);
             };
             let format = args.next().unwrap_or_else(|| "md".to_string());
+            if let Some(extra) = args.next() {
+                eprintln!("unexpected extra argument {extra:?}\nusage: rwml convert <file.doc|.docx> [txt|md|html]");
+                return ExitCode::from(64);
+            }
             match open_document(&path) {
                 Ok(doc) => {
                     let converted = match format.as_str() {
@@ -92,6 +112,10 @@ fn main() -> ExitCode {
                 eprintln!("usage: rwml to-docx <input.doc|.docx> <output.docx>");
                 return ExitCode::from(64);
             };
+            if let Some(extra) = args.next() {
+                eprintln!("unexpected extra argument {extra:?}\nusage: rwml to-docx <input.doc|.docx> <output.docx>");
+                return ExitCode::from(64);
+            }
             match open_document(&input)
                 .map(|doc| {
                     let bytes = doc.to_docx_with_notes_in_body();
@@ -148,6 +172,14 @@ fn main() -> ExitCode {
             eprintln!("rwml to-pdf requires the render feature");
             ExitCode::from(64)
         }
+        "-V" | "--version" => {
+            if let Some(extra) = args.next() {
+                eprintln!("unexpected extra argument {extra:?}\nusage: rwml --version");
+                return ExitCode::from(64);
+            }
+            println!("rwml {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         "-h" | "--help" | "help" => {
             println!("{}", usage());
             ExitCode::SUCCESS
@@ -160,11 +192,35 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> &'static str {
-    "usage: rwml <command> [args]\n\ncommands:\n  extract <file.doc|.docx>\n  diagnose <file.doc|.docx>\n  convert <file.doc|.docx> [txt|md|html]\n  to-docx <input.doc|.docx> <output.docx>\n  to-pdf <input.doc|.docx> <output.pdf> [--report-json report.json] (requires render)"
+    "usage: rwml <command> [args]\n\ncommands:\n  extract <file.doc|.docx>\n  diagnose <file.doc|.docx>\n  convert <file.doc|.docx> [txt|md|html]\n  to-docx <input.doc|.docx> <output.docx>\n  to-pdf <input.doc|.docx> <output.pdf> [--report-json report.json] (requires render)\n  -V, --version"
 }
 
 fn read_file(path: &str) -> rwml::Result<Vec<u8>> {
-    std::fs::read(path).map_err(|e| rwml::Error::Docx(format!("read {path}: {e}")))
+    read_file_with_limit(path, MAX_INPUT_BYTES)
+}
+
+fn read_file_with_limit(path: &str, max_bytes: u64) -> rwml::Result<Vec<u8>> {
+    let file =
+        std::fs::File::open(path).map_err(|e| rwml::Error::Docx(format!("read {path}: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| rwml::Error::Docx(format!("read {path}: {e}")))?;
+    if meta.len() > max_bytes {
+        return Err(rwml::Error::Docx(format!(
+            "read {path}: input size {} bytes exceeds the {max_bytes}-byte CLI limit",
+            meta.len()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| rwml::Error::Docx(format!("read {path}: {e}")))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(rwml::Error::Docx(format!(
+            "read {path}: input size exceeds the {max_bytes}-byte CLI limit"
+        )));
+    }
+    Ok(bytes)
 }
 
 fn open_document(path: &str) -> rwml::Result<rwml::Document> {

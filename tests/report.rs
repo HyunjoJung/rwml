@@ -11026,7 +11026,10 @@ fn report_can_be_serialized_as_compact_json() {
     let doc = Document::open(&complex_docx()).expect("fixture opens");
     let json = doc.report().to_json();
 
-    assert!(json.starts_with(r#"{"format":"docx","#), "{json}");
+    assert!(
+        json.starts_with(r#"{"schema_version":1,"format":"docx","#),
+        "{json}"
+    );
     assert!(
         json.contains(r#""edit":{"package_preserving":true,"read_only_reasons":[]}"#),
         "{json}"

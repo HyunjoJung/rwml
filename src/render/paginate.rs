@@ -315,9 +315,10 @@ fn place_table(
     rows: Vec<RowLayout>,
     header_rows: usize,
     geom: Geom,
+    max_pages: usize,
 ) -> Option<usize> {
     let mut table = TableContinuationCursor::new(rows, header_rows, geom);
-    while table.place_next(pages, cursor, geom) {}
+    while pages.len() <= max_pages && table.place_next(pages, cursor, geom) {}
     table.first_page()
 }
 
@@ -1972,6 +1973,7 @@ fn paginate_plan(
         final_column_gap_pt,
         final_column_rtl,
         None,
+        usize::MAX,
     )
 }
 
@@ -1982,6 +1984,7 @@ fn paginate_plan_with_fragment_text(
     final_column_gap_pt: Option<f32>,
     final_column_rtl: bool,
     fragment_text: Option<&mut TextCx<'_>>,
+    max_pages: usize,
 ) -> Pagination {
     let state = PlacementCoordinator::new(
         &plan,
@@ -1990,7 +1993,7 @@ fn paginate_plan_with_fragment_text(
         final_column_gap_pt,
         final_column_rtl,
     );
-    state.paginate(plan, final_section_setup, fragment_text)
+    state.paginate(plan, final_section_setup, fragment_text, max_pages)
 }
 
 impl PlacementCoordinator {
@@ -1999,8 +2002,9 @@ impl PlacementCoordinator {
         plan: PaginationPlan<'_>,
         final_section_setup: &SectionSetup,
         fragment_text: Option<&mut TextCx<'_>>,
+        max_pages: usize,
     ) -> Pagination {
-        paginate_with_state(self, plan, final_section_setup, fragment_text)
+        paginate_with_state(self, plan, final_section_setup, fragment_text, max_pages)
     }
 }
 
@@ -2009,6 +2013,7 @@ fn paginate_with_state(
     mut plan: PaginationPlan<'_>,
     final_section_setup: &SectionSetup,
     mut fragment_text: Option<&mut TextCx<'_>>,
+    max_pages: usize,
 ) -> Pagination {
     // Paginate flow items top-to-bottom through section columns and then across
     // pages. Tables repeat headers after each break and split oversized rows.
@@ -2032,7 +2037,10 @@ fn paginate_with_state(
         mut block_cursor,
         mut block_exclusions,
     } = state;
-    while let Some(planned_item) = item_cursor.next_item() {
+    while pages.len() <= max_pages {
+        let Some(planned_item) = item_cursor.next_item() else {
+            break;
+        };
         let PlannedPaginationItem {
             item_index,
             item,
@@ -2172,8 +2180,15 @@ fn paginate_with_state(
             FlowItem::Table { rows, header_rows } => {
                 let cursor = &mut active_track.cursor;
                 let fallback_page = pages.len().saturating_sub(1);
-                let first_page = place_table(&mut pages, cursor, rows, header_rows, active_geom)
-                    .unwrap_or(fallback_page);
+                let first_page = place_table(
+                    &mut pages,
+                    cursor,
+                    rows,
+                    header_rows,
+                    active_geom,
+                    max_pages,
+                )
+                .unwrap_or(fallback_page);
                 block_projection.record_pending_page(first_page);
             }
             FlowItem::PageBreak => {
@@ -2266,6 +2281,7 @@ pub(super) fn paginate_body_flow_with_column_gap(
     final_column_gap_pt: Option<f32>,
     final_column_layout: Option<&SectionColumnLayoutHints>,
     final_column_rtl: bool,
+    max_pages: usize,
 ) -> Pagination {
     let LoweredBodyFlow {
         items,
@@ -2293,6 +2309,7 @@ pub(super) fn paginate_body_flow_with_column_gap(
         final_column_gap_pt,
         final_column_rtl,
         Some(cx),
+        max_pages,
     )
 }
 

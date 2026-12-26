@@ -211,6 +211,8 @@ impl XmlTree {
     /// Parse XML bytes into a faithful tree. Depth-bounded and panic-free: malformed
     /// or hostile input yields an [`Error`], never a crash.
     pub(crate) fn parse(xml: &[u8]) -> Result<XmlTree> {
+        crate::limits::check_xml_general_refs(xml, crate::limits::DEFAULT_MAX_XML_GENERAL_REFS)
+            .map_err(Error::Docx)?;
         let mut reader = Reader::from_reader(xml);
         let cfg = reader.config_mut();
         cfg.expand_empty_elements = false; // keep `<x/>` distinct from `<x></x>`
