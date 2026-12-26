@@ -169,13 +169,19 @@ jobs:
           test -x "$installed"
           "$installed" extract corpus/public/synthetic/comments.docx > target/installed-product-extract.txt
           "$installed" diagnose corpus/public/synthetic/comments.docx > target/installed-product-diagnose.json
-          python3 -c 'import json, pathlib
-text = pathlib.Path("target/installed-product-extract.txt").read_text(encoding="utf-8")
-assert "Alpha" in text and "Beta" in text, text
-report = json.loads(pathlib.Path("target/installed-product-diagnose.json").read_text(encoding="utf-8"))
-assert report["format"] == "docx", report
-assert report["edit"]["package_preserving"] is True, report
-assert report["warnings"] == [], report'
+          python3 - <<'PY'
+          import json
+          import pathlib
+
+          text = pathlib.Path("target/installed-product-extract.txt").read_text(encoding="utf-8")
+          assert "Alpha" in text and "Beta" in text, text
+          report = json.loads(
+              pathlib.Path("target/installed-product-diagnose.json").read_text(encoding="utf-8")
+          )
+          assert report["format"] == "docx", report
+          assert report["edit"]["package_preserving"] is True, report
+          assert report["warnings"] == [], report
+          PY
       - name: Remove transient Cargo sources before cache save
         if: always()
         shell: bash
