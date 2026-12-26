@@ -123,7 +123,7 @@ pub(crate) use self::style_ref::{
 };
 pub(crate) use self::table_formula::{
     computed_span_free_table_formula_result, table_formula_context_with_properties,
-    FormulaCellBudget, TableFormulaContext,
+    FormulaCellBudget, TableFormulaContext, TableFormulaResult,
 };
 #[cfg(test)]
 use self::table_formula::{table_formula_context, table_formula_context_within};
@@ -1296,7 +1296,7 @@ fn apply_computed_results(fields: &mut [Field], ctx: ComputedResultContexts<'_>)
                 computed_style_ref_result(&field.instruction, ctx.style_refs, position)
             }
             FieldKind::Dynamic(kind) if kind == "=" => {
-                let result = ctx.table_formulas.field_result(formula_field_index);
+                let result = ctx.table_formulas.result(formula_field_index);
                 formula_field_index += 1;
                 result.or_else(|| {
                     computed_formula_result_with_bookmark_context(
@@ -3716,7 +3716,61 @@ mod tests {
         let sums = vec!["SUM(A1:ALL1)"; 1_100].join("+");
         rows.push(cells(&[&format!("= DEFINED({sums})")]));
         let context = table_formula_context(&table_document(&rows), &HashMap::new());
-        assert_eq!(context.field_result(0), None);
+        assert_eq!(context.result(0), super::TableFormulaResult::Refused);
+    }
+
+    #[test]
+    fn each_word_of_a_formula_is_read_once() {
+        use crate::util::work::{during, Work};
+
+        const LENGTH: usize = 30_000;
+        for word in ["0", "a1", "a_", "_", "R1C1", "1 ", "a ", "A1:"] {
+            let formula = word.repeat(LENGTH / word.len());
+            for table in [
+                vec![cells(&["1", &format!("= {formula}")])],
+                vec![cells(&["1", &format!("= SUM(A1:A1)+{formula}")])],
+            ] {
+                let xml = table_document(&table).replacen(
+                    "<w:tc>",
+                    "<w:tc><w:tcPr><w:gridSpan w:val=\"1\"/></w:tcPr>",
+                    1,
+                );
+                let (read, _) = during(Work::FormulaCharacters, || {
+                    table_formula_context(&xml, &HashMap::new())
+                });
+                assert!(read <= 4 * LENGTH, "{word}: {read} characters");
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_with_digits_first_is_not_a_cell_reference() {
+        for (formula, expected) in [
+            ("A1+1", Some("8")),
+            ("A1 + B1", Some("12")),
+            ("1E2+A1", Some("107")),
+            ("2A1", None),
+            ("1_A1", None),
+            ("A1B1", None),
+            ("A1A1+A1", None),
+        ] {
+            let xml = table_document(&[cells(&["7", "5", &format!("= {formula}")])]);
+            let context = table_formula_context(&xml, &HashMap::new());
+            assert_eq!(context.field_result(0).as_deref(), expected, "{formula}");
+        }
+    }
+
+    #[test]
+    fn a_formula_over_the_length_limit_has_no_result() {
+        for (length, computed) in [(1_000, true), ((1 << 20) + 1, false)] {
+            let zeros = "0".repeat(length);
+            let result = computed_dynamic_result(&format!("= {zeros}"));
+            assert_eq!(result.as_deref(), computed.then_some("0"), "{length}");
+            assert_eq!(
+                supports_formula_field_syntax(&format!("= {zeros}")),
+                computed
+            );
+        }
     }
 
     #[test]

@@ -60,14 +60,42 @@ impl Default for FormulaCellBudget {
     }
 }
 
+/// What the table evaluator says about one `=` field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum TableFormulaResult {
+    Computed(String),
+    /// Computing it takes more than the limits allow. It has no result: another
+    /// evaluator does not know the table and may give a wrong one.
+    Refused,
+    /// The formula is outside a table or needs nothing from it.
+    #[default]
+    NotTable,
+}
+
+impl TableFormulaResult {
+    /// The result, or that of `evaluate` if the formula needs nothing from a table.
+    pub(crate) fn or_else(self, evaluate: impl FnOnce() -> Option<String>) -> Option<String> {
+        match self {
+            Self::Computed(text) => Some(text),
+            Self::Refused => None,
+            Self::NotTable => evaluate(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TableFormulaContext {
-    results: Vec<Option<String>>,
+    results: Vec<TableFormulaResult>,
 }
 
 impl TableFormulaContext {
+    pub(crate) fn result(&self, index: usize) -> TableFormulaResult {
+        self.results.get(index).cloned().unwrap_or_default()
+    }
+
+    #[cfg(test)]
     pub(crate) fn field_result(&self, index: usize) -> Option<String> {
-        self.results.get(index).and_then(Clone::clone)
+        self.result(index).or_else(|| None)
     }
 }
 
@@ -205,7 +233,7 @@ pub(crate) fn table_formula_context_with_properties(
                         let instruction =
                             attr_local(&e, b"instr").map(|value| normalize_instruction(&value));
                         if is_formula_instruction(instruction.as_deref()) {
-                            results.push(None);
+                            results.push(TableFormulaResult::NotTable);
                             skip_element(&mut r, b"fldSimple");
                         } else {
                             let result_text = read_field_result_text(&mut r);
@@ -220,7 +248,7 @@ pub(crate) fn table_formula_context_with_properties(
                     }
                     b"fldChar" => {
                         apply_table_formula_scan_fld_char(&e, &mut current, &mut ctx, |_, _| {
-                            results.push(None)
+                            results.push(TableFormulaResult::NotTable)
                         });
                     }
                     b"instrText" => {
@@ -249,7 +277,7 @@ pub(crate) fn table_formula_context_with_properties(
                         let instruction =
                             attr_local(&e, b"instr").map(|value| normalize_instruction(&value));
                         if is_formula_instruction(instruction.as_deref()) {
-                            results.push(None);
+                            results.push(TableFormulaResult::NotTable);
                         } else {
                             let _ = computed_table_formula_source_field_result(
                                 instruction.as_deref(),
@@ -260,7 +288,7 @@ pub(crate) fn table_formula_context_with_properties(
                     }
                     b"fldChar" => {
                         apply_table_formula_scan_fld_char(&e, &mut current, &mut ctx, |_, _| {
-                            results.push(None)
+                            results.push(TableFormulaResult::NotTable)
                         });
                     }
                     _ => {}
@@ -281,7 +309,7 @@ pub(crate) fn table_formula_context_with_properties(
 
 #[derive(Debug, Clone)]
 enum TableFormulaRecord {
-    Nested(Option<String>),
+    Nested(TableFormulaResult),
     Local {
         row: usize,
         col: usize,
@@ -299,7 +327,10 @@ struct TableFormulaCell {
     records: Vec<TableFormulaRecord>,
 }
 
-fn read_table_formula_table(r: &mut Xml<'_>, ctx: &mut SourceFieldCtx<'_>) -> Vec<Option<String>> {
+fn read_table_formula_table(
+    r: &mut Xml<'_>,
+    ctx: &mut SourceFieldCtx<'_>,
+) -> Vec<TableFormulaResult> {
     let mut rows = Vec::new();
     let mut records = Vec::new();
     let mut xml_depth = 1usize;
@@ -368,14 +399,11 @@ fn read_table_formula_table(r: &mut Xml<'_>, ctx: &mut SourceFieldCtx<'_>) -> Ve
                 instruction,
                 cached_result,
             } => {
-                let result = if !has_spans
-                    || span_safe_formula(&instruction, &rows, row, col, ctx.cell_budget)
-                {
-                    computed_table_formula_result(&instruction, &rows, row, col, ctx.cell_budget)
-                } else {
-                    None
-                };
-                if let Some(text) = result.as_deref() {
+                let memo = &TableFormulaMemo::new(ctx.cell_budget);
+                let text = (!has_spans || span_safe_formula(&instruction, &rows, row, col, memo))
+                    .then(|| computed_table_formula_result(&instruction, &rows, row, col, memo))
+                    .flatten();
+                if let Some(text) = text.as_deref() {
                     promote_table_formula_cell_source_value(
                         &mut rows,
                         row,
@@ -384,7 +412,11 @@ fn read_table_formula_table(r: &mut Xml<'_>, ctx: &mut SourceFieldCtx<'_>) -> Ve
                         text,
                     );
                 }
-                result
+                match text {
+                    _ if memo.over_limit.get() => TableFormulaResult::Refused,
+                    Some(text) => TableFormulaResult::Computed(text),
+                    None => TableFormulaResult::NotTable,
+                }
             }
         };
         results.push(result);
@@ -1362,13 +1394,12 @@ fn computed_table_formula_result(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
-    cell_budget: &FormulaCellBudget,
+    memo: &TableFormulaMemo<'_>,
 ) -> Option<String> {
     let spec = formula_instruction(instruction)?;
     if spec.expression.is_empty() || spec.expression.contains(['\\', '"']) {
         return None;
     }
-    let memo = &TableFormulaMemo::new(cell_budget);
     let ResolvedTableFormula::Changed(expression) =
         resolved_table_formula_expression(&spec.expression, rows, row, col, memo)
     else {
@@ -1406,7 +1437,9 @@ pub(crate) fn computed_span_free_table_formula_result(
         })
         .collect::<Vec<_>>();
     cells.get_mut(row)?.get_mut(col)?.contains_formula = true;
-    computed_table_formula_result(instruction, &cells, row, col, &FormulaCellBudget::default())
+    let budget = FormulaCellBudget::default();
+    let memo = TableFormulaMemo::new(&budget);
+    computed_table_formula_result(instruction, &cells, row, col, &memo)
 }
 
 fn span_safe_formula(
@@ -1414,12 +1447,11 @@ fn span_safe_formula(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
-    cell_budget: &FormulaCellBudget,
+    memo: &TableFormulaMemo<'_>,
 ) -> bool {
     let Some(spec) = formula_instruction(instruction) else {
         return false;
     };
-    let memo = &TableFormulaMemo::new(cell_budget);
     table_formula_row_is_span_free(rows, row, memo)
         && table_formula_expression_is_span_safe(&spec.expression, rows, row, col, memo)
         && !memo.over_limit.get()
@@ -1466,10 +1498,11 @@ fn table_formula_expression_is_span_safe_uncached(
             pos = end;
             continue;
         }
-        if chars[pos].is_ascii_alphabetic() {
+        if is_table_formula_word_character(chars[pos]) {
             let start = pos;
-            while pos < chars.len() && chars[pos].is_ascii_alphabetic() {
-                pos += 1;
+            pos = table_formula_word_end(&chars, pos);
+            if !chars[start..pos].iter().all(char::is_ascii_alphabetic) {
+                continue;
             }
             let name: String = chars[start..pos].iter().collect();
             if table_formula_cell_reference(&name).is_some() {
@@ -1731,10 +1764,12 @@ fn resolved_table_formula_expression_uncached(
             changed = true;
             continue;
         }
-        if chars[pos].is_ascii_alphabetic() {
+        if is_table_formula_word_character(chars[pos]) {
             let start = pos;
-            while pos < chars.len() && chars[pos].is_ascii_alphabetic() {
-                pos += 1;
+            pos = table_formula_word_end(&chars, pos);
+            if !chars[start..pos].iter().all(char::is_ascii_alphabetic) {
+                output.extend(&chars[start..pos]);
+                continue;
             }
             let name: String = chars[start..pos].iter().collect();
             let mut after_name = pos;
@@ -1900,18 +1935,29 @@ fn table_formula_top_level_argument_expressions(expression: &str) -> Option<Vec<
     Some(arguments)
 }
 
+fn is_table_formula_word_character(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// Where the word at `pos` ends. The evaluators go on from there, so that each word of
+/// a formula is read once.
+fn table_formula_word_end(chars: &[char], pos: usize) -> usize {
+    let length = chars[pos..]
+        .iter()
+        .take_while(|ch| is_table_formula_word_character(**ch))
+        .count();
+    #[cfg(test)]
+    crate::util::work::add(crate::util::work::Work::FormulaCharacters, length);
+    pos + length
+}
+
+/// The cell that the word at `pos` refers to, with the end of the word.
 fn table_formula_cell_reference_at(chars: &[char], pos: usize) -> Option<(usize, usize, usize)> {
-    if pos > 0 && chars.get(pos - 1) == Some(&':') {
+    if !chars[pos].is_ascii_alphabetic() || (pos > 0 && chars[pos - 1] == ':') {
         return None;
     }
-    let mut end = pos;
-    while chars
-        .get(end)
-        .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-    {
-        end += 1;
-    }
-    if end == pos || chars.get(end) == Some(&':') {
+    let end = table_formula_word_end(chars, pos);
+    if chars.get(end) == Some(&':') {
         return None;
     }
     let mut after = end;

@@ -47,9 +47,11 @@ pub(crate) mod work {
         PictureBytes,
         /// Sectors visited while checking the streams of a compound file.
         ContainerSectors,
+        /// Characters read while splitting table formulas into words.
+        FormulaCharacters,
     }
 
-    const KINDS: usize = 5;
+    const KINDS: usize = 6;
 
     thread_local! {
         static DONE: [Cell<usize>; KINDS] = const { [const { Cell::new(0) }; KINDS] };

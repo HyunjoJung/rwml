@@ -1490,8 +1490,8 @@ struct FormulaParenFrame {
 /// keeps its cached result.
 pub(crate) const MAX_FIELD_EXPRESSION_DEPTH: usize = 64;
 
-/// Most characters an evaluator may read in one formula, counting each once per
-/// parenthesis around it: the table evaluator reads it again at every level. Far above
+/// Most characters an evaluator may read in one formula, counting each once and again
+/// per parenthesis around it: the table evaluator reads it again at every level. Far above
 /// any real formula; a long one at the deepest nesting would otherwise take minutes.
 const MAX_FORMULA_READS: usize = 1 << 20;
 
@@ -1509,7 +1509,7 @@ pub(crate) fn formula_parentheses_are_bounded(expression: &str) -> bool {
             ')' => depth -= 1,
             _ => {}
         }
-        reads = reads.saturating_add(depth);
+        reads = reads.saturating_add(1 + depth);
     }
     depth == 0 && reads <= MAX_FORMULA_READS
 }

@@ -232,3 +232,56 @@ fn pictures_over_the_document_total_are_reported() {
     );
     assert_converts(&document, 1);
 }
+
+#[test]
+fn a_formula_over_the_cell_limit_keeps_its_stored_result() {
+    let sums = vec!["SUM(A1:ALL1)"; 1_100].join("+");
+    let field = |instruction: &str, complex: bool| {
+        let stored = "<w:r><w:t>stored</w:t></w:r>";
+        if complex {
+            let mark = |kind: &str| format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#);
+            format!(
+                "{}<w:r><w:instrText>{instruction}</w:instrText></w:r>{}{stored}{}",
+                mark("begin"),
+                mark("separate"),
+                mark("end")
+            )
+        } else {
+            format!(r#"<w:fldSimple w:instr="{instruction}">{stored}</w:fldSimple>"#)
+        }
+    };
+    let cell = |content: &str| format!("<w:tc><w:p>{content}</w:p></w:tc>");
+    let numbers = cell("<w:r><w:t>1</w:t></w:r>").repeat(1_000);
+    for complex in [false, true] {
+        let formulas = cell(&field(&format!("= DEFINED({sums})"), complex))
+            + &cell(&field("= DEFINED(SUM(A1:B1))", complex));
+        let body = format!("<w:tbl><w:tr>{numbers}</w:tr><w:tr>{formulas}</w:tr></w:tbl>");
+        let document = Document::open(&package(&body, &[], &[])).unwrap();
+        assert!(
+            document.main_text().trim_end().ends_with("stored\t1"),
+            "{complex}"
+        );
+        let report = json(&document);
+        assert!(
+            report.contains(r#""kind":"UnsupportedFieldEvaluation""#),
+            "{report}"
+        );
+        let fields = document.fields();
+        assert_eq!(fields[0].result, "stored");
+        assert_eq!(fields[0].computed_result, None);
+        assert_eq!(fields[1].computed_result.as_deref(), Some("1"));
+
+        // The same table in a shape.
+        let shape = format!(
+            r#"<w:p><w:r><w:drawing><wp:anchor><wp:extent cx="9525" cy="9525"/><a:graphic><w:txbxContent>{body}</w:txbxContent></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#
+        );
+        let document = Document::open(&package(&shape, &[], &[])).unwrap();
+        let shapes = document.floating_shapes();
+        let text = shapes[0].text.as_deref().unwrap().trim_end();
+        assert!(
+            text.ends_with("stored\n1"),
+            "{complex}: {}",
+            &text[text.len() - 20..]
+        );
+    }
+}

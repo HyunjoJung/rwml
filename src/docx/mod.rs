@@ -34,6 +34,7 @@ use crate::report::ContentWarning;
 use crate::text;
 use crate::CoreProperties;
 
+use self::fields::TableFormulaResult;
 pub(crate) use self::xml_text::skip_subtree as skip_xml_subtree;
 use self::xml_text::{check_xml_depth, inline_marker_text, read_i64_text, read_text, skip_subtree};
 
@@ -2921,6 +2922,7 @@ struct ShapeFieldCursorField {
     note_ref_indexed: bool,
     section_indexed: bool,
     formula_indexed: bool,
+    formula_refused: bool,
     result_text: String,
 }
 
@@ -3046,6 +3048,7 @@ impl ShapeFieldCursor {
                     note_ref_indexed: false,
                     section_indexed: false,
                     formula_indexed: false,
+                    formula_refused: false,
                     result_text: String::new(),
                 });
             }
@@ -3255,21 +3258,26 @@ impl ShapeFieldCursor {
     fn current_complex_table_formula_result(
         &mut self,
         table_formulas: &fields::TableFormulaContext,
-    ) -> Option<String> {
-        let instruction = {
-            let field = self.complex_field.as_ref()?;
-            if field.phase != ShapeFieldCursorPhase::Result
-                || field.computed_result.is_some()
-                || field.formula_indexed
-            {
-                return None;
-            }
-            field.instruction.clone()
+    ) -> TableFormulaResult {
+        let Some(field) = self
+            .complex_field
+            .as_ref()
+            .filter(|field| field.phase == ShapeFieldCursorPhase::Result)
+        else {
+            return TableFormulaResult::NotTable;
         };
+        if field.formula_refused {
+            return TableFormulaResult::Refused;
+        }
+        if field.computed_result.is_some() || field.formula_indexed {
+            return TableFormulaResult::NotTable;
+        }
+        let instruction = field.instruction.clone();
         let result = self.next_table_formula_result(&instruction, table_formulas);
         if let Some(field) = self.complex_field.as_mut() {
             if is_table_formula_field_instruction(&instruction) {
                 field.formula_indexed = true;
+                field.formula_refused = result == TableFormulaResult::Refused;
             }
         }
         result
@@ -3445,13 +3453,13 @@ impl ShapeFieldCursor {
         &mut self,
         instruction: &str,
         table_formulas: &fields::TableFormulaContext,
-    ) -> Option<String> {
+    ) -> TableFormulaResult {
         if !is_table_formula_field_instruction(instruction) {
-            return None;
+            return TableFormulaResult::NotTable;
         }
         let index = self.formula_index;
         self.formula_index += 1;
-        table_formulas.field_result(index)
+        table_formulas.result(index)
     }
 
     fn computed_sequence_result(

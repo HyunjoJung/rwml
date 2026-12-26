@@ -15,7 +15,8 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
 use super::fields::{
-    computed_contextless_result, computed_run_symbol_char, ContextlessFieldState, TocEntry,
+    computed_contextless_result, computed_run_symbol_char, ContextlessFieldState,
+    TableFormulaResult, TocEntry,
 };
 use super::numbering::Numbering;
 use super::parse_rgb_hex_color;
@@ -6197,9 +6198,13 @@ fn computed_dynamic_field_result(instruction: &str, ctx: &Ctx<'_>) -> Option<Str
             *cursor += 1;
             index
         };
-        if let Some(result) = ctx.table_formula_context.field_result(index) {
-            ctx.last_formula_field_used_table_context.set(true);
-            return Some(result);
+        match ctx.table_formula_context.result(index) {
+            TableFormulaResult::Computed(result) => {
+                ctx.last_formula_field_used_table_context.set(true);
+                return Some(result);
+            }
+            TableFormulaResult::Refused => return None,
+            TableFormulaResult::NotTable => {}
         }
         let field_bookmarks = ctx.field_bookmarks.borrow();
         return super::fields::computed_formula_result_with_bookmark_context(
@@ -6770,10 +6775,9 @@ fn read_table(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> (Table, TablePagina
         .map(|row| {
             #[cfg(test)]
             crate::util::work::add(crate::util::work::Work::MeasuredRows, 1);
-            row.cells
-                .iter()
-                .map(|cell| cell.col_span as usize)
-                .sum::<usize>()
+            row.cells.iter().fold(0usize, |width, cell| {
+                width.saturating_add(cell.col_span as usize)
+            })
         })
         .max()
         .unwrap_or(0);
@@ -8655,7 +8659,7 @@ fn build_table(
                 margins: c.margins,
                 style_regions: c.style_regions,
             });
-            col += cs as usize;
+            col = col.saturating_add(cs as usize);
         }
         model_grid_cols = model_grid_cols.max(col);
         grid.push(row);
