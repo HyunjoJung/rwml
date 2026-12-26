@@ -30,7 +30,11 @@ class SemverCheckTests(unittest.TestCase):
         )
         self.assertEqual(
             self.module.FEATURE_SETS,
-            {"default-features": [], "all-features": ["--all-features"]},
+            {
+                "default-features": [],
+                "all-features": ["--all-features"],
+                "no-default-features": ["--no-default-features"],
+            },
         )
         self.assertIn('"--locked"', text)
         self.assertIn('"--no-deps"', text)
@@ -78,10 +82,24 @@ class SemverCheckTests(unittest.TestCase):
                 (self.module.ROOT, (), "current-default-features", "1.92.0"),
                 (baseline, ("--all-features",), "baseline-all-features", "1.92.0"),
                 (self.module.ROOT, ("--all-features",), "current-all-features", "1.92.0"),
+                (
+                    baseline,
+                    ("--no-default-features",),
+                    "baseline-no-default-features",
+                    "1.92.0",
+                ),
+                (
+                    self.module.ROOT,
+                    ("--no-default-features",),
+                    "current-no-default-features",
+                    "1.92.0",
+                ),
             ],
         )
-        self.assertEqual(len(calls), 2)
-        for command, name in zip(calls, ["default-features", "all-features"]):
+        self.assertEqual(len(calls), 3)
+        for command, name in zip(
+            calls, ["default-features", "all-features", "no-default-features"]
+        ):
             self.assertEqual(command[:4], ["cargo", "+1.92.0", "semver-checks", "check-release"])
             self.assertIn("--baseline-rustdoc", command)
             self.assertIn("--current-rustdoc", command)

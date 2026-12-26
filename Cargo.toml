@@ -27,6 +27,7 @@ exclude = [
     "docs/",
     "examples/wasm-demo/",
     "fuzz/",
+    "local/",
     "rwml-fonts/",
     "scripts/",
     "tests/",

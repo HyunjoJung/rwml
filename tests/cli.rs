@@ -365,3 +365,43 @@ fn cli_render_report_includes_content_warnings() {
         );
     }
 }
+
+#[test]
+fn cli_corpus_report_summarizes_opened_and_failed_word_files() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "rwml-cli-corpus-report-{}-{stamp}",
+        std::process::id()
+    ));
+    let nested = dir.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(dir.join("good.docx"), plain_docx()).unwrap();
+    std::fs::write(nested.join("corrupt.doc"), b"not an ole2 document").unwrap();
+    std::fs::write(nested.join("ignored.txt"), b"ignore me").unwrap();
+
+    let out = run_rwml(&["corpus-report", dir.to_str().unwrap()]);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        json.starts_with(r#"{"schema":"rwml.corpus-report.v1","total":2,"opened":1,"failed":1,"#),
+        "{json}"
+    );
+    assert!(
+        json.contains(r#""path":"good.docx","ext":".docx","status":"opened","format":"docx","error_kind":null,"error":null"#),
+        "{json}"
+    );
+    assert!(
+        json.contains(r#""path":"nested/corrupt.doc","ext":".doc","status":"failed","format":null,"error_kind":"not_word_document""#),
+        "{json}"
+    );
+    assert!(!json.contains("ignored.txt"), "{json}");
+}

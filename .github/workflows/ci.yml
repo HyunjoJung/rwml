@@ -58,6 +58,8 @@ jobs:
             'import docx, pymupdf, PIL; assert docx.__version__ == "1.2.0"; assert pymupdf.__version__ == "1.28.2"; assert PIL.__version__ == "12.3.0"'
       - name: Check patch-compatible public API
         run: python3 scripts/semver_check.py
+      - name: Verify frozen public API and rustdoc contracts
+        run: python3 scripts/check_public_api.py
       - name: Public hygiene audit
         run: python3 scripts/public_hygiene_audit.py
       - name: Python release and evidence tooling tests
@@ -124,7 +126,7 @@ jobs:
       # during post-save cleanup: https://github.com/Swatinem/rust-cache/issues/193
       - name: Remove transient Cargo sources before cache save
         if: always()
-        run: rm -rf -- target/package target/semver-checks target/semver-locked
+        run: rm -rf -- target/package target/semver-checks target/semver-locked target/public-api-doc
 
   installed-product:
     name: Installed product (${{ matrix.os_name }})
@@ -269,3 +271,45 @@ jobs:
           toolchain: "1.92.0"
       - name: Build (render feature, MSRV 1.92)
         run: cargo build --features render --locked
+
+  public-parity:
+    name: External public Word corpus baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: "1.92.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Fetch pinned external public Word corpus
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/fetch-public-corpus.py
+      - name: Build rwml CLI
+        run: cargo build --release --bin rwml --locked
+      - name: Run corpus-report and verify baseline and doc markers
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          ./target/release/rwml corpus-report local/public-corpus > target/public-corpus-report.json
+          python3 scripts/verify_public_baseline.py \
+            --corpus-report target/public-corpus-report.json \
+            --manifest local/public-corpus/manifest.json \
+            --expectations tests/oracles/public-corpus-expectations.json \
+            --baseline tests/oracles/public-corpus-baseline.json \
+            --readme README.md \
+            --readme-ko README.ko.md \
+            --validation-doc docs/validation.md
+      - name: Upload public corpus report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: public-corpus-report-${{ github.run_attempt }}
+          path: target/public-corpus-report.json
+          if-no-files-found: warn
+          retention-days: 14

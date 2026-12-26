@@ -244,6 +244,13 @@ cargo test --test public_corpus
 cargo test --features render --test public_corpus
 ```
 
+<!-- public-corpus-summary:ko:start -->
+**외부 공개 말뭉치(2026-12-27):** 고정 커밋 공개 Word 파일 327개
+(Apache POI 및 `python-docx` 출처 `.doc` 159개, `.docx` 168개)
+중 286개를 열었고 41개는 예상된 거절입니다.
+예상 밖 실패는 0건, 예상 밖 수용은 0건입니다 (`rwml corpus-report`).
+<!-- public-corpus-summary:ko:end -->
+
 PR CI는 기능/MSRV 매트릭스, 포맷팅, 엄격한 Clippy, 문서 빌드, 의존성 감사,
 퍼징 타깃 빌드, WASM 스모크 테스트, Python 릴리스 도구 테스트를 추가로 실행합니다.
 자세한 검증 체계는 [Validation(English)](docs/validation.md)과

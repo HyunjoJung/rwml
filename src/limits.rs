@@ -362,6 +362,24 @@ impl OpenOptions {
     }
 
     /// Open a `.doc` or `.docx` document using the configured limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same format and resource-limit errors as
+    /// [`Document::open_with_limits`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn main() -> rwml::Result<()> {
+    /// let bytes = std::fs::read("report.docx").unwrap();
+    /// let doc = rwml::OpenOptions::new()
+    ///     .with_skip_image_bytes(true)
+    ///     .open(&bytes)?;
+    /// println!("{}", doc.text());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn open(&self, bytes: &[u8]) -> Result<Document> {
         Document::open_with_limits(bytes, &self.limits)
     }
@@ -370,6 +388,11 @@ impl OpenOptions {
     ///
     /// Returns [`crate::Error::NoText`] when the document opens cleanly but
     /// contains no indexable text, matching [`crate::extract_text`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NoText`] when no indexable text is present, or
+    /// any format/limit error returned by [`Self::open`].
     pub fn extract_text(&self, bytes: &[u8]) -> Result<String> {
         let doc = self.open(bytes)?;
         let text = doc.text();

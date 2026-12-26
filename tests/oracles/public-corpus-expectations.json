@@ -1,0 +1,293 @@
+{
+  "default_outcome": "open",
+  "rejects": [
+    {
+      "decision": "unsupported_legacy_word",
+      "kind": "malformed_fib",
+      "path": "test-data/document/52117.doc",
+      "reason": "pre-Word-97 (Word 6/95) or non-0xA5EC FIB binary .doc",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_legacy_word",
+      "kind": "malformed_fib",
+      "path": "test-data/document/57843.doc",
+      "reason": "pre-Word-97 (Word 6/95) or non-0xA5EC FIB binary .doc",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_legacy_word",
+      "kind": "malformed_fib",
+      "path": "test-data/document/Bug49933.doc",
+      "reason": "pre-Word-97 (Word 6/95) or non-0xA5EC FIB binary .doc",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_legacy_word",
+      "kind": "malformed_fib",
+      "path": "test-data/document/Bug50955.doc",
+      "reason": "pre-Word-97 (Word 6/95) or non-0xA5EC FIB binary .doc",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_legacy_word",
+      "kind": "malformed_fib",
+      "path": "test-data/document/Bug51944.doc",
+      "reason": "pre-Word-97 (Word 6/95) or non-0xA5EC FIB binary .doc",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_legacy_word",
+      "kind": "malformed_fib",
+      "path": "test-data/document/Bug60936.doc",
+      "reason": "pre-Word-97 (Word 6/95) or non-0xA5EC FIB binary .doc",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_legacy_word",
+      "kind": "malformed_fib",
+      "path": "test-data/document/Bug60942.doc",
+      "reason": "pre-Word-97 (Word 6/95) or non-0xA5EC FIB binary .doc",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_legacy_word",
+      "kind": "malformed_fib",
+      "path": "test-data/document/Bug60942b.doc",
+      "reason": "pre-Word-97 (Word 6/95) or non-0xA5EC FIB binary .doc",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_encrypted",
+      "kind": "encrypted",
+      "path": "test-data/document/PasswordProtected.doc",
+      "reason": "encrypted legacy .doc (RC4/CryptoAPI) -- extraction refused",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_legacy_word",
+      "kind": "malformed_fib",
+      "path": "test-data/document/Word6.doc",
+      "reason": "pre-Word-97 (Word 6/95) or non-0xA5EC FIB binary .doc",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_legacy_word",
+      "kind": "malformed_fib",
+      "path": "test-data/document/Word6_sections.doc",
+      "reason": "pre-Word-97 (Word 6/95) or non-0xA5EC FIB binary .doc",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_legacy_word",
+      "kind": "malformed_fib",
+      "path": "test-data/document/Word6_sections2.doc",
+      "reason": "pre-Word-97 (Word 6/95) or non-0xA5EC FIB binary .doc",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_legacy_word",
+      "kind": "malformed_fib",
+      "path": "test-data/document/Word95.doc",
+      "reason": "pre-Word-97 (Word 6/95) or non-0xA5EC FIB binary .doc",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_encrypted",
+      "kind": "missing_stream",
+      "path": "test-data/document/bug53475-password-is-pass.docx",
+      "reason": "encrypted OOXML wrapped in OLE2 container without WordDocument stream",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_encrypted",
+      "kind": "malformed_fib",
+      "path": "test-data/document/bug53475-password-is-solrcell.docx",
+      "reason": "encrypted/protected OLE2-wrapped Word fixture without Word 97+ FIB signature (0xA5EC)",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_cfb",
+      "path": "test-data/document/clusterfuzz-testcase-POIHWPFFuzzer-5696094627495936.doc",
+      "reason": "corrupt OLE2/CFB directory or sector structure (ClusterFuzz testcase)",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_docx",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIFuzzer-6709287337197568.docx",
+      "reason": "corrupt or truncated ZIP/OOXML container",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_cfb",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIHWPFFuzzer-4892412469968896.doc",
+      "reason": "corrupt OLE2/CFB directory or sector structure (ClusterFuzz testcase)",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_cfb",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIHWPFFuzzer-5074346559012864.doc",
+      "reason": "corrupt OLE2/CFB directory or sector structure (ClusterFuzz testcase)",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_cfb",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIHWPFFuzzer-5195207308541952.doc",
+      "reason": "corrupt OLE2/CFB directory or sector structure (ClusterFuzz testcase)",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_cfb",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIHWPFFuzzer-5418937293340672.doc",
+      "reason": "corrupt OLE2/CFB directory or sector structure (ClusterFuzz testcase)",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_cfb",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIHWPFFuzzer-5440721166139392.doc",
+      "reason": "corrupt OLE2/CFB directory or sector structure (ClusterFuzz testcase)",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_cfb",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIHWPFFuzzer-5832867957309440.doc",
+      "reason": "corrupt OLE2/CFB directory or sector structure (ClusterFuzz testcase)",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_docx",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-4791943399604224.docx",
+      "reason": "corrupt or truncated ZIP/OOXML container",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_docx",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-4959857092198400.docx",
+      "reason": "corrupt or truncated ZIP/OOXML container",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_docx",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-4961551840247808.docx",
+      "reason": "corrupt or truncated ZIP/OOXML container",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_docx",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-5166796835258368.docx",
+      "reason": "corrupt or truncated ZIP/OOXML container",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_docx",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-5313273089884160.docx",
+      "reason": "corrupt or truncated ZIP/OOXML container",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_docx",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-5564805011079168.docx",
+      "reason": "corrupt or truncated ZIP/OOXML container",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_docx",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-5569740188549120.docx",
+      "reason": "corrupt or truncated ZIP/OOXML container",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_docx",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-6061520554164224.docx",
+      "reason": "corrupt or truncated ZIP/OOXML container",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_docx",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-6120975439364096.docx",
+      "reason": "corrupt or truncated ZIP/OOXML container",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_docx",
+      "path": "test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-6442791109263360.docx",
+      "reason": "corrupt or truncated ZIP/OOXML container",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_legacy_word",
+      "kind": "malformed_fib",
+      "path": "test-data/document/cn.orthodox.www_divenbog_APRIL_30-APRIL.DOC",
+      "reason": "pre-Word-97 (Word 6/95) or non-0xA5EC FIB binary .doc",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_docx",
+      "path": "test-data/document/crash-517626e815e0afa9decd0ebb6d1dee63fb9907dd.docx",
+      "reason": "corrupt or truncated ZIP/OOXML container",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_resource_limit",
+      "kind": "limit_exceeded",
+      "path": "test-data/document/deep-table-cell.docx",
+      "reason": "pathological XML nesting exceeding the 512-element parser depth cap",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_encrypted",
+      "kind": "encrypted",
+      "path": "test-data/document/password_password_cryptoapi.doc",
+      "reason": "encrypted legacy .doc (RC4/CryptoAPI) -- extraction refused",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_encrypted",
+      "kind": "encrypted",
+      "path": "test-data/document/password_tika_binaryrc4.doc",
+      "reason": "encrypted legacy .doc (RC4/CryptoAPI) -- extraction refused",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "excluded_malformed_container",
+      "kind": "invalid_docx",
+      "path": "test-data/document/truncated62886.docx",
+      "reason": "corrupt or truncated ZIP/OOXML container",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_legacy_word",
+      "kind": "not_word_document",
+      "path": "test-data/document/word2.doc",
+      "reason": "Word 2.0 binary file (pre-OLE2 magic 0xDBA5)",
+      "source": "apache-poi"
+    },
+    {
+      "decision": "unsupported_legacy_word",
+      "kind": "malformed_fib",
+      "path": "test-data/document/word95err.doc",
+      "reason": "pre-Word-97 (Word 6/95) or non-0xA5EC FIB binary .doc",
+      "source": "apache-poi"
+    }
+  ],
+  "schema": "rwml.public-corpus-expectations.v1"
+}
