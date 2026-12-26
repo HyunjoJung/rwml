@@ -817,7 +817,7 @@ fn write_hf_run(
         run_xml.push_str("<w:r>");
         write_rpr(&mut run_xml, &r.props);
         if let Some(img) = &r.image {
-            let text = image_placeholder_text(img, "image unavailable");
+            let text = image_placeholder_text(img);
             if deleted {
                 write_run_deleted_text(&mut run_xml, &text);
             } else {
@@ -2162,7 +2162,7 @@ impl Ctx {
         if img.bytes.is_some() {
             self.write_image_inner(out, img, Some(rels));
         } else {
-            write_image_placeholder(out, img, "image unavailable");
+            write_missing_image_placeholder(out, img);
         }
     }
 
@@ -3046,17 +3046,13 @@ fn write_run_text_element_with_column_breaks(
 }
 
 fn write_missing_image_placeholder(out: &mut String, img: &Image) {
-    write_image_placeholder(out, img, "bytes unavailable");
-}
-
-fn write_image_placeholder(out: &mut String, img: &Image, fallback: &str) {
     out.push_str("<w:r>");
-    write_run_text(out, &image_placeholder_text(img, fallback));
+    write_run_text(out, &image_placeholder_text(img));
     out.push_str("</w:r>");
 }
 
-fn image_placeholder_text(img: &Image, fallback: &str) -> String {
-    let label = non_empty_trimmed(img.alt.as_deref()).unwrap_or(fallback);
+fn image_placeholder_text(img: &Image) -> String {
+    let label = non_empty_trimmed(img.alt.as_deref()).unwrap_or("bytes unavailable");
     format!("[rwml image placeholder: {label}]")
 }
 

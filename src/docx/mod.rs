@@ -13,8 +13,10 @@
 //! crate, no JVM, no external `.docx` dependency) — see the README on how it
 //! relates to the mature `docx-rs` crate.
 
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
+use std::rc::Rc;
 
 use quick_xml::errors::IllFormedError;
 use quick_xml::events::{BytesStart, Event};
@@ -27,11 +29,14 @@ use crate::annotation::{
 };
 use crate::assemble;
 use crate::error::{Error, Result};
-use crate::model::{AuthoredNote, Block, Chart, Color, CustomXmlItem, DocMeta, DocModel, Image};
+use crate::model::{
+    AuthoredNote, Block, Color, CustomXmlItem, DocMeta, DocModel, NoteWritePayload, TakenContent,
+};
 use crate::report::ContentWarning;
 use crate::text;
 use crate::CoreProperties;
 
+use self::fields::TableFormulaResult;
 pub(crate) use self::xml_text::skip_subtree as skip_xml_subtree;
 use self::xml_text::{check_xml_depth, inline_marker_text, read_i64_text, read_text, skip_subtree};
 
@@ -40,10 +45,12 @@ pub(crate) mod chart;
 mod comments;
 pub(crate) mod fields;
 mod numbering;
+mod pictures;
 mod revisions;
 mod styles;
 mod xml_text;
 
+/// The fields of `xml` on its own. Formulas over table cells get no computed result.
 pub(crate) fn parse_fields(xml: &str) -> Vec<Field> {
     let core_properties = CoreProperties::default();
     let custom_properties = HashMap::new();
@@ -52,7 +59,10 @@ pub(crate) fn parse_fields(xml: &str) -> Vec<Field> {
     fields::parse(
         xml,
         &styles::Styles::default(),
-        &[],
+        fields::ResolvedStory {
+            toc_entries: &[],
+            table_formulas: &fields::TableFormulaContext::default(),
+        },
         &numbering::Numbering::default(),
         fields::FieldDocumentProperties {
             core: &core_properties,
@@ -259,18 +269,74 @@ pub(crate) fn is_zip(bytes: &[u8]) -> bool {
 /// A parsed `.docx`: the rich model (built eagerly — XML parsing is cheap, so
 /// there is no lazy split like the `.doc` path) plus the derived flat text.
 pub(crate) struct FreshConversionNotes {
-    pub(crate) body_blocks: Vec<Block>,
-    pub(crate) payloads: Vec<Vec<Option<crate::model::NoteWritePayload>>>,
+    /// Without their images, charts and section setups, which are those of the body.
+    body_blocks: Vec<Block>,
+    payloads: Vec<Vec<Option<NotePayload>>>,
+}
+
+impl FreshConversionNotes {
+    /// The body blocks with the images, charts and section setups of `body`.
+    pub(crate) fn body_blocks(&self, mut body: Vec<Block>) -> Vec<Block> {
+        let content = TakenContent::take(&mut body);
+        let mut blocks = self.body_blocks.clone();
+        content.put(&mut blocks);
+        blocks
+    }
+
+    /// The payloads with their blocks, taken from all `notes` of the document.
+    pub(crate) fn payloads(&self, notes: &[Block]) -> Vec<Vec<Option<NoteWritePayload>>> {
+        let with_blocks = |payload: &NotePayload| {
+            Some(NoteWritePayload {
+                blocks: notes.get(payload.notes.clone())?.to_vec(),
+                ..payload.content.clone()
+            })
+        };
+        let with_blocks = |payload: &Option<NotePayload>| payload.as_ref().and_then(with_blocks);
+        self.payloads
+            .iter()
+            .map(|run_payloads| run_payloads.iter().map(with_blocks).collect())
+            .collect()
+    }
+}
+
+/// What the writer needs for one note, without the blocks: the document has them already.
+#[derive(Clone)]
+struct NotePayload {
+    /// Where the blocks are among the notes of the document.
+    notes: std::ops::Range<usize>,
+    content: NoteWritePayload,
 }
 
 #[cfg(feature = "render")]
 pub(crate) struct NoteRenderBody {
-    /// Body blocks reparsed with deterministic structural note labels.
-    pub(crate) blocks: Vec<Block>,
+    /// Body blocks reparsed with deterministic structural note labels, without their
+    /// images, charts and section setups, which are those of the body.
+    blocks: Vec<Block>,
     /// Layout sidecars aligned to `blocks` after labels affect text offsets.
     pub(crate) hints: body::BodyLayoutHints,
     pub(crate) columns: body::BodySectionColumnHints,
     pub(crate) floating_shapes: Vec<FloatingShape>,
+}
+
+#[cfg(feature = "render")]
+impl DocxState {
+    /// The body and note blocks to render, with resolved note labels where there are any.
+    pub(crate) fn render_blocks(&self) -> (Vec<Block>, Vec<Block>) {
+        let version = |labeled: Option<&Vec<Block>>, plain: &[Block]| {
+            let mut blocks = plain.to_vec();
+            if let Some(labeled) = labeled {
+                let content = TakenContent::take(&mut blocks);
+                blocks.clone_from(labeled);
+                content.put(&mut blocks);
+            }
+            blocks
+        };
+        let body = self.render_body.as_ref().map(|body| &body.blocks);
+        (
+            version(body, &self.model.blocks),
+            version(self.render_notes.as_ref(), &self.notes),
+        )
+    }
 }
 
 pub(crate) struct DocxState {
@@ -283,7 +349,8 @@ pub(crate) struct DocxState {
     /// Render-only body view containing resolved note-reference labels.
     #[cfg(feature = "render")]
     pub render_body: Option<NoteRenderBody>,
-    /// Render-only note view containing resolved note-entry labels.
+    /// Render-only note view containing resolved note-entry labels, without images and
+    /// charts, which are those of `notes`.
     #[cfg(feature = "render")]
     pub render_notes: Option<Vec<Block>>,
     /// Conversion-only body blocks and exact note-paragraph payloads.
@@ -432,8 +499,9 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     let numbering = wml_part(&mut zip, "word/numbering.xml")?
         .map(|s| numbering::parse(&s))
         .unwrap_or_default();
-    let media = read_media(&mut zip, &rels);
-    let charts = read_charts(&mut zip, &rels);
+    let mut store = pictures::PictureStore::default();
+    let media = store.read(&mut zip, &rels);
+    let charts = store.read_charts(&mut zip, &rels);
 
     // The body is the one required part.
     let mut content_parts = ContentParts::default();
@@ -526,6 +594,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         preserve_legacy_form_cache,
     );
     let legacy_form_context = fields::legacy_form_context(&doc_xml, preserve_legacy_form_cache);
+    let formula_cells = fields::FormulaCellBudget::default();
     let table_formula_context = fields::table_formula_context_with_properties(
         &doc_xml,
         &ref_targets,
@@ -533,6 +602,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         &section_context,
         field_properties,
         preserve_legacy_form_cache,
+        &formula_cells,
     );
     let sequence_heading_context = fields::sequence_heading_context(&doc_xml, &styles);
     let toc_entries = fields::toc_entries_with_properties(
@@ -600,6 +670,8 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     ctx.begin_section_column_capture();
     ctx.begin_pagination_capture();
     let mut blocks = body::parse_document(&doc_xml, &ctx); // body only
+    let mut placer = pictures::PicturePlacer::default();
+    placer.place(&store, &mut blocks);
     let body::BodySectionColumnHints {
         gaps: section_column_gap_pt,
         layouts: section_column_layouts,
@@ -626,13 +698,14 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         numbering: &numbering,
         properties: document_properties,
         preserve_legacy_form_cache,
+        formula_cells: &formula_cells,
     };
     let mut note_part = read_notes(
         &mut zip,
         &mut content_parts,
-        "word/footnotes.xml",
-        b"footnote",
         NoteKind::Footnote,
+        &mut store,
+        &mut placer,
         part_env,
         #[cfg(feature = "render")]
         &note_ref_context,
@@ -640,9 +713,9 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     let mut endnote_part = read_notes(
         &mut zip,
         &mut content_parts,
-        "word/endnotes.xml",
-        b"endnote",
         NoteKind::Endnote,
+        &mut store,
+        &mut placer,
         part_env,
         #[cfg(feature = "render")]
         &note_ref_context,
@@ -656,18 +729,23 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     #[cfg(feature = "render")]
     let render_notes = (note_part.render_blocks.is_some() || endnote_part.render_blocks.is_some())
         .then(|| {
-            let mut blocks = note_part
-                .render_blocks
-                .take()
-                .unwrap_or_else(|| note_part.blocks.clone());
-            blocks.extend(
-                endnote_part
-                    .render_blocks
-                    .take()
-                    .unwrap_or_else(|| endnote_part.blocks.clone()),
-            );
+            let render_blocks = |part: &mut NotePartRead| {
+                let labeled = part.render_blocks.take();
+                labeled.unwrap_or_else(|| copy_without_large_content(&mut part.blocks))
+            };
+            let mut blocks = render_blocks(&mut note_part);
+            blocks.extend(render_blocks(&mut endnote_part));
             blocks
         });
+    let endnote_payload_offset = note_part.blocks.len();
+    for payload in endnote_part
+        .source_entries
+        .iter_mut()
+        .filter_map(|e| e.payload.as_mut())
+    {
+        payload.notes.start += endnote_payload_offset;
+        payload.notes.end += endnote_payload_offset;
+    }
     note_part.blocks.extend(endnote_part.blocks);
     note_part
         .source_entries
@@ -751,46 +829,37 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     text_boxes.extend(note_part.text_boxes);
     // Running headers/footers referenced by the body's sectPr(s). `ctx` only holds
     // shared (&) borrows of rels/styles/numbering, so the &mut zip pass is fine.
+    let mut copies = HeaderFooterCopies::default();
     let HeaderFooterRead {
         sections: section_header_footers,
-        final_section: final_header_footer,
         records: header_footers,
         comment_anchors: header_footer_comment_anchors,
         text_boxes: header_footer_text_boxes,
         revisions: header_footer_revisions,
         floating_shapes: header_footer_floating_shapes,
         fields: header_footer_fields,
-    } = read_headers_footers(&mut zip, &mut content_parts, &doc_xml, &rels, part_env);
+    } = read_headers_footers(
+        &mut zip,
+        &mut content_parts,
+        &mut store,
+        &mut copies,
+        &doc_xml,
+        &rels,
+        part_env,
+    );
     floating_shapes.extend(header_footer_floating_shapes);
     text_boxes.extend(header_footer_text_boxes);
-    let running_line_spacing_hints =
-        running_line_spacing_by_model_section(&blocks, &section_header_footers);
-    let running_pagination_hints =
-        running_pagination_by_model_section(&blocks, &section_header_footers);
-    let running_tab_stops = running_tab_stops_by_model_section(&blocks, &section_header_footers);
-    let running_table_cell_tab_stops =
-        running_table_cell_tab_stops_by_model_section(&blocks, &section_header_footers);
-    let running_table_layout_hints =
-        running_table_layout_by_model_section(&blocks, &section_header_footers);
-    let running_column_break_offsets =
-        running_column_breaks_by_model_section(&blocks, &section_header_footers);
-    let running_surface_parts =
-        running_surface_parts_by_model_section(&blocks, &section_header_footers);
-    let running_surface_distances =
-        running_surface_distances_by_model_section(&blocks, &section_header_footers);
-    apply_section_header_footers(&mut blocks, &section_header_footers);
-    let running_raw = {
-        let section_breaks = blocks
-            .iter()
-            .filter(|block| matches!(block, Block::SectionBreak(_)))
-            .count();
-        running_surfaces_text(
-            section_header_footers
-                .iter()
-                .take(section_breaks)
-                .chain(std::iter::once(&final_header_footer)),
-        )
-    };
+    let running = ModelRunningSurfaces::new(
+        &blocks,
+        &section_header_footers,
+        &mut copies,
+        &store,
+        &mut placer,
+    );
+    drop(section_header_footers);
+    let running_raw = running_surfaces_text(&running);
+    let final_header_footer = apply_section_header_footers(&mut blocks, running.blocks);
+    content_parts.record_copies(&copies, &placer);
     let comments_xml = content_parts.optional(&mut zip, "word/comments.xml");
     let comments_ext_xml = wml_part(&mut zip, "word/commentsExtended.xml")?;
     let mut comments = if let Some(xml) = comments_xml.as_deref() {
@@ -846,7 +915,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         bookmark_names: &bookmark_names,
     };
     let fresh_conversion_notes = exact_fresh_conversion_notes(
-        &blocks,
+        &mut blocks,
         &note_part.records,
         &note_part.source_entries,
         &doc_xml,
@@ -861,7 +930,10 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     let mut fields = fields::parse_with_note_numbering(
         &doc_xml,
         &styles,
-        &toc_entries,
+        fields::ResolvedStory {
+            toc_entries: &toc_entries,
+            table_formulas: &table_formula_context,
+        },
         &numbering,
         fields::FieldDocumentProperties {
             core: &core_properties,
@@ -877,11 +949,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     revisions.extend(note_part.revisions);
     revisions.extend(header_footer_revisions);
     // Stats reflect the full visible content (body + notes).
-    let stats = {
-        let mut all = blocks.clone();
-        all.extend(note_part.blocks.iter().cloned());
-        assemble::compute_stats(&all)
-    };
+    let stats = assemble::compute_stats(blocks.iter().chain(&note_part.blocks));
     #[cfg(feature = "render")]
     let render_body = render_ctx.and_then(|mut ctx| {
         ctx.render_notes = Some(body::RenderNotes::new(
@@ -892,17 +960,12 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         ctx.begin_section_column_capture();
         ctx.begin_pagination_capture();
         let mut rendered = body::parse_document(&doc_xml, &ctx);
-        // Header/footer relationships are attached after body parsing.
-        let mut source_sections = blocks
-            .iter()
-            .filter(|block| matches!(block, Block::SectionBreak(_)));
-        for target in rendered
-            .iter_mut()
-            .filter(|block| matches!(block, Block::SectionBreak(_)))
-        {
-            if let Some(source) = source_sections.next() {
-                *target = source.clone();
-            }
+        let body_content = TakenContent::take(&mut blocks);
+        let same_content = body_content.matches(&TakenContent::take(&mut rendered));
+        body_content.put(&mut blocks);
+        if !same_content {
+            debug_assert!(false, "the labels changed more than text");
+            return None;
         }
         let hints = ctx.take_layout_hints();
         let mut rendered_shapes = if body_shape_count > 0 {
@@ -923,6 +986,8 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
             floating_shapes: rendered_shapes,
         })
     });
+    let [header, first_header, even_header, footer, first_footer, even_footer] =
+        final_header_footer;
     let model = DocModel {
         blocks, // body only
         regions: Vec::new(),
@@ -937,12 +1002,12 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         custom_xml_items,
         setup: crate::model::DocSetup {
             page: body::scan_page_setup(&doc_xml),
-            header: final_header_footer.header,
-            first_header: final_header_footer.first_header,
-            even_header: final_header_footer.even_header,
-            footer: final_header_footer.footer,
-            first_footer: final_header_footer.first_footer,
-            even_footer: final_header_footer.even_footer,
+            header,
+            first_header,
+            even_header,
+            footer,
+            first_footer,
+            even_footer,
             page_number_start: body::scan_page_number_start(&doc_xml),
             page_number_format: body::scan_page_number_format(&doc_xml),
             columns: body::scan_section_columns(&doc_xml),
@@ -1019,14 +1084,14 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         note_tab_stops: note_part.tab_stops,
         #[cfg(feature = "render")]
         note_table_cell_tab_stops: note_part.table_cell_tab_stops,
-        running_line_spacing_hints,
-        running_pagination_hints,
-        running_tab_stops,
-        running_table_cell_tab_stops,
-        running_table_layout_hints,
-        running_column_break_offsets,
-        running_surface_parts,
-        running_surface_distances,
+        running_line_spacing_hints: running.line_spacing,
+        running_pagination_hints: running.pagination,
+        running_tab_stops: running.tab_stops,
+        running_table_cell_tab_stops: running.table_cell_tab_stops,
+        running_table_layout_hints: running.table_layout,
+        running_column_break_offsets: running.column_breaks,
+        running_surface_parts: running.parts,
+        running_surface_distances: running.distances,
         tab_stops,
         column_break_offsets,
         table_cell_column_break_offsets,
@@ -1067,113 +1132,260 @@ pub(crate) fn try_blank() -> Result<DocxState> {
     open(BLANK_DOCX)
 }
 
-/// Resolve and parse the header/footer parts referenced by the body's sectPr(s).
+/// What one section shows: default/first/even header, then default/first/even footer.
+/// Sections share the parts instead of holding copies.
 #[derive(Clone, Default)]
 struct SectionHeaderFooter {
-    header: Vec<Block>,
-    first_header: Vec<Block>,
-    even_header: Vec<Block>,
-    footer: Vec<Block>,
-    first_footer: Vec<Block>,
-    even_footer: Vec<Block>,
-    /// Package parts behind each surface, in [`SectionHeaderFooter::surfaces`] order.
-    parts: crate::model::RunningSurfaceParts,
-    line_spacing: crate::model::RunningSurfaceLineSpacingHints,
-    pagination: crate::model::RunningSurfacePaginationHints,
-    tab_stops: crate::model::RunningSurfaceTabStopHints,
-    table_cell_tab_stops: crate::model::RunningSurfaceTableCellTabStopHints,
-    table_layout: crate::model::RunningSurfaceTableLayoutHints,
-    column_breaks: crate::model::RunningSurfaceColumnBreakHints,
+    surfaces: [Rc<RunningSurface>; 6],
     distances: crate::model::RunningSurfaceDistanceHints,
 }
 
-impl SectionHeaderFooter {
-    fn surfaces(&self) -> [&[Block]; 6] {
-        [
-            &self.header,
-            &self.first_header,
-            &self.even_header,
-            &self.footer,
-            &self.first_footer,
-            &self.even_footer,
-        ]
+/// The header or footer parts shown in one place, normally one.
+#[derive(Default)]
+struct RunningSurface {
+    parts: Vec<Rc<HeaderFooterPart>>,
+}
+
+impl RunningSurface {
+    fn has_blocks(&self) -> bool {
+        self.parts.iter().any(|part| !part.blocks.is_empty())
     }
 }
 
-#[derive(Default)]
-struct HeaderFooterBlocks {
-    default: Vec<Block>,
-    first: Vec<Block>,
-    even: Vec<Block>,
-    default_parts: Vec<String>,
-    first_parts: Vec<String>,
-    even_parts: Vec<String>,
-}
-
-#[derive(Default)]
-struct HeaderFooterLineSpacing {
-    default: Vec<Option<crate::model::LineSpacingHint>>,
-    default_table_cells: Vec<crate::model::TableCellLineSpacingHints>,
-    first: Vec<Option<crate::model::LineSpacingHint>>,
-    first_table_cells: Vec<crate::model::TableCellLineSpacingHints>,
-    even: Vec<Option<crate::model::LineSpacingHint>>,
-    even_table_cells: Vec<crate::model::TableCellLineSpacingHints>,
-}
-
-#[derive(Default)]
-struct HeaderFooterPagination {
-    default: crate::model::RunningBlockPaginationHints,
-    first: crate::model::RunningBlockPaginationHints,
-    even: crate::model::RunningBlockPaginationHints,
-}
-
-#[derive(Default)]
-struct HeaderFooterTableCellTabStops {
-    default: Vec<crate::model::TableCellTabStopHints>,
-    first: Vec<crate::model::TableCellTabStopHints>,
-    even: Vec<crate::model::TableCellTabStopHints>,
-}
-
-#[derive(Default)]
-struct HeaderFooterTableLayout {
-    default: crate::model::RunningTableLayoutHints,
-    first: crate::model::RunningTableLayoutHints,
-    even: crate::model::RunningTableLayoutHints,
-}
-
-#[derive(Default)]
-struct HeaderFooterColumnBreaks {
-    default: Vec<Vec<usize>>,
-    first: Vec<Vec<usize>>,
-    even: Vec<Vec<usize>>,
-}
-
-#[derive(Default)]
-struct HeaderFooterTabStops {
-    default: Vec<Vec<crate::model::TabStop>>,
-    first: Vec<Vec<crate::model::TabStop>>,
-    even: Vec<Vec<crate::model::TabStop>>,
-}
-
-struct HeaderFooterRead {
-    sections: Vec<SectionHeaderFooter>,
-    final_section: SectionHeaderFooter,
-    records: Vec<HeaderFooter>,
+/// A header or footer part, read once however many sections refer to it.
+struct HeaderFooterPart {
+    path: String,
+    blocks: Vec<Block>,
+    hints: body::BodyLayoutHints,
+    text: String,
     comment_anchors: HashMap<String, TextAnchor>,
     text_boxes: Vec<TextBox>,
     revisions: Vec<Revision>,
     floating_shapes: Vec<FloatingShape>,
     fields: Vec<Field>,
+    copied: Cell<bool>,
+    /// Size of what each section showing the part copies, worked out for the second one.
+    copy_size: OnceCell<usize>,
+    fields_size: OnceCell<usize>,
 }
 
-struct HeaderFooterPartRead {
-    blocks: HeaderFooterBlocks,
-    line_spacing: HeaderFooterLineSpacing,
-    pagination: HeaderFooterPagination,
-    tab_stops: HeaderFooterTabStops,
-    table_cell_tab_stops: HeaderFooterTableCellTabStops,
-    table_layout: HeaderFooterTableLayout,
-    column_breaks: HeaderFooterColumnBreaks,
+/// Accounts for the copies that sections make of shared headers and footers.
+struct HeaderFooterCopies {
+    left: usize,
+    /// Sections that lack a header, a footer or its fields because the limit was reached.
+    omitted_sections: HashSet<usize>,
+}
+
+impl Default for HeaderFooterCopies {
+    fn default() -> Self {
+        Self {
+            left: crate::model::repeat_limits().header_footer,
+            omitted_sections: HashSet::new(),
+        }
+    }
+}
+
+impl HeaderFooterCopies {
+    fn allow(&mut self, section: usize, size: usize) -> bool {
+        let left = self.left.checked_sub(size);
+        match left {
+            Some(left) => self.left = left,
+            None => {
+                self.omitted_sections.insert(section);
+            }
+        }
+        left.is_some()
+    }
+}
+
+/// One section's own copy of a running surface, for the public model and the writer.
+#[derive(Default)]
+struct RunningSurfaceCopy {
+    blocks: Vec<Block>,
+    /// Package parts the blocks came from.
+    parts: Vec<String>,
+    hints: body::BodyLayoutHints,
+}
+
+impl RunningSurface {
+    fn copy(
+        &self,
+        section: usize,
+        copies: &mut HeaderFooterCopies,
+        store: &pictures::PictureStore,
+        placer: &mut pictures::PicturePlacer,
+    ) -> RunningSurfaceCopy {
+        let mut copy = RunningSurfaceCopy::default();
+        for part in &self.parts {
+            if part.copied.replace(true) {
+                let size = *part.copy_size.get_or_init(|| {
+                    let content = (&part.path, &part.blocks, &part.hints);
+                    crate::util::debug_size(&content)
+                });
+                if !copies.allow(section, size) {
+                    continue;
+                }
+            }
+            let start = copy.blocks.len();
+            copy.blocks.extend_from_slice(&part.blocks);
+            placer.place(store, &mut copy.blocks[start..]);
+            copy.parts.push(part.path.clone());
+            copy.hints.extend_from(&part.hints);
+        }
+        copy
+    }
+}
+
+/// The running surfaces of each model section, in the shapes the model and the writer
+/// use. There is one entry per section break and a last one for the document setup.
+#[derive(Default)]
+struct ModelRunningSurfaces {
+    blocks: Vec<[Vec<Block>; 6]>,
+    parts: Vec<crate::model::RunningSurfaceParts>,
+    line_spacing: Vec<crate::model::RunningSurfaceLineSpacingHints>,
+    pagination: Vec<crate::model::RunningSurfacePaginationHints>,
+    tab_stops: Vec<crate::model::RunningSurfaceTabStopHints>,
+    table_cell_tab_stops: Vec<crate::model::RunningSurfaceTableCellTabStopHints>,
+    table_layout: Vec<crate::model::RunningSurfaceTableLayoutHints>,
+    column_breaks: Vec<crate::model::RunningSurfaceColumnBreakHints>,
+    distances: Vec<crate::model::RunningSurfaceDistanceHints>,
+}
+
+impl ModelRunningSurfaces {
+    /// Align `sections` with the section breaks of `blocks`; the last section describes
+    /// the document setup.
+    fn new(
+        blocks: &[Block],
+        sections: &[SectionHeaderFooter],
+        copies: &mut HeaderFooterCopies,
+        store: &pictures::PictureStore,
+        placer: &mut pictures::PicturePlacer,
+    ) -> Self {
+        let mut model = Self {
+            distances: running_surface_distances_by_model_section(blocks, sections),
+            ..Self::default()
+        };
+        let break_count = model.distances.len() - 1;
+        for model_section in 0..=break_count {
+            let index = if model_section == break_count {
+                sections.len().saturating_sub(1)
+            } else {
+                model_section
+            };
+            model.push(match sections.get(index) {
+                Some(section) => section
+                    .surfaces
+                    .each_ref()
+                    .map(|surface| surface.copy(model_section, copies, store, placer)),
+                None => Default::default(),
+            });
+        }
+        model
+    }
+
+    fn push(&mut self, mut surfaces: [RunningSurfaceCopy; 6]) {
+        fn each<T: Default>(
+            surfaces: &mut [RunningSurfaceCopy; 6],
+            take: impl Fn(&mut RunningSurfaceCopy) -> T,
+        ) -> [T; 6] {
+            surfaces.each_mut().map(take)
+        }
+        use std::mem::take;
+
+        self.blocks
+            .push(each(&mut surfaces, |s| take(&mut s.blocks)));
+        self.parts.push(each(&mut surfaces, |s| take(&mut s.parts)));
+        let [header, first_header, even_header, footer, first_footer, even_footer] =
+            each(&mut surfaces, |s| take(&mut s.hints.line_spacing));
+        let [header_table_cells, first_header_table_cells, even_header_table_cells, footer_table_cells, first_footer_table_cells, even_footer_table_cells] =
+            each(&mut surfaces, |s| {
+                take(&mut s.hints.table_cell_line_spacing)
+            });
+        self.line_spacing
+            .push(crate::model::RunningSurfaceLineSpacingHints {
+                header,
+                header_table_cells,
+                first_header,
+                first_header_table_cells,
+                even_header,
+                even_header_table_cells,
+                footer,
+                footer_table_cells,
+                first_footer,
+                first_footer_table_cells,
+                even_footer,
+                even_footer_table_cells,
+            });
+        let [header, first_header, even_header, footer, first_footer, even_footer] =
+            each(&mut surfaces, |s| {
+                crate::model::RunningBlockPaginationHints {
+                    paragraphs: take(&mut s.hints.pagination),
+                    table_rows: take(&mut s.hints.table_rows),
+                    table_cells: take(&mut s.hints.table_cells),
+                }
+            });
+        self.pagination
+            .push(crate::model::RunningSurfacePaginationHints {
+                header,
+                first_header,
+                even_header,
+                footer,
+                first_footer,
+                even_footer,
+            });
+        let [header, first_header, even_header, footer, first_footer, even_footer] =
+            each(&mut surfaces, |s| take(&mut s.hints.tab_stops));
+        self.tab_stops
+            .push(crate::model::RunningSurfaceTabStopHints {
+                header,
+                first_header,
+                even_header,
+                footer,
+                first_footer,
+                even_footer,
+            });
+        let [header, first_header, even_header, footer, first_footer, even_footer] =
+            each(&mut surfaces, |s| take(&mut s.hints.table_cell_tabs));
+        self.table_cell_tab_stops
+            .push(crate::model::RunningSurfaceTableCellTabStopHints {
+                header,
+                first_header,
+                even_header,
+                footer,
+                first_footer,
+                even_footer,
+            });
+        let [header, first_header, even_header, footer, first_footer, even_footer] =
+            each(&mut surfaces, |s| crate::model::RunningTableLayoutHints {
+                cell_column_breaks: take(&mut s.hints.table_cell_column_breaks),
+                nested_tables: take(&mut s.hints.table_nested),
+            });
+        self.table_layout
+            .push(crate::model::RunningSurfaceTableLayoutHints {
+                header,
+                first_header,
+                even_header,
+                footer,
+                first_footer,
+                even_footer,
+            });
+        let [header, first_header, even_header, footer, first_footer, even_footer] =
+            each(&mut surfaces, |s| take(&mut s.hints.column_break_offsets));
+        self.column_breaks
+            .push(crate::model::RunningSurfaceColumnBreakHints {
+                header,
+                first_header,
+                even_header,
+                footer,
+                first_footer,
+                even_footer,
+            });
+    }
+}
+
+#[derive(Default)]
+struct HeaderFooterRead {
+    sections: Vec<SectionHeaderFooter>,
     records: Vec<HeaderFooter>,
     comment_anchors: HashMap<String, TextAnchor>,
     text_boxes: Vec<TextBox>,
@@ -1201,285 +1413,126 @@ struct PartParseEnv<'a> {
     numbering: &'a numbering::Numbering,
     properties: DocumentPropertyRefs<'a>,
     preserve_legacy_form_cache: bool,
+    /// Shared by all parts, because the limit is one per document.
+    formula_cells: &'a fields::FormulaCellBudget,
 }
 
+/// Read the header and footer parts referenced by the body's sectPr(s), each one once.
 fn read_headers_footers(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     content_parts: &mut ContentParts,
+    store: &mut pictures::PictureStore,
+    copies: &mut HeaderFooterCopies,
     doc_xml: &str,
     rels: &Rels,
     part_env: PartParseEnv<'_>,
 ) -> HeaderFooterRead {
-    let section_refs = body::scan_hf_ref_sections(doc_xml);
-    let mut sections = Vec::with_capacity(section_refs.len());
-    let mut records = Vec::new();
-    let mut comment_anchors = HashMap::new();
-    let mut text_boxes = Vec::new();
-    let mut revisions = Vec::new();
-    let mut floating_shapes = Vec::new();
-    let mut field_entries = Vec::new();
-    let mut seen_records = std::collections::HashSet::new();
-    let mut seen_text_boxes = std::collections::HashSet::new();
-    let mut inherited_header = Vec::new();
-    let mut inherited_footer = Vec::new();
-    let mut inherited_header_parts = Vec::new();
-    let mut inherited_footer_parts = Vec::new();
-    let mut inherited_header_line_spacing = Vec::new();
-    let mut inherited_header_pagination = crate::model::RunningBlockPaginationHints::default();
-    let mut inherited_header_tab_stops = Vec::new();
-    let mut inherited_header_table_cell_line_spacing = Vec::new();
-    let mut inherited_header_table_cell_tab_stops = Vec::new();
-    let mut inherited_header_table_layout = crate::model::RunningTableLayoutHints::default();
-    let mut inherited_header_column_breaks = Vec::new();
-    let mut inherited_footer_line_spacing = Vec::new();
-    let mut inherited_footer_pagination = crate::model::RunningBlockPaginationHints::default();
-    let mut inherited_footer_tab_stops = Vec::new();
-    let mut inherited_footer_table_cell_line_spacing = Vec::new();
-    let mut inherited_footer_table_cell_tab_stops = Vec::new();
-    let mut inherited_footer_table_layout = crate::model::RunningTableLayoutHints::default();
-    let mut inherited_footer_column_breaks = Vec::new();
+    let mut read = HeaderFooterRead::default();
+    let mut parts: HashMap<String, Option<Rc<HeaderFooterPart>>> = HashMap::new();
+    let mut seen_records = HashSet::new();
+    let mut inherited_surfaces: [Rc<RunningSurface>; 2] = Default::default();
 
-    for refs in section_refs {
-        let distances = crate::model::RunningSurfaceDistanceHints {
-            header_pt: refs
-                .header_distance_twips
-                .map(|distance| distance as f32 / 20.0),
-            footer_pt: refs
-                .footer_distance_twips
-                .map(|distance| distance as f32 / 20.0),
-        };
-        let header_has_default = has_default_header_footer_ref(&refs.headers);
-        let footer_has_default = has_default_header_footer_ref(&refs.footers);
-        let HeaderFooterPartRead {
-            blocks: header_blocks,
-            line_spacing: header_line_spacing,
-            pagination: header_pagination_parts,
-            tab_stops: header_tab_stops,
-            table_cell_tab_stops: header_table_cell_tab_stops,
-            table_layout: header_table_layout_parts,
-            column_breaks: header_column_break_parts,
-            records: header_records,
-            comment_anchors: header_comment_anchors,
-            text_boxes: header_text_boxes,
-            revisions: header_revisions,
-            floating_shapes: header_floating_shapes,
-            fields: header_fields,
-        } = read_hf_parts(
-            zip,
-            content_parts,
-            &refs.headers,
-            HeaderFooterPartKind::Header,
-            rels,
-            part_env,
-        );
-        extend_unique_header_footer_records(&mut records, &mut seen_records, header_records);
-        extend_missing_comment_anchors(&mut comment_anchors, header_comment_anchors);
-        extend_unique_text_box_records(&mut text_boxes, &mut seen_text_boxes, header_text_boxes);
-        extend_unique_revision_records(&mut revisions, header_revisions);
-        extend_unique_floating_shape_records(&mut floating_shapes, header_floating_shapes);
-        field_entries.extend(header_fields);
-        let mut header = header_blocks.default;
-        let mut header_parts = header_blocks.default_parts;
-        let mut header_spacing = header_line_spacing.default;
-        let mut header_pagination = header_pagination_parts.default;
-        let mut header_tabs = header_tab_stops.default;
-        let mut header_table_cell_spacing = header_line_spacing.default_table_cells;
-        let mut header_table_cell_tabs = header_table_cell_tab_stops.default;
-        let mut header_table_layout = header_table_layout_parts.default;
-        let mut header_column_breaks = header_column_break_parts.default;
+    for (section, refs) in body::scan_hf_ref_sections(doc_xml).into_iter().enumerate() {
+        let mut surfaces: [RunningSurface; 6] = Default::default();
+        for (is_footer, refs) in [(false, &refs.headers), (true, &refs.footers)] {
+            let mut seen = HashSet::new();
+            for reference in refs {
+                let Some((target, false)) = rels.get(&reference.rel_id) else {
+                    continue;
+                };
+                let path = normalize_part(target);
+                let type_name = normalized_header_footer_type(&reference.type_name);
+                if !seen.insert((path.clone(), type_name)) {
+                    continue;
+                }
+                let part = match parts.get(&path) {
+                    Some(part) => part.clone(),
+                    None => {
+                        let part =
+                            read_header_footer_part(zip, content_parts, store, &path, part_env)
+                                .map(Rc::new);
+                        if let Some(part) = &part {
+                            extend_missing_comment_anchors(
+                                &mut read.comment_anchors,
+                                part.comment_anchors.clone(),
+                            );
+                            extend_unique_revision_records(
+                                &mut read.revisions,
+                                part.revisions.clone(),
+                            );
+                            extend_unique_floating_shape_records(
+                                &mut read.floating_shapes,
+                                part.floating_shapes.clone(),
+                            );
+                        }
+                        parts.insert(path.clone(), part.clone());
+                        part
+                    }
+                };
+                let Some(part) = part else {
+                    continue;
+                };
+                let id = format!("{path}#{type_name}");
+                if seen_records.insert(id.clone()) {
+                    read.text_boxes
+                        .extend(part.text_boxes.iter().map(|text_box| TextBox {
+                            id: format!("{id}-text-box{}", text_box.id),
+                            ..text_box.clone()
+                        }));
+                    if !part.text.is_empty() {
+                        read.records.push(HeaderFooter {
+                            id,
+                            kind: header_footer_kind(is_footer, type_name),
+                            section: None,
+                            text: part.text.clone(),
+                        });
+                    }
+                }
+                // Every section lists the fields of the parts it refers to.
+                if !part.fields.is_empty() {
+                    let repeated = part.fields_size.get().is_some();
+                    let size = *part
+                        .fields_size
+                        .get_or_init(|| crate::util::debug_size(&part.fields));
+                    if !repeated || copies.allow(section, size) {
+                        read.fields.extend_from_slice(&part.fields);
+                    }
+                }
+                let position = match type_name {
+                    "first" => 1,
+                    "even" => 2,
+                    _ => 0,
+                };
+                surfaces[position + 3 * usize::from(is_footer)]
+                    .parts
+                    .push(part);
+            }
+        }
+        let mut surfaces = surfaces.map(Rc::new);
         // Omitted odd/default refs inherit the previous section; an explicit
         // default ref, even when blank/unresolved, resets the inherited surface.
-        if !header_has_default && !inherited_header.is_empty() {
-            header = inherited_header.clone();
-            header_parts = inherited_header_parts.clone();
-            header_spacing = inherited_header_line_spacing.clone();
-            header_pagination = inherited_header_pagination.clone();
-            header_tabs = inherited_header_tab_stops.clone();
-            header_table_cell_spacing = inherited_header_table_cell_line_spacing.clone();
-            header_table_cell_tabs = inherited_header_table_cell_tab_stops.clone();
-            header_table_layout = inherited_header_table_layout.clone();
-            header_column_breaks = inherited_header_column_breaks.clone();
+        for (position, inherited, refs) in [(0, 0, &refs.headers), (3, 1, &refs.footers)] {
+            let surface = &mut surfaces[position];
+            let inherited = &mut inherited_surfaces[inherited];
+            if has_default_header_footer_ref(refs) {
+                *inherited = surface.clone();
+            } else if inherited.has_blocks() {
+                *surface = inherited.clone();
+            }
         }
-        if header_has_default || !header.is_empty() {
-            inherited_header = header.clone();
-            inherited_header_parts = header_parts.clone();
-            inherited_header_line_spacing = header_spacing.clone();
-            inherited_header_pagination = header_pagination.clone();
-            inherited_header_tab_stops = header_tabs.clone();
-            inherited_header_table_cell_line_spacing = header_table_cell_spacing.clone();
-            inherited_header_table_cell_tab_stops = header_table_cell_tabs.clone();
-            inherited_header_table_layout = header_table_layout.clone();
-            inherited_header_column_breaks = header_column_breaks.clone();
-        }
-
-        let HeaderFooterPartRead {
-            blocks: footer_blocks,
-            line_spacing: footer_line_spacing,
-            pagination: footer_pagination_parts,
-            tab_stops: footer_tab_stops,
-            table_cell_tab_stops: footer_table_cell_tab_stops,
-            table_layout: footer_table_layout_parts,
-            column_breaks: footer_column_break_parts,
-            records: footer_records,
-            comment_anchors: footer_comment_anchors,
-            text_boxes: footer_text_boxes,
-            revisions: footer_revisions,
-            floating_shapes: footer_floating_shapes,
-            fields: footer_fields,
-        } = read_hf_parts(
-            zip,
-            content_parts,
-            &refs.footers,
-            HeaderFooterPartKind::Footer,
-            rels,
-            part_env,
-        );
-        extend_unique_header_footer_records(&mut records, &mut seen_records, footer_records);
-        extend_missing_comment_anchors(&mut comment_anchors, footer_comment_anchors);
-        extend_unique_text_box_records(&mut text_boxes, &mut seen_text_boxes, footer_text_boxes);
-        extend_unique_revision_records(&mut revisions, footer_revisions);
-        extend_unique_floating_shape_records(&mut floating_shapes, footer_floating_shapes);
-        field_entries.extend(footer_fields);
-        let mut footer = footer_blocks.default;
-        let mut footer_parts = footer_blocks.default_parts;
-        let mut footer_spacing = footer_line_spacing.default;
-        let mut footer_pagination = footer_pagination_parts.default;
-        let mut footer_tabs = footer_tab_stops.default;
-        let mut footer_table_cell_spacing = footer_line_spacing.default_table_cells;
-        let mut footer_table_cell_tabs = footer_table_cell_tab_stops.default;
-        let mut footer_table_layout = footer_table_layout_parts.default;
-        let mut footer_column_breaks = footer_column_break_parts.default;
-        // Same inheritance rule as headers.
-        if !footer_has_default && !inherited_footer.is_empty() {
-            footer = inherited_footer.clone();
-            footer_parts = inherited_footer_parts.clone();
-            footer_spacing = inherited_footer_line_spacing.clone();
-            footer_pagination = inherited_footer_pagination.clone();
-            footer_tabs = inherited_footer_tab_stops.clone();
-            footer_table_cell_spacing = inherited_footer_table_cell_line_spacing.clone();
-            footer_table_cell_tabs = inherited_footer_table_cell_tab_stops.clone();
-            footer_table_layout = inherited_footer_table_layout.clone();
-            footer_column_breaks = inherited_footer_column_breaks.clone();
-        }
-        if footer_has_default || !footer.is_empty() {
-            inherited_footer = footer.clone();
-            inherited_footer_parts = footer_parts.clone();
-            inherited_footer_line_spacing = footer_spacing.clone();
-            inherited_footer_pagination = footer_pagination.clone();
-            inherited_footer_tab_stops = footer_tabs.clone();
-            inherited_footer_table_cell_line_spacing = footer_table_cell_spacing.clone();
-            inherited_footer_table_cell_tab_stops = footer_table_cell_tabs.clone();
-            inherited_footer_table_layout = footer_table_layout.clone();
-            inherited_footer_column_breaks = footer_column_breaks.clone();
-        }
-        sections.push(SectionHeaderFooter {
-            header,
-            first_header: header_blocks.first,
-            even_header: header_blocks.even,
-            footer,
-            first_footer: footer_blocks.first,
-            even_footer: footer_blocks.even,
-            parts: [
-                header_parts,
-                header_blocks.first_parts,
-                header_blocks.even_parts,
-                footer_parts,
-                footer_blocks.first_parts,
-                footer_blocks.even_parts,
-            ],
-            line_spacing: crate::model::RunningSurfaceLineSpacingHints {
-                header: header_spacing,
-                header_table_cells: header_table_cell_spacing,
-                first_header: header_line_spacing.first,
-                first_header_table_cells: header_line_spacing.first_table_cells,
-                even_header: header_line_spacing.even,
-                even_header_table_cells: header_line_spacing.even_table_cells,
-                footer: footer_spacing,
-                footer_table_cells: footer_table_cell_spacing,
-                first_footer: footer_line_spacing.first,
-                first_footer_table_cells: footer_line_spacing.first_table_cells,
-                even_footer: footer_line_spacing.even,
-                even_footer_table_cells: footer_line_spacing.even_table_cells,
+        read.sections.push(SectionHeaderFooter {
+            surfaces,
+            distances: crate::model::RunningSurfaceDistanceHints {
+                header_pt: refs
+                    .header_distance_twips
+                    .map(|distance| distance as f32 / 20.0),
+                footer_pt: refs
+                    .footer_distance_twips
+                    .map(|distance| distance as f32 / 20.0),
             },
-            pagination: crate::model::RunningSurfacePaginationHints {
-                header: header_pagination,
-                first_header: header_pagination_parts.first,
-                even_header: header_pagination_parts.even,
-                footer: footer_pagination,
-                first_footer: footer_pagination_parts.first,
-                even_footer: footer_pagination_parts.even,
-            },
-            tab_stops: crate::model::RunningSurfaceTabStopHints {
-                header: header_tabs,
-                first_header: header_tab_stops.first,
-                even_header: header_tab_stops.even,
-                footer: footer_tabs,
-                first_footer: footer_tab_stops.first,
-                even_footer: footer_tab_stops.even,
-            },
-            table_cell_tab_stops: crate::model::RunningSurfaceTableCellTabStopHints {
-                header: header_table_cell_tabs,
-                first_header: header_table_cell_tab_stops.first,
-                even_header: header_table_cell_tab_stops.even,
-                footer: footer_table_cell_tabs,
-                first_footer: footer_table_cell_tab_stops.first,
-                even_footer: footer_table_cell_tab_stops.even,
-            },
-            table_layout: crate::model::RunningSurfaceTableLayoutHints {
-                header: header_table_layout,
-                first_header: header_table_layout_parts.first,
-                even_header: header_table_layout_parts.even,
-                footer: footer_table_layout,
-                first_footer: footer_table_layout_parts.first,
-                even_footer: footer_table_layout_parts.even,
-            },
-            column_breaks: crate::model::RunningSurfaceColumnBreakHints {
-                header: header_column_breaks,
-                first_header: header_column_break_parts.first,
-                even_header: header_column_break_parts.even,
-                footer: footer_column_breaks,
-                first_footer: footer_column_break_parts.first,
-                even_footer: footer_column_break_parts.even,
-            },
-            distances,
         });
     }
-
-    let final_section = sections.last().cloned().unwrap_or_default();
-    HeaderFooterRead {
-        sections,
-        final_section,
-        records,
-        comment_anchors,
-        text_boxes,
-        revisions,
-        floating_shapes,
-        fields: field_entries,
-    }
-}
-
-fn extend_unique_header_footer_records(
-    records: &mut Vec<HeaderFooter>,
-    seen: &mut std::collections::HashSet<String>,
-    next: Vec<HeaderFooter>,
-) {
-    for record in next {
-        if seen.insert(record.id.clone()) {
-            records.push(record);
-        }
-    }
-}
-
-fn extend_unique_text_box_records(
-    records: &mut Vec<TextBox>,
-    seen: &mut std::collections::HashSet<String>,
-    next: Vec<TextBox>,
-) {
-    for record in next {
-        if seen.insert(record.id.clone()) {
-            records.push(record);
-        }
-    }
+    read
 }
 
 fn extend_unique_revision_records(records: &mut Vec<Revision>, next: Vec<Revision>) {
@@ -1501,193 +1554,29 @@ fn extend_unique_floating_shape_records(
     }
 }
 
-fn apply_section_header_footers(blocks: &mut [Block], sections: &[SectionHeaderFooter]) {
-    if sections.is_empty() {
-        return;
+/// Move the section surfaces of `running` into the section breaks and return those of
+/// the document setup.
+fn apply_section_header_footers(
+    blocks: &mut [Block],
+    running: Vec<[Vec<Block>; 6]>,
+) -> [Vec<Block>; 6] {
+    let mut running = running.into_iter();
+    let setup = running.next_back().unwrap_or_default();
+    let breaks = blocks.iter_mut().filter_map(|block| match block {
+        Block::SectionBreak(setup) => Some(setup),
+        _ => None,
+    });
+    for (setup, surfaces) in breaks.zip(running) {
+        [
+            setup.header,
+            setup.first_header,
+            setup.even_header,
+            setup.footer,
+            setup.first_footer,
+            setup.even_footer,
+        ] = surfaces;
     }
-    let section_break_count = blocks
-        .iter()
-        .filter(|block| matches!(block, Block::SectionBreak(_)))
-        .count();
-    let section_count = if sections.len() > section_break_count {
-        section_break_count
-    } else {
-        sections.len()
-    };
-    let mut section_iter = sections[..section_count].iter();
-    for block in blocks {
-        if let Block::SectionBreak(setup) = block {
-            let Some(section) = section_iter.next() else {
-                break;
-            };
-            setup.header = section.header.clone();
-            setup.first_header = section.first_header.clone();
-            setup.even_header = section.even_header.clone();
-            setup.footer = section.footer.clone();
-            setup.first_footer = section.first_footer.clone();
-            setup.even_footer = section.even_footer.clone();
-        }
-    }
-}
-
-fn running_line_spacing_by_model_section(
-    blocks: &[Block],
-    sections: &[SectionHeaderFooter],
-) -> Vec<crate::model::RunningSurfaceLineSpacingHints> {
-    let section_break_count = blocks
-        .iter()
-        .filter(|block| matches!(block, Block::SectionBreak(_)))
-        .count();
-    let mut aligned =
-        vec![crate::model::RunningSurfaceLineSpacingHints::default(); section_break_count + 1];
-    for (target, source) in aligned
-        .iter_mut()
-        .take(section_break_count)
-        .zip(sections.iter())
-    {
-        *target = source.line_spacing.clone();
-    }
-    if let (Some(target), Some(source)) = (aligned.last_mut(), sections.last()) {
-        *target = source.line_spacing.clone();
-    }
-    aligned
-}
-
-fn running_pagination_by_model_section(
-    blocks: &[Block],
-    sections: &[SectionHeaderFooter],
-) -> Vec<crate::model::RunningSurfacePaginationHints> {
-    let section_break_count = blocks
-        .iter()
-        .filter(|block| matches!(block, Block::SectionBreak(_)))
-        .count();
-    let mut aligned =
-        vec![crate::model::RunningSurfacePaginationHints::default(); section_break_count + 1];
-    for (target, source) in aligned
-        .iter_mut()
-        .take(section_break_count)
-        .zip(sections.iter())
-    {
-        *target = source.pagination.clone();
-    }
-    if let (Some(target), Some(source)) = (aligned.last_mut(), sections.last()) {
-        *target = source.pagination.clone();
-    }
-    aligned
-}
-
-fn running_tab_stops_by_model_section(
-    blocks: &[Block],
-    sections: &[SectionHeaderFooter],
-) -> Vec<crate::model::RunningSurfaceTabStopHints> {
-    let section_break_count = blocks
-        .iter()
-        .filter(|block| matches!(block, Block::SectionBreak(_)))
-        .count();
-    let mut aligned =
-        vec![crate::model::RunningSurfaceTabStopHints::default(); section_break_count + 1];
-    for (target, source) in aligned
-        .iter_mut()
-        .take(section_break_count)
-        .zip(sections.iter())
-    {
-        *target = source.tab_stops.clone();
-    }
-    if let (Some(target), Some(source)) = (aligned.last_mut(), sections.last()) {
-        *target = source.tab_stops.clone();
-    }
-    aligned
-}
-
-fn running_table_cell_tab_stops_by_model_section(
-    blocks: &[Block],
-    sections: &[SectionHeaderFooter],
-) -> Vec<crate::model::RunningSurfaceTableCellTabStopHints> {
-    let section_break_count = blocks
-        .iter()
-        .filter(|block| matches!(block, Block::SectionBreak(_)))
-        .count();
-    let mut aligned =
-        vec![crate::model::RunningSurfaceTableCellTabStopHints::default(); section_break_count + 1];
-    for (target, source) in aligned
-        .iter_mut()
-        .take(section_break_count)
-        .zip(sections.iter())
-    {
-        *target = source.table_cell_tab_stops.clone();
-    }
-    if let (Some(target), Some(source)) = (aligned.last_mut(), sections.last()) {
-        *target = source.table_cell_tab_stops.clone();
-    }
-    aligned
-}
-
-fn running_table_layout_by_model_section(
-    blocks: &[Block],
-    sections: &[SectionHeaderFooter],
-) -> Vec<crate::model::RunningSurfaceTableLayoutHints> {
-    let section_break_count = blocks
-        .iter()
-        .filter(|block| matches!(block, Block::SectionBreak(_)))
-        .count();
-    let mut aligned =
-        vec![crate::model::RunningSurfaceTableLayoutHints::default(); section_break_count + 1];
-    for (target, source) in aligned
-        .iter_mut()
-        .take(section_break_count)
-        .zip(sections.iter())
-    {
-        *target = source.table_layout.clone();
-    }
-    if let (Some(target), Some(source)) = (aligned.last_mut(), sections.last()) {
-        *target = source.table_layout.clone();
-    }
-    aligned
-}
-
-fn running_column_breaks_by_model_section(
-    blocks: &[Block],
-    sections: &[SectionHeaderFooter],
-) -> Vec<crate::model::RunningSurfaceColumnBreakHints> {
-    let section_break_count = blocks
-        .iter()
-        .filter(|block| matches!(block, Block::SectionBreak(_)))
-        .count();
-    let mut aligned =
-        vec![crate::model::RunningSurfaceColumnBreakHints::default(); section_break_count + 1];
-    for (target, source) in aligned
-        .iter_mut()
-        .take(section_break_count)
-        .zip(sections.iter())
-    {
-        *target = source.column_breaks.clone();
-    }
-    if let (Some(target), Some(source)) = (aligned.last_mut(), sections.last()) {
-        *target = source.column_breaks.clone();
-    }
-    aligned
-}
-
-fn running_surface_parts_by_model_section(
-    blocks: &[Block],
-    sections: &[SectionHeaderFooter],
-) -> Vec<crate::model::RunningSurfaceParts> {
-    let section_break_count = blocks
-        .iter()
-        .filter(|block| matches!(block, Block::SectionBreak(_)))
-        .count();
-    let mut aligned = vec![crate::model::RunningSurfaceParts::default(); section_break_count + 1];
-    for (target, source) in aligned
-        .iter_mut()
-        .take(section_break_count)
-        .zip(sections.iter())
-    {
-        *target = source.parts.clone();
-    }
-    if let (Some(target), Some(source)) = (aligned.last_mut(), sections.last()) {
-        *target = source.parts.clone();
-    }
-    aligned
+    setup
 }
 
 fn running_surface_distances_by_model_section(
@@ -1718,481 +1607,30 @@ fn has_default_header_footer_ref(refs: &[body::HeaderFooterRef]) -> bool {
         .any(|reference| normalized_header_footer_type(&reference.type_name) == "default")
 }
 
-/// Read each unique referenced header/footer part once (dedup by part name), with
-/// its own `_rels`/media so links and images inside the part resolve correctly.
-#[derive(Clone, Copy)]
-enum HeaderFooterPartKind {
-    Header,
-    Footer,
-}
-
-fn read_hf_parts(
+/// Read one header/footer part with its own `_rels`/media, so links and images inside
+/// the part resolve correctly.
+fn read_header_footer_part(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     content_parts: &mut ContentParts,
-    refs: &[body::HeaderFooterRef],
-    part_kind: HeaderFooterPartKind,
-    rels: &Rels,
+    store: &mut pictures::PictureStore,
+    path: &str,
     env: PartParseEnv<'_>,
-) -> HeaderFooterPartRead {
+) -> Option<HeaderFooterPart> {
     let PartParseEnv {
         styles,
         numbering,
         properties,
         preserve_legacy_form_cache,
+        formula_cells,
     } = env;
-    let mut seen_blocks = std::collections::HashSet::new();
-    let mut seen_records = std::collections::HashSet::new();
-    let mut seen_text_boxes = std::collections::HashSet::new();
-    let mut seen_revisions = std::collections::HashSet::new();
-    let mut seen_floating_shapes = std::collections::HashSet::new();
-    let mut blocks = HeaderFooterBlocks::default();
-    let mut line_spacing = HeaderFooterLineSpacing::default();
-    let mut pagination = HeaderFooterPagination::default();
-    let mut tab_stops = HeaderFooterTabStops::default();
-    let mut table_cell_tab_stops = HeaderFooterTableCellTabStops::default();
-    let mut table_layout = HeaderFooterTableLayout::default();
-    let mut column_breaks = HeaderFooterColumnBreaks::default();
-    let mut records = Vec::new();
-    let mut comment_anchors = HashMap::new();
-    let mut text_boxes = Vec::new();
-    let mut revisions = Vec::new();
-    let mut floating_shapes = Vec::new();
-    let mut field_entries = Vec::new();
-    let mut seen_fields = std::collections::HashSet::new();
-    for reference in refs {
-        let Some((target, external)) = rels.get(&reference.rel_id) else {
-            continue;
-        };
-        if *external {
-            continue;
-        }
-        let path = normalize_part(target);
-        let Some(xml) = content_parts.referenced(zip, &path) else {
-            continue;
-        };
-        let part_rels = part(zip, &part_rels_path(&path))
-            .map(|s| parse_rels(&s))
-            .unwrap_or_default();
-        let part_media = read_media(zip, &part_rels);
-        let part_charts = read_charts(zip, &part_rels);
-        let field_properties = fields::FieldDocumentProperties {
-            core: properties.core,
-            custom: properties.custom,
-            variables: properties.variables,
-            extended: properties.extended,
-            file_size_bytes: properties.file_size_bytes,
-        };
-        let raw_ref_targets =
-            fields::ref_targets_with_properties(&xml, field_properties, preserve_legacy_form_cache);
-        let ref_position_context = fields::ref_position_context(&xml, numbering);
-        let ref_number_context = fields::ref_number_context(&xml, numbering);
-        let page_ref_context = fields::PageRefContext::empty();
-        let note_ref_context = fields::note_ref_context_with_properties(
-            &xml,
-            &raw_ref_targets,
-            field_properties,
-            preserve_legacy_form_cache,
-        );
-        let ref_targets = fields::ref_targets_with_note_context(
-            &xml,
-            field_properties,
-            preserve_legacy_form_cache,
-            &note_ref_context,
-        );
-        let section_context = fields::section_context_with_properties(
-            &xml,
-            &ref_targets,
-            field_properties,
-            preserve_legacy_form_cache,
-        );
-        let style_ref_context = fields::style_ref_context_with_properties(
-            &xml,
-            styles,
-            numbering,
-            &fields::StyleRefResolutionSources {
-                document_bookmarks: &ref_targets,
-                note_refs: &note_ref_context,
-                sections: &section_context,
-            },
-            field_properties,
-            preserve_legacy_form_cache,
-        );
-        let legacy_form_context = fields::legacy_form_context(&xml, preserve_legacy_form_cache);
-        let table_formula_context = fields::table_formula_context_with_properties(
-            &xml,
-            &ref_targets,
-            &note_ref_context,
-            &section_context,
-            field_properties,
-            preserve_legacy_form_cache,
-        );
-        let sequence_heading_context = fields::sequence_heading_context(&xml, styles);
-        let toc_entries = fields::toc_entries_with_properties(
-            &xml,
-            styles,
-            &ref_targets,
-            &note_ref_context,
-            &section_context,
-            field_properties,
-            preserve_legacy_form_cache,
-        );
-        let bookmark_names = fields::bookmark_names(&xml);
-        let field_resolution_context = fields::FieldResolutionContext {
-            properties: field_properties,
-            document_bookmarks: &ref_targets,
-            note_refs: &note_ref_context,
-            sections: &section_context,
-            style_refs: &style_ref_context,
-            legacy_forms: &legacy_form_context,
-            toc_entries: &toc_entries,
-            bookmark_names: &bookmark_names,
-        };
-        let hf_ctx = body::Ctx {
-            styles,
-            numbering,
-            rels: &part_rels,
-            media: &part_media,
-            charts: &part_charts,
-            ref_targets: &ref_targets,
-            ref_position_context: &ref_position_context,
-            ref_number_context: &ref_number_context,
-            page_ref_context: &page_ref_context,
-            note_ref_context: &note_ref_context,
-            section_context: &section_context,
-            style_ref_context: &style_ref_context,
-            legacy_form_context: &legacy_form_context,
-            table_formula_context: &table_formula_context,
-            toc_entries: &toc_entries,
-            bookmark_names: &bookmark_names,
-            core_properties: properties.core,
-            custom_properties: properties.custom,
-            document_variables: properties.variables,
-            extended_properties: properties.extended,
-            file_size_bytes: properties.file_size_bytes,
-            preserve_note_local_fields: false,
-            ref_field_cursor: Default::default(),
-            page_field_cursor: Default::default(),
-            last_page_field_unsupported_display_format: Default::default(),
-            page_ref_field_cursor: Default::default(),
-            note_ref_field_cursor: Default::default(),
-            section_field_cursor: Default::default(),
-            style_ref_field_cursor: Default::default(),
-            form_field_cursor: Default::default(),
-            formula_field_cursor: Default::default(),
-            last_formula_field_used_table_context: Default::default(),
-            sequence_counters: Default::default(),
-            sequence_heading_counts: Default::default(),
-            sequence_heading_scopes: Default::default(),
-            autonum_counter: Default::default(),
-            listnum_counter: Default::default(),
-            field_bookmarks: Default::default(),
-            counters: Default::default(),
-            paragraph_charts: Default::default(),
-            content_too_deep: Default::default(),
-            section_column_capture: Default::default(),
-            pagination_capture: Default::default(),
-            #[cfg(feature = "render")]
-            render_notes: None,
-            #[cfg(feature = "render")]
-            render_note_entry: Default::default(),
-        };
-        let type_name = normalized_header_footer_type(&reference.type_name);
-        extend_missing_comment_anchors(
-            &mut comment_anchors,
-            comments::parse_anchors(&xml, &field_resolution_context),
-        );
-        if seen_text_boxes.insert((path.clone(), type_name.to_string())) {
-            text_boxes.extend(read_text_boxes_with_prefix(
-                &xml,
-                &hf_ctx,
-                &[],
-                &format!("{path}#{type_name}-text-box"),
-            ));
-        }
-        if seen_revisions.insert((path.clone(), type_name.to_string())) {
-            revisions.extend(revisions::parse(&xml, &field_resolution_context));
-        }
-        if seen_floating_shapes.insert((path.clone(), type_name.to_string())) {
-            floating_shapes.extend(read_floating_shapes(
-                &xml,
-                ShapeFieldContext {
-                    properties: fields::FieldDocumentProperties {
-                        core: properties.core,
-                        custom: properties.custom,
-                        variables: properties.variables,
-                        extended: properties.extended,
-                        file_size_bytes: properties.file_size_bytes,
-                    },
-                    document_bookmarks: &ref_targets,
-                    ref_positions: &ref_position_context,
-                    ref_numbers: &ref_number_context,
-                    page_refs: &page_ref_context,
-                    note_refs: &note_ref_context,
-                    sections: &section_context,
-                    legacy_forms: &legacy_form_context,
-                    table_formulas: &table_formula_context,
-                    toc_entries: &toc_entries,
-                    bookmark_names: &bookmark_names,
-                    style_refs: &style_ref_context,
-                    sequence_headings: &sequence_heading_context,
-                },
-                None,
-                #[cfg(feature = "render")]
-                None,
-            ));
-        }
-        if seen_fields.insert((path.clone(), type_name.to_string())) {
-            field_entries.extend(fields::parse(
-                &xml,
-                styles,
-                &toc_entries,
-                numbering,
-                fields::FieldDocumentProperties {
-                    core: properties.core,
-                    custom: properties.custom,
-                    variables: properties.variables,
-                    extended: properties.extended,
-                    file_size_bytes: properties.file_size_bytes,
-                },
-                preserve_legacy_form_cache,
-            ));
-        }
-        hf_ctx.begin_pagination_capture();
-        let part_blocks = body::parse_hdrftr(&xml, &hf_ctx);
-        content_parts.record_depth(&path, &hf_ctx);
-        let part_layout_hints = hf_ctx.take_layout_hints();
-        if seen_blocks.insert((path.clone(), type_name.to_string())) {
-            match type_name {
-                "first" => {
-                    blocks.first.extend(part_blocks.clone());
-                    blocks.first_parts.push(path.clone());
-                    pagination
-                        .first
-                        .paragraphs
-                        .extend(part_layout_hints.pagination);
-                    pagination
-                        .first
-                        .table_rows
-                        .extend(part_layout_hints.table_rows);
-                    pagination
-                        .first
-                        .table_cells
-                        .extend(part_layout_hints.table_cells);
-                    line_spacing.first.extend(part_layout_hints.line_spacing);
-                    line_spacing
-                        .first_table_cells
-                        .extend(part_layout_hints.table_cell_line_spacing);
-                    tab_stops.first.extend(part_layout_hints.tab_stops);
-                    table_cell_tab_stops
-                        .first
-                        .extend(part_layout_hints.table_cell_tabs);
-                    table_layout
-                        .first
-                        .cell_column_breaks
-                        .extend(part_layout_hints.table_cell_column_breaks);
-                    table_layout
-                        .first
-                        .nested_tables
-                        .extend(part_layout_hints.table_nested);
-                    column_breaks
-                        .first
-                        .extend(part_layout_hints.column_break_offsets);
-                }
-                "even" => {
-                    blocks.even.extend(part_blocks.clone());
-                    blocks.even_parts.push(path.clone());
-                    pagination
-                        .even
-                        .paragraphs
-                        .extend(part_layout_hints.pagination);
-                    pagination
-                        .even
-                        .table_rows
-                        .extend(part_layout_hints.table_rows);
-                    pagination
-                        .even
-                        .table_cells
-                        .extend(part_layout_hints.table_cells);
-                    line_spacing.even.extend(part_layout_hints.line_spacing);
-                    line_spacing
-                        .even_table_cells
-                        .extend(part_layout_hints.table_cell_line_spacing);
-                    tab_stops.even.extend(part_layout_hints.tab_stops);
-                    table_cell_tab_stops
-                        .even
-                        .extend(part_layout_hints.table_cell_tabs);
-                    table_layout
-                        .even
-                        .cell_column_breaks
-                        .extend(part_layout_hints.table_cell_column_breaks);
-                    table_layout
-                        .even
-                        .nested_tables
-                        .extend(part_layout_hints.table_nested);
-                    column_breaks
-                        .even
-                        .extend(part_layout_hints.column_break_offsets);
-                }
-                _ => {
-                    blocks.default.extend(part_blocks.clone());
-                    blocks.default_parts.push(path.clone());
-                    pagination
-                        .default
-                        .paragraphs
-                        .extend(part_layout_hints.pagination);
-                    pagination
-                        .default
-                        .table_rows
-                        .extend(part_layout_hints.table_rows);
-                    pagination
-                        .default
-                        .table_cells
-                        .extend(part_layout_hints.table_cells);
-                    line_spacing.default.extend(part_layout_hints.line_spacing);
-                    line_spacing
-                        .default_table_cells
-                        .extend(part_layout_hints.table_cell_line_spacing);
-                    tab_stops.default.extend(part_layout_hints.tab_stops);
-                    table_cell_tab_stops
-                        .default
-                        .extend(part_layout_hints.table_cell_tabs);
-                    table_layout
-                        .default
-                        .cell_column_breaks
-                        .extend(part_layout_hints.table_cell_column_breaks);
-                    table_layout
-                        .default
-                        .nested_tables
-                        .extend(part_layout_hints.table_nested);
-                    column_breaks
-                        .default
-                        .extend(part_layout_hints.column_break_offsets);
-                }
-            }
-        }
-        if seen_records.insert((path.clone(), type_name.to_string())) {
-            let text = blocks_text(&part_blocks);
-            if !text.is_empty() {
-                records.push(HeaderFooter {
-                    id: format!("{path}#{type_name}"),
-                    kind: header_footer_kind(part_kind, type_name),
-                    section: None,
-                    text,
-                });
-            }
-        }
-    }
-    HeaderFooterPartRead {
-        blocks,
-        line_spacing,
-        pagination,
-        tab_stops,
-        table_cell_tab_stops,
-        table_layout,
-        column_breaks,
-        records,
-        comment_anchors,
-        text_boxes,
-        revisions,
-        floating_shapes,
-        fields: field_entries,
-    }
-}
-
-fn extend_missing_comment_anchors(
-    anchors: &mut HashMap<String, TextAnchor>,
-    next: HashMap<String, TextAnchor>,
-) {
-    for (id, anchor) in next {
-        anchors.entry(id).or_insert(anchor);
-    }
-}
-
-fn normalized_header_footer_type(value: &str) -> &'static str {
-    let value = value.trim();
-    match value {
-        "first" => "first",
-        "even" => "even",
-        _ => "default",
-    }
-}
-
-fn header_footer_kind(part_kind: HeaderFooterPartKind, type_name: &str) -> HeaderFooterKind {
-    match (part_kind, type_name) {
-        (HeaderFooterPartKind::Header, "first") => HeaderFooterKind::FirstPageHeader,
-        (HeaderFooterPartKind::Header, "even") => HeaderFooterKind::EvenPageHeader,
-        (HeaderFooterPartKind::Header, _) => HeaderFooterKind::Header,
-        (HeaderFooterPartKind::Footer, "first") => HeaderFooterKind::FirstPageFooter,
-        (HeaderFooterPartKind::Footer, "even") => HeaderFooterKind::EvenPageFooter,
-        (HeaderFooterPartKind::Footer, _) => HeaderFooterKind::Footer,
-    }
-}
-
-#[derive(Default)]
-struct NotePartRead {
-    blocks: Vec<Block>,
-    #[cfg(feature = "render")]
-    render_blocks: Option<Vec<Block>>,
-    #[cfg(feature = "render")]
-    render_ids: HashSet<String>,
-    source_entries: Vec<NoteSourceEntry>,
-    #[cfg(feature = "render")]
-    pagination: Vec<crate::model::PaginationHint>,
-    #[cfg(feature = "render")]
-    entry_starts: Vec<usize>,
-    #[cfg(feature = "render")]
-    line_spacing: Vec<Option<crate::model::LineSpacingHint>>,
-    #[cfg(feature = "render")]
-    table_rows: Vec<Vec<crate::model::TableRowPaginationHint>>,
-    #[cfg(feature = "render")]
-    table_cells: Vec<crate::model::TableCellPaginationHints>,
-    #[cfg(feature = "render")]
-    table_cell_line_spacing: Vec<crate::model::TableCellLineSpacingHints>,
-    #[cfg(feature = "render")]
-    table_nested: Vec<crate::model::TableCellNestedPaginationHints>,
-    #[cfg(feature = "render")]
-    tab_stops: Vec<Vec<crate::model::TabStop>>,
-    #[cfg(feature = "render")]
-    table_cell_tab_stops: Vec<crate::model::TableCellTabStopHints>,
-    records: Vec<Note>,
-    comment_anchors: HashMap<String, TextAnchor>,
-    revisions: Vec<Revision>,
-    floating_shapes: Vec<FloatingShape>,
-    text_boxes: Vec<TextBox>,
-    fields: Vec<Field>,
-}
-
-struct NoteSourceEntry {
-    id: String,
-    kind: NoteKind,
-    payload: Option<crate::model::NoteWritePayload>,
-}
-
-/// Read a footnotes/endnotes part (if present) into its real notes' blocks, with
-/// the part's own rels/media so links and images inside notes resolve.
-fn read_notes(
-    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
-    content_parts: &mut ContentParts,
-    name: &str,
-    tag: &[u8],
-    kind: NoteKind,
-    env: PartParseEnv<'_>,
-    #[cfg(feature = "render")] render_note_context: &fields::NoteRefContext,
-) -> NotePartRead {
-    let PartParseEnv {
-        styles,
-        numbering,
-        properties,
-        preserve_legacy_form_cache,
-    } = env;
-    let Some(xml) = content_parts.optional(zip, name) else {
-        return NotePartRead::default();
-    };
-    let part_rels = part(zip, &part_rels_path(name))
+    let xml = content_parts.referenced(zip, path)?;
+    #[cfg(test)]
+    crate::util::work::add(crate::util::work::Work::HeaderFooterParts, 1);
+    let part_rels = part(zip, &part_rels_path(path))
         .map(|s| parse_rels(&s))
         .unwrap_or_default();
-    let part_media = read_media(zip, &part_rels);
-    let part_charts = read_charts(zip, &part_rels);
+    let part_media = store.read(zip, &part_rels);
+    let part_charts = store.read_charts(zip, &part_rels);
     let field_properties = fields::FieldDocumentProperties {
         core: properties.core,
         custom: properties.custom,
@@ -2243,6 +1681,281 @@ fn read_notes(
         &section_context,
         field_properties,
         preserve_legacy_form_cache,
+        formula_cells,
+    );
+    let sequence_heading_context = fields::sequence_heading_context(&xml, styles);
+    let toc_entries = fields::toc_entries_with_properties(
+        &xml,
+        styles,
+        &ref_targets,
+        &note_ref_context,
+        &section_context,
+        field_properties,
+        preserve_legacy_form_cache,
+    );
+    let bookmark_names = fields::bookmark_names(&xml);
+    let field_resolution_context = fields::FieldResolutionContext {
+        properties: field_properties,
+        document_bookmarks: &ref_targets,
+        note_refs: &note_ref_context,
+        sections: &section_context,
+        style_refs: &style_ref_context,
+        legacy_forms: &legacy_form_context,
+        toc_entries: &toc_entries,
+        bookmark_names: &bookmark_names,
+    };
+    let hf_ctx = body::Ctx {
+        styles,
+        numbering,
+        rels: &part_rels,
+        media: &part_media,
+        charts: &part_charts,
+        ref_targets: &ref_targets,
+        ref_position_context: &ref_position_context,
+        ref_number_context: &ref_number_context,
+        page_ref_context: &page_ref_context,
+        note_ref_context: &note_ref_context,
+        section_context: &section_context,
+        style_ref_context: &style_ref_context,
+        legacy_form_context: &legacy_form_context,
+        table_formula_context: &table_formula_context,
+        toc_entries: &toc_entries,
+        bookmark_names: &bookmark_names,
+        core_properties: properties.core,
+        custom_properties: properties.custom,
+        document_variables: properties.variables,
+        extended_properties: properties.extended,
+        file_size_bytes: properties.file_size_bytes,
+        preserve_note_local_fields: false,
+        ref_field_cursor: Default::default(),
+        page_field_cursor: Default::default(),
+        last_page_field_unsupported_display_format: Default::default(),
+        page_ref_field_cursor: Default::default(),
+        note_ref_field_cursor: Default::default(),
+        section_field_cursor: Default::default(),
+        style_ref_field_cursor: Default::default(),
+        form_field_cursor: Default::default(),
+        formula_field_cursor: Default::default(),
+        last_formula_field_used_table_context: Default::default(),
+        sequence_counters: Default::default(),
+        sequence_heading_counts: Default::default(),
+        sequence_heading_scopes: Default::default(),
+        autonum_counter: Default::default(),
+        listnum_counter: Default::default(),
+        field_bookmarks: Default::default(),
+        counters: Default::default(),
+        paragraph_charts: Default::default(),
+        content_too_deep: Default::default(),
+        section_column_capture: Default::default(),
+        pagination_capture: Default::default(),
+        #[cfg(feature = "render")]
+        render_notes: None,
+        #[cfg(feature = "render")]
+        render_note_entry: Default::default(),
+    };
+    // Ids are completed with the part name and reference type where they are used.
+    let text_boxes = read_text_boxes_with_prefix(&xml, &hf_ctx, &[], "");
+    let floating_shapes = read_floating_shapes(
+        &xml,
+        ShapeFieldContext {
+            properties: field_properties,
+            document_bookmarks: &ref_targets,
+            ref_positions: &ref_position_context,
+            ref_numbers: &ref_number_context,
+            page_refs: &page_ref_context,
+            note_refs: &note_ref_context,
+            sections: &section_context,
+            legacy_forms: &legacy_form_context,
+            table_formulas: &table_formula_context,
+            toc_entries: &toc_entries,
+            bookmark_names: &bookmark_names,
+            style_refs: &style_ref_context,
+            sequence_headings: &sequence_heading_context,
+        },
+        None,
+        #[cfg(feature = "render")]
+        None,
+    );
+    let fields = fields::parse(
+        &xml,
+        styles,
+        fields::ResolvedStory {
+            toc_entries: &toc_entries,
+            table_formulas: &table_formula_context,
+        },
+        numbering,
+        field_properties,
+        preserve_legacy_form_cache,
+    );
+    hf_ctx.begin_pagination_capture();
+    let blocks = body::parse_hdrftr(&xml, &hf_ctx);
+    content_parts.record_depth(path, &hf_ctx);
+    Some(HeaderFooterPart {
+        path: path.to_string(),
+        text: blocks_text(&blocks),
+        blocks,
+        hints: hf_ctx.take_layout_hints(),
+        comment_anchors: comments::parse_anchors(&xml, &field_resolution_context),
+        text_boxes,
+        revisions: revisions::parse(&xml, &field_resolution_context),
+        floating_shapes,
+        fields,
+        copied: Cell::new(false),
+        copy_size: OnceCell::new(),
+        fields_size: OnceCell::new(),
+    })
+}
+
+fn extend_missing_comment_anchors(
+    anchors: &mut HashMap<String, TextAnchor>,
+    next: HashMap<String, TextAnchor>,
+) {
+    for (id, anchor) in next {
+        anchors.entry(id).or_insert(anchor);
+    }
+}
+
+fn normalized_header_footer_type(value: &str) -> &'static str {
+    let value = value.trim();
+    match value {
+        "first" => "first",
+        "even" => "even",
+        _ => "default",
+    }
+}
+
+fn header_footer_kind(is_footer: bool, type_name: &str) -> HeaderFooterKind {
+    match (is_footer, type_name) {
+        (false, "first") => HeaderFooterKind::FirstPageHeader,
+        (false, "even") => HeaderFooterKind::EvenPageHeader,
+        (false, _) => HeaderFooterKind::Header,
+        (true, "first") => HeaderFooterKind::FirstPageFooter,
+        (true, "even") => HeaderFooterKind::EvenPageFooter,
+        (true, _) => HeaderFooterKind::Footer,
+    }
+}
+
+#[derive(Default)]
+struct NotePartRead {
+    blocks: Vec<Block>,
+    #[cfg(feature = "render")]
+    render_blocks: Option<Vec<Block>>,
+    #[cfg(feature = "render")]
+    render_ids: HashSet<String>,
+    source_entries: Vec<NoteSourceEntry>,
+    #[cfg(feature = "render")]
+    pagination: Vec<crate::model::PaginationHint>,
+    #[cfg(feature = "render")]
+    entry_starts: Vec<usize>,
+    #[cfg(feature = "render")]
+    line_spacing: Vec<Option<crate::model::LineSpacingHint>>,
+    #[cfg(feature = "render")]
+    table_rows: Vec<Vec<crate::model::TableRowPaginationHint>>,
+    #[cfg(feature = "render")]
+    table_cells: Vec<crate::model::TableCellPaginationHints>,
+    #[cfg(feature = "render")]
+    table_cell_line_spacing: Vec<crate::model::TableCellLineSpacingHints>,
+    #[cfg(feature = "render")]
+    table_nested: Vec<crate::model::TableCellNestedPaginationHints>,
+    #[cfg(feature = "render")]
+    tab_stops: Vec<Vec<crate::model::TabStop>>,
+    #[cfg(feature = "render")]
+    table_cell_tab_stops: Vec<crate::model::TableCellTabStopHints>,
+    records: Vec<Note>,
+    comment_anchors: HashMap<String, TextAnchor>,
+    revisions: Vec<Revision>,
+    floating_shapes: Vec<FloatingShape>,
+    text_boxes: Vec<TextBox>,
+    fields: Vec<Field>,
+}
+
+struct NoteSourceEntry {
+    id: String,
+    kind: NoteKind,
+    payload: Option<NotePayload>,
+}
+
+/// Read a footnotes/endnotes part (if present) into its real notes' blocks, with
+/// the part's own rels/media so links and images inside notes resolve.
+fn read_notes(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    content_parts: &mut ContentParts,
+    kind: NoteKind,
+    store: &mut pictures::PictureStore,
+    placer: &mut pictures::PicturePlacer,
+    env: PartParseEnv<'_>,
+    #[cfg(feature = "render")] render_note_context: &fields::NoteRefContext,
+) -> NotePartRead {
+    let PartParseEnv {
+        styles,
+        numbering,
+        properties,
+        preserve_legacy_form_cache,
+        formula_cells,
+    } = env;
+    let (name, tag): (_, &[u8]) = match kind {
+        NoteKind::Footnote => ("word/footnotes.xml", b"footnote"),
+        NoteKind::Endnote => ("word/endnotes.xml", b"endnote"),
+    };
+    let Some(xml) = content_parts.optional(zip, name) else {
+        return NotePartRead::default();
+    };
+    let part_rels = part(zip, &part_rels_path(name))
+        .map(|s| parse_rels(&s))
+        .unwrap_or_default();
+    let part_media = store.read(zip, &part_rels);
+    let part_charts = store.read_charts(zip, &part_rels);
+    let field_properties = fields::FieldDocumentProperties {
+        core: properties.core,
+        custom: properties.custom,
+        variables: properties.variables,
+        extended: properties.extended,
+        file_size_bytes: properties.file_size_bytes,
+    };
+    let raw_ref_targets =
+        fields::ref_targets_with_properties(&xml, field_properties, preserve_legacy_form_cache);
+    let ref_position_context = fields::ref_position_context(&xml, numbering);
+    let ref_number_context = fields::ref_number_context(&xml, numbering);
+    let page_ref_context = fields::PageRefContext::empty();
+    let note_ref_context = fields::note_ref_context_with_properties(
+        &xml,
+        &raw_ref_targets,
+        field_properties,
+        preserve_legacy_form_cache,
+    );
+    let ref_targets = fields::ref_targets_with_note_context(
+        &xml,
+        field_properties,
+        preserve_legacy_form_cache,
+        &note_ref_context,
+    );
+    let section_context = fields::section_context_with_properties(
+        &xml,
+        &ref_targets,
+        field_properties,
+        preserve_legacy_form_cache,
+    );
+    let style_ref_context = fields::style_ref_context_with_properties(
+        &xml,
+        styles,
+        numbering,
+        &fields::StyleRefResolutionSources {
+            document_bookmarks: &ref_targets,
+            note_refs: &note_ref_context,
+            sections: &section_context,
+        },
+        field_properties,
+        preserve_legacy_form_cache,
+    );
+    let legacy_form_context = fields::legacy_form_context(&xml, preserve_legacy_form_cache);
+    let table_formula_context = fields::table_formula_context_with_properties(
+        &xml,
+        &ref_targets,
+        &note_ref_context,
+        &section_context,
+        field_properties,
+        preserve_legacy_form_cache,
+        formula_cells,
     );
     let sequence_heading_context = fields::sequence_heading_context(&xml, styles);
     let toc_entries = fields::toc_entries_with_properties(
@@ -2350,7 +2063,10 @@ fn read_notes(
     let fields = fields::parse(
         &xml,
         styles,
-        &toc_entries,
+        fields::ResolvedStory {
+            toc_entries: &toc_entries,
+            table_formulas: &table_formula_context,
+        },
         numbering,
         fields::FieldDocumentProperties {
             core: properties.core,
@@ -2373,7 +2089,8 @@ fn read_notes(
     let mut block_offset = 0usize;
     #[cfg(feature = "render")]
     let mut entry_starts = Vec::with_capacity(note_entries.len());
-    for (id, note_blocks) in note_entries {
+    for (id, mut note_blocks) in note_entries {
+        placer.place(store, &mut note_blocks);
         #[cfg(feature = "render")]
         if !note_blocks.is_empty() {
             entry_starts.push(block_offset);
@@ -2427,7 +2144,8 @@ fn read_notes(
         ctx.begin_pagination_capture();
         let mut rendered = Vec::new();
         let mut starts = Vec::new();
-        for (_, entry) in body::parse_note_entries(&xml, &ctx, tag) {
+        for (_, mut entry) in body::parse_note_entries(&xml, &ctx, tag) {
+            TakenContent::take(&mut entry);
             if !entry.is_empty() {
                 starts.push(rendered.len());
             }
@@ -2477,7 +2195,7 @@ fn note_write_payload(
     blocks: &[Block],
     hints: &body::BodyLayoutHints,
     block_offset: usize,
-) -> Option<crate::model::NoteWritePayload> {
+) -> Option<NotePayload> {
     if blocks.is_empty() {
         return None;
     }
@@ -2501,10 +2219,10 @@ fn note_write_payload(
             _ => return None,
         }
     }
-    Some(crate::model::NoteWritePayload {
+    let content = NoteWritePayload {
         kind,
         text: text.to_string(),
-        blocks: blocks.to_vec(),
+        blocks: Vec::new(),
         pagination: hints.pagination.get(block_offset..block_end)?.to_vec(),
         line_spacing: hints.line_spacing.get(block_offset..block_end)?.to_vec(),
         tab_stops: hints.tab_stops.get(block_offset..block_end)?.to_vec(),
@@ -2513,6 +2231,10 @@ fn note_write_payload(
             .get(block_offset..block_end)?
             .to_vec(),
         table_pagination,
+    };
+    Some(NotePayload {
+        notes: block_offset..block_end,
+        content,
     })
 }
 
@@ -3260,6 +2982,7 @@ struct ShapeFieldCursorField {
     note_ref_indexed: bool,
     section_indexed: bool,
     formula_indexed: bool,
+    formula_refused: bool,
     result_text: String,
 }
 
@@ -3385,6 +3108,7 @@ impl ShapeFieldCursor {
                     note_ref_indexed: false,
                     section_indexed: false,
                     formula_indexed: false,
+                    formula_refused: false,
                     result_text: String::new(),
                 });
             }
@@ -3594,21 +3318,26 @@ impl ShapeFieldCursor {
     fn current_complex_table_formula_result(
         &mut self,
         table_formulas: &fields::TableFormulaContext,
-    ) -> Option<String> {
-        let instruction = {
-            let field = self.complex_field.as_ref()?;
-            if field.phase != ShapeFieldCursorPhase::Result
-                || field.computed_result.is_some()
-                || field.formula_indexed
-            {
-                return None;
-            }
-            field.instruction.clone()
+    ) -> TableFormulaResult {
+        let Some(field) = self
+            .complex_field
+            .as_ref()
+            .filter(|field| field.phase == ShapeFieldCursorPhase::Result)
+        else {
+            return TableFormulaResult::NotTable;
         };
+        if field.formula_refused {
+            return TableFormulaResult::Refused;
+        }
+        if field.computed_result.is_some() || field.formula_indexed {
+            return TableFormulaResult::NotTable;
+        }
+        let instruction = field.instruction.clone();
         let result = self.next_table_formula_result(&instruction, table_formulas);
         if let Some(field) = self.complex_field.as_mut() {
             if is_table_formula_field_instruction(&instruction) {
                 field.formula_indexed = true;
+                field.formula_refused = result == TableFormulaResult::Refused;
             }
         }
         result
@@ -3784,13 +3513,13 @@ impl ShapeFieldCursor {
         &mut self,
         instruction: &str,
         table_formulas: &fields::TableFormulaContext,
-    ) -> Option<String> {
+    ) -> TableFormulaResult {
         if !is_table_formula_field_instruction(instruction) {
-            return None;
+            return TableFormulaResult::NotTable;
         }
         let index = self.formula_index;
         self.formula_index += 1;
-        table_formulas.field_result(index)
+        table_formulas.result(index)
     }
 
     fn computed_sequence_result(
@@ -4986,11 +4715,6 @@ fn part_rels_path(part_path: &str) -> String {
 const MAX_XML_PART: u64 = 64 << 20;
 /// Largest accepted embedded media (image) entry.
 const MAX_MEDIA_PART: u64 = 64 << 20;
-/// Whole-archive budget for decompressed media. Per-entry caps alone don't bound a
-/// hostile package with thousands of large image relationships; this caps the
-/// cumulative media inflation across all entries.
-const MAX_TOTAL_MEDIA: u64 = 256 << 20;
-
 /// Index of the entry whose decoded name is `name`. zip 9 matches names on their
 /// raw bytes, while `opc::Package::from_zip` keys parts by the decoded name (UTF-8,
 /// else CP437), so a non-ASCII miss falls back to comparing decoded names. That
@@ -5101,6 +4825,25 @@ impl ContentParts {
             }
         }
         read.ok()
+    }
+
+    /// Warn when a limit on repeated content left some of it out.
+    fn record_copies(&mut self, copies: &HeaderFooterCopies, placer: &pictures::PicturePlacer) {
+        let sections = copies.omitted_sections.len();
+        if sections > 0 {
+            self.warnings
+                .push(ContentWarning::OmittedRepeatedHeadersFooters { sections });
+        }
+        if placer.omitted > 0 {
+            self.warnings.push(ContentWarning::OmittedPictures {
+                count: placer.omitted,
+            });
+        }
+        if placer.omitted_charts > 0 {
+            self.warnings.push(ContentWarning::OmittedCharts {
+                count: placer.omitted_charts,
+            });
+        }
     }
 
     /// Warn once about `part` when a reader using `ctx` skipped content in it that
@@ -5237,41 +4980,6 @@ fn parse_rels(xml: &str) -> Rels {
     map
 }
 
-const MAX_MODELED_CHARTS_PER_STORY: usize = 256;
-
-fn read_charts(
-    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
-    rels: &Rels,
-) -> HashMap<String, Chart> {
-    let mut chart_rels = rels
-        .iter()
-        .filter(|(_, (_, external))| !external)
-        .filter_map(|(id, (target, _))| {
-            let path = normalize_part(target);
-            is_authored_chart_part(&path).then_some((id.clone(), path))
-        })
-        .collect::<Vec<_>>();
-    chart_rels.sort_unstable();
-    chart_rels.truncate(MAX_MODELED_CHARTS_PER_STORY);
-    let mut parsed_by_path: HashMap<String, Chart> = HashMap::new();
-    let mut charts = HashMap::new();
-    for (id, path) in chart_rels {
-        let parsed = if let Some(chart) = parsed_by_path.get(&path) {
-            Some(chart.clone())
-        } else {
-            let chart = part(zip, &path).and_then(|xml| chart::parse(&xml));
-            if let Some(chart) = chart.as_ref() {
-                parsed_by_path.insert(path, chart.clone());
-            }
-            chart
-        };
-        if let Some(chart) = parsed {
-            charts.insert(id, chart);
-        }
-    }
-    charts
-}
-
 fn is_authored_chart_part(path: &str) -> bool {
     let Some(file) = path.strip_prefix("word/charts/") else {
         return false;
@@ -5284,83 +4992,6 @@ fn is_authored_chart_part(path: &str) -> bool {
             !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
         })
     })
-}
-
-/// Pre-read every embedded raster image referenced by an internal relationship
-/// into `rel-id → Image`. Metafiles are extracted only when they are a bounded
-/// single-DIB wrapper; vector metafiles stay placeholders.
-fn read_media(
-    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
-    rels: &Rels,
-) -> HashMap<String, Image> {
-    let mut media = HashMap::new();
-    // Collect first to avoid borrowing `rels` while mutably borrowing `zip`.
-    let image_rels: Vec<(String, String)> = rels
-        .iter()
-        .filter(|(_, (target, external))| {
-            !external
-                && (mime_for(target).is_some()
-                    || crate::metafile::format_for_part(target).is_some())
-        })
-        .map(|(id, (target, _))| (id.clone(), target.clone()))
-        .collect();
-    let mut total: u64 = 0;
-    for (id, target) in image_rels {
-        let path = normalize_part(&target);
-        if let Some(bytes) = part_bytes(zip, &path) {
-            if let Some(mime) = mime_for(&target) {
-                // Stop BEFORE inserting a part that would push the in-memory media set past
-                // the whole-archive budget, so the advertised cap is a hard ceiling (not
-                // cap + one part). `part_bytes` already bounds each part to MAX_MEDIA_PART.
-                if total.saturating_add(bytes.len() as u64) > MAX_TOTAL_MEDIA {
-                    break;
-                }
-                total = total.saturating_add(bytes.len() as u64);
-                let (width_px, height_px) = crate::image::dims(&bytes, mime).unzip();
-                media.insert(
-                    id,
-                    Image {
-                        alt: None,
-                        bytes: Some(bytes),
-                        mime: Some(mime.to_string()),
-                        width_px,
-                        height_px,
-                        rotation_degrees: None,
-                        floating_offset_emu: None,
-                    },
-                );
-                continue;
-            }
-            let Some((kind, compressed_by_extension)) = crate::metafile::format_for_part(&target)
-            else {
-                continue;
-            };
-            let compressed = compressed_by_extension || crate::metafile::is_gzip_payload(&bytes);
-            let Some(raster) = crate::metafile::extract_raster(kind, &bytes, compressed) else {
-                continue;
-            };
-            // Stop BEFORE inserting a part that would push the in-memory media set past
-            // the whole-archive budget, so the advertised cap is a hard ceiling (not
-            // cap + one part). Metafile wrappers store the decoded RGBA payload.
-            if total.saturating_add(raster.rgba.len() as u64) > MAX_TOTAL_MEDIA {
-                break;
-            }
-            total = total.saturating_add(raster.rgba.len() as u64);
-            media.insert(
-                id,
-                Image {
-                    alt: None,
-                    bytes: Some(raster.rgba),
-                    mime: Some(crate::image::MIME_RAW_RGBA.to_string()),
-                    width_px: Some(raster.width_px),
-                    height_px: Some(raster.height_px),
-                    rotation_degrees: None,
-                    floating_offset_emu: None,
-                },
-            );
-        }
-    }
-    media
 }
 
 /// A `word/document.xml.rels` relationship target → a ZIP entry name, resolving it
@@ -5414,8 +5045,16 @@ pub(crate) fn blocks_text(blocks: &[Block]) -> String {
     text::finalize(&raw)
 }
 
+/// A copy of `blocks` without their images, charts and section setups.
+fn copy_without_large_content(blocks: &mut [Block]) -> Vec<Block> {
+    let content = TakenContent::take(blocks);
+    let copy = blocks.to_vec();
+    content.put(blocks);
+    copy
+}
+
 fn exact_fresh_conversion_notes(
-    blocks: &[Block],
+    blocks: &mut [Block],
     notes: &[Note],
     source_entries: &[NoteSourceEntry],
     doc_xml: &str,
@@ -5468,7 +5107,7 @@ fn exact_fresh_conversion_notes(
 
     let mut seen = HashSet::new();
     let mut notes_by_block = (0..blocks.len())
-        .map(|_| Vec::<(usize, AuthoredNote, Option<crate::model::NoteWritePayload>)>::new())
+        .map(|_| Vec::<(usize, AuthoredNote, Option<NotePayload>)>::new())
         .collect::<Vec<_>>();
     for (kind, reference) in references {
         if reference.custom_mark
@@ -5495,7 +5134,7 @@ fn exact_fresh_conversion_notes(
         ));
     }
 
-    let mut promoted = blocks.to_vec();
+    let mut promoted = copy_without_large_content(blocks);
     let mut payloads = Vec::with_capacity(promoted.len());
     for (block_index, mut notes) in notes_by_block.into_iter().enumerate() {
         if notes.is_empty() {
@@ -5572,19 +5211,18 @@ fn attach_note_reference_anchors(
 /// inherits or re-references the part printed immediately before it shows the
 /// same stored content again, so that part is not repeated. Distinct parts are
 /// kept even when their text is equal.
-fn running_surfaces_text<'a>(sections: impl Iterator<Item = &'a SectionHeaderFooter>) -> String {
+fn running_surfaces_text(running: &ModelRunningSurfaces) -> String {
     let mut out = String::new();
     let mut previous: &[String] = &[];
-    for section in sections {
-        for (blocks, parts) in section.surfaces().into_iter().zip(&section.parts) {
-            if !parts.is_empty() && parts.as_slice() == previous {
-                continue;
-            }
-            let start = out.len();
-            flatten(blocks, &mut out);
-            if !out[start..].trim().is_empty() {
-                previous = parts;
-            }
+    let blocks = running.blocks.iter().flatten();
+    for (blocks, parts) in blocks.zip(running.parts.iter().flatten()) {
+        if !parts.is_empty() && parts.as_slice() == previous {
+            continue;
+        }
+        let start = out.len();
+        flatten(blocks, &mut out);
+        if !out[start..].trim().is_empty() {
+            previous = parts;
         }
     }
     out
@@ -5805,6 +5443,9 @@ pub(crate) fn toggle_on(val: Option<String>) -> bool {
         Some(v) => v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"),
     }
 }
+
+#[cfg(test)]
+mod repeat_tests;
 
 #[cfg(test)]
 mod tests {

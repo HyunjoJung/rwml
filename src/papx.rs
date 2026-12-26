@@ -1103,7 +1103,7 @@ fn apply_paragraph_style_to_modeled_properties(pap: &mut Pap, istd: u16) {
     pap.istd = istd;
     pap.ilfo = 0;
     pap.ilvl = 0;
-    pap.outlvl = (1..=9).contains(&istd).then_some((istd - 1) as u8);
+    pap.outlvl = (1..=9).contains(&istd).then(|| (istd - 1) as u8);
     pap.layout = ParagraphLayoutOverrides::default();
     pap.indent = ParagraphIndentOverrides::default();
     pap.spacing = ParagraphSpacingOverrides::default();
@@ -1528,6 +1528,15 @@ mod tests {
             position_twips,
             alignment,
             leader,
+        }
+    }
+
+    #[test]
+    fn applying_the_normal_style_sets_no_outline_level() {
+        for (istd, outline_level) in [(0, None), (1, Some(0)), (9, Some(8)), (10, None)] {
+            let mut pap = Pap::default();
+            apply_paragraph_style_to_modeled_properties(&mut pap, istd);
+            assert_eq!((pap.istd, pap.outlvl), (istd, outline_level));
         }
     }
 

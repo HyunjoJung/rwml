@@ -8,7 +8,8 @@
 //! unit tagged with its source `WordDocument` byte offset and PCD modifier) so
 //! character properties can be attached per run.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use encoding_rs::Encoding;
 
@@ -17,12 +18,12 @@ use crate::clx::Piece;
 use crate::fib::{self, Fib};
 use crate::list::{Lists, Numberer};
 use crate::model::{
-    normalize_field_instruction, Align, Block, CharProps, DocGrid, DocGridType, DocMeta, DocModel,
-    DocSetup, FieldRole, FieldUnsupportedReason, Image, Indent, LineSpacingHint, ListInfo,
-    PageNumberFormat, PageSetup, PaginationHint, ParaProps, Paragraph, RunningSurfaceDistanceHints,
-    SectionBreakKind, SectionColumnHint, SectionColumnLayoutHints, SectionSetup, SourceRegion,
-    SourceRegionKind, Spacing, Stats, TableCellLineSpacingHints, TableCellPaginationHints,
-    TableRowPaginationHint, TextDirection,
+    for_each_image_mut, normalize_field_instruction, repeat_limits, Align, Block, CharProps,
+    DocGrid, DocGridType, DocMeta, DocModel, DocSetup, FieldRole, FieldUnsupportedReason, Image,
+    Indent, LineSpacingHint, ListInfo, PageNumberFormat, PageSetup, PaginationHint, ParaProps,
+    Paragraph, RunningSurfaceDistanceHints, SectionBreakKind, SectionColumnHint,
+    SectionColumnLayoutHints, SectionSetup, SourceRegion, SourceRegionKind, Spacing, Stats,
+    TableCellLineSpacingHints, TableCellPaginationHints, TableRowPaginationHint, TextDirection,
 };
 #[cfg(feature = "docx")]
 use crate::model::{
@@ -128,6 +129,11 @@ pub(crate) struct LegacyBuildOutput {
     #[cfg(feature = "docx")]
     pub(crate) running_surface_parts: Vec<RunningSurfaceParts>,
     pub(crate) running_surface_distances: Vec<RunningSurfaceDistanceHints>,
+    /// Sections without the header they share with the others, because copying it for
+    /// them would exceed [`crate::model::repeat_limits`].
+    pub(crate) omitted_header_sections: usize,
+    /// Places where a picture lacks its bytes because of a limit.
+    pub(crate) omitted_pictures: usize,
 }
 
 #[cfg(feature = "docx")]
@@ -201,13 +207,32 @@ pub(crate) fn build_model_with_render_hints(
         #[cfg(feature = "docx")]
         running_column_break_regions,
         text_start: _,
+        pictures,
     } = build_legacy_region_blocks(&src, numberer, fib, table, &section_spans);
+    #[cfg(any(feature = "docx", feature = "render"))]
+    let shared_tab_size = running_tab_regions
+        .iter()
+        .filter(|region| region.source_story_index.is_none())
+        .map(|region| crate::util::debug_size(&(&region.tab_stops, &region.table_cell_tab_stops)))
+        .sum();
+    #[cfg(not(any(feature = "docx", feature = "render")))]
+    let shared_tab_size = 0;
+    let shared_header = legacy_shared_header(
+        &blocks,
+        &regions,
+        shared_tab_size,
+        pictures
+            .as_ref()
+            .map_or(0, |pictures| pictures.repeats_left),
+    );
+    let shared_header_sections = shared_header.sections;
     #[cfg(any(feature = "docx", feature = "render"))]
     let running_line_spacing_hints = legacy_running_line_spacing_from_regions(
         &blocks,
         &regions,
         &line_spacing_hints,
         &table_cell_line_spacing,
+        shared_header_sections,
     );
     #[cfg(feature = "docx")]
     let running_pagination_hints = legacy_running_pagination_from_regions(
@@ -216,12 +241,17 @@ pub(crate) fn build_model_with_render_hints(
         &pagination_hints,
         &table_row_pagination,
         &table_cell_pagination,
+        shared_header_sections,
     );
     #[cfg(feature = "docx")]
-    let running_column_break_offsets =
-        legacy_running_column_breaks_from_regions(&blocks, &running_column_break_regions);
+    let running_column_break_offsets = legacy_running_column_breaks_from_regions(
+        &blocks,
+        &running_column_break_regions,
+        shared_header_sections,
+    );
     #[cfg(feature = "docx")]
-    let running_surface_parts = legacy_running_surface_parts_from_regions(&blocks, &regions);
+    let running_surface_parts =
+        legacy_running_surface_parts_from_regions(&blocks, &regions, shared_header_sections);
     clear_legacy_running_layout_hints(
         &blocks,
         &regions,
@@ -232,8 +262,11 @@ pub(crate) fn build_model_with_render_hints(
         &mut table_cell_line_spacing,
     );
     #[cfg(any(feature = "docx", feature = "render"))]
-    let (running_tab_stops, running_table_cell_tab_stops) =
-        legacy_running_tab_stops_from_regions(&blocks, &running_tab_regions);
+    let (running_tab_stops, running_table_cell_tab_stops) = legacy_running_tab_stops_from_regions(
+        &blocks,
+        &running_tab_regions,
+        shared_header_sections,
+    );
     #[cfg(feature = "render")]
     let render_tab_stops = overlay_aligned_nonempty(&tab_stops, &note_tab_stops);
     #[cfg(feature = "render")]
@@ -242,7 +275,7 @@ pub(crate) fn build_model_with_render_hints(
     let mut blocks = blocks;
     let stats = compute_stats(&blocks);
     let (setup, promoted_running_block_ranges) =
-        legacy_doc_setup_from_regions(&mut blocks, &regions, &section_spans);
+        legacy_doc_setup_from_regions(&mut blocks, &regions, &section_spans, shared_header);
     #[cfg(not(feature = "docx"))]
     let _ = promoted_running_block_ranges;
     let (section_column_gap_pt, final_section_column_gap_pt) =
@@ -254,7 +287,12 @@ pub(crate) fn build_model_with_render_hints(
     let (section_column_rtl, final_section_column_rtl) =
         legacy_section_column_rtl_hints(&blocks, &section_spans);
     let running_surface_distances = legacy_running_surface_distance_hints(&section_spans);
+    let section_count = legacy_section_count(&blocks);
     LegacyBuildOutput {
+        omitted_header_sections: section_count.saturating_sub(shared_header_sections),
+        omitted_pictures: pictures
+            .map_or(0, |pictures| pictures.omitted)
+            .saturating_add(shared_header.omitted_pictures),
         model: DocModel {
             blocks,
             regions,
@@ -398,6 +436,7 @@ fn legacy_doc_setup_from_regions(
     blocks: &mut [Block],
     regions: &[SourceRegion],
     section_spans: &[LegacySectionSpan],
+    shared_header: LegacySharedHeader,
 ) -> (DocSetup, Vec<(usize, usize)>) {
     let section_count = blocks
         .iter()
@@ -410,6 +449,7 @@ fn legacy_doc_setup_from_regions(
             regions,
             section_count,
             section_spans,
+            shared_header,
         );
     }
     let (mut setup, promoted_ranges) = legacy_doc_flat_setup_from_regions(blocks, regions);
@@ -423,6 +463,78 @@ fn legacy_doc_setup_from_regions(
         setup.doc_grid = span.doc_grid;
     }
     (setup, promoted_ranges)
+}
+
+/// Whether the document has several sections and a header story that all of them show.
+pub(crate) fn sections_may_share_header(word: &[u8], table: &[u8], fib: &Fib) -> bool {
+    fib.ccp_hdd > 0
+        && !has_header_footer_setup_stories(&header_footer_story_ranges(fib, table))
+        && legacy_section_spans(word, table, fib.ccp_text as usize).len() > 1
+}
+
+fn legacy_section_count(blocks: &[Block]) -> usize {
+    blocks
+        .iter()
+        .filter(|block| matches!(block, Block::SectionBreak(_)))
+        .count()
+        .saturating_add(1)
+}
+
+/// Who gets a copy of the header story that has no section of its own.
+#[derive(Clone, Copy)]
+struct LegacySharedHeader {
+    /// The number of sections, from the first, that get one.
+    sections: usize,
+    /// How many of these get the bytes of its pictures too.
+    sections_with_pictures: usize,
+    /// Pictures without bytes in the others.
+    omitted_pictures: usize,
+}
+
+/// Give every section a copy of the shared header story, unless that exceeds
+/// [`repeat_limits`]. `hints_size` is the size of the layout values copied along with the
+/// blocks, and `picture_bytes_left` what is left of the limit for pictures.
+fn legacy_shared_header(
+    blocks: &[Block],
+    regions: &[SourceRegion],
+    hints_size: usize,
+    picture_bytes_left: usize,
+) -> LegacySharedHeader {
+    let shared = regions.iter().find(|region| {
+        region.kind == SourceRegionKind::HeaderFooter
+            && region.source_story_index.is_none()
+            && region.block_start < region.block_end
+    });
+    let section_count = legacy_section_count(blocks);
+    let Some(shared) = shared.filter(|_| section_count > 1) else {
+        return LegacySharedHeader {
+            sections: section_count,
+            sections_with_pictures: section_count,
+            omitted_pictures: 0,
+        };
+    };
+    let end = shared.block_end.min(blocks.len());
+    let mut header = blocks[shared.block_start.min(end)..end].to_vec();
+    let mut pictures = 0usize;
+    let mut picture_bytes = 0usize;
+    for_each_image_mut(&mut header, &mut |image| {
+        if let Some(bytes) = image.bytes.take() {
+            pictures += 1;
+            picture_bytes += bytes.len();
+        }
+    });
+    let size = crate::util::debug_size(&header).saturating_add(hints_size);
+    let within = |limit: usize, size: usize| (limit / size.max(1)).saturating_add(1);
+    let sections = section_count.min(within(repeat_limits().header_footer, size));
+    let sections_with_pictures = match picture_bytes {
+        0 => sections,
+        bytes => sections.min(within(picture_bytes_left, bytes)),
+    };
+    LegacySharedHeader {
+        sections,
+        sections_with_pictures,
+        omitted_pictures: (sections - sections_with_pictures).saturating_mul(pictures),
+    }
 }
 
 fn legacy_doc_flat_setup_from_regions(
@@ -452,6 +564,7 @@ fn legacy_doc_section_setups_from_regions(
     regions: &[SourceRegion],
     section_count: usize,
     section_spans: &[LegacySectionSpan],
+    shared_header: LegacySharedHeader,
 ) -> (DocSetup, Vec<(usize, usize)>) {
     let mut section_setups = vec![SectionSetup::default(); section_count];
     let mut promoted_ranges = Vec::new();
@@ -475,9 +588,17 @@ fn legacy_doc_section_setups_from_regions(
         }
         if region.source_story_index.is_none() {
             let mut promoted = false;
-            for section_setup in &mut section_setups {
+            let mut header = Cow::Borrowed(&blocks[start..end]);
+            for (index, section_setup) in section_setups
+                .iter_mut()
+                .take(shared_header.sections)
+                .enumerate()
+            {
+                if index == shared_header.sections_with_pictures {
+                    for_each_image_mut(header.to_mut(), &mut |image| image.bytes = None);
+                }
                 if section_setup.header.is_empty() {
-                    section_setup.header = blocks[start..end].to_vec();
+                    section_setup.header = header.to_vec();
                     promoted = true;
                 }
             }
@@ -504,21 +625,16 @@ fn legacy_doc_section_setups_from_regions(
         }
     }
 
-    let mut section_index = 0usize;
-    for block in blocks {
-        let Block::SectionBreak(setup) = block else {
-            continue;
-        };
-        let Some(section_setup) = section_setups.get(section_index) else {
-            break;
-        };
-        *setup = section_setup.clone();
-        section_index = section_index.saturating_add(1);
-    }
-
     let mut setup = DocSetup::default();
     if let Some(final_section) = section_setups.last() {
         apply_legacy_section_setup_to_doc_setup(final_section, &mut setup);
+    }
+    let section_breaks = blocks.iter_mut().filter_map(|block| match block {
+        Block::SectionBreak(setup) => Some(setup),
+        _ => None,
+    });
+    for (setup, section_setup) in section_breaks.zip(section_setups) {
+        *setup = section_setup;
     }
     (setup, promoted_ranges)
 }
@@ -549,9 +665,7 @@ fn build_legacy_region_blocks(
     let mut output = LegacyRegionOutput::default();
     let mut source_start_cp = 0usize;
     let header_stories = header_footer_story_ranges(fib, table);
-    let has_header_footer_setup_stories = header_stories
-        .iter()
-        .any(|story| story.story_index >= HEADER_FOOTER_STORY_BASE);
+    let has_setup_stories = has_header_footer_setup_stories(&header_stories);
 
     for (kind, source_len_cp) in legacy_region_specs(fib) {
         if kind == SourceRegionKind::Main && section_spans.len() > 1 {
@@ -562,7 +676,7 @@ fn build_legacy_region_blocks(
                 source_start_cp,
                 section_spans,
             );
-        } else if kind == SourceRegionKind::HeaderFooter && has_header_footer_setup_stories {
+        } else if kind == SourceRegionKind::HeaderFooter && has_setup_stories {
             for story in header_stories
                 .iter()
                 .filter(|story| story.story_index >= HEADER_FOOTER_STORY_BASE)
@@ -698,6 +812,9 @@ fn push_legacy_region(
         );
         asm.prm1_patches = src.prm1_patches;
         asm.suppress_terminal_page_break = suppress_terminal_page_break;
+        if let Some(pictures) = output.pictures.take() {
+            asm.pictures = pictures;
+        }
         let prm_start = actual_start.min(src.prms.len());
         let prm_end = actual_end.min(src.prms.len());
         asm.run_with_prms(
@@ -706,6 +823,7 @@ fn push_legacy_region(
             &src.prms[prm_start..prm_end],
             actual_start,
         );
+        output.pictures = Some(std::mem::take(&mut asm.pictures));
         asm.finish_with_render_hints()
     } else {
         LegacyBlockOutput::default()
@@ -857,6 +975,7 @@ struct LegacyRegionOutput {
     #[cfg(feature = "docx")]
     running_column_break_regions: Vec<LegacyRunningColumnBreakRegion>,
     text_start: usize,
+    pictures: Option<LegacyPictures>,
 }
 
 #[cfg(any(feature = "docx", feature = "render"))]
@@ -977,6 +1096,7 @@ fn legacy_running_pagination_from_regions(
     pagination_hints: &[PaginationHint],
     table_row_pagination: &[Vec<TableRowPaginationHint>],
     table_cell_pagination: &[TableCellPaginationHints],
+    shared_header_sections: usize,
 ) -> Vec<RunningSurfacePaginationHints> {
     debug_assert_eq!(blocks.len(), pagination_hints.len());
     debug_assert_eq!(blocks.len(), table_row_pagination.len());
@@ -1025,7 +1145,7 @@ fn legacy_running_pagination_from_regions(
             continue;
         }
         if region.source_story_index.is_none() {
-            for section in &mut sections {
+            for section in sections.iter_mut().take(shared_header_sections) {
                 if section.header.paragraphs.is_empty() {
                     section.header = captured.clone();
                 }
@@ -1085,6 +1205,7 @@ fn legacy_running_pagination_section_slot(
 fn legacy_running_column_breaks_from_regions(
     blocks: &[Block],
     regions: &[LegacyRunningColumnBreakRegion],
+    shared_header_sections: usize,
 ) -> Vec<RunningSurfaceColumnBreakHints> {
     let section_count = blocks
         .iter()
@@ -1106,7 +1227,7 @@ fn legacy_running_column_breaks_from_regions(
             continue;
         }
         if region.source_story_index.is_none() {
-            for section in &mut sections {
+            for section in sections.iter_mut().take(shared_header_sections) {
                 if section.header.is_empty() {
                     section.header = region.column_break_offsets.clone();
                 }
@@ -1141,6 +1262,7 @@ fn legacy_running_column_breaks_from_regions(
 fn legacy_running_surface_parts_from_regions(
     blocks: &[Block],
     regions: &[SourceRegion],
+    shared_header_sections: usize,
 ) -> Vec<RunningSurfaceParts> {
     const DEFAULT_HEADER: usize = 0;
     let section_count = blocks
@@ -1154,7 +1276,7 @@ fn legacy_running_surface_parts_from_regions(
     }) {
         let id = format!("story:{}", region.block_start);
         if region.source_story_index.is_none() {
-            for section in &mut sections {
+            for section in sections.iter_mut().take(shared_header_sections) {
                 if section[DEFAULT_HEADER].is_empty() {
                     section[DEFAULT_HEADER].push(id.clone());
                 }
@@ -1258,6 +1380,7 @@ fn legacy_running_line_spacing_from_regions(
     regions: &[SourceRegion],
     line_spacing_hints: &[Option<LineSpacingHint>],
     table_cell_line_spacing: &[TableCellLineSpacingHints],
+    shared_header_sections: usize,
 ) -> Vec<RunningSurfaceLineSpacingHints> {
     debug_assert_eq!(blocks.len(), line_spacing_hints.len());
     debug_assert_eq!(blocks.len(), table_cell_line_spacing.len());
@@ -1299,7 +1422,7 @@ fn legacy_running_line_spacing_from_regions(
             continue;
         }
         if region.source_story_index.is_none() {
-            for section in &mut sections {
+            for section in sections.iter_mut().take(shared_header_sections) {
                 if section.header.is_empty() {
                     section.header = spacing.clone();
                     section.header_table_cells = table_cell_spacing.clone();
@@ -1371,6 +1494,7 @@ fn legacy_running_line_spacing_section_slots(
 fn legacy_running_tab_stops_from_regions(
     blocks: &[Block],
     regions: &[LegacyRunningTabRegion],
+    shared_header_sections: usize,
 ) -> (
     Vec<RunningSurfaceTabStopHints>,
     Vec<RunningSurfaceTableCellTabStopHints>,
@@ -1399,7 +1523,11 @@ fn legacy_running_tab_stops_from_regions(
         }
 
         if region.source_story_index.is_none() {
-            for (paragraph, table) in paragraph_sections.iter_mut().zip(&mut table_sections) {
+            for (paragraph, table) in paragraph_sections
+                .iter_mut()
+                .zip(&mut table_sections)
+                .take(shared_header_sections)
+            {
                 if paragraph.header.is_empty() {
                     paragraph.header = region.tab_stops.clone();
                     table.header = region.table_cell_tab_stops.clone();
@@ -1468,6 +1596,13 @@ fn legacy_running_tab_section_slots<'a>(
         4 => Some((&mut paragraph.first_header, &mut table.first_header)),
         _ => Some((&mut paragraph.first_footer, &mut table.first_footer)),
     }
+}
+
+/// Whether the header story is indexed by section and surface.
+fn has_header_footer_setup_stories(stories: &[HeaderStoryRange]) -> bool {
+    stories
+        .iter()
+        .any(|story| story.story_index >= HEADER_FOOTER_STORY_BASE)
 }
 
 fn header_footer_story_ranges(fib: &Fib, table: &[u8]) -> Vec<HeaderStoryRange> {
@@ -1999,34 +2134,84 @@ pub(crate) fn may_have_unmapped_symbols(
     if uses_symbol_font || lists.may_label_private_use() {
         return true;
     }
-    // Same budget as `decode_piece_stream`, so overlapping pieces stay cheap.
-    let budget = word.len().saturating_add(16);
-    let mut consumed = 0usize;
-    for piece in pieces {
-        if consumed >= budget {
-            break;
-        }
-        let width = if piece.compressed { 1 } else { 2 };
-        let end = piece
-            .fc
-            .saturating_add(piece.cch.saturating_mul(width))
-            .min(word.len());
-        let Some(slice) = word.get(piece.fc..end) else {
-            continue;
-        };
-        consumed = consumed.saturating_add(slice.len());
-        let private_use = if piece.compressed {
+    piece_slices(word, pieces).any(|(piece, slice)| {
+        if piece.compressed {
             enc.decode(slice).0.chars().any(symbols::is_private_use)
         } else {
             slice
                 .chunks_exact(2)
                 .any(|unit| symbols::is_private_use_unit(u16::from_le_bytes([unit[0], unit[1]])))
+        }
+    })
+}
+
+/// The pieces with their bytes, within the same budget as [`decode_piece_stream`], so that
+/// overlapping pieces stay cheap.
+fn piece_slices<'a>(
+    word: &'a [u8],
+    pieces: &'a [Piece],
+) -> impl Iterator<Item = (&'a Piece, &'a [u8])> {
+    let budget = word.len().saturating_add(16);
+    let mut consumed = 0usize;
+    pieces
+        .iter()
+        .map_while(move |piece| {
+            if consumed >= budget {
+                return None;
+            }
+            let width = if piece.compressed { 1 } else { 2 };
+            let end = piece
+                .fc
+                .saturating_add(piece.cch.saturating_mul(width))
+                .min(word.len());
+            let slice = word.get(piece.fc..end);
+            consumed = consumed.saturating_add(slice.map_or(0, <[u8]>::len));
+            Some(slice.map(|slice| (piece, slice)))
+        })
+        .flatten()
+}
+
+/// Whether [`LegacyPictures`] may leave out the bytes of a picture, without building the
+/// model. A picture is never longer than its data with the header.
+pub(crate) fn may_omit_pictures(
+    word: &[u8],
+    pieces: &[Piece],
+    enc: &'static Encoding,
+    chpx: &ChpxTable,
+    data: &[u8],
+) -> bool {
+    let limits = LegacyPictures::new(data.len());
+    let marks: usize = piece_slices(word, pieces)
+        .map(|(piece, slice)| {
+            if piece.compressed {
+                slice.iter().filter(|&&byte| byte == 1).count()
+            } else {
+                slice.chunks_exact(2).filter(|unit| *unit == [1, 0]).count()
+            }
+        })
+        .sum();
+    // Most documents show few enough pictures to stop here.
+    if marks.saturating_mul(data.len()) <= limits.search_left.min(limits.repeats_left) {
+        return false;
+    }
+    let (units, fcs, _) = decode_piece_stream(word, pieces, enc, false);
+    let mut locations = HashSet::new();
+    let (mut searched, mut repeated) = (0usize, 0usize);
+    for (_, &fc) in units.iter().zip(&fcs).filter(|(unit, _)| **unit == 1) {
+        let Some(fc_pic) = chpx.pic_at(fc) else {
+            continue;
         };
-        if private_use {
-            return true;
+        let len = legacy_picture_len(data, fc_pic);
+        if len > limits.search_left {
+            continue;
+        }
+        if locations.insert(fc_pic) {
+            searched = searched.saturating_add(len);
+        } else {
+            repeated = repeated.saturating_add(len.min(data.len()));
         }
     }
-    false
+    searched > limits.search_left || repeated > limits.repeats_left
 }
 
 fn decode_with_fc_and_prm(
@@ -2208,13 +2393,76 @@ struct Asm<'a, 'l> {
     // for scanning `field_stack` per code unit, which a crafted run of N field
     // markers + N text chars turned into O(N²) work (CPU DoS via the model APIs).
     unseparated: usize,
-    // Per-document inline-picture cache + byte budget. A crafted `.doc` can point
-    // many picture runs (`0x01`) at the same `fcPic`, so without dedup the same
-    // `Data` payload is rescanned and recopied per run — O(runs × payload). Cache
-    // each `fcPic`'s extraction (scan once) and cap total materialized image bytes
-    // (legit image bytes live once in `Data`, so ≤ ~2×data.len()).
-    img_cache: HashMap<u32, Image>,
-    img_budget: usize,
+    pictures: LegacyPictures,
+}
+
+/// The inline pictures of a document. Many runs can show the picture at one place of the
+/// `Data` stream, so it is extracted once, and copies after the first are limited like
+/// those of a `.docx`.
+#[derive(Default)]
+struct LegacyPictures {
+    by_location: HashMap<u32, LegacyPicture>,
+    /// Bytes that may still be searched for pictures. Real pictures do not overlap, so
+    /// together they are no longer than the stream.
+    search_left: usize,
+    /// Bytes that further copies may still take, out of [`repeat_limits`].
+    repeats_left: usize,
+    /// Places where a picture lacks its bytes because of a limit.
+    omitted: usize,
+}
+
+struct LegacyPicture {
+    image: Image,
+    shown: bool,
+    /// It was not searched for because of the limit.
+    skipped: bool,
+}
+
+impl LegacyPictures {
+    fn new(data_len: usize) -> Self {
+        Self {
+            search_left: data_len.saturating_mul(2).saturating_add(1 << 20),
+            repeats_left: repeat_limits().pictures,
+            ..Self::default()
+        }
+    }
+
+    /// The picture at `fc_pic` of the `Data` stream. It has no bytes if there is no
+    /// supported picture or a limit is reached.
+    fn get(&mut self, data: &[u8], fc_pic: u32) -> Image {
+        let picture = self.by_location.entry(fc_pic).or_insert_with(|| {
+            let len = legacy_picture_len(data, fc_pic);
+            let left = self.search_left.checked_sub(len).filter(|_| len > 0);
+            self.search_left = left.unwrap_or(self.search_left);
+            LegacyPicture {
+                image: left.map_or_else(Image::default, |_| crate::image::extract(data, fc_pic)),
+                shown: false,
+                // A longer one than the whole stream is damaged.
+                skipped: left.is_none() && len > 0 && len <= data.len(),
+            }
+        });
+        let len = picture.image.bytes.as_ref().map_or(0, Vec::len);
+        let left = if picture.shown {
+            self.repeats_left.checked_sub(len)
+        } else {
+            Some(self.repeats_left)
+        };
+        picture.shown = true;
+        if let (Some(left), false) = (left, picture.skipped) {
+            self.repeats_left = left;
+            return picture.image.clone();
+        }
+        self.omitted += 1;
+        let bytes = picture.image.bytes.take();
+        let placeholder = picture.image.clone();
+        picture.image.bytes = bytes;
+        placeholder
+    }
+}
+
+/// The length of the picture data at `fc_pic`, with its header.
+fn legacy_picture_len(data: &[u8], fc_pic: u32) -> usize {
+    crate::util::u32le(data, fc_pic as usize).unwrap_or(0) as usize
 }
 
 #[derive(Default)]
@@ -2387,8 +2635,7 @@ impl<'a, 'l> Asm<'a, 'l> {
             cell_tab_stops: Vec::new(),
             field_stack: Vec::new(),
             unseparated: 0,
-            img_cache: HashMap::new(),
-            img_budget: data.len().saturating_mul(2).saturating_add(1 << 20),
+            pictures: LegacyPictures::new(data.len()),
         }
     }
 
@@ -2527,7 +2774,7 @@ impl<'a, 'l> Asm<'a, 'l> {
             return;
         };
         self.flush_run();
-        let img = self.extract_image(fc_pic);
+        let img = self.pictures.get(self.data, fc_pic);
         self.para_runs.push(Run_ {
             text: String::new(),
             props: CharProps::default(),
@@ -2541,47 +2788,6 @@ impl<'a, 'l> Asm<'a, 'l> {
             bookmark: None,
             note: None,
         });
-    }
-
-    /// Resolve the picture at `fc_pic`, scanning the `Data` stream at most once per
-    /// location (cache) and bounding total materialized image bytes (budget). Once
-    /// the budget is spent, further pictures become metadata-only placeholders — so
-    /// a crafted `.doc` aliasing one payload across many runs stays O(input), not
-    /// O(runs × payload), without dropping images in any real document.
-    fn extract_image(&mut self, fc_pic: u32) -> Image {
-        if !self.img_cache.contains_key(&fc_pic) {
-            // PICF total size (lcb @ fcPic) bounds the scan; charge it before scanning
-            // so even payloads with no recognizable raster cost the budget once.
-            let lcb = crate::util::u32le(self.data, fc_pic as usize).unwrap_or(0) as usize;
-            let img = if lcb == 0 || lcb > self.img_budget {
-                Image::default()
-            } else {
-                self.img_budget = self.img_budget.saturating_sub(lcb);
-                crate::image::extract(self.data, fc_pic)
-            };
-            self.img_cache.insert(fc_pic, img);
-        }
-        // Per-run copy: charge the emitted bytes; over budget ⇒ metadata-only
-        // placeholder (no byte clone) so N references to one payload stay bounded.
-        let n = self
-            .img_cache
-            .get(&fc_pic)
-            .and_then(|i| i.bytes.as_ref())
-            .map_or(0, |b| b.len());
-        if n == 0 || n > self.img_budget {
-            let c = self.img_cache.get(&fc_pic).expect("inserted above");
-            return Image {
-                alt: c.alt.clone(),
-                bytes: None,
-                mime: c.mime.clone(),
-                width_px: c.width_px,
-                height_px: c.height_px,
-                rotation_degrees: c.rotation_degrees,
-                floating_offset_emu: c.floating_offset_emu,
-            };
-        }
-        self.img_budget -= n;
-        self.img_cache.get(&fc_pic).cloned().unwrap_or_default()
     }
 
     /// Append a content code unit to the current run, splitting the run when the
@@ -3354,13 +3560,13 @@ fn discardable_paragraph(para: &Paragraph) -> bool {
 
 /// Aggregate paragraph/table/figure/character counts over a block tree. Shared
 /// with the `.docx` path so both backends report stats identically.
-pub(crate) fn compute_stats(blocks: &[Block]) -> Stats {
+pub(crate) fn compute_stats<'a>(blocks: impl IntoIterator<Item = &'a Block>) -> Stats {
     let mut s = Stats::default();
     count_blocks(blocks, &mut s);
     s
 }
 
-fn count_blocks(blocks: &[Block], s: &mut Stats) {
+fn count_blocks<'a>(blocks: impl IntoIterator<Item = &'a Block>, s: &mut Stats) {
     for b in blocks {
         match b {
             Block::Paragraph(p) => {
@@ -4851,6 +5057,7 @@ mod tests {
             &regions,
             &line_spacing,
             &table_cell_line_spacing,
+            usize::MAX,
         );
         let values = |hints: &RunningSurfaceLineSpacingHints| {
             [
@@ -4949,6 +5156,7 @@ mod tests {
             &regions,
             &line_spacing,
             &table_cell_line_spacing,
+            usize::MAX,
         );
 
         assert_eq!(mapped.len(), 2);
@@ -4990,7 +5198,7 @@ mod tests {
             column_break_offsets: vec![vec![999]],
         });
 
-        let mapped = legacy_running_column_breaks_from_regions(&blocks, &regions);
+        let mapped = legacy_running_column_breaks_from_regions(&blocks, &regions, usize::MAX);
         let values = |hints: &RunningSurfaceColumnBreakHints| {
             [
                 &hints.even_header,
@@ -5020,7 +5228,7 @@ mod tests {
             column_break_offsets: vec![vec![4]],
         }];
 
-        let mapped = legacy_running_column_breaks_from_regions(&blocks, &regions);
+        let mapped = legacy_running_column_breaks_from_regions(&blocks, &regions, usize::MAX);
 
         assert_eq!(mapped.len(), 2);
         for section in mapped {
@@ -5061,7 +5269,8 @@ mod tests {
             table_cell_tab_stops: vec![vec![vec![vec![vec![tab(1_999.0)]]]]],
         });
 
-        let (paragraphs, tables) = legacy_running_tab_stops_from_regions(&blocks, &regions);
+        let (paragraphs, tables) =
+            legacy_running_tab_stops_from_regions(&blocks, &regions, usize::MAX);
         let paragraph_values = |hints: &RunningSurfaceTabStopHints| {
             [
                 &hints.even_header,
@@ -5131,7 +5340,8 @@ mod tests {
             ],
         }];
 
-        let (paragraphs, tables) = legacy_running_tab_stops_from_regions(&blocks, &regions);
+        let (paragraphs, tables) =
+            legacy_running_tab_stops_from_regions(&blocks, &regions, usize::MAX);
         assert_eq!(paragraphs.len(), 2);
         assert_eq!(tables.len(), 2);
         for (paragraph, table) in paragraphs.iter().zip(tables) {
@@ -5238,6 +5448,7 @@ mod tests {
             #[cfg(feature = "docx")]
             running_column_break_regions,
             text_start: _,
+            pictures: _,
         } = build_legacy_region_blocks(&src, &mut numberer, &fib, &plcf_hdd, &[]);
         assert_eq!(pagination_hints.len(), blocks.len());
         assert_eq!(line_spacing_hints.len(), blocks.len());
@@ -5267,7 +5478,7 @@ mod tests {
             assert_eq!(running_tab_regions[0].tab_stops[0][0].position_pt, 36.0);
 
             let (running_tabs, running_table_tabs) =
-                legacy_running_tab_stops_from_regions(&blocks, &running_tab_regions);
+                legacy_running_tab_stops_from_regions(&blocks, &running_tab_regions, usize::MAX);
             assert_eq!(running_tabs.len(), 1);
             assert_eq!(running_tabs[0].header, running_tab_regions[0].tab_stops);
             assert_eq!(running_table_tabs.len(), 1);
@@ -5448,20 +5659,26 @@ mod tests {
         let mut asm = Asm::new(&papx, &chpx, &stsh, &data, &[], &mut numberer);
 
         // Dedup: many runs at the same fcPic scan the Data once (one cache entry).
-        let first = asm.extract_image(0);
+        let first = asm.pictures.get(&data, 0);
         assert!(first.bytes.is_some(), "first extraction finds the PNG");
         for _ in 0..50 {
-            let _ = asm.extract_image(0);
+            let _ = asm.pictures.get(&data, 0);
         }
-        assert_eq!(asm.img_cache.len(), 1, "same fcPic scanned/cached once");
+        assert_eq!(
+            asm.pictures.by_location.len(),
+            1,
+            "same fcPic scanned/cached once"
+        );
 
         // Byte budget bounds total materialized image bytes: once spent, further
         // picture runs become metadata-only placeholders instead of byte copies.
         let img_bytes = first.bytes.as_ref().unwrap().len();
-        asm.img_budget = img_bytes; // room for exactly one more full copy
-        assert!(asm.extract_image(0).bytes.is_some());
-        let over = asm.extract_image(0);
+        asm.pictures.repeats_left = img_bytes; // room for exactly one more full copy
+        assert!(asm.pictures.get(&data, 0).bytes.is_some());
+        assert_eq!(asm.pictures.omitted, 0);
+        let over = asm.pictures.get(&data, 0);
         assert!(over.bytes.is_none(), "over-budget picture is a placeholder");
+        assert_eq!(asm.pictures.omitted, 1);
         assert_eq!(
             over.mime.as_deref(),
             Some("image/png"),

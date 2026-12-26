@@ -260,6 +260,136 @@ pub(crate) fn table_nesting_is_bounded(model: &DocModel) -> bool {
     true
 }
 
+/// How much content the public model may hold more than once. It owns all of its data,
+/// so every section has its own copy of a shared header, and every reference its own copy
+/// of a picture or of the data of a chart. The first copy is always made and does not count.
+#[derive(Clone, Copy)]
+pub(crate) struct RepeatLimits {
+    /// Headers and footers without their pictures and chart data, in units of
+    /// [`crate::util::debug_size`], about a byte each.
+    pub(crate) header_footer: usize,
+    /// Chart data, in the same units.
+    #[cfg(feature = "docx")]
+    pub(crate) charts: usize,
+    /// Picture bytes.
+    pub(crate) pictures: usize,
+}
+
+const REPEAT_LIMITS: RepeatLimits = RepeatLimits {
+    header_footer: 128 << 20,
+    #[cfg(feature = "docx")]
+    charts: 128 << 20,
+    pictures: 512 << 20,
+};
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_REPEAT_LIMITS: std::cell::Cell<RepeatLimits> =
+        const { std::cell::Cell::new(REPEAT_LIMITS) };
+}
+
+pub(crate) fn repeat_limits() -> RepeatLimits {
+    #[cfg(test)]
+    return TEST_REPEAT_LIMITS.get();
+    #[cfg(not(test))]
+    REPEAT_LIMITS
+}
+
+/// A part of some blocks that can hold much more data than the text around it.
+#[cfg_attr(not(feature = "docx"), allow(dead_code))]
+pub(crate) enum LargeContent<'a> {
+    Image(&'a mut Image),
+    Chart(&'a mut Chart),
+    Section(&'a mut SectionSetup),
+}
+
+/// Call `visit` for the images, charts and section breaks in `blocks`, including those in
+/// tables but not those in the headers and footers of section breaks.
+pub(crate) fn for_each_large_mut(blocks: &mut [Block], visit: &mut impl FnMut(LargeContent<'_>)) {
+    for block in blocks {
+        match block {
+            Block::Paragraph(paragraph) => paragraph
+                .runs
+                .iter_mut()
+                .filter_map(|run| run.image.as_mut())
+                .for_each(|image| visit(LargeContent::Image(image))),
+            Block::Image(image) => visit(LargeContent::Image(image)),
+            Block::Chart(chart) => visit(LargeContent::Chart(chart)),
+            Block::SectionBreak(setup) => visit(LargeContent::Section(setup)),
+            Block::Table(table) => {
+                for cell in table.rows.iter_mut().flat_map(|row| &mut row.cells) {
+                    for_each_large_mut(&mut cell.blocks, visit);
+                }
+            }
+            Block::PageBreak => {}
+        }
+    }
+}
+
+/// Call `visit` for every image in `blocks`, including tables but not the headers and
+/// footers of section breaks.
+pub(crate) fn for_each_image_mut(blocks: &mut [Block], visit: &mut impl FnMut(&mut Image)) {
+    for_each_large_mut(blocks, &mut |content| {
+        if let LargeContent::Image(image) = content {
+            visit(image);
+        }
+    });
+}
+
+/// The images, charts and section setups taken out of some blocks, in order.
+///
+/// A reader keeps a second version of some blocks without them, because they are the same
+/// as in the first one, and puts them in when that version is used.
+#[cfg(feature = "docx")]
+pub(crate) struct TakenContent(Vec<Taken>);
+
+#[cfg(feature = "docx")]
+enum Taken {
+    Image(Image),
+    Chart(Chart),
+    Section(Box<SectionSetup>),
+}
+
+#[cfg(feature = "docx")]
+impl TakenContent {
+    pub(crate) fn take(blocks: &mut [Block]) -> Self {
+        use std::mem::take;
+
+        let mut taken = Vec::new();
+        for_each_large_mut(blocks, &mut |content| {
+            taken.push(match content {
+                LargeContent::Image(image) => Taken::Image(take(image)),
+                LargeContent::Chart(chart) => Taken::Chart(take(chart)),
+                LargeContent::Section(setup) => Taken::Section(Box::new(take(setup))),
+            });
+        });
+        Self(taken)
+    }
+
+    /// Put the content into `blocks`, which must be a version of the blocks it is from.
+    pub(crate) fn put(self, blocks: &mut [Block]) {
+        let mut taken = self.0.into_iter();
+        for_each_large_mut(blocks, &mut |content| match (content, taken.next()) {
+            (LargeContent::Image(image), Some(Taken::Image(from))) => *image = from,
+            (LargeContent::Chart(chart), Some(Taken::Chart(from))) => *chart = from,
+            (LargeContent::Section(setup), Some(Taken::Section(from))) => *setup = *from,
+            _ => debug_assert!(false, "not a version of the same blocks"),
+        });
+        debug_assert!(taken.next().is_none(), "not a version of the same blocks");
+    }
+
+    /// Whether content taken from two versions of some blocks can stand in for each other.
+    #[cfg(feature = "render")]
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(&other.0)
+                .all(|(a, b)| std::mem::discriminant(a) == std::mem::discriminant(b))
+    }
+}
+
 /// Document-level metadata.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DocMeta {
