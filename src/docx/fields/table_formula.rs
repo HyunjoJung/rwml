@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
@@ -35,6 +35,31 @@ use super::{
 
 type Xml<'a> = Reader<&'a [u8]>;
 
+/// Most table cells one formula may read. A row counts as a cell too, and so does
+/// every 64 bytes of a cell's text, so the count follows the time spent.
+const MAX_FORMULA_CELLS: usize = 1 << 20;
+
+/// Most table cells all formulas of a document may read together.
+const MAX_DOCUMENT_FORMULA_CELLS: usize = 1 << 24;
+
+/// Table cells the formulas of one document may still read. A formula that needs
+/// more has no computed result, so it keeps its cached one and is reported as
+/// unsupported.
+pub(crate) struct FormulaCellBudget(Cell<usize>);
+
+#[cfg(test)]
+impl FormulaCellBudget {
+    pub(crate) fn with_cells(cells: usize) -> Self {
+        Self(Cell::new(cells))
+    }
+}
+
+impl Default for FormulaCellBudget {
+    fn default() -> Self {
+        Self(Cell::new(MAX_DOCUMENT_FORMULA_CELLS))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TableFormulaContext {
     results: Vec<Option<String>>,
@@ -54,6 +79,7 @@ struct SourceFieldCtx<'a> {
     sections: &'a SectionContext,
     legacy_forms: &'a LegacyFormContext,
     properties: FieldDocumentProperties<'a>,
+    cell_budget: &'a FormulaCellBudget,
     sequence_counters: HashMap<String, i64>,
     autonum_counter: i64,
     listnum_counter: i64,
@@ -71,6 +97,7 @@ impl<'a> SourceFieldCtx<'a> {
         sections: &'a SectionContext,
         legacy_forms: &'a LegacyFormContext,
         properties: FieldDocumentProperties<'a>,
+        cell_budget: &'a FormulaCellBudget,
     ) -> Self {
         Self {
             document_bookmarks,
@@ -78,6 +105,7 @@ impl<'a> SourceFieldCtx<'a> {
             sections,
             legacy_forms,
             properties,
+            cell_budget,
             sequence_counters: HashMap::new(),
             autonum_counter: 0,
             listnum_counter: 0,
@@ -94,6 +122,15 @@ impl<'a> SourceFieldCtx<'a> {
 pub(crate) fn table_formula_context(
     xml: &str,
     document_bookmarks: &HashMap<String, String>,
+) -> TableFormulaContext {
+    table_formula_context_within(xml, document_bookmarks, &FormulaCellBudget::default())
+}
+
+#[cfg(test)]
+pub(crate) fn table_formula_context_within(
+    xml: &str,
+    document_bookmarks: &HashMap<String, String>,
+    cell_budget: &FormulaCellBudget,
 ) -> TableFormulaContext {
     let core_properties = crate::CoreProperties::default();
     let empty_properties = HashMap::new();
@@ -112,6 +149,7 @@ pub(crate) fn table_formula_context(
             file_size_bytes: None,
         },
         false,
+        cell_budget,
     )
 }
 
@@ -122,6 +160,7 @@ pub(crate) fn table_formula_context_with_properties(
     sections: &SectionContext,
     properties: FieldDocumentProperties<'_>,
     preserve_legacy_form_cache: bool,
+    cell_budget: &FormulaCellBudget,
 ) -> TableFormulaContext {
     let legacy_forms = legacy_form_context(xml, preserve_legacy_form_cache);
     let mut r = Reader::from_str(xml);
@@ -133,6 +172,7 @@ pub(crate) fn table_formula_context_with_properties(
         sections,
         &legacy_forms,
         properties,
+        cell_budget,
     );
     let mut xml_depth = 0usize;
     let mut alternate_content_stack = Vec::new();
@@ -328,8 +368,10 @@ fn read_table_formula_table(r: &mut Xml<'_>, ctx: &mut SourceFieldCtx<'_>) -> Ve
                 instruction,
                 cached_result,
             } => {
-                let result = if !has_spans || span_safe_formula(&instruction, &rows, row, col) {
-                    computed_table_formula_result(&instruction, &rows, row, col)
+                let result = if !has_spans
+                    || span_safe_formula(&instruction, &rows, row, col, ctx.cell_budget)
+                {
+                    computed_table_formula_result(&instruction, &rows, row, col, ctx.cell_budget)
                 } else {
                     None
                 };
@@ -1255,33 +1297,63 @@ fn is_formula_instruction(instruction: Option<&str>) -> bool {
 /// Results already computed for sub-expressions of one formula in one cell. The
 /// evaluator tries several readings of the same argument text (`IF`, aggregate call,
 /// plain expression), so without this a failing nested call costs exponential time.
-#[derive(Default)]
-struct TableFormulaMemo {
+struct TableFormulaMemo<'a> {
     resolved: RefCell<HashMap<String, ResolvedTableFormula>>,
     values: RefCell<HashMap<String, Option<f64>>>,
     span_safe: RefCell<HashMap<String, bool>>,
     /// Sub-expressions being evaluated right now. Every recursion of the evaluator
     /// enters one more, at most one per parenthesis.
     depth: Cell<usize>,
-    /// Some sub-expression nested past [`MAX_FIELD_EXPRESSION_DEPTH`]. Its other
-    /// readings may still produce a value, so callers must discard the whole result.
-    /// The evaluator stops trying them, which would take cubic time.
-    too_deep: Cell<bool>,
+    /// Cells this formula may still read, out of [`MAX_FORMULA_CELLS`].
+    cells_left: Cell<usize>,
+    document_cells: &'a FormulaCellBudget,
+    /// Some sub-expression nested past [`MAX_FIELD_EXPRESSION_DEPTH`] or needed more
+    /// cells than allowed. Its other readings may still produce a value, so callers
+    /// must discard the whole result. The evaluator stops trying them, which would
+    /// take cubic time.
+    over_limit: Cell<bool>,
 }
 
-impl TableFormulaMemo {
+impl<'a> TableFormulaMemo<'a> {
+    fn new(document_cells: &'a FormulaCellBudget) -> Self {
+        Self {
+            resolved: RefCell::default(),
+            values: RefCell::default(),
+            span_safe: RefCell::default(),
+            depth: Cell::new(0),
+            cells_left: Cell::new(MAX_FORMULA_CELLS),
+            document_cells,
+            over_limit: Cell::new(false),
+        }
+    }
+
     /// Run `evaluate` one level deeper, or return `None` past the limit.
     fn nested<T>(&self, evaluate: impl FnOnce() -> T) -> Option<T> {
         let depth = self.depth.get();
         // The whole expression is one level itself, outside any parenthesis.
         if depth > MAX_FIELD_EXPRESSION_DEPTH {
-            self.too_deep.set(true);
+            self.over_limit.set(true);
             return None;
         }
         self.depth.set(depth + 1);
         let result = evaluate();
         self.depth.set(depth);
         Some(result)
+    }
+
+    /// Account for `cells` before reading them, or return `None` past the limit.
+    fn read_cells(&self, cells: usize) -> Option<()> {
+        let formula = self.cells_left.get().checked_sub(cells);
+        let document = self.document_cells.0.get().checked_sub(cells);
+        let (Some(formula), Some(document)) = (formula, document) else {
+            self.over_limit.set(true);
+            return None;
+        };
+        self.cells_left.set(formula);
+        self.document_cells.0.set(document);
+        #[cfg(test)]
+        crate::util::work::add(crate::util::work::Work::FormulaCells, cells);
+        Some(())
     }
 }
 
@@ -1290,18 +1362,19 @@ fn computed_table_formula_result(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
+    cell_budget: &FormulaCellBudget,
 ) -> Option<String> {
     let spec = formula_instruction(instruction)?;
     if spec.expression.is_empty() || spec.expression.contains(['\\', '"']) {
         return None;
     }
-    let memo = &TableFormulaMemo::default();
+    let memo = &TableFormulaMemo::new(cell_budget);
     let ResolvedTableFormula::Changed(expression) =
         resolved_table_formula_expression(&spec.expression, rows, row, col, memo)
     else {
         return None;
     };
-    if memo.too_deep.get() {
+    if memo.over_limit.get() {
         return None;
     }
     let mut parser = FormulaParser::new(&expression, None);
@@ -1333,7 +1406,7 @@ pub(crate) fn computed_span_free_table_formula_result(
         })
         .collect::<Vec<_>>();
     cells.get_mut(row)?.get_mut(col)?.contains_formula = true;
-    computed_table_formula_result(instruction, &cells, row, col)
+    computed_table_formula_result(instruction, &cells, row, col, &FormulaCellBudget::default())
 }
 
 fn span_safe_formula(
@@ -1341,16 +1414,15 @@ fn span_safe_formula(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
+    cell_budget: &FormulaCellBudget,
 ) -> bool {
-    if !table_formula_row_is_span_free(rows, row) {
-        return false;
-    }
     let Some(spec) = formula_instruction(instruction) else {
         return false;
     };
-    let memo = &TableFormulaMemo::default();
-    table_formula_expression_is_span_safe(&spec.expression, rows, row, col, memo)
-        && !memo.too_deep.get()
+    let memo = &TableFormulaMemo::new(cell_budget);
+    table_formula_row_is_span_free(rows, row, memo)
+        && table_formula_expression_is_span_safe(&spec.expression, rows, row, col, memo)
+        && !memo.over_limit.get()
 }
 
 fn table_formula_expression_is_span_safe(
@@ -1358,7 +1430,7 @@ fn table_formula_expression_is_span_safe(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
-    memo: &TableFormulaMemo,
+    memo: &TableFormulaMemo<'_>,
 ) -> bool {
     if let Some(known) = memo.span_safe.borrow().get(expression) {
         return *known;
@@ -1377,16 +1449,18 @@ fn table_formula_expression_is_span_safe_uncached(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
-    memo: &TableFormulaMemo,
+    memo: &TableFormulaMemo<'_>,
 ) -> bool {
     let chars: Vec<_> = expression.chars().collect();
     let mut pos = 0usize;
     while pos < chars.len() {
-        if memo.too_deep.get() {
+        if memo.over_limit.get() {
             return false;
         }
         if let Some((end, target_row, target_col)) = table_formula_cell_reference_at(&chars, pos) {
-            if !table_formula_cell_reference_is_span_safe(rows, row, col, target_row, target_col) {
+            if !table_formula_cell_reference_is_span_safe(
+                rows, row, col, target_row, target_col, memo,
+            ) {
                 return false;
             }
             pos = end;
@@ -1444,7 +1518,7 @@ fn table_formula_if_expression_is_span_safe(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
-    memo: &TableFormulaMemo,
+    memo: &TableFormulaMemo<'_>,
 ) -> Option<bool> {
     let arguments = table_formula_top_level_argument_expressions(expression)?;
     if arguments.len() != 3 {
@@ -1470,14 +1544,17 @@ fn table_formula_cell_reference_is_span_safe(
     col: usize,
     target_row: usize,
     target_col: usize,
+    memo: &TableFormulaMemo<'_>,
 ) -> bool {
-    !(target_row == row && target_col == col) && table_formula_row_is_span_free(rows, target_row)
+    !(target_row == row && target_col == col)
+        && table_formula_row_is_span_free(rows, target_row, memo)
 }
 
 fn table_formula_argument_is_span_safe(
     argument: TableFormulaArgument,
     rows: &[Vec<TableFormulaCell>],
     row: usize,
+    memo: &TableFormulaMemo<'_>,
 ) -> bool {
     match argument {
         TableFormulaArgument::Direction(
@@ -1485,37 +1562,47 @@ fn table_formula_argument_is_span_safe(
         )
         | TableFormulaArgument::CurrentRow => true,
         TableFormulaArgument::Direction(TableFormulaDirection::Above) => {
-            table_formula_rows_above_are_span_free(rows, row)
+            table_formula_rows_above_are_span_free(rows, row, memo)
         }
         TableFormulaArgument::Direction(TableFormulaDirection::Below) => {
-            table_formula_rows_below_until_formula_are_span_free(rows, row)
+            table_formula_rows_below_until_formula_are_span_free(rows, row, memo)
         }
         TableFormulaArgument::Range {
             start_row, end_row, ..
-        } => table_formula_rows_are_span_free(rows, start_row, end_row),
+        } => table_formula_rows_are_span_free(rows, start_row, end_row, memo),
         TableFormulaArgument::CurrentColumn => false,
     }
 }
 
-fn table_formula_row_is_span_free(rows: &[Vec<TableFormulaCell>], row: usize) -> bool {
-    table_formula_rows_are_span_free(rows, row, row)
+fn table_formula_row_is_span_free(
+    rows: &[Vec<TableFormulaCell>],
+    row: usize,
+    memo: &TableFormulaMemo<'_>,
+) -> bool {
+    table_formula_rows_are_span_free(rows, row, row, memo)
 }
 
 fn table_formula_rows_are_span_free(
     rows: &[Vec<TableFormulaCell>],
     start_row: usize,
     end_row: usize,
+    memo: &TableFormulaMemo<'_>,
 ) -> bool {
     rows.get(start_row..=end_row).is_some_and(|table_rows| {
-        table_rows
-            .iter()
-            .all(|table_row| !table_row.iter().any(|cell| cell.has_span))
+        table_rows.iter().all(|table_row| {
+            memo.read_cells(1 + table_row.len()).is_some()
+                && !table_row.iter().any(|cell| cell.has_span)
+        })
     })
 }
 
-fn table_formula_rows_above_are_span_free(rows: &[Vec<TableFormulaCell>], row: usize) -> bool {
+fn table_formula_rows_above_are_span_free(
+    rows: &[Vec<TableFormulaCell>],
+    row: usize,
+    memo: &TableFormulaMemo<'_>,
+) -> bool {
     match row.checked_sub(1) {
-        Some(end_row) => table_formula_directional_rows_are_span_free(rows, 0, end_row),
+        Some(end_row) => table_formula_directional_rows_are_span_free(rows, 0, end_row, memo),
         None => true,
     }
 }
@@ -1523,6 +1610,7 @@ fn table_formula_rows_above_are_span_free(rows: &[Vec<TableFormulaCell>], row: u
 fn table_formula_rows_below_until_formula_are_span_free(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
+    memo: &TableFormulaMemo<'_>,
 ) -> bool {
     let Some(start_row) = row.checked_add(1) else {
         return false;
@@ -1531,6 +1619,9 @@ fn table_formula_rows_below_until_formula_are_span_free(
         return false;
     };
     for table_row in table_rows {
+        if memo.read_cells(1 + table_row.len()).is_none() {
+            return false;
+        }
         if table_formula_row_is_header(table_row) {
             continue;
         }
@@ -1548,10 +1639,13 @@ fn table_formula_directional_rows_are_span_free(
     rows: &[Vec<TableFormulaCell>],
     start_row: usize,
     end_row: usize,
+    memo: &TableFormulaMemo<'_>,
 ) -> bool {
     rows.get(start_row..=end_row).is_some_and(|table_rows| {
         table_rows.iter().all(|table_row| {
-            table_formula_row_is_header(table_row) || !table_row.iter().any(|cell| cell.has_span)
+            memo.read_cells(1 + table_row.len()).is_some()
+                && (table_formula_row_is_header(table_row)
+                    || !table_row.iter().any(|cell| cell.has_span))
         })
     })
 }
@@ -1560,7 +1654,7 @@ fn table_formula_row_is_header(row: &[TableFormulaCell]) -> bool {
     row.iter().any(|cell| cell.is_header_row)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum TableFormulaDirection {
     Left,
     Right,
@@ -1568,7 +1662,7 @@ enum TableFormulaDirection {
     Below,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum TableFormulaArgument {
     Direction(TableFormulaDirection),
     CurrentRow,
@@ -1596,7 +1690,7 @@ fn resolved_table_formula_expression(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
-    memo: &TableFormulaMemo,
+    memo: &TableFormulaMemo<'_>,
 ) -> ResolvedTableFormula {
     if let Some(known) = memo.resolved.borrow().get(expression) {
         return known.clone();
@@ -1615,19 +1709,19 @@ fn resolved_table_formula_expression_uncached(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
-    memo: &TableFormulaMemo,
+    memo: &TableFormulaMemo<'_>,
 ) -> ResolvedTableFormula {
     let chars: Vec<_> = expression.chars().collect();
     let mut output = String::new();
     let mut pos = 0usize;
     let mut changed = false;
     while pos < chars.len() {
-        if memo.too_deep.get() {
+        if memo.over_limit.get() {
             return ResolvedTableFormula::NoValue;
         }
         if let Some((end, target_row, target_col)) = table_formula_cell_reference_at(&chars, pos) {
             let Some(text) =
-                table_formula_direct_cell_value(rows, row, col, target_row, target_col)
+                table_formula_direct_cell_value(rows, row, col, target_row, target_col, memo)
                     .and_then(formula_number_text)
             else {
                 return ResolvedTableFormula::NoValue;
@@ -1710,7 +1804,7 @@ fn computed_table_formula_if_value(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
-    memo: &TableFormulaMemo,
+    memo: &TableFormulaMemo<'_>,
 ) -> Option<f64> {
     let arguments = table_formula_top_level_argument_expressions(expression)?;
     if arguments.len() != 3 {
@@ -1730,7 +1824,7 @@ fn table_formula_expression_value(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
-    memo: &TableFormulaMemo,
+    memo: &TableFormulaMemo<'_>,
 ) -> Option<f64> {
     if let Some(known) = memo.values.borrow().get(expression) {
         return *known;
@@ -1747,11 +1841,11 @@ fn table_formula_expression_value_uncached(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
-    memo: &TableFormulaMemo,
+    memo: &TableFormulaMemo<'_>,
 ) -> Option<f64> {
     let expression =
         resolved_table_formula_expression_or_original(expression, rows, row, col, memo);
-    if memo.too_deep.get() {
+    if memo.over_limit.get() {
         return None;
     }
     let mut parser = FormulaParser::new(&expression, None);
@@ -1763,7 +1857,7 @@ fn resolved_table_formula_expression_or_original(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
-    memo: &TableFormulaMemo,
+    memo: &TableFormulaMemo<'_>,
 ) -> String {
     match resolved_table_formula_expression(expression, rows, row, col, memo) {
         ResolvedTableFormula::Changed(resolved) => resolved,
@@ -1854,7 +1948,7 @@ fn computed_table_formula_call_value(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
-    memo: &TableFormulaMemo,
+    memo: &TableFormulaMemo<'_>,
 ) -> Option<f64> {
     let values = table_formula_call_argument_values(expression, rows, row, col, memo)?;
     if values.is_empty() {
@@ -1868,16 +1962,15 @@ fn table_formula_call_arguments_are_span_safe(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
-    memo: &TableFormulaMemo,
+    memo: &TableFormulaMemo<'_>,
 ) -> Option<bool> {
-    let mut table_arguments = Vec::new();
+    let mut table_arguments = HashSet::new();
     for raw_argument in table_formula_top_level_argument_expressions(expression)? {
         if let Some(argument) = table_formula_argument(raw_argument) {
-            if table_arguments.contains(&argument) {
+            if !table_arguments.insert(argument) {
                 return None;
             }
-            table_arguments.push(argument);
-            if !table_formula_argument_is_span_safe(argument, rows, row) {
+            if !table_formula_argument_is_span_safe(argument, rows, row, memo) {
                 return Some(false);
             }
         } else if !table_formula_expression_is_span_safe(raw_argument, rows, row, col, memo) {
@@ -1892,17 +1985,16 @@ fn table_formula_call_argument_values(
     rows: &[Vec<TableFormulaCell>],
     row: usize,
     col: usize,
-    memo: &TableFormulaMemo,
+    memo: &TableFormulaMemo<'_>,
 ) -> Option<Vec<f64>> {
     let mut values = Vec::new();
-    let mut table_arguments = Vec::new();
+    let mut table_arguments = HashSet::new();
     for raw_argument in table_formula_top_level_argument_expressions(expression)? {
         if let Some(argument) = table_formula_argument(raw_argument) {
-            if table_arguments.contains(&argument) {
+            if !table_arguments.insert(argument) {
                 return None;
             }
-            table_arguments.push(argument);
-            push_table_formula_argument_values(rows, row, col, argument, &mut values)?;
+            push_table_formula_argument_values(rows, row, col, argument, &mut values, memo)?;
         } else {
             let value = table_formula_expression_value(raw_argument, rows, row, col, memo)?;
             if !value.is_finite() {
@@ -2003,27 +2095,30 @@ fn push_table_formula_argument_values(
     col: usize,
     argument: TableFormulaArgument,
     values: &mut Vec<f64>,
+    memo: &TableFormulaMemo<'_>,
 ) -> Option<()> {
     match argument {
         TableFormulaArgument::Direction(TableFormulaDirection::Left) => {
             for cell in rows.get(row)?.get(..col)? {
-                push_table_formula_directional_cell_number(cell, values)?;
+                push_table_formula_directional_cell_number(cell, values, memo)?;
             }
         }
         TableFormulaArgument::Direction(TableFormulaDirection::Right) => {
             for cell in rows.get(row)?.get(col + 1..)? {
-                push_table_formula_directional_cell_number(cell, values)?;
+                push_table_formula_directional_cell_number(cell, values, memo)?;
             }
         }
         TableFormulaArgument::Direction(TableFormulaDirection::Above) => {
             for table_row in rows.get(..row)? {
+                memo.read_cells(1)?;
                 if let Some(cell) = table_row.get(col) {
-                    push_table_formula_directional_cell_number(cell, values)?;
+                    push_table_formula_directional_cell_number(cell, values, memo)?;
                 }
             }
         }
         TableFormulaArgument::Direction(TableFormulaDirection::Below) => {
             for table_row in rows.get(row + 1..)? {
+                memo.read_cells(1 + table_row.len())?;
                 if table_formula_row_is_header(table_row) {
                     continue;
                 }
@@ -2031,22 +2126,23 @@ fn push_table_formula_argument_values(
                     break;
                 }
                 if let Some(cell) = table_row.get(col) {
-                    push_table_formula_directional_cell_number(cell, values)?;
+                    push_table_formula_directional_cell_number(cell, values, memo)?;
                 }
             }
         }
         TableFormulaArgument::CurrentRow => {
             for (cell_index, cell) in rows.get(row)?.iter().enumerate() {
                 if cell_index != col {
-                    push_table_formula_directional_cell_number(cell, values)?;
+                    push_table_formula_directional_cell_number(cell, values, memo)?;
                 }
             }
         }
         TableFormulaArgument::CurrentColumn => {
             for (row_index, table_row) in rows.iter().enumerate() {
+                memo.read_cells(1)?;
                 if row_index != row {
                     if let Some(cell) = table_row.get(col) {
-                        push_table_formula_directional_cell_number(cell, values)?;
+                        push_table_formula_directional_cell_number(cell, values, memo)?;
                     }
                 }
             }
@@ -2057,14 +2153,16 @@ fn push_table_formula_argument_values(
             end_row,
             end_col,
         } => {
-            for row_index in start_row..=end_row {
-                let table_row = rows.get(row_index)?;
-                for col_index in start_col..=end_col {
-                    if row_index == row && col_index == col {
-                        continue;
-                    }
-                    if let Some(cell) = table_row.get(col_index) {
-                        push_table_formula_cell_number(cell, values)?;
+            let table_rows = rows.get(start_row..=end_row)?;
+            for (row_index, table_row) in (start_row..).zip(table_rows) {
+                memo.read_cells(1)?;
+                // A row may be narrower than the range, whose size is only text in the
+                // formula.
+                let row_end = end_col.saturating_add(1).min(table_row.len());
+                let cells = table_row.get(start_col..row_end).unwrap_or_default();
+                for (col_index, cell) in (start_col..).zip(cells) {
+                    if row_index != row || col_index != col {
+                        push_table_formula_cell_number(cell, values, memo)?;
                     }
                 }
             }
@@ -2076,14 +2174,20 @@ fn push_table_formula_argument_values(
 fn push_table_formula_directional_cell_number(
     cell: &TableFormulaCell,
     values: &mut Vec<f64>,
+    memo: &TableFormulaMemo<'_>,
 ) -> Option<()> {
     if cell.is_header_row {
-        return Some(());
+        return memo.read_cells(1);
     }
-    push_table_formula_cell_number(cell, values)
+    push_table_formula_cell_number(cell, values, memo)
 }
 
-fn push_table_formula_cell_number(cell: &TableFormulaCell, values: &mut Vec<f64>) -> Option<()> {
+fn push_table_formula_cell_number(
+    cell: &TableFormulaCell,
+    values: &mut Vec<f64>,
+    memo: &TableFormulaMemo<'_>,
+) -> Option<()> {
+    memo.read_cells(1 + cell.text.len() / 64)?;
     if cell.contains_formula {
         return None;
     }
@@ -2101,6 +2205,7 @@ fn table_formula_direct_cell_value(
     col: usize,
     target_row: usize,
     target_col: usize,
+    memo: &TableFormulaMemo<'_>,
 ) -> Option<f64> {
     if row == target_row && col == target_col {
         return None;
@@ -2109,6 +2214,7 @@ fn table_formula_direct_cell_value(
     if cell.contains_formula {
         return None;
     }
+    memo.read_cells(1 + cell.text.len() / 64)?;
     let value = cell.text.trim().parse::<f64>().ok()?;
     value.is_finite().then_some(value)
 }

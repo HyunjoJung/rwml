@@ -121,12 +121,12 @@ pub(crate) use self::style_ref::{
     style_ref_context_with_properties, supports_style_ref_field_syntax, StyleRefContext,
     StyleRefFieldPosition, StyleRefResolutionSources,
 };
-#[cfg(test)]
-use self::table_formula::table_formula_context;
 pub(crate) use self::table_formula::{
     computed_span_free_table_formula_result, table_formula_context_with_properties,
-    TableFormulaContext,
+    FormulaCellBudget, TableFormulaContext,
 };
+#[cfg(test)]
+use self::table_formula::{table_formula_context, table_formula_context_within};
 #[cfg(test)]
 use self::toc::toc_entries;
 pub(crate) use self::toc::{
@@ -287,10 +287,18 @@ fn include_text_source(instruction: &str) -> Option<String> {
     Some(field_non_empty_non_switch_literal_token(parts.next()?)?.to_string())
 }
 
+/// What opening a part already worked out about the part's own fields.
+#[derive(Clone, Copy)]
+pub(crate) struct ResolvedStory<'a> {
+    pub(crate) toc_entries: &'a [TocEntry],
+    /// Formula results, so that their cells are read, and counted, only once.
+    pub(crate) table_formulas: &'a TableFormulaContext,
+}
+
 pub(crate) fn parse(
     xml: &str,
     styles: &Styles,
-    toc_entries: &[TocEntry],
+    resolved: ResolvedStory<'_>,
     numbering: &Numbering,
     properties: FieldDocumentProperties<'_>,
     preserve_legacy_form_cache: bool,
@@ -298,7 +306,7 @@ pub(crate) fn parse(
     parse_with_note_numbering(
         xml,
         styles,
-        toc_entries,
+        resolved,
         numbering,
         properties,
         preserve_legacy_form_cache,
@@ -309,12 +317,16 @@ pub(crate) fn parse(
 pub(crate) fn parse_with_note_numbering(
     xml: &str,
     styles: &Styles,
-    toc_entries: &[TocEntry],
+    resolved: ResolvedStory<'_>,
     numbering: &Numbering,
     properties: FieldDocumentProperties<'_>,
     preserve_legacy_form_cache: bool,
     note_numbering: NoteNumbering,
 ) -> Vec<Field> {
+    let ResolvedStory {
+        toc_entries,
+        table_formulas,
+    } = resolved;
     let all_bookmark_names = bookmark_names(xml);
     let ref_positions = ref_position_context(xml, numbering);
     let ref_numbers = ref_number_context(xml, numbering);
@@ -345,14 +357,6 @@ pub(crate) fn parse_with_note_numbering(
         preserve_legacy_form_cache,
     );
     let legacy_forms = legacy_form_context(xml, preserve_legacy_form_cache);
-    let table_formulas = table_formula_context_with_properties(
-        xml,
-        &bookmarks,
-        &note_refs,
-        &sections,
-        properties,
-        preserve_legacy_form_cache,
-    );
     let sequence_headings = sequence_heading_context(xml, styles);
     let mut r = Reader::from_str(xml);
     let mut fields = Vec::new();
@@ -483,7 +487,7 @@ pub(crate) fn parse_with_note_numbering(
             sections: &sections,
             style_refs: &style_refs,
             legacy_forms: &legacy_forms,
-            table_formulas: &table_formulas,
+            table_formulas,
             sequence_headings: &sequence_headings,
             toc_entries,
             bookmark_names: &all_bookmark_names,
@@ -2847,8 +2851,8 @@ mod tests {
         supports_merge_control_field_syntax, supports_preserved_document_info_field_syntax,
         supports_prompt_field_syntax, supports_reference_index_marker_syntax,
         supports_revision_number_field_syntax, supports_sequence_field_syntax,
-        supports_toc_entry_field_syntax, table_formula_context, toc_entries, toc_spec,
-        PageNumberFormat, TocEntrySource,
+        supports_toc_entry_field_syntax, table_formula_context, table_formula_context_within,
+        toc_entries, toc_spec, FormulaCellBudget, PageNumberFormat, TocEntrySource,
     };
     use crate::docx::numbering::Numbering;
     use crate::docx::styles::Styles;
@@ -3635,6 +3639,108 @@ mod tests {
                 .as_deref(),
             Some("5")
         );
+    }
+
+    /// A document of one-paragraph cells; a cell text starting with `=` is a formula
+    /// with the stored result `stale`.
+    fn table_document(rows: &[Vec<String>]) -> String {
+        let row = |cells: &Vec<String>| {
+            let cell = |text: &String| {
+                let run = |text: &str| format!("<w:r><w:t>{text}</w:t></w:r>");
+                let content = if text.starts_with('=') {
+                    format!(
+                        r#"<w:fldSimple w:instr="{text}">{}</w:fldSimple>"#,
+                        run("stale")
+                    )
+                } else {
+                    run(text)
+                };
+                format!("<w:tc><w:p>{content}</w:p></w:tc>")
+            };
+            format!(
+                "<w:tr>{}</w:tr>",
+                cells.iter().map(cell).collect::<String>()
+            )
+        };
+        let rows = rows.iter().map(row).collect::<String>();
+        format!("<w:document><w:body><w:tbl>{rows}</w:tbl></w:body></w:document>")
+    }
+
+    fn cells(texts: &[&str]) -> Vec<String> {
+        texts.iter().map(|text| text.to_string()).collect()
+    }
+
+    #[test]
+    fn a_range_reads_only_the_cells_its_rows_have() {
+        use crate::util::work::{during, Work};
+
+        for (range, expected) in [
+            ("A1:B2", Some("7")),
+            ("B1:C2", Some("5")),
+            ("A1:ZZ2", Some("10")),
+            ("A1:R2C40000000000", Some("10")),
+            ("R1C1:R2C40000000000", Some("10")),
+            ("C1:ZZZZZZ2", Some("3")),
+            ("D1:ZZZZZZ2", None),
+            ("A1:ZZZZZZ3", None),
+            ("A1:B9", None),
+        ] {
+            let xml = table_document(&[
+                cells(&["1", "2", "3"]),
+                cells(&["4"]),
+                cells(&["text", &format!("= SUM({range})")]),
+            ]);
+            let (read, context) = during(Work::FormulaCells, || {
+                table_formula_context(&xml, &HashMap::new())
+            });
+            assert_eq!(context.field_result(0).as_deref(), expected, "{range}");
+            assert!(read <= 10, "{range}: {read} cells");
+        }
+    }
+
+    #[test]
+    fn a_formula_over_the_cell_limit_has_no_result() {
+        // Overlapping ranges read the same 1000 cells again: 8 fit, 1100 do not.
+        let numbers = vec![vec!["1".to_string(); 1_000]];
+        for (ranges, expected) in [(8, Some("8000")), (1_100, None)] {
+            let sums = vec!["SUM(A1:ALL1)"; ranges].join("+");
+            let mut rows = numbers.clone();
+            rows.push(cells(&[&format!("= {sums}"), "= SUM(A1:B1)"]));
+            let context = table_formula_context(&table_document(&rows), &HashMap::new());
+            assert_eq!(context.field_result(0).as_deref(), expected, "{ranges}");
+            // The formula after it is not affected.
+            assert_eq!(context.field_result(1).as_deref(), Some("2"), "{ranges}");
+        }
+        // Another reading of the same text must not turn the refusal into a value.
+        let mut rows = numbers;
+        let sums = vec!["SUM(A1:ALL1)"; 1_100].join("+");
+        rows.push(cells(&[&format!("= DEFINED({sums})")]));
+        let context = table_formula_context(&table_document(&rows), &HashMap::new());
+        assert_eq!(context.field_result(0), None);
+    }
+
+    #[test]
+    fn formulas_of_a_document_share_one_cell_limit() {
+        // Each `SUM(A1:J1)` reads 11: the row and its ten cells.
+        let xml = table_document(&[
+            vec!["1".to_string(); 10],
+            cells(&[
+                "= SUM(A1:J1)",
+                "= SUM(A1:J1)",
+                "= SUM(A1:J1)",
+                "= SUM(A1:B1)",
+            ]),
+        ]);
+        let budget = FormulaCellBudget::with_cells(30);
+        let context = table_formula_context_within(&xml, &HashMap::new(), &budget);
+        let results = [0, 1, 2, 3].map(|index| context.field_result(index));
+        assert_eq!(
+            results.each_ref().map(Option::as_deref),
+            [Some("10"), Some("10"), None, None],
+            "a refused formula has used up what it read"
+        );
+        let context = table_formula_context_within(&xml, &HashMap::new(), &budget);
+        assert_eq!(context.field_result(0), None);
     }
 
     #[test]

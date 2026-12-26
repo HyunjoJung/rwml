@@ -44,6 +44,7 @@ mod revisions;
 mod styles;
 mod xml_text;
 
+/// The fields of `xml` on its own. Formulas over table cells get no computed result.
 pub(crate) fn parse_fields(xml: &str) -> Vec<Field> {
     let core_properties = CoreProperties::default();
     let custom_properties = HashMap::new();
@@ -52,7 +53,10 @@ pub(crate) fn parse_fields(xml: &str) -> Vec<Field> {
     fields::parse(
         xml,
         &styles::Styles::default(),
-        &[],
+        fields::ResolvedStory {
+            toc_entries: &[],
+            table_formulas: &fields::TableFormulaContext::default(),
+        },
         &numbering::Numbering::default(),
         fields::FieldDocumentProperties {
             core: &core_properties,
@@ -526,6 +530,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         preserve_legacy_form_cache,
     );
     let legacy_form_context = fields::legacy_form_context(&doc_xml, preserve_legacy_form_cache);
+    let formula_cells = fields::FormulaCellBudget::default();
     let table_formula_context = fields::table_formula_context_with_properties(
         &doc_xml,
         &ref_targets,
@@ -533,6 +538,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         &section_context,
         field_properties,
         preserve_legacy_form_cache,
+        &formula_cells,
     );
     let sequence_heading_context = fields::sequence_heading_context(&doc_xml, &styles);
     let toc_entries = fields::toc_entries_with_properties(
@@ -626,6 +632,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
         numbering: &numbering,
         properties: document_properties,
         preserve_legacy_form_cache,
+        formula_cells: &formula_cells,
     };
     let mut note_part = read_notes(
         &mut zip,
@@ -861,7 +868,10 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     let mut fields = fields::parse_with_note_numbering(
         &doc_xml,
         &styles,
-        &toc_entries,
+        fields::ResolvedStory {
+            toc_entries: &toc_entries,
+            table_formulas: &table_formula_context,
+        },
         &numbering,
         fields::FieldDocumentProperties {
             core: &core_properties,
@@ -1201,6 +1211,8 @@ struct PartParseEnv<'a> {
     numbering: &'a numbering::Numbering,
     properties: DocumentPropertyRefs<'a>,
     preserve_legacy_form_cache: bool,
+    /// Shared by all parts, because the limit is one per document.
+    formula_cells: &'a fields::FormulaCellBudget,
 }
 
 fn read_headers_footers(
@@ -1739,6 +1751,7 @@ fn read_hf_parts(
         numbering,
         properties,
         preserve_legacy_form_cache,
+        formula_cells,
     } = env;
     let mut seen_blocks = std::collections::HashSet::new();
     let mut seen_records = std::collections::HashSet::new();
@@ -1825,6 +1838,7 @@ fn read_hf_parts(
             &section_context,
             field_properties,
             preserve_legacy_form_cache,
+            formula_cells,
         );
         let sequence_heading_context = fields::sequence_heading_context(&xml, styles);
         let toc_entries = fields::toc_entries_with_properties(
@@ -1945,7 +1959,10 @@ fn read_hf_parts(
             field_entries.extend(fields::parse(
                 &xml,
                 styles,
-                &toc_entries,
+                fields::ResolvedStory {
+                    toc_entries: &toc_entries,
+                    table_formulas: &table_formula_context,
+                },
                 numbering,
                 fields::FieldDocumentProperties {
                     core: properties.core,
@@ -2184,6 +2201,7 @@ fn read_notes(
         numbering,
         properties,
         preserve_legacy_form_cache,
+        formula_cells,
     } = env;
     let Some(xml) = content_parts.optional(zip, name) else {
         return NotePartRead::default();
@@ -2243,6 +2261,7 @@ fn read_notes(
         &section_context,
         field_properties,
         preserve_legacy_form_cache,
+        formula_cells,
     );
     let sequence_heading_context = fields::sequence_heading_context(&xml, styles);
     let toc_entries = fields::toc_entries_with_properties(
@@ -2350,7 +2369,10 @@ fn read_notes(
     let fields = fields::parse(
         &xml,
         styles,
-        &toc_entries,
+        fields::ResolvedStory {
+            toc_entries: &toc_entries,
+            table_formulas: &table_formula_context,
+        },
         numbering,
         fields::FieldDocumentProperties {
             core: properties.core,

@@ -24,9 +24,11 @@ pub(crate) mod work {
     pub(crate) enum Work {
         /// Table rows whose width was measured while reading tables.
         MeasuredRows,
+        /// Cells counted against the table formula limits.
+        FormulaCells,
     }
 
-    const KINDS: usize = 1;
+    const KINDS: usize = 2;
 
     thread_local! {
         static DONE: [Cell<usize>; KINDS] = const { [const { Cell::new(0) }; KINDS] };
