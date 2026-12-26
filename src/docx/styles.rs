@@ -1317,7 +1317,7 @@ pub(crate) fn parse(xml: &str) -> Styles {
                 let (e, is_start) = match event {
                     Event::Start(e) => (e, true),
                     Event::Empty(e) => (e, false),
-                    _ => unreachable!(),
+                    _ => continue,
                 };
                 let qname = e.name();
                 let name = local(qname.as_ref());

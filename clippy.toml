@@ -1,0 +1,5 @@
+# Allow test-only assertions/unwraps while enforcing panic-free lints on all
+# library, binary, and example production targets.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

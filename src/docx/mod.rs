@@ -1120,11 +1120,85 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
 /// The bundled blank template bytes — a valid package this crate ships and tests.
 const BLANK_DOCX: &[u8] = include_bytes!("../../assets/blank.docx");
 
+impl DocxState {
+    fn empty_fallback() -> Self {
+        Self {
+            model: DocModel::default(),
+            notes: Vec::new(),
+            #[cfg(feature = "render")]
+            render_body: None,
+            #[cfg(feature = "render")]
+            render_notes: None,
+            fresh_conversion_notes: None,
+            note_records: Vec::new(),
+            text_boxes: Vec::new(),
+            floating_shapes: Vec::new(),
+            pagination_hints: Vec::new(),
+            line_spacing_hints: Vec::new(),
+            #[cfg(feature = "render")]
+            note_pagination_hints: Vec::new(),
+            #[cfg(feature = "render")]
+            note_entry_starts: Vec::new(),
+            #[cfg(feature = "render")]
+            note_line_spacing_hints: Vec::new(),
+            #[cfg(feature = "render")]
+            note_table_row_pagination: Vec::new(),
+            #[cfg(feature = "render")]
+            note_table_cell_pagination: Vec::new(),
+            #[cfg(feature = "render")]
+            note_table_cell_line_spacing: Vec::new(),
+            #[cfg(feature = "render")]
+            note_table_nested_pagination: Vec::new(),
+            #[cfg(feature = "render")]
+            note_tab_stops: Vec::new(),
+            #[cfg(feature = "render")]
+            note_table_cell_tab_stops: Vec::new(),
+            running_line_spacing_hints: Vec::new(),
+            running_pagination_hints: Vec::new(),
+            running_tab_stops: Vec::new(),
+            running_table_cell_tab_stops: Vec::new(),
+            running_table_layout_hints: Vec::new(),
+            running_column_break_offsets: Vec::new(),
+            running_surface_parts: Vec::new(),
+            running_surface_distances: Vec::new(),
+            tab_stops: Vec::new(),
+            column_break_offsets: Vec::new(),
+            table_cell_column_break_offsets: Vec::new(),
+            section_column_gap_pt: Vec::new(),
+            section_column_layouts: Vec::new(),
+            section_column_separators: Vec::new(),
+            section_column_rtl: Vec::new(),
+            final_section_column_gap_pt: None,
+            final_section_column_layout: None,
+            final_section_column_separator: false,
+            final_section_column_rtl: false,
+            table_row_pagination: Vec::new(),
+            table_cell_pagination: Vec::new(),
+            table_cell_line_spacing: Vec::new(),
+            table_nested_pagination: Vec::new(),
+            table_cell_tab_stops: Vec::new(),
+            #[cfg(feature = "render")]
+            default_tab_stop_pt: None,
+            header_footers: Vec::new(),
+            core_properties: CoreProperties::default(),
+            text: String::new(),
+            main_text: String::new(),
+            header_footer_text: String::new(),
+            package: crate::opc::Package::empty(),
+            source_size_bytes: 0,
+            part_warnings: Vec::new(),
+            comments: Vec::new(),
+            fields: Vec::new(),
+            revisions: Vec::new(),
+        }
+    }
+}
+
 /// A blank `.docx` state from the bundled template — backs [`crate::Document::new`].
-/// Cannot fail in practice (a corrupt asset is caught by `new_from_template`); see
-/// [`try_blank`] for the non-panicking variant.
+/// Falls back to an empty non-editable state if the bundled asset cannot be opened;
+/// see [`try_blank`] for the fallible variant.
 pub(crate) fn blank() -> DocxState {
-    open(BLANK_DOCX).expect("bundled assets/blank.docx is a valid package")
+    open(BLANK_DOCX).unwrap_or_else(|_| DocxState::empty_fallback())
 }
 
 /// Fallible blank-template open — backs [`crate::Document::try_new`].

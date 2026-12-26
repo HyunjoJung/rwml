@@ -614,7 +614,7 @@ impl BlockPaginationMetricAccumulator {
                 self.line_heights.push(height);
                 self.line_fit_heights.push(line.fit_height());
             }
-            FlowItem::BlockStart { .. } => unreachable!("block span excludes next anchor"),
+            FlowItem::BlockStart { .. } => self.is_paragraph = false,
             FlowItem::TopBottomBand { .. } => {}
             FlowItem::PaginationBoundary
             | FlowItem::Row(_)
@@ -2043,9 +2043,9 @@ fn paginate_with_state(
                 .get(paragraph_index)
                 .is_some_and(|paragraph| paragraph.item_range.start == item_index)
         }));
-        let context = plan
-            .item_context(item_index)
-            .expect("pagination plan keeps item contexts aligned");
+        let Some(context) = plan.item_context(item_index) else {
+            continue;
+        };
         active_track.synchronize(context);
         let active_geom = active_track.geom;
         if let (Some(paragraph_index), Some(cx)) = (paragraph_index, fragment_text.as_deref_mut()) {

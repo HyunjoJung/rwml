@@ -1,4 +1,5 @@
 #![cfg(feature = "render")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use rwml::{DocBuilder, Error};
 use skrifa::MetadataProvider;

@@ -2,6 +2,7 @@
 
 //! REF numeric-picture (`\#`), lock-result (`\!`), and non-numeric-`\*` pin
 //! coverage, driven end-to-end through the public `Document::open(..)` API.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Write;
 

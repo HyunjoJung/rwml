@@ -1,17 +1,37 @@
 version: 2
 updates:
   - package-ecosystem: "cargo"
-    directory: "/"
+    directories:
+      - "/"
+      - "/bindings/wasm"
+      - "/fuzz"
+      - "/rwml-fonts"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    groups:
+      synchronized-cargo-locks:
+        group-by: dependency-name
     ignore:
       - dependency-name: "quick-xml"
         update-types:
           - "version-update:semver-minor"
+      # uuid 1.27+ (pulled in via cfb) requires Rust 1.89; the core MSRV is Rust 1.88.
+      - dependency-name: "uuid"
+        versions: [">=1.27"]
+      # zip 9.8+ requires Rust 1.89; the core MSRV is Rust 1.88.
+      - dependency-name: "zip"
+        versions: [">=9.8"]
+      # parlance 0.1.2+ (pulled in via parley) requires Rust 1.96; the render MSRV is Rust 1.92.
+      - dependency-name: "parlance"
+        versions: [">=0.1.2"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # This action's ref is the Rust compiler version, not an action runtime
+      # version. MSRV changes are deliberate and validated separately.
+      - dependency-name: "dtolnay/rust-toolchain"

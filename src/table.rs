@@ -174,13 +174,16 @@ fn positive_border(
     if style == 0 {
         return LegacyBorderState::Inherit;
     }
-    if effects != 0 || size > MAX_BORDER_SIZE_EIGHTHS || supported_border_style(style).is_none() {
+    if effects != 0 || size > MAX_BORDER_SIZE_EIGHTHS {
         return LegacyBorderState::Unsupported;
     }
+    let Some(style) = supported_border_style(style) else {
+        return LegacyBorderState::Unsupported;
+    };
     LegacyBorderState::Positive(LegacyBorder {
         color,
         size_eighths: u16::from(size.max(2)),
-        style: supported_border_style(style).expect("checked supported style"),
+        style,
     })
 }
 
@@ -540,8 +543,11 @@ pub(crate) fn build_with_direction(rows: Vec<RowBuild>, bidi_visual: bool) -> Ta
                     let cell = cells.next().unwrap_or_default();
                     let g = def.tcgrf.get(k).copied().unwrap_or(0);
                     let (left, right) = (def.rgdxa[k], def.rgdxa[k + 1]);
-                    if g & F_MERGED != 0 && !out.is_empty() {
-                        let last = out.last_mut().expect("non-empty");
+                    if let Some(last) = if g & F_MERGED != 0 {
+                        out.last_mut()
+                    } else {
+                        None
+                    } {
                         last.colspan = (col_of(right).saturating_sub(last.col)).max(1) as u16;
                         last.blocks.extend(cell.blocks);
                         last.pagination.extend(cell.pagination);

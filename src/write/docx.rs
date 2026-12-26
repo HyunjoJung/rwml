@@ -2270,38 +2270,39 @@ impl Ctx {
         let chart_id = self.chart_id;
         self.drawing_id += 1;
         let drawing_id = self.drawing_id;
-        let (target, rel_type, graphic_tag, graphic_uri) = if is_chart_ex_kind(chart.kind) {
-            let target = format!("charts/chartEx{chart_id}.xml");
-            self.chart_parts.push((
-                format!("word/{target}"),
-                CT_CHART_EX,
-                chart_ex_xml(chart, chart_id).into_bytes(),
-            ));
-            (target, REL_CHART_EX, "cx:chart", CX_NS)
-        } else {
-            let target = format!("charts/chart{chart_id}.xml");
-            let workbook_name = format!("Microsoft_Excel_Worksheet{chart_id}.xlsx");
-            let workbook_rid = "rId1".to_string();
-            self.chart_rels.push((
-                format!("word/charts/_rels/chart{chart_id}.xml.rels"),
-                vec![Rel {
-                    id: workbook_rid.clone(),
-                    rel_type: REL_PACKAGE.to_string(),
-                    target: format!("../embeddings/{workbook_name}"),
-                    external: false,
-                }],
-            ));
-            self.embedded_workbooks.push((
-                format!("word/embeddings/{workbook_name}"),
-                chart_workbook_xlsx(chart),
-            ));
-            self.chart_parts.push((
-                format!("word/{target}"),
-                CT_CHART,
-                chart_xml(chart, chart_id, Some(&workbook_rid)).into_bytes(),
-            ));
-            (target, REL_CHART, "c:chart", C_NS)
-        };
+        let (target, rel_type, graphic_tag, graphic_uri) =
+            if let Some(layout_id) = chart_ex_layout_id(chart.kind) {
+                let target = format!("charts/chartEx{chart_id}.xml");
+                self.chart_parts.push((
+                    format!("word/{target}"),
+                    CT_CHART_EX,
+                    chart_ex_xml(chart, chart_id, layout_id).into_bytes(),
+                ));
+                (target, REL_CHART_EX, "cx:chart", CX_NS)
+            } else {
+                let target = format!("charts/chart{chart_id}.xml");
+                let workbook_name = format!("Microsoft_Excel_Worksheet{chart_id}.xlsx");
+                let workbook_rid = "rId1".to_string();
+                self.chart_rels.push((
+                    format!("word/charts/_rels/chart{chart_id}.xml.rels"),
+                    vec![Rel {
+                        id: workbook_rid.clone(),
+                        rel_type: REL_PACKAGE.to_string(),
+                        target: format!("../embeddings/{workbook_name}"),
+                        external: false,
+                    }],
+                ));
+                self.embedded_workbooks.push((
+                    format!("word/embeddings/{workbook_name}"),
+                    chart_workbook_xlsx(chart),
+                ));
+                self.chart_parts.push((
+                    format!("word/{target}"),
+                    CT_CHART,
+                    chart_xml(chart, chart_id, Some(&workbook_rid)).into_bytes(),
+                ));
+                (target, REL_CHART, "c:chart", C_NS)
+            };
         let rid = if let Some(rels) = part_rels {
             add_part_rel(rels, rel_type, &target, false)
         } else {
@@ -4017,27 +4018,15 @@ fn chart_workbook_xlsx(chart: &Chart) -> Vec<u8> {
     pkg.try_into_zip().unwrap_or_default()
 }
 
-fn is_chart_ex_kind(kind: ChartKind) -> bool {
-    matches!(
-        kind,
-        ChartKind::Waterfall
-            | ChartKind::Treemap
-            | ChartKind::Sunburst
-            | ChartKind::Histogram
-            | ChartKind::BoxWhisker
-            | ChartKind::Funnel
-    )
-}
-
-fn chart_ex_layout_id(kind: ChartKind) -> &'static str {
+fn chart_ex_layout_id(kind: ChartKind) -> Option<&'static str> {
     match kind {
-        ChartKind::Waterfall => "waterfall",
-        ChartKind::Treemap => "treemap",
-        ChartKind::Sunburst => "sunburst",
-        ChartKind::Histogram => "histogram",
-        ChartKind::BoxWhisker => "boxWhisker",
-        ChartKind::Funnel => "funnel",
-        _ => unreachable!("non-chartEx kind routed to chartEx writer"),
+        ChartKind::Waterfall => Some("waterfall"),
+        ChartKind::Treemap => Some("treemap"),
+        ChartKind::Sunburst => Some("sunburst"),
+        ChartKind::Histogram => Some("histogram"),
+        ChartKind::BoxWhisker => Some("boxWhisker"),
+        ChartKind::Funnel => Some("funnel"),
+        _ => None,
     }
 }
 
@@ -4428,7 +4417,7 @@ fn chart_xml(chart: &Chart, chart_id: u32, workbook_rid: Option<&str>) -> String
         | ChartKind::Sunburst
         | ChartKind::Histogram
         | ChartKind::BoxWhisker
-        | ChartKind::Funnel => unreachable!("chartEx kind routed to chartEx writer"),
+        | ChartKind::Funnel => {}
     }
     match chart.kind {
         ChartKind::Pie
@@ -4438,7 +4427,13 @@ fn chart_xml(chart: &Chart, chart_id: u32, workbook_rid: Option<&str>) -> String
         | ChartKind::PieOfPie
         | ChartKind::BarOfPie
         | ChartKind::Doughnut
-        | ChartKind::ExplodedDoughnut => {}
+        | ChartKind::ExplodedDoughnut
+        | ChartKind::Waterfall
+        | ChartKind::Treemap
+        | ChartKind::Sunburst
+        | ChartKind::Histogram
+        | ChartKind::BoxWhisker
+        | ChartKind::Funnel => {}
         ChartKind::Scatter
         | ChartKind::ScatterMarkers
         | ChartKind::ScatterLines
@@ -4454,12 +4449,6 @@ fn chart_xml(chart: &Chart, chart_id: u32, workbook_rid: Option<&str>) -> String
         | ChartKind::Surface3D => {
             write_surface_axes(&mut out, cat_axis_id, val_axis_id, ser_axis_id)
         }
-        ChartKind::Waterfall
-        | ChartKind::Treemap
-        | ChartKind::Sunburst
-        | ChartKind::Histogram
-        | ChartKind::BoxWhisker
-        | ChartKind::Funnel => unreachable!("chartEx kind routed to chartEx writer"),
         _ => write_chart_axes(&mut out, chart.kind, cat_axis_id, val_axis_id),
     }
     out.push_str("</c:plotArea>");
@@ -4480,7 +4469,7 @@ fn chart_xml(chart: &Chart, chart_id: u32, workbook_rid: Option<&str>) -> String
     out
 }
 
-fn chart_ex_xml(chart: &Chart, chart_id: u32) -> String {
+fn chart_ex_xml(chart: &Chart, chart_id: u32, layout_id: &str) -> String {
     let mut out = String::new();
     out.push_str(XML_DECL);
     out.push_str(&format!(
@@ -4495,7 +4484,6 @@ fn chart_ex_xml(chart: &Chart, chart_id: u32) -> String {
         write_chart_ex_title(&mut out, title);
     }
     out.push_str("<cx:plotArea><cx:plotAreaRegion>");
-    let layout_id = chart_ex_layout_id(chart.kind);
     for (index, series) in chart.series.iter().enumerate() {
         let data_id = chart_ex_data_id(chart_id, index);
         out.push_str(&format!(r#"<cx:series layoutId="{layout_id}">"#));
@@ -5071,13 +5059,13 @@ fn write_chart_axes(out: &mut String, kind: ChartKind, cat_axis_id: u32, val_axi
         | ChartKind::Surface
         | ChartKind::Surface3D
         | ChartKind::StockHighLowClose
-        | ChartKind::Stock => ("b", "l"),
-        ChartKind::Waterfall
+        | ChartKind::Stock
+        | ChartKind::Waterfall
         | ChartKind::Treemap
         | ChartKind::Sunburst
         | ChartKind::Histogram
         | ChartKind::BoxWhisker
-        | ChartKind::Funnel => unreachable!("chartEx kind routed to chartEx writer"),
+        | ChartKind::Funnel => ("b", "l"),
     };
     out.push_str(&format!(
         concat!(

@@ -123,6 +123,36 @@ class CiWorkflowTests(unittest.TestCase):
             "cargo install cargo-audit --version 0.22.1 --locked", check_job
         )
         self.assertIn("run: cargo audit", check_job)
+        self.assertIn("EmbarkStudios/cargo-deny-action@", check_job)
+        self.assertIn("arguments: --locked --all-features", check_job)
+
+    def test_ci_workflow_enforces_feature_matrix_clippy_locked_docs_and_package_gate(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        check_job = text[
+            text.index("  check:\n") : text.index("\n  windows-portability:\n")
+        ]
+        wasm_job = text[text.index("  wasm:\n") : text.index("\n  msrv:\n")]
+
+        for expected in [
+            "cargo clippy --all-targets --locked -- -D warnings",
+            "cargo clippy --no-default-features --all-targets --locked -- -D warnings",
+            "cargo clippy --all-targets --all-features --locked -- -D warnings",
+            "cargo clippy --manifest-path rwml-fonts/Cargo.toml --all-targets --offline -- -D warnings",
+            "cargo test --all-targets --locked",
+            "cargo test --all-targets --no-default-features --locked",
+            "cargo test --all-targets --features render --locked",
+            "cargo test --doc --all-features --locked",
+            'RUSTDOCFLAGS: "-D warnings"',
+            "cargo doc --no-deps --all-features --locked",
+            "python3 scripts/check_core_package.py",
+        ]:
+            self.assertIn(expected, check_job)
+
+        self.assertIn("components: clippy", wasm_job)
+        self.assertIn(
+            "cargo clippy --manifest-path bindings/wasm/Cargo.toml --target wasm32-unknown-unknown --locked -- -D warnings",
+            wasm_job,
+        )
 
     def test_ci_workflow_runs_windows_portability_gate(self):
         text = WORKFLOW.read_text(encoding="utf-8")

@@ -1199,9 +1199,10 @@ fn collect_model_field_entries(
                                     active.field.result.push_str(&field.field.result);
                                     continue;
                                 }
-                                out.push(current.take().expect("checked above"));
                             }
-                            current = Some(field);
+                            if let Some(done) = current.replace(field) {
+                                out.push(done);
+                            }
                         }
                         None => {
                             if let Some(done) = current.take() {

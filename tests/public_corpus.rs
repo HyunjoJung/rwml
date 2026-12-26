@@ -11,6 +11,7 @@
 //! the crate's unit tests and by `examples/validate_edit.rs` + `scripts/validate_edit_check.py`
 //! against the larger private corpus; this test keeps the public gate self-contained.
 #![cfg(feature = "docx")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

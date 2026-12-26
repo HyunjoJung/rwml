@@ -4,7 +4,7 @@
 //! `<h1>`–`<h6>`, `<strong>`/`<em>`/`<u>`/`<s>`, `<a href>`, nested `<ol>`/`<ul>`,
 //! and `<table>` with `colspan`/`rowspan`. Hidden (`fVanish`) runs are omitted.
 
-use crate::model::{Align, Block, Cell, DocModel, FieldRole, Paragraph, Run, Table};
+use crate::model::{Align, Block, Cell, DocModel, FieldRole, ParaProps, Paragraph, Run, Table};
 
 pub(crate) fn render(doc: &DocModel) -> String {
     let mut out = String::new();
@@ -15,11 +15,15 @@ pub(crate) fn render(doc: &DocModel) -> String {
             out.push_str("<hr class=\"page-break\">");
         }
         match block {
-            Block::Paragraph(p) if p.props.list.is_some() => {
-                let list = p.props.list.as_ref().expect("list checked");
+            Block::Paragraph(Paragraph {
+                runs,
+                props: ParaProps {
+                    list: Some(list), ..
+                },
+            }) => {
                 adjust_lists(&mut out, &mut stack, list.level as usize, list.ordered);
                 out.push_str("<li>");
-                out.push_str(&render_runs(&p.runs));
+                out.push_str(&render_runs(runs));
                 out.push_str("</li>");
             }
             other => {

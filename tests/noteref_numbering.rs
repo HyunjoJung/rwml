@@ -3,6 +3,7 @@
 //! NOTEREF auto-numbering slices driven end-to-end through the public
 //! `Document::open(..).fields()` API. Covers custom-mark notes (which are not
 //! auto-numbered) and document-level footnote/endnote `numStart`/`numFmt`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Write;
 

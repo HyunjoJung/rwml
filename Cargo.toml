@@ -16,7 +16,35 @@ readme = "README.md"
 authors = ["Hyunjo Jung <mrjung0987@seoultech.ac.kr>"]
 keywords = ["doc", "docx", "msword", "ole2", "parser"]
 categories = ["parser-implementations", "text-processing"]
-exclude = [".github/", "rwml-fonts/"]
+exclude = [
+    ".env",
+    ".env.*",
+    ".github/",
+    "bindings/",
+    "clippy.toml",
+    "corpus/",
+    "deny.toml",
+    "docs/",
+    "examples/wasm-demo/",
+    "fuzz/",
+    "rwml-fonts/",
+    "scripts/",
+    "tests/",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
 
 # Standalone, dependency-light, no workspace inheritance — this crate is meant
 # to be liftable into its own repository / crates.io as-is.

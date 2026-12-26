@@ -301,6 +301,22 @@ pub(crate) struct Package {
 }
 
 impl Package {
+    /// An empty package used only as a non-panicking fallback if the bundled
+    /// blank template cannot be opened.
+    pub(crate) fn empty() -> Self {
+        Self {
+            order: Vec::new(),
+            parts: HashMap::new(),
+            ctypes: ContentTypes::default(),
+            rels: HashMap::new(),
+            rid_next: 1,
+            touched: HashSet::new(),
+            complete: false,
+            meta_lossy: false,
+            ct_rels_injected: false,
+        }
+    }
+
     /// Whether every advertised part was retained on open (see [`Package::complete`]).
     pub(crate) fn is_complete(&self) -> bool {
         self.complete
@@ -698,7 +714,9 @@ impl Package {
         self.touched.insert(name.to_string());
         match entry {
             Part::Xml(t) => Ok(t),
-            Part::Raw(_) => unreachable!("just promoted to Xml"),
+            Part::Raw(_) => Err(Error::Docx(format!(
+                "part {name} could not be promoted to XML"
+            ))),
         }
     }
 

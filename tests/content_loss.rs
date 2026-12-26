@@ -1,5 +1,6 @@
 #![cfg(feature = "docx")]
 //! Content that is present in the document must reach the output, or be reported.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Write;
 
