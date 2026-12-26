@@ -31,6 +31,42 @@ fn fits_below(y: f32, h: f32, geom: Geom) -> bool {
     y + h <= geom.bottom()
 }
 
+/// One item of a group that must share a column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlacedStep {
+    /// How far the item moves the cursor.
+    advance: f32,
+    /// The room the item needs, which a line can have less of than its advance.
+    fit: f32,
+}
+
+impl PlacedStep {
+    fn gap(height: f32) -> Self {
+        Self {
+            advance: height,
+            fit: 0.0,
+        }
+    }
+
+    fn solid(height: f32) -> Self {
+        Self {
+            advance: height,
+            fit: height,
+        }
+    }
+}
+
+/// Whether a group fits in the column below `y`. It moves down one item at a time and
+/// asks [`fits_below`] for each, exactly as placement does, so that a group admitted here
+/// can never break. A sum of the heights rounds differently and could.
+fn group_fits_below(mut y: f32, steps: impl IntoIterator<Item = PlacedStep>, geom: Geom) -> bool {
+    steps.into_iter().all(|step| {
+        let fits = fits_below(y, step.fit, geom);
+        y += step.advance;
+        fits
+    })
+}
+
 /// Break to a fresh page if `h` won't fit the remaining space on a non-empty page.
 fn ensure(pages: &mut Pages, cursor: &mut FlowCursor, h: f32, geom: Geom) {
     if cursor.y + h > geom.bottom() && cursor.column_nonempty {
@@ -201,19 +237,26 @@ impl TableRowFragmentCursor {
 
     fn next_fragment(
         &mut self,
-        available_height: f32,
+        y: f32,
+        geom: Geom,
         on_fresh_track: bool,
     ) -> Option<TableRowFragmentStep> {
         let row = self.remaining.as_ref()?;
-        if row.height <= available_height {
+        if fits_below(y, row.height, geom) {
             return Some(TableRowFragmentStep::Place {
                 row: self.remaining.take()?,
                 has_continuation: false,
             });
         }
-        let remaining_can_hold_fragment = available_height >= first_row_fragment_height(row);
-        if !on_fresh_track && (row.cant_split || !remaining_can_hold_fragment) {
+        let start_height = first_row_fragment_height(row);
+        let start_fits = fits_below(y, start_height, geom);
+        if !on_fresh_track && (row.cant_split || !start_fits) {
             return Some(TableRowFragmentStep::MoveToFreshTrack);
+        }
+        let mut available_height = geom.bottom() - y;
+        if start_fits {
+            // The subtraction can round to one step less than the start that fits.
+            available_height = available_height.max(start_height);
         }
         let row = self.remaining.take()?;
         let (fragment, continuation) = split_row(row, available_height);
@@ -242,8 +285,7 @@ fn place_row(
     let mut first_page = None;
     let mut fragment_cursor = TableRowFragmentCursor::new(row);
     loop {
-        let avail = geom.bottom() - cursor.y;
-        let Some(step) = fragment_cursor.next_fragment(avail, on_fresh) else {
+        let Some(step) = fragment_cursor.next_fragment(cursor.y, geom, on_fresh) else {
             return first_page.unwrap_or_else(|| pages.len().saturating_sub(1));
         };
         match step {
@@ -308,8 +350,8 @@ impl TableContinuationCursor {
     }
 
     /// Move a group of kept rows that is about to start to a fresh track when it
-    /// fits there but not in the remaining space. `following` gives the height
-    /// that a kept last row holds below the table, within the height it is passed.
+    /// fits there but not in the remaining space. `following` gives what a kept
+    /// last row holds below a table that ends at the position it is passed.
     ///
     /// A group too tall for a fresh track is cut to the kept rows alone, then to
     /// the table's headers and the start of its first body row. When not even
@@ -320,7 +362,7 @@ impl TableContinuationCursor {
         pages: &mut Pages,
         cursor: &mut FlowCursor,
         geom: Geom,
-        following: impl Fn(f32) -> Option<f32>,
+        following: impl Fn(f32) -> Option<Vec<PlacedStep>>,
     ) {
         if self.next_row < self.kept_until {
             return;
@@ -339,24 +381,22 @@ impl TableContinuationCursor {
         } else {
             self.repeated_headers.as_slice()
         };
-        // Add heights in placement order, so rounding matches `place_row`.
-        let end_from = |top: f32, headers: &[RowLayout], count: usize| {
-            headers
+        let next_start = |count: usize| {
+            rows.get(count)
+                .map(|row| vec![PlacedStep::solid(row_start_height(row))])
+        };
+        let fits_from = |top: f32, headers: &[RowLayout], (count, below): &(usize, Vec<_>)| {
+            let rows = headers.iter().chain(&rows[..*count]);
+            let steps = rows.map(|row| PlacedStep::solid(row.height));
+            group_fits_below(top, steps.chain(below.iter().copied()), geom)
+        };
+        let whole = next_start(kept).or_else(|| {
+            let rows_end = repeated_headers
                 .iter()
-                .chain(&rows[..count])
-                .fold(top, |y, row| y + row.height)
-        };
-        let next_start = |count: usize| rows.get(count).map_or(0.0, row_start_height);
-        let fits_from = |top: f32, headers: &[RowLayout], (count, below): (usize, f32)| {
-            end_from(top, headers, count) + below <= geom.bottom()
-        };
-        let whole = match rows.get(kept) {
-            Some(row) => row_start_height(row),
-            None => {
-                let rows_end = end_from(geom.top(), repeated_headers, kept);
-                following(geom.bottom() - rows_end).unwrap_or(0.0)
-            }
-        };
+                .chain(rows)
+                .fold(geom.top(), |y, row| y + row.height);
+            following(rows_end)
+        });
         let kept_headers = kept.min(self.header_rows.saturating_sub(self.next_row));
         let starts_table = self.next_row == 0;
         let group = [
@@ -365,8 +405,9 @@ impl TableContinuationCursor {
         ]
         .into_iter()
         .flatten()
-        .find(|group| fits_from(geom.top(), repeated_headers, *group));
-        if group.is_some_and(|group| !fits_from(cursor.y, &[], group)) {
+        .map(|(count, below)| (count, below.unwrap_or_default()))
+        .find(|group| fits_from(geom.top(), repeated_headers, group));
+        if group.is_some_and(|group| !fits_from(cursor.y, &[], &group)) {
             cursor.advance(pages, geom);
             repeat_headers(pages, cursor, repeated_headers);
         }
@@ -411,7 +452,7 @@ fn place_table(
     header_rows: usize,
     geom: Geom,
     held_above: bool,
-    following: impl Fn(f32) -> Option<f32>,
+    following: impl Fn(f32) -> Option<Vec<PlacedStep>>,
 ) -> Option<usize> {
     let mut table = TableContinuationCursor::new(rows, header_rows, geom);
     if held_above {
@@ -684,19 +725,37 @@ struct BlockPaginationMetrics {
     first_line_extent: f32,
     last_line_extent: f32,
     total_height: f32,
+    /// The space above the first line and below the last line or the table.
+    gap_above: f32,
+    gap_below: f32,
     is_paragraph: bool,
     table: Option<TableKeepMetrics>,
 }
 
+impl BlockPaginationMetrics {
+    /// The first `lines` lines of a paragraph as placement adds them.
+    fn line_steps(&self, lines: usize) -> impl Iterator<Item = PlacedStep> + Clone + '_ {
+        let lines = self
+            .line_heights
+            .iter()
+            .zip(&self.line_fit_heights)
+            .take(lines);
+        std::iter::once(PlacedStep::gap(self.gap_above))
+            .chain(lines.map(|(&advance, &fit)| PlacedStep { advance, fit }))
+    }
+}
+
 /// What a table needs directly below a paragraph that is kept with it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct TableKeepMetrics {
-    /// The kept headers plus the start of the row below them.
-    start_height: f32,
-    /// The leading kept rows plus the start of the first row that is not kept.
-    leading_height: f32,
-    /// Every row is kept, so the group continues into the next block.
-    continues_below: bool,
+    /// Heights of the leading kept rows.
+    kept_rows: Vec<f32>,
+    /// How many of them are headers, and the start of the row below those.
+    kept_headers: usize,
+    start_below_headers: Option<f32>,
+    /// The start of the first row that is not kept. Without one the group continues
+    /// into the next block.
+    start_below_kept: Option<f32>,
 }
 
 impl TableKeepMetrics {
@@ -705,15 +764,23 @@ impl TableKeepMetrics {
             return None;
         }
         let kept = kept_row_count(rows);
-        let height_through = |count: usize| {
-            rows[..count].iter().map(|row| row.height).sum::<f32>()
-                + rows.get(count).map_or(0.0, row_start_height)
-        };
+        let kept_headers = kept.min(header_rows);
         Some(Self {
-            start_height: height_through(kept.min(header_rows)),
-            leading_height: height_through(kept),
-            continues_below: kept == rows.len(),
+            kept_rows: rows[..kept].iter().map(|row| row.height).collect(),
+            kept_headers,
+            start_below_headers: rows.get(kept_headers).map(row_start_height),
+            start_below_kept: rows.get(kept).map(row_start_height),
         })
+    }
+
+    /// The first `kept` kept rows and the start of the row below them.
+    fn steps(
+        &self,
+        kept: usize,
+        start: Option<f32>,
+    ) -> impl Iterator<Item = PlacedStep> + Clone + '_ {
+        let rows = self.kept_rows[..kept].iter().copied().chain(start);
+        rows.map(PlacedStep::solid)
     }
 }
 
@@ -723,6 +790,8 @@ struct BlockPaginationMetricAccumulator {
     extent: f32,
     first_line_extent: Option<f32>,
     last_line_extent: f32,
+    gap_above: f32,
+    gap_below: f32,
     is_paragraph: bool,
     table: Option<TableKeepMetrics>,
 }
@@ -735,6 +804,8 @@ impl Default for BlockPaginationMetricAccumulator {
             extent: 0.0,
             first_line_extent: None,
             last_line_extent: 0.0,
+            gap_above: 0.0,
+            gap_below: 0.0,
             is_paragraph: true,
             table: None,
         }
@@ -744,7 +815,15 @@ impl Default for BlockPaginationMetricAccumulator {
 impl BlockPaginationMetricAccumulator {
     fn observe(&mut self, item: &FlowItem) {
         match item {
-            FlowItem::Gap(height) => self.extent += height.max(0.0),
+            FlowItem::Gap(height) => {
+                let height = height.max(0.0);
+                self.extent += height;
+                if self.line_heights.is_empty() && self.table.is_none() {
+                    self.gap_above += height;
+                } else {
+                    self.gap_below += height;
+                }
+            }
             FlowItem::Line(line) => {
                 let height = line.height.max(0.0);
                 let fit_extent = self.extent + line.fit_height();
@@ -785,6 +864,8 @@ impl BlockPaginationMetricAccumulator {
             first_line_extent: self.first_line_extent.unwrap_or(0.0),
             last_line_extent: self.last_line_extent,
             total_height: self.extent,
+            gap_above: self.gap_above,
+            gap_below: self.gap_below,
             is_paragraph: self.is_paragraph && !self.line_heights.is_empty(),
             line_heights: self.line_heights,
             line_fit_heights: self.line_fit_heights,
@@ -1283,7 +1364,6 @@ fn admit_block_start(
     block_projection.record_pending_page(pages.len().saturating_sub(1));
     if let Some(metric) = input.metric {
         if input.pagination.keep_next {
-            let body_height = track.geom.bottom() - track.geom.top();
             let chain = if continues_keep_chain || !metric.is_paragraph {
                 None
             } else {
@@ -1291,7 +1371,8 @@ fn admit_block_start(
                     input.item_index,
                     input.block_metrics,
                     input.columns_by_item,
-                    body_height,
+                    track.geom.top(),
+                    track.geom,
                 )
                 // Below the start of a run too tall to keep, only the paragraph
                 // right above the table stays with it. Any other would break the
@@ -1301,34 +1382,38 @@ fn admit_block_start(
                         .next_start
                         .and_then(|next| input.block_metrics.get(next)?.as_ref())
                         .is_some_and(|next| next.table.is_some());
-                    !continues_loose_chain
-                        || above_table
-                        || matches!(chain, KeepNextChain::Paragraphs(_))
+                    !continues_loose_chain || above_table || !chain.has_table
                 })
             };
             if chain.is_none() && !continues_keep_chain && metric.is_paragraph {
                 block_cursor.next_in_loose_chain = metric.next_start;
             }
-            match chain {
-                Some(KeepNextChain::Paragraphs(height)) => {
-                    move_to_fresh_column_for_required_height(
-                        pages,
-                        &mut track.cursor,
-                        height,
-                        track.geom,
-                        block_exclusions.active_bands(),
-                    );
-                }
-                Some(KeepNextChain::WithTable(height)) => {
+            match &chain {
+                Some(chain) if chain.has_table => {
                     let page_index = pages.len().saturating_sub(1);
                     let bands = block_exclusions.active_bands();
-                    let y = top_bottom_adjusted_y(track.cursor.y, height, page_index, bands, None);
+                    let y = top_bottom_adjusted_y(
+                        track.cursor.y,
+                        chain.height,
+                        page_index,
+                        bands,
+                        None,
+                    );
                     // The group fits an empty column, so one move is enough.
-                    if y + height <= track.geom.bottom() + f32::EPSILON {
+                    if group_fits_below(y, chain.steps.iter().copied(), track.geom) {
                         track.cursor.y = y;
                     } else if track.cursor.column_nonempty {
                         track.cursor.advance(pages, track.geom);
                     }
+                }
+                Some(chain) => {
+                    move_to_fresh_column_for_required_height(
+                        pages,
+                        &mut track.cursor,
+                        chain.height,
+                        track.geom,
+                        block_exclusions.active_bands(),
+                    );
                 }
                 None => {}
             }
@@ -1989,13 +2074,43 @@ fn block_pagination_metrics(items: &[FlowItem]) -> Vec<Option<BlockPaginationMet
     metrics
 }
 
-/// The height that must share a page, from the first block of a kept group.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum KeepNextChain {
-    /// Kept paragraphs and the first line of the paragraph after them.
-    Paragraphs(f32),
-    /// A group that holds a table, cut to what fits a page.
-    WithTable(f32),
+/// What must share a page, from the first block of a kept group.
+#[derive(Clone, Debug, PartialEq)]
+struct KeepNextChain {
+    height: f32,
+    /// The group in placement order, up to the first item that no longer fits.
+    steps: Vec<PlacedStep>,
+    fits_fresh: bool,
+    /// Kept paragraphs alone may be too tall for a page. A group that holds a table
+    /// is cut to what fits.
+    has_table: bool,
+}
+
+impl KeepNextChain {
+    /// Add `steps` at `y` while they fit below it.
+    fn push(&mut self, steps: impl Iterator<Item = PlacedStep>, y: &mut f32, geom: Geom) {
+        for step in steps {
+            self.fits_fresh &= fits_below(*y, step.fit, geom);
+            if !self.fits_fresh {
+                return;
+            }
+            *y += step.advance;
+            self.steps.push(step);
+        }
+    }
+
+    /// Note in `fitting` the group so far with `tail` at `y`, if that fits.
+    fn cut_after(
+        &self,
+        tail: impl Iterator<Item = PlacedStep> + Clone,
+        y: f32,
+        geom: Geom,
+        fitting: &mut Option<(usize, Vec<PlacedStep>)>,
+    ) {
+        if self.fits_fresh && group_fits_below(y, tail.clone(), geom) {
+            *fitting = Some((self.steps.len(), tail.collect()));
+        }
+    }
 }
 
 /// Measure the blocks from `start` that must share a page: each kept paragraph,
@@ -2003,15 +2118,16 @@ enum KeepNextChain {
 /// them. In Word a kept paragraph holds on to a following table, and a table
 /// whose last row is kept holds on to the block below it.
 ///
-/// A group with a table that is taller than `body_height` is cut to the largest
-/// part that fits: through a later table or its kept rows, or at least through
+/// A group with a table that does not fit below `fresh_top` is cut to the largest
+/// part that does: through a later table or its kept rows, or at least through
 /// the headers and the start of the first body row of its first table. The result
 /// is `None` when not even that fits.
 fn keep_next_chain(
     start: usize,
     metrics: &[Option<BlockPaginationMetrics>],
     columns_by_item: &[Option<u16>],
-    body_height: f32,
+    fresh_top: f32,
+    geom: Geom,
 ) -> Option<KeepNextChain> {
     const MAX_KEPT_PARAGRAPHS: usize = 32;
     /// Bounds the walk to a table past paragraphs of almost no height.
@@ -2019,48 +2135,61 @@ fn keep_next_chain(
 
     let chain_columns = columns_by_item.get(start).copied().flatten();
     let mut current = start;
-    let mut height = 0.0;
-    let mut reaches_table = false;
     let mut crossed_blank = false;
-    // The tallest part through a table that still fits a page.
-    let mut fitting = None;
-    let mut cut_at = |height: f32| {
-        if height <= body_height {
-            fitting = Some(KeepNextChain::WithTable(height));
-        }
+    let mut y = fresh_top;
+    let mut group = KeepNextChain {
+        height: 0.0,
+        steps: Vec::new(),
+        fits_fresh: true,
+        has_table: false,
     };
+    // The largest part through a table that still fits a page.
+    let mut fitting = None;
     for blocks_above in 0..MAX_BLOCKS_WITH_TABLE {
-        // No taller part can fit, and paragraphs alone are not kept this far.
-        if height > body_height && (reaches_table || blocks_above > MAX_KEPT_PARAGRAPHS) {
+        // No larger part can fit, and paragraphs alone are not kept this far.
+        if !group.fits_fresh && (group.has_table || blocks_above > MAX_KEPT_PARAGRAPHS) {
             break;
         }
         let Some(metric) = metrics.get(current).and_then(Option::as_ref) else {
             break;
         };
-        if let Some(table) = metric.table {
-            if !reaches_table {
-                cut_at(height + table.start_height);
+        if let Some(table) = &metric.table {
+            let kept = table.kept_rows.len();
+            for (rows, start) in [
+                (table.kept_headers, table.start_below_headers),
+                (kept, table.start_below_kept),
+            ] {
+                if rows < kept && group.has_table {
+                    continue;
+                }
+                group.cut_after(table.steps(rows, start), y, geom, &mut fitting);
             }
-            reaches_table = true;
-            cut_at(height + table.leading_height);
-            if !table.continues_below {
+            group.has_table = true;
+            if table.start_below_kept.is_some() {
                 break;
             }
+            let gap = PlacedStep::gap(metric.gap_below);
+            group.push(table.steps(kept, None).chain([gap]), &mut y, geom);
         } else if !metric.is_paragraph {
             break;
         } else if !metric.pagination.keep_next {
-            let height = height + metric.first_line_extent;
-            if !reaches_table {
-                return (blocks_above <= MAX_KEPT_PARAGRAPHS)
-                    .then_some(KeepNextChain::Paragraphs(height));
+            if group.has_table {
+                group.cut_after(metric.line_steps(1), y, geom, &mut fitting);
+                break;
             }
-            cut_at(height);
-            break;
-        } else if reaches_table {
-            // Whatever follows, this paragraph stays with the table above it.
-            cut_at(height + metric.last_line_extent);
+            group.push(metric.line_steps(1), &mut y, geom);
+            group.height += metric.first_line_extent;
+            return (blocks_above <= MAX_KEPT_PARAGRAPHS).then_some(group);
+        } else {
+            let lines = metric.line_heights.len();
+            if group.has_table {
+                // Whatever follows, this paragraph stays with the table above it.
+                group.cut_after(metric.line_steps(lines), y, geom, &mut fitting);
+            }
+            let gap = PlacedStep::gap(metric.gap_below);
+            group.push(metric.line_steps(lines).chain([gap]), &mut y, geom);
         }
-        height += metric.total_height;
+        group.height += metric.total_height;
         let Some(next) = metric.next_start else {
             break;
         };
@@ -2070,35 +2199,42 @@ fn keep_next_chain(
         crossed_blank |= next_metric.pagination.after_blank;
         // An empty paragraph that is not kept ends a group with a table.
         if columns_by_item.get(next).copied().flatten() != chain_columns
-            || (crossed_blank && (reaches_table || next_metric.table.is_some()))
+            || (crossed_blank && (group.has_table || next_metric.table.is_some()))
         {
             break;
         }
         current = next;
     }
-    fitting
+    let (kept_steps, tail) = fitting?;
+    group.steps.truncate(kept_steps);
+    group.steps.extend(tail);
+    group.height = group.steps.iter().map(|step| step.advance).sum();
+    group.fits_fresh = true;
+    Some(group)
 }
 
 /// Measure what a table's kept last row holds below the table, starting at the
-/// block `next`, when at least a part of it fits in `available`.
-fn height_held_below_table(
+/// block `next` at `y` on a fresh page, when at least a part of it fits there.
+fn held_below_table(
     next: usize,
     metrics: &[Option<BlockPaginationMetrics>],
     columns_by_item: &[Option<u16>],
-    available: f32,
-) -> Option<f32> {
+    y: f32,
+    geom: Geom,
+) -> Option<Vec<PlacedStep>> {
     let metric = metrics.get(next)?.as_ref()?;
     if metric.pagination.after_blank {
         return None;
     }
-    keep_next_chain(next, metrics, columns_by_item, available)
-        .map(|chain| match chain {
-            KeepNextChain::Paragraphs(height) | KeepNextChain::WithTable(height) => height,
-        })
-        .filter(|height| *height <= available)
+    keep_next_chain(next, metrics, columns_by_item, y, geom)
+        .filter(|chain| chain.fits_fresh)
+        .map(|chain| chain.steps)
         // A kept paragraph with nothing measurable below still stays with the table.
-        .or(metric.is_paragraph.then_some(metric.last_line_extent))
-        .filter(|height| *height <= available)
+        .or_else(|| {
+            let lines = metric.line_steps(metric.line_heights.len());
+            metric.is_paragraph.then(|| lines.collect::<Vec<_>>())
+        })
+        .filter(|steps| group_fits_below(y, steps.iter().copied(), geom))
 }
 
 fn fitting_line_count_with_bands(
@@ -2438,14 +2574,16 @@ fn paginate_with_state(
                 let next_block = block_cursor
                     .current_block_start
                     .and_then(|start| plan.block_metrics.get(start)?.as_ref()?.next_start);
-                let following = |available: f32| {
-                    height_held_below_table(
+                let following = |table_end: f32| {
+                    let gap = PlacedStep::gap(PARA_GAP);
+                    let below = held_below_table(
                         next_block?,
                         &plan.block_metrics,
                         &plan.columns_by_item,
-                        available - PARA_GAP,
-                    )
-                    .map(|height| PARA_GAP + height)
+                        table_end + gap.advance,
+                        active_geom,
+                    )?;
+                    Some(std::iter::once(gap).chain(below).collect())
                 };
                 let first_page = place_table(
                     &mut pages,
@@ -2772,15 +2910,16 @@ mod tests {
             table_id: Some(7),
         };
         let mut cursor = TableRowFragmentCursor::new(row);
+        let geom = Geom::from_setup(&PageSetup::default());
 
         assert!(matches!(
-            cursor.next_fragment(15.0, false),
+            cursor.next_fragment(geom.bottom() - 15.0, geom, false),
             Some(TableRowFragmentStep::MoveToFreshTrack)
         ));
         let Some(TableRowFragmentStep::Place {
             row: first,
             has_continuation: true,
-        }) = cursor.next_fragment(15.0, true)
+        }) = cursor.next_fragment(geom.bottom() - 15.0, geom, true)
         else {
             panic!("fresh track must receive the first row fragment");
         };
@@ -2794,7 +2933,7 @@ mod tests {
         let Some(TableRowFragmentStep::Place {
             row: terminal,
             has_continuation: false,
-        }) = cursor.next_fragment(23.0, true)
+        }) = cursor.next_fragment(geom.bottom() - 23.0, geom, true)
         else {
             panic!("second track must receive the terminal row fragment");
         };
@@ -2808,7 +2947,9 @@ mod tests {
             terminal.cells[0].border_edges.bottom,
             Some(TableBorderSide::Bottom)
         );
-        assert!(cursor.next_fragment(100.0, true).is_none());
+        assert!(cursor
+            .next_fragment(geom.bottom() - 100.0, geom, true)
+            .is_none());
     }
 
     #[test]
@@ -3541,6 +3682,7 @@ mod tests {
             keep_next,
             keep_lines,
             widow_control,
+            after_blank: false,
         };
         let block = |index, pagination| FlowItem::BlockStart { index, pagination };
         let anchor = || match line(14.0) {
@@ -3569,6 +3711,7 @@ mod tests {
                 border_edges: CellBorderEdges::outer(),
             }],
             cant_split,
+            keep_next: false,
             border: TableBorderPaints::default(),
             table_id: None,
         };
@@ -3715,6 +3858,97 @@ mod tests {
             }
         }
         assert!(uneven_pages > 0, "no page size exercises the rounding");
+    }
+
+    #[test]
+    fn a_kept_group_that_ends_on_the_bottom_margin_stays_whole() {
+        let row = |height, keep_next| RowLayout {
+            height,
+            cells: vec![CellBox {
+                x: 0.0,
+                right: 50.0,
+                width: 50.0,
+                lines: vec![match line(height) {
+                    FlowItem::Line(line) => line,
+                    _ => unreachable!(),
+                }],
+                insets: CellInsets::zero(),
+                shading: None,
+                valign: VCell::Top,
+                border_edges: CellBorderEdges::outer(),
+            }],
+            cant_split: true,
+            keep_next,
+            border: TableBorderPaints::default(),
+            table_id: None,
+        };
+        let block = |index, keep_next| FlowItem::BlockStart {
+            index,
+            pagination: PaginationHint {
+                keep_next,
+                ..PaginationHint::default()
+            },
+        };
+        let points = |twips: i32| twips as f32 / 20.0;
+        let (mut stays, mut moves) = (0, 0);
+        let mut sum_disagrees = 0;
+        for (page_height, top, bottom) in
+            [(15840, 2563, 1134), (16838, 1417, 1134), (12240, 1021, 737)]
+        {
+            let geom = Geom::from_setup(&PageSetup {
+                width_pt: 612.0,
+                height_pt: points(page_height),
+                margin_pt: 36.0,
+                margin_top_pt: Some(points(top)),
+                margin_bottom_pt: Some(points(bottom)),
+                ..PageSetup::default()
+            });
+            let body = page_height - top - bottom;
+            for caption in (201..320).step_by(7) {
+                for height in (311..900).step_by(37) {
+                    // Text, then a caption and rows that end exactly on the bottom margin.
+                    let rows = (body - caption) / height;
+                    let above = (body - caption) % height + height * (rows / 3);
+                    let heights = vec![points(height); (rows - rows / 3) as usize];
+                    let last = heights.len() - 1;
+                    let steps = || {
+                        std::iter::once(points(caption))
+                            .chain(heights.iter().copied())
+                            .map(PlacedStep::solid)
+                    };
+                    let y = geom.top() + points(above);
+                    let fits = group_fits_below(y, steps(), geom);
+                    let sum = steps().map(|step| step.advance).sum::<f32>();
+                    sum_disagrees += usize::from(fits != fits_below(y, sum, geom));
+                    let items = vec![
+                        block(0, false),
+                        line(points(above)),
+                        block(1, true),
+                        line(points(caption)),
+                        block(2, false),
+                        FlowItem::Table {
+                            rows: heights
+                                .iter()
+                                .enumerate()
+                                .map(|(index, height)| row(*height, index < last))
+                                .collect(),
+                            header_rows: 0,
+                        },
+                    ];
+                    let pagination = paginate(items, geom, &SectionSetup::default());
+                    let placed = pagination.pages.iter().map(Vec::len).collect::<Vec<_>>();
+                    let expected = if fits {
+                        vec![heights.len() + 2]
+                    } else {
+                        vec![1, heights.len() + 1]
+                    };
+                    stays += usize::from(fits);
+                    moves += usize::from(!fits);
+                    assert_eq!(placed, expected, "{page_height} {caption} {height}");
+                }
+            }
+        }
+        assert!(stays > 0 && moves > 0 && sum_disagrees > 0);
     }
 
     #[test]
@@ -3880,6 +4114,8 @@ mod tests {
                 first_line_extent: 30.0,
                 last_line_extent: 30.0,
                 total_height: 30.0,
+                gap_above: 0.0,
+                gap_below: 0.0,
                 is_paragraph: true,
                 table: None,
             }),
@@ -3892,6 +4128,8 @@ mod tests {
                 first_line_extent: 20.0,
                 last_line_extent: 20.0,
                 total_height: 20.0,
+                gap_above: 0.0,
+                gap_below: 0.0,
                 is_paragraph: true,
                 table: None,
             }),

@@ -205,6 +205,18 @@ fn nested_table_geom(inner_width: f32, max_height: f32) -> Geom {
     }
 }
 
+/// How much of each cell a fragment of a nested row holds at least. Every fragment
+/// repeats all cells of the row, so a long cell beside many others is cut into fewer,
+/// taller fragments.
+fn least_nested_fragment(row: &RowLayout) -> f32 {
+    let fragments = (MAX_NESTED_ROW_FRAGMENT_CELLS / row.cells.len().max(1)).max(1);
+    if row.cells.iter().any(|cell| cell.lines.len() > fragments) {
+        row.height / fragments as f32
+    } else {
+        0.0
+    }
+}
+
 fn nested_row_visual_lines(
     rows: Vec<RowLayout>,
     max_height: f32,
@@ -214,8 +226,14 @@ fn nested_row_visual_lines(
     let mut header_group = None;
     let headers = kept_row_count(&rows);
     let headers_height = rows[..headers].iter().map(|row| row.height).sum::<f32>();
-    let headers_fit =
-        headers_height + rows.get(headers).map_or(0.0, row_start_height) <= state.fresh_height;
+    let body_start = rows.get(headers).map_or(0.0, |row| {
+        if row.cant_split {
+            row.height
+        } else {
+            row_fragment_height(row, least_nested_fragment(row))
+        }
+    });
+    let headers_fit = headers_height + body_start <= state.fresh_height;
     for mut row in rows {
         if lines.len() >= MAX_CELL_LINES {
             break;
@@ -232,14 +250,7 @@ fn nested_row_visual_lines(
         if keep_next {
             header_group = group;
         }
-        // Every fragment repeats all cells of the row, so a long cell beside many others
-        // is cut into fewer, taller fragments.
-        let fragments = (MAX_NESTED_ROW_FRAGMENT_CELLS / row.cells.len().max(1)).max(1);
-        let least = if row.cells.iter().any(|cell| cell.lines.len() > fragments) {
-            row.height / fragments as f32
-        } else {
-            0.0
-        };
+        let least = least_nested_fragment(&row);
         loop {
             let legal_budget = if keep_whole {
                 row.height
@@ -794,15 +805,15 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
     for (row_index, placed_row) in grid.into_iter().enumerate() {
         let mut cells = Vec::with_capacity(placed_row.len());
         let mut row_h = 0.0_f32;
-        let mut fresh_height = pagination
-            .fresh_height
-            .unwrap_or(geom.bottom() - geom.top());
-        if pagination.depth == 0 && row_index >= header_rows {
-            fresh_height -= rows[..header_rows]
-                .iter()
-                .map(|row| row.height)
-                .sum::<f32>();
-        }
+        let fresh_height = pagination.fresh_height.unwrap_or_else(|| {
+            let repeated = if row_index < header_rows {
+                &[]
+            } else {
+                &rows[..header_rows]
+            };
+            let top = repeated.iter().fold(geom.top(), |y, row| y + row.height);
+            geom.bottom() - top
+        });
         let row_cell_pagination = pagination.cells.and_then(|rows| rows.get(row_index));
         let row_cell_line_spacing = pagination
             .cell_line_spacing

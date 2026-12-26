@@ -6,6 +6,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- PDF output no longer leaves a table's caption, heading or repeating header row
+  at the bottom of a page while the table body starts on the next one. This
+  changes page breaks, and can change the page count, in these documents:
+  - Tables with a repeating header row (`w:tblHeader`), with or without a
+    caption. The header rows stay with the start of the first body row. As in
+    Word, this does not apply to legacy `.doc` files or to DOCX files whose
+    compatibility mode is below 15 or missing.
+  - Any paragraph with `w:keepNext` directly above a table, such as a caption or
+    a Heading style. It moves with the table; an empty paragraph without
+    `w:keepNext` in between ends the group.
+  - Table rows whose first cell starts with a `w:keepNext` paragraph. Such a row
+    stays with the next row, and a last row with the block below the table.
+  - Nested tables with a repeating header row or with a `w:keepNext` paragraph
+    directly above them.
+  - Tables in a `DocModel` built in code with `header_rows` set.
+
+  When the whole group is too tall for a page, the caption, the header rows and
+  the start of the first body row still stay together if they fit on one.
+
 ## [0.1.7] - 2026-12-26
 
 ### Added
@@ -124,24 +145,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a picture in the last row was the most visible case, and became common in
   0.1.6, which reads omitted top and bottom cell margins as zero. Page layout is
   unchanged.
-- PDF output no longer leaves a table's caption, heading or repeating header row
-  at the bottom of a page while the table body starts on the next one. This
-  changes page breaks, and can change the page count, in these documents:
-  - Tables with a repeating header row (`w:tblHeader`), with or without a
-    caption. The header rows stay with the start of the first body row. As in
-    Word, this does not apply to legacy `.doc` files or to DOCX files whose
-    compatibility mode is below 15 or missing.
-  - Any paragraph with `w:keepNext` directly above a table, such as a caption or
-    a Heading style. It moves with the table; an empty paragraph without
-    `w:keepNext` in between ends the group.
-  - Table rows whose first cell starts with a `w:keepNext` paragraph. Such a row
-    stays with the next row, and a last row with the block below the table.
-  - Nested tables with a repeating header row or with a `w:keepNext` paragraph
-    directly above them.
-  - Tables in a `DocModel` built in code with `header_rows` set.
-
-  When the whole group is too tall for a page, the caption, the header rows and
-  the start of the first body row still stay together if they fit on one.
 
 ### Security
 
