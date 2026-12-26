@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-26
+
 ### Added
 
 - Three content warnings report what the limits below leave out:
@@ -63,7 +65,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Security
 
 - Opening a crafted `.docx` or `.doc` file could take unbounded time or memory. All
-  versions of `rwml` and `rwml-wasm` before this one are affected. Upgrade if you open
+  versions of `rwml` and `rwml-wasm` before 0.1.8 are affected. Upgrade if you open
   files from untrusted sources.
 
 ## [0.1.7] - 2026-12-26
@@ -2141,7 +2143,8 @@ with no JVM, no Apache POI, no other `.docx` crate, and no subprocess.
   preserve body-coordinated constructs, so package-preserving editing is
   element-tree only.
 
-[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/HyunjoJung/rwml/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/HyunjoJung/rwml/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/HyunjoJung/rwml/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/HyunjoJung/rwml/compare/v0.1.4...v0.1.5

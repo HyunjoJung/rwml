@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "rwml"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "cfb",
  "encoding_rs",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "rwml-fonts"
-version = "0.1.7"
+version = "0.1.8"
 
 [[package]]
 name = "ryu"
