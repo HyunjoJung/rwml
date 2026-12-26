@@ -4727,7 +4727,6 @@ mod tests {
         let kept = TableRowPaginationHint {
             cant_split: true,
             keep_next: true,
-            ..TableRowPaginationHint::default()
         };
         let blocks = vec![Block::Table(crate::model::Table::default()); 2];
         let regions = [SourceRegion {
