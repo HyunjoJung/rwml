@@ -282,6 +282,80 @@ fn opened_docx_running_surface_pagination_roundtrips_through_fresh_conversion() 
     }));
 }
 
+/// An empty paragraph above a nested table or a page break in a cell is dropped from
+/// the model. The converted document must not depend on it.
+#[test]
+fn an_empty_paragraph_in_a_cell_does_not_drop_pagination_from_the_converted_docx() {
+    const KEPT: &str = r#"<w:pPr><w:keepNext/><w:keepLines/><w:widowControl w:val="0"/></w:pPr>"#;
+    const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+    let paragraph = |text: &str| format!("<w:p>{KEPT}<w:r><w:t>{text}</w:t></w:r></w:p>");
+    let table = |cell: &str| {
+        format!(
+            r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr/>{cell}</w:tc></w:tr></w:tbl>"#
+        )
+    };
+    let convert = |story: &str, in_header: bool| {
+        let (body, header) = if in_header { ("", story) } else { (story, "") };
+        let document = format!(
+            r#"<w:document {W} xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>{body}<w:p><w:r><w:t>end</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId1"/></w:sectPr></w:body></w:document>"#
+        );
+        let header = format!("<w:hdr {W}>{header}<w:p><w:r><w:t>h</w:t></w:r></w:p></w:hdr>");
+        let docx = docx_fixture(&[
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+            ),
+            (
+                "word/_rels/document.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>"#,
+            ),
+            ("word/document.xml", document.as_str()),
+            ("word/header1.xml", header.as_str()),
+        ]);
+        unzip_parts(&Document::open(&docx).unwrap().to_docx())
+    };
+    let nested = table(&paragraph("inner")) + "<w:p/>";
+    let page_break = r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#.to_string();
+    for in_header in [false, true] {
+        for (below, kept) in [(&nested, 3), (&page_break, 2)] {
+            let story =
+                |blank: &str| paragraph("above") + &table(&(paragraph("outer") + blank + below));
+            let expected = convert(&story(""), in_header);
+            let xml = expected
+                .iter()
+                .filter(|(name, _)| name.starts_with("word/"))
+                .map(|(_, part)| String::from_utf8_lossy(part))
+                .collect::<String>();
+            for property in [
+                "<w:keepNext/>",
+                "<w:keepLines/>",
+                r#"<w:widowControl w:val="0"/>"#,
+            ] {
+                assert_eq!(
+                    xml.matches(property).count(),
+                    kept,
+                    "{property} {in_header}"
+                );
+            }
+            assert_eq!(xml.matches("<w:cantSplit/>").count(), kept - 1);
+            for blank in [
+                "<w:p/>",
+                "<w:p></w:p>",
+                "<w:p><w:pPr><w:keepNext/></w:pPr></w:p>",
+            ] {
+                assert!(
+                    convert(&story(blank), in_header) == expected,
+                    "{blank} {in_header}"
+                );
+            }
+        }
+    }
+}
+
 fn header_footer_alternate_content_refs_docx() -> Vec<u8> {
     docx_fixture(&[
         (

@@ -1238,6 +1238,7 @@ mod tests {
             keep_next: true,
             keep_lines: true,
             widow_control: true,
+            after_blank: false,
         };
         let built_cell = |text: &str, pagination, line_spacing| CellBuild {
             blocks: cell(text),

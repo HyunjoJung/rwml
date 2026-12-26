@@ -33,6 +33,8 @@ mod pdf;
 mod scene;
 mod shape;
 mod table;
+#[cfg(all(test, feature = "docx"))]
+mod table_keep_tests;
 
 use paginate::*;
 #[cfg(test)]
@@ -209,6 +211,9 @@ pub(crate) struct SourceRenderHints<'a> {
     pub(crate) final_section_column_separator: bool,
     pub(crate) final_section_column_rtl: bool,
     pub(crate) default_tab_stop_pt: Option<f32>,
+    /// Break between a repeated table header and the first body row, as Word does
+    /// for documents in a compatibility mode older than Word 2013.
+    pub(crate) table_headers_break_alone: bool,
     pub(crate) table_row_pagination: &'a [Vec<TableRowPaginationHint>],
     pub(crate) table_cell_pagination: &'a [TableCellPaginationHints],
     pub(crate) table_cell_line_spacing: &'a [TableCellLineSpacingHints],
@@ -556,6 +561,8 @@ struct RowLayout {
     height: f32,
     cells: Vec<CellBox>,
     cant_split: bool,
+    /// Keep the whole row on the same page as the start of what follows it.
+    keep_next: bool,
     border: TableBorderPaints,
     table_id: Option<usize>,
 }
@@ -3055,6 +3062,7 @@ struct BlockCollectionOptions<'source, 'options> {
     tab_stops: Option<&'source [Vec<TabStop>]>,
     column_break_offsets: Option<&'source [Vec<usize>]>,
     default_tab_stop_pt: Option<f32>,
+    table_headers_break_alone: bool,
     table_row_pagination: Option<&'source [Vec<TableRowPaginationHint>]>,
     table_cell_pagination: Option<&'source [TableCellPaginationHints]>,
     table_cell_line_spacing: Option<&'source [TableCellLineSpacingHints]>,
@@ -3076,6 +3084,7 @@ struct BodyCollectionSidecars<'source, 'options> {
     tab_stops: &'source [Vec<TabStop>],
     column_break_offsets: &'source [Vec<usize>],
     default_tab_stop_pt: Option<f32>,
+    table_headers_break_alone: bool,
     table_row_pagination: &'source [Vec<TableRowPaginationHint>],
     table_cell_pagination: &'source [TableCellPaginationHints],
     table_cell_line_spacing: &'source [TableCellLineSpacingHints],
@@ -3112,6 +3121,7 @@ fn collect_blocks_with_block_anchors<'source, 'options, S: BlockFlowSink<'source
             tab_stops: Some(sidecars.tab_stops),
             column_break_offsets: Some(sidecars.column_break_offsets),
             default_tab_stop_pt: sidecars.default_tab_stop_pt,
+            table_headers_break_alone: sidecars.table_headers_break_alone,
             table_row_pagination: Some(sidecars.table_row_pagination),
             table_cell_pagination: Some(sidecars.table_cell_pagination),
             table_cell_line_spacing: Some(sidecars.table_cell_line_spacing),
@@ -3295,6 +3305,8 @@ fn collect_blocks_inner<'source, 'options, S: BlockFlowSink<'source>>(
                     nested: nested_pagination,
                     cell_tabs: cell_tab_stops,
                     default_tab_stop_pt: options.default_tab_stop_pt,
+                    headers_break_alone: options.table_headers_break_alone,
+                    fresh_height: None,
                     depth: 0,
                 };
                 let lists_before = lists.clone();
@@ -6632,6 +6644,7 @@ fn collect_pdf_body_flow_with_paragraph_widths<'source>(
             tab_stops: source_hints.tab_stops,
             column_break_offsets: source_hints.column_break_offsets,
             default_tab_stop_pt: source_hints.default_tab_stop_pt,
+            table_headers_break_alone: source_hints.table_headers_break_alone,
             table_row_pagination: source_hints.table_row_pagination,
             table_cell_pagination: source_hints.table_cell_pagination,
             table_cell_line_spacing: source_hints.table_cell_line_spacing,
@@ -14284,6 +14297,7 @@ mod tests {
         let nested_pagination = vec![vec![vec![
             None,
             Some(TablePaginationHints {
+                after_blank: false,
                 rows: vec![TableRowPaginationHint::default()],
                 cells: vec![vec![vec![None]]],
                 cell_line_spacing: vec![vec![vec![Some(LineSpacingHint::AtLeast(40.0))]]],
@@ -15097,7 +15111,8 @@ mod tests {
         };
         let cell_pagination = vec![vec![vec![None]]];
         let nested_pagination = vec![vec![vec![Some(TablePaginationHints {
-            rows: vec![TableRowPaginationHint { cant_split }],
+            after_blank: false,
+            rows: vec![TableRowPaginationHint::cant_split(cant_split)],
             cells: vec![nested_cells
                 .iter()
                 .map(|paragraphs| {
@@ -15175,6 +15190,7 @@ mod tests {
         let mut nested_hints = vec![None];
         for _ in 0..depth {
             let table_hints = TablePaginationHints {
+                after_blank: false,
                 rows: vec![TableRowPaginationHint::default()],
                 cells: vec![vec![direct_hints]],
                 cell_line_spacing: vec![vec![vec![None]]],
@@ -15309,6 +15325,7 @@ mod tests {
             None,
             Some(&nested),
             None,
+            false,
             2_000.0,
             0,
             &mut tcx,
@@ -15647,6 +15664,7 @@ mod tests {
             height: protected.height.max(plain.height),
             cells: vec![protected.cells.remove(0), plain.cells.remove(0)],
             cant_split: false,
+            keep_next: false,
             border: super::TableBorderPaints::default(),
             table_id: None,
         };
@@ -17820,6 +17838,7 @@ mod tests {
                 border_edges: super::CellBorderEdges::outer(),
             }],
             cant_split,
+            keep_next: false,
             border: super::TableBorderPaints::default(),
             table_id: None,
         }
@@ -18036,6 +18055,44 @@ mod tests {
         );
 
         assert_eq!(page_row_counts(&pagination), vec![0, 1]);
+    }
+
+    #[test]
+    fn repeated_header_moves_with_the_first_body_row() {
+        // The body box is 60pt tall, so 20pt remain below a 40pt line.
+        let geom = Geom::from_setup(&PageSetup {
+            width_pt: 220.0,
+            height_pt: 100.0,
+            margin_pt: 20.0,
+            ..PageSetup::default()
+        });
+        let counts = |before: f32, header_rows: usize, body: super::RowLayout| {
+            let mut header = pagination_table_row(true, 1);
+            header.keep_next = header_rows > 0;
+            let mut rows = vec![header; header_rows.max(1)];
+            rows.push(body);
+            page_row_counts(&paginate(
+                vec![
+                    pagination_line(before),
+                    FlowItem::Table { rows, header_rows },
+                ],
+                geom,
+                &SectionSetup::default(),
+            ))
+        };
+
+        // A row that must stay whole, or whose first line does not fit, takes
+        // the repeated header along instead of leaving it alone.
+        assert_eq!(counts(40.0, 1, pagination_table_row(true, 2)), [0, 2]);
+        assert_eq!(counts(45.0, 1, pagination_table_row(false, 4)), [0, 2]);
+        assert_eq!(counts(35.0, 2, pagination_table_row(true, 1)), [0, 3]);
+        // The header stays when a body fragment (at least 14pt) fits below it.
+        assert_eq!(counts(35.0, 1, pagination_table_row(false, 2)), [2, 2]);
+        assert_eq!(counts(40.0, 1, pagination_table_row(true, 1)), [2]);
+        // Rows that are not marked to repeat keep breaking independently.
+        assert_eq!(counts(40.0, 0, pagination_table_row(true, 2)), [1, 1]);
+        // A fresh page cannot hold this group either, so moving would not help.
+        assert_eq!(counts(40.0, 1, pagination_table_row(true, 6)), [1, 2, 2]);
     }
 
     #[test]

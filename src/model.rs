@@ -436,11 +436,36 @@ pub(crate) struct PaginationHint {
     pub(crate) keep_next: bool,
     pub(crate) keep_lines: bool,
     pub(crate) widow_control: bool,
+    /// An empty source paragraph without `w:keepNext` stood directly above this
+    /// block and left no block of its own. It ends a kept group.
+    pub(crate) after_blank: bool,
+}
+
+#[cfg(feature = "render")]
+impl PaginationHint {
+    /// Whether the paragraph itself asks for nothing. What stands above it does not
+    /// matter.
+    pub(crate) fn is_default_flow(self) -> bool {
+        !(self.keep_next || self.keep_lines || self.widow_control)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TableRowPaginationHint {
     pub(crate) cant_split: bool,
+    /// Word keeps a row with the next one when the first paragraph of its first
+    /// cell has `w:keepNext`. The other cells and paragraphs do not matter.
+    pub(crate) keep_next: bool,
+}
+
+#[cfg(test)]
+impl TableRowPaginationHint {
+    pub(crate) fn cant_split(cant_split: bool) -> Self {
+        Self {
+            cant_split,
+            ..Self::default()
+        }
+    }
 }
 
 pub(crate) type TableCellPaginationHints = Vec<Vec<Vec<Option<PaginationHint>>>>;
@@ -482,6 +507,10 @@ pub(crate) struct TablePaginationHints {
     pub(crate) cell_column_breaks: TableCellColumnBreakHints,
     pub(crate) nested: TableCellNestedPaginationHints,
     pub(crate) cell_tabs: TableCellTabStopHints,
+    /// Like [`PaginationHint::after_blank`], for a table inside a cell. A paragraph
+    /// hint on a block that is no paragraph would make the DOCX writer reject the
+    /// hints of the whole outer table.
+    pub(crate) after_blank: bool,
 }
 
 #[cfg(any(feature = "docx", feature = "render"))]
