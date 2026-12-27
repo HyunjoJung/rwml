@@ -51,32 +51,68 @@ installed WASM also checks all five PNG occurrences in the licensed
 packed-consumer checks and retains the tarball, source revision and SHA-256 for
 14 days. It never publishes, including on manual dispatch.
 
-## First publication
+## Automated release via OIDC Trusted Publishing
 
-Use a reviewed source revision with successful checks. Preserve the exact
-verified tarball and its digest. Authenticate as the package owner using
-`npm login --auth-type=web`, then publish that file:
+`rwml-wasm` publishes automatically from GitHub Actions using npm OIDC Trusted
+Publishing and SLSA provenance (no long-lived npm tokens or repository secrets).
+
+### Trusted publisher and environment configuration
+
+- **GitHub repository:** `HyunjoJung/rwml`
+- **Workflow filename:** `wasm-package-release.yml`
+  ([`.github/workflows/wasm-package-release.yml`](../.github/workflows/wasm-package-release.yml))
+- **GitHub Deployment Environment:** `npm-rwml-wasm` (tag policies `v*` and `wasm-v*`)
+- **Package config:** `bindings/wasm/npm/package.json` sets
+  `"publishConfig": { "access": "public", "provenance": true }`
+- **Runtime requirements:** Node 24.20.0 (22.14+) and npm 11.5.1+ (the `publish`
+  job checks `npm --version` and upgrades to a pinned 11.x release if needed)
+
+### Rehearsal and tag publication flow
+
+1. **Optional dry-run rehearsal (`workflow_dispatch`):** dispatch
+   `WASM npm package release` with `rehearse_publication: true` on `main`. The
+   `verify` job enforces workflow policy, release identity, third-party notices,
+   exact-SHA CI and CodeQL checks, Node/Chromium consumer tests, WASM size/CSP
+   gates, archive hygiene, and CycloneDX SBOM generation, then uploads the
+   `.tgz` candidate. The read-only `rehearse` job downloads that exact artifact,
+   re-verifies its SHA-256 digest, and runs `npm publish --dry-run`. Neither job
+   holds `id-token: write` or uses the `npm-rwml-wasm` environment.
+2. **Tag publication (`v<version>` or `wasm-v<version>`):** pushing a release tag
+   pointing to a commit on `origin/main` whose version matches `Cargo.toml`,
+   `bindings/wasm/Cargo.toml`, and `bindings/wasm/npm/package.json` runs
+   `verify` followed by the protected `publish` job.
+3. **Immutable handoff and OIDC publish:** `publish` runs in the `npm-rwml-wasm`
+   environment with `permissions: { contents: read, id-token: write }`, downloads
+   the exact `.tgz` candidate uploaded by `verify`, re-verifies its SHA-256
+   checksum and hosted tag, and runs:
+
+   ```sh
+   npm publish ./rwml-wasm-<version>.tgz --provenance --access public --ignore-scripts
+   ```
+
+4. **Post-publish registry and provenance verification:** after publication (or
+   if an identical immutable release is already present), `publish` polls
+   `npm view`, installs `rwml-wasm@<version>` in a clean consumer, runs
+   `npm audit signatures --json --include-attestations`, and validates version,
+   tarball `shasum`/`integrity`, and SLSA provenance binding (`HyunjoJung/rwml`,
+   `.github/workflows/wasm-package-release.yml`, exact commit SHA, tag ref, and
+   workflow run) with `scripts/check_npm_registry_evidence.py`.
+
+See [npm trusted publishers](https://docs.npmjs.com/trusted-publishers/) and
+[npm publish](https://docs.npmjs.com/cli/v11/commands/npm-publish/).
+
+## First publication (bootstrap fallback)
+
+Before a package exists on npm for the first time, if npm requires initial
+package creation prior to binding the trusted publisher, the package owner can
+publish the reviewed tarball once interactively via `npm login --auth-type=web`:
 
 ```sh
 npm publish <verified-tarball.tgz> --access public --ignore-scripts
 ```
 
-No trusted-publisher setup is required for this interactive path. Local
-publication does not claim CI provenance. Never rebuild between verification
-and publication, and never put credentials in repository files.
-
-After publishing, check the registry version and install that exact version
-in a fresh consumer; repeat the Node/browser checks. Registry visibility can
-lag a successful upload: retry the read/install checks before treating the
-publication as absent. npm does not allow reusing a published name/version,
-even after unpublishing. See [npm publish](https://docs.npmjs.com/cli/v11/commands/npm-publish/).
-
-## Optional trusted publishing
-
-After the package exists, its owner can configure a GitHub trusted publisher
-for this repository and a dedicated release workflow. This requires npm
-11.5.1+, Node 22.14+ and `id-token: write` in the publishing job. npm generates
-provenance automatically for supported public GitHub repositories and public
-packages. Add that workflow only after the package-owner configuration matches
-its filename and environment; ordinary verification needs no publish token or
-OIDC permission. See [npm trusted publishers](https://docs.npmjs.com/trusted-publishers/).
+Never rebuild between verification and publication, and never put credentials in
+repository files. Immediately afterward, configure the GitHub Trusted Publisher
+(`HyunjoJung/rwml`, `wasm-package-release.yml`, environment `npm-rwml-wasm`) so
+all subsequent releases publish exclusively through the OIDC workflow with SLSA
+provenance.

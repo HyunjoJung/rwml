@@ -199,6 +199,8 @@ def validate(
     publish_config = metadata.get("publishConfig")
     if not isinstance(publish_config, dict) or publish_config.get("access") != "public":
         errors.append("package.json publishConfig.access must be public")
+    if not isinstance(publish_config, dict) or publish_config.get("provenance") is not True:
+        errors.append("package.json publishConfig.provenance must be true")
     if metadata.get("private") is True:
         errors.append("package.json must be publishable")
     if metadata.get("main") != "./node/rwml_wasm.js":

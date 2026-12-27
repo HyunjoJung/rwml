@@ -19,6 +19,7 @@ EXPECTED_WORKFLOWS = (
     "release.yml",
     "render-hardening.yml",
     "render-oracle.yml",
+    "wasm-package-release.yml",
     "wasm-package.yml",
 )
 
@@ -272,6 +273,113 @@ def _top_level_block(text: str, key: str) -> tuple[str | None, list[tuple[str, s
     return None, []
 
 
+def _job_blocks(text: str) -> dict[str, str]:
+    """Extract top-level job blocks under `jobs:` keyed by job ID."""
+
+    lines = _without_commented_lines(text).splitlines()
+    jobs_start: int | None = None
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        if len(line) == len(line.lstrip(" ")):
+            entry = _yaml_mapping_entry(_strip_yaml_inline_comment(line))
+            if entry is not None and entry[0] == "jobs":
+                jobs_start = index
+                break
+    if jobs_start is None:
+        return {}
+
+    blocks: dict[str, list[str]] = {}
+    current_job: str | None = None
+    for line in lines[jobs_start + 1 :]:
+        if not line.strip():
+            if current_job is not None:
+                blocks[current_job].append(line)
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            break
+        if indent == 2:
+            entry = _yaml_mapping_entry(_strip_yaml_inline_comment(line.lstrip(" ")))
+            if entry is not None:
+                current_job = entry[0]
+                blocks[current_job] = [line]
+                continue
+        if current_job is not None:
+            blocks[current_job].append(line)
+    return {name: "\n".join(body) for name, body in blocks.items()}
+
+
+def _job_mapping_block(
+    job_text: str, key: str
+) -> tuple[str | None, list[tuple[str, str]]]:
+    """Extract a 4-space job property's inline scalar or 6-space child pairs."""
+
+    lines = job_text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent != 4:
+            continue
+        entry = _yaml_mapping_entry(_strip_yaml_inline_comment(line.lstrip(" ")))
+        if entry is not None and entry[0] == key:
+            if entry[1]:
+                return entry[1], []
+            children: list[tuple[str, str]] = []
+            for child in lines[index + 1 :]:
+                if not child.strip():
+                    continue
+                child_indent = len(child) - len(child.lstrip(" "))
+                if child_indent <= 4:
+                    break
+                if child_indent == 6:
+                    child_entry = _yaml_mapping_entry(
+                        _strip_yaml_inline_comment(child.lstrip(" "))
+                    )
+                    if child_entry is not None:
+                        children.append(child_entry)
+            return "", children
+    return None, []
+
+
+def _parse_permissions_map(
+    inline_value: str | None, children: list[tuple[str, str]]
+) -> dict[str, str] | None:
+    """Normalize a YAML permissions block or inline flow mapping to a dict."""
+
+    if inline_value is None:
+        return None
+    if inline_value:
+        stripped = inline_value.strip()
+        if stripped == "{}":
+            return {}
+        if stripped.startswith("{") and stripped.endswith("}"):
+            parts = _yaml_top_level_parts(stripped[1:-1], ",")
+            if parts is None:
+                return None
+            result: dict[str, str] = {}
+            for part in parts:
+                if not part:
+                    continue
+                entry = _yaml_mapping_entry(part)
+                if entry is None:
+                    return None
+                value = _yaml_scalar_name(entry[1])
+                if value is None:
+                    return None
+                result[entry[0]] = value
+            return result
+        return None
+    result = {}
+    for scope, access in children:
+        value = _yaml_scalar_name(access)
+        if value is None:
+            return None
+        result[scope] = value
+    return result
+
+
 def audit_action_pins(path: Path, text: str) -> list[str]:
     errors: list[str] = []
     seen_codeql: dict[str, tuple[str, str]] = {}
@@ -344,6 +452,12 @@ def audit_permissions(path: Path, text: str) -> list[str]:
     active = _without_commented_lines(text)
     if re.search(r"^\s*permissions:\s*write-all\b", active, re.MULTILINE):
         errors.append(f"{path}: permissions: write-all is forbidden")
+    if path.name != "wasm-package-release.yml" and re.search(
+        r"\bid-token:\s*write\b", active
+    ):
+        errors.append(
+            f"{path}: id-token: write is restricted to the OIDC npm release workflow"
+        )
     return errors
 
 
@@ -482,6 +596,137 @@ def audit_release_workflow(path: Path, text: str) -> list[str]:
     ):
         if snippet not in active:
             errors.append(f"{path}: missing {label}")
+
+    jobs = _job_blocks(text)
+    publish_job = jobs.get("publish")
+    if publish_job is None:
+        errors.append(f"{path}: release workflow is missing publish job")
+    else:
+        env_value, _ = _job_mapping_block(publish_job, "environment")
+        if _yaml_scalar_name(env_value or "") != "crates-io":
+            errors.append(
+                f"{path}: publish job must target protected environment: crates-io"
+            )
+    for job_name, job_body in jobs.items():
+        if job_name == "publish":
+            continue
+        env_value, _ = _job_mapping_block(job_body, "environment")
+        if _yaml_scalar_name(env_value or "") == "crates-io":
+            errors.append(
+                f"{path}: non-publish job {job_name!r} must not bind environment: crates-io"
+            )
+    return errors
+
+
+def audit_wasm_package_release_workflow(path: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    triggers, trigger_errors = _workflow_trigger_names(text)
+    errors.extend(f"{path}: {err}" for err in trigger_errors)
+    if triggers != {"push", "workflow_dispatch"}:
+        errors.append(
+            f"{path}: WASM release workflow must trigger only on push tags and workflow_dispatch (got {sorted(triggers)})"
+        )
+
+    active = _without_commented_lines(text)
+    for tag_pattern in ("v*", "wasm-v*"):
+        if f'"{tag_pattern}"' not in active and f"'{tag_pattern}'" not in active:
+            errors.append(
+                f"{path}: WASM release workflow must trigger on tag pattern {tag_pattern!r}"
+            )
+    if "rehearse_publication:" not in active:
+        errors.append(
+            f"{path}: WASM release workflow must support workflow_dispatch rehearse_publication"
+        )
+    for forbidden in ("NPM_TOKEN", "NODE_AUTH_TOKEN", "secrets."):
+        if forbidden in active:
+            errors.append(
+                f"{path}: OIDC npm release workflow must not reference long-lived secret/token {forbidden!r}"
+            )
+
+    jobs = _job_blocks(text)
+    for required_job in ("verify", "publish"):
+        if required_job not in jobs:
+            errors.append(
+                f"{path}: WASM release workflow is missing required job {required_job!r}"
+            )
+
+    for job_name, job_body in jobs.items():
+        perm_inline, perm_children = _job_mapping_block(job_body, "permissions")
+        perm_map = _parse_permissions_map(perm_inline, perm_children)
+        env_value, _ = _job_mapping_block(job_body, "environment")
+        env_name = _yaml_scalar_name(env_value or "")
+        if job_name == "publish":
+            if env_name != "npm-rwml-wasm":
+                errors.append(
+                    f"{path}: publish job must target protected environment: npm-rwml-wasm"
+                )
+            if perm_map != {"contents": "read", "id-token": "write"}:
+                errors.append(
+                    f"{path}: publish job permissions must be exactly contents: read and id-token: write"
+                )
+            needs_value, _ = _job_mapping_block(job_body, "needs")
+            if _yaml_scalar_name(needs_value or "") != "verify":
+                errors.append(f"{path}: publish job must depend on verify job")
+            if_value, _ = _job_mapping_block(job_body, "if")
+            if (
+                not if_value
+                or "github.event_name == 'push'" not in if_value
+                or "startsWith(github.ref, 'refs/tags/')" not in if_value
+            ):
+                errors.append(
+                    f"{path}: publish job must be gated to push refs/tags/ events"
+                )
+        else:
+            if re.search(r"\bid-token:\s*write\b", job_body):
+                errors.append(
+                    f"{path}: non-publish job {job_name!r} must not grant id-token: write"
+                )
+            if env_name == "npm-rwml-wasm":
+                errors.append(
+                    f"{path}: non-publish job {job_name!r} must not bind environment: npm-rwml-wasm"
+                )
+            if perm_map is not None:
+                for scope, access in perm_map.items():
+                    if access != "read" or scope not in {"contents", "actions"}:
+                        errors.append(
+                            f"{path}: non-publish job {job_name!r} may only grant read permissions (found {scope}: {access})"
+                        )
+
+    verify_job = jobs.get("verify", "")
+    for snippet, label in (
+        ("python3 scripts/check_workflow_policy.py", "workflow policy gate"),
+        ("python3 scripts/check_release_identity.py", "release identity gate"),
+        ("python3 scripts/generate_wasm_notices.py --check", "WASM third-party notices check"),
+        ("node scripts/build_wasm_package.mjs", "WASM package build"),
+        ("node tests/wasm_package_node.mjs", "Node WASM consumer test"),
+        ("node tests/wasm_package_consumer.mjs", "Node/TypeScript consumer contract test"),
+        ("node tests/wasm_package_browser.mjs", "Chromium WASM browser test"),
+        ("python3 scripts/check_wasm_package.py", "WASM bundle size and CSP gate"),
+        ("python3 scripts/public_hygiene_audit.py --archive", "WASM archive hygiene scan"),
+        ("python3 scripts/generate-sbom.py", "CycloneDX SBOM generation"),
+        ("actions/upload-artifact@", "verified tarball artifact upload"),
+    ):
+        if snippet not in verify_job:
+            errors.append(f"{path}: verify job missing {label} ({snippet!r})")
+
+    publish_job = jobs.get("publish", "")
+    for snippet, label in (
+        ('registry-url: "https://registry.npmjs.org"', "explicit public npm registry URL"),
+        ("package-manager-cache: false", "disabled mutable package-manager cache"),
+        ("actions/download-artifact@", "verified tarball artifact download"),
+        ("digest-mismatch: error", "strict artifact digest verification"),
+        ("npm --version", "npm version check for OIDC Trusted Publishing"),
+        ("sha256sum --check", "tarball SHA-256 verification"),
+        ("npm publish", "npm publish invocation"),
+        ("--provenance", "npm provenance flag"),
+        ("--access public", "public npm access flag"),
+        ("npm audit signatures --json --include-attestations", "npm registry signature audit"),
+        ("scripts/check_npm_registry_evidence.py", "npm registry provenance verification"),
+        ("--workflow .github/workflows/wasm-package-release.yml", "provenance workflow binding"),
+    ):
+        if snippet not in publish_job:
+            errors.append(f"{path}: publish job missing {label} ({snippet!r})")
+
     return errors
 
 
@@ -569,6 +814,8 @@ def audit_repository(root: Path = ROOT) -> list[str]:
             errors.extend(audit_release_workflow(rel, text))
         elif path.name == "wasm-package.yml":
             errors.extend(audit_wasm_package_workflow(rel, text))
+        elif path.name == "wasm-package-release.yml":
+            errors.extend(audit_wasm_package_release_workflow(rel, text))
         elif path.name == "binary-candidate.yml":
             errors.extend(audit_binary_candidate_workflow(rel, text))
         elif path.name == "render-hardening.yml":

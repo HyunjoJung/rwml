@@ -72,6 +72,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             "permissions: read-all\n",
             "permissions:\n  contents: write\n",
             "permissions:\n  contents: read\njobs:\n  job:\n    permissions: write-all\n",
+            "permissions:\n  contents: read\njobs:\n  job:\n    permissions:\n      id-token: write\n",
         ):
             with self.subTest(bad=bad):
                 self.assertTrue(self.policy.audit_permissions(path, bad))
@@ -152,6 +153,42 @@ class WorkflowPolicyTests(unittest.TestCase):
                 Path("release.yml"), release_text.replace("--wait-visible", "cargo info")
             )
         )
+        self.assertTrue(
+            self.policy.audit_release_workflow(
+                Path("release.yml"),
+                release_text.replace("    environment: crates-io\n", "", 1),
+            )
+        )
+
+        wasm_release_text = (WORKFLOWS / "wasm-package-release.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(
+            self.policy.audit_wasm_package_release_workflow(
+                Path("wasm-package-release.yml"), wasm_release_text
+            ),
+            [],
+        )
+        for old, new in (
+            ("    environment: npm-rwml-wasm\n", ""),
+            ("      id-token: write\n", "      contents: write\n"),
+            (
+                "    permissions:\n      actions: read\n      contents: read\n",
+                "    permissions:\n      actions: read\n      contents: read\n      id-token: write\n",
+            ),
+            ("      - \"wasm-v*\"\n", ""),
+            ("scripts/check_npm_registry_evidence.py", "scripts/other.py"),
+            ("--provenance", ""),
+            ("npm publish", "echo ${{ secrets.NPM_TOKEN }} && npm publish"),
+        ):
+            with self.subTest(wasm_release_mutation=old):
+                mutated = wasm_release_text.replace(old, new, 1)
+                self.assertNotEqual(mutated, wasm_release_text)
+                self.assertTrue(
+                    self.policy.audit_wasm_package_release_workflow(
+                        Path("wasm-package-release.yml"), mutated
+                    )
+                )
 
         wasm_text = (WORKFLOWS / "wasm-package.yml").read_text(encoding="utf-8")
         self.assertEqual(

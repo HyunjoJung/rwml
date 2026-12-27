@@ -23,5 +23,5 @@
   "files": ["node", "web", "README.md", "LICENSE", "THIRD_PARTY_LICENSES.md", "THIRD_PARTY_NOTICES.txt"],
   "sideEffects": false,
   "engines": { "node": ">=20" },
-  "publishConfig": { "access": "public" }
+  "publishConfig": { "access": "public", "provenance": true }
 }
