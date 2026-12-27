@@ -68,7 +68,7 @@ A `.doc` file is an OLE2 Compound File Binary container opened with `cfb`
      text, and caps;
    - `STSH` stylesheet (`src/stsh.rs`, `MAX_STYLE_BASE_DEPTH = 64`) for style
      inheritance and heading levels;
-   - `SttbfFfn` font table (`src/ffn.rs`) and symbol-font mapping
+   - `SttbfFfn` font table (`src/ffn.rs`), inserted symbols (`sprmCSymbol`) and symbol-font mapping
      (`src/symbols.rs`);
    - `PlfLst` / `PlfLfo` (`src/list.rs`) for list numbering and bullet labels;
    - `PlcfHdd` header/footer stories, `PlcfandRef` + `GrpXstAtnOwners`

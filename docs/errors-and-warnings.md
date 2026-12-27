@@ -62,7 +62,7 @@ the entire file was read cleanly**.
 | `OmittedPictures { count }` | `kind: "OmittedPictures"`, `count` | `.doc`, `.docx` | Document held more than 256 MiB of unique embedded picture bytes (`.docx`) or repeated picture bytes past the 512 MiB model-copy limit (`v0.1.8`). `count` pictures remain in the model without bytes (PDF renders a placeholder; Markdown/HTML emits `[image unavailable: ...]`; converted `.docx` writes `[rwml image placeholder: bytes unavailable]`). |
 | `OmittedCharts { count }` | `kind: "OmittedCharts"`, `count` | `.docx` | Document repeated chart data past the ~128 MiB model-copy limit (`v0.1.8`). The first copy of each chart is complete; `count` later occurrences remain in the model without title, categories, and series. |
 | `DamagedStream { stream }` | `kind: "DamagedStream"`, `stream` | `.doc` | Legacy `.doc` FAT/MiniFAT chains overlap, are cut short, or leave a stream unreachable (`v0.1.8`). `stream` names the first affected stream; required streams still opened, but text or pictures may be missing or wrong. |
-| `UnmappedSymbolCharacters { count }` | `kind: "UnmappedSymbolCharacters"`, `count` | `.doc`, `.docx` | `count` characters in symbol fonts (such as Wingdings 2 or Webdings) have no known Unicode mapping. Text output preserves their stored codepoints; PDFs show the glyph only if the font is available. |
+| `UnmappedSymbolCharacters { count }` | `kind: "UnmappedSymbolCharacters"`, `count` | `.doc`, `.docx` | `count` characters in symbol fonts (such as Wingdings 2 or Webdings), or symbols inserted in a `.doc`, have no known Unicode mapping. Text output preserves their stored codepoints; PDFs show the glyph only if the font is available. |
 
 ### Error vs `UnreadablePart` for deep XML nesting (> 512 elements)
 

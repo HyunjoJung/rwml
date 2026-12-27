@@ -60,6 +60,7 @@ const SPRM_C_DEFAULT: u16 = 0x2A32; // reset direct character properties
 const SPRM_C_PLAIN: u16 = 0x2A33; // reset to the paragraph style
 const SPRM_C_KUL: u16 = 0x2A3E; // underline kind (0 = none)
 const SPRM_C_PIC_LOCATION: u16 = 0x6A03; // fcPic into the Data stream (4-byte)
+const SPRM_C_SYMBOL: u16 = 0x6A09; // CSymbolOperand: font index + character (4-byte)
 const SPRM_C_HPS: u16 = 0x4A43; // font size, half-points (2-byte)
 const SPRM_C_RG_FTC0: u16 = 0x4A4F; // font index into SttbfFfn (2-byte)
 const SPRM_C_MAJORITY: u16 = 0xCA47; // conditional reset to paragraph style
@@ -159,9 +160,35 @@ pub(crate) struct Chp {
     pic: Option<u32>,
     special: u8,
     binary_data: bool,
+    symbol: Option<InsertedSymbol>,
+}
+
+/// `CSymbolOperand` ([MS-DOC] 2.9.47), the character that U+0028 stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InsertedSymbol {
+    /// Font index into `SttbfFfn`.
+    pub ftc: u16,
+    /// Character code in that font.
+    pub xchar: u16,
+}
+
+impl InsertedSymbol {
+    fn read(operand: &[u8]) -> Option<Self> {
+        Some(Self {
+            ftc: u16le(operand, 0)?,
+            xchar: u16le(operand, 2)?,
+        })
+    }
 }
 
 impl Chp {
+    /// The inserted symbol, if this run holds one. Word writes `sprmCSymbol` without the
+    /// `sprmCFSpec` that [MS-DOC] names for it, so the symbol counts as special unless a
+    /// later operand turns that off.
+    pub(crate) fn inserted_symbol(&self) -> Option<InsertedSymbol> {
+        self.symbol.filter(|_| self.special != 0)
+    }
+
     /// Apply the bounded literal character-toggle subset of a PCD `Prm0`.
     ///
     /// Direct character formatting appends this modifier after CHPX, so a
@@ -211,6 +238,7 @@ impl Chp {
         self.pic = None;
         self.special = 0;
         self.binary_data = false;
+        self.symbol = None;
         if self.highlight == Some(0) {
             self.highlight = None;
         }
@@ -235,6 +263,7 @@ pub(crate) struct PcdPrm1Patch {
     pic: Option<u32>,
     special: Option<u8>,
     binary_data: Option<bool>,
+    symbol: Option<InsertedSymbol>,
     bold: Option<bool>,
     italic: Option<bool>,
     underline: Option<bool>,
@@ -250,6 +279,7 @@ pub(crate) struct PcdPrm1Patch {
 impl PcdPrm1Patch {
     fn apply(self, chp: &mut Chp) {
         chp.pic = self.pic.or(chp.pic);
+        chp.symbol = self.symbol.or(chp.symbol);
         if let Some(value) = self.special {
             chp.special = value;
         }
@@ -323,6 +353,10 @@ fn compile_pcd_prm1_patch(grpprl: &[u8]) -> Option<PcdPrm1Patch> {
                 SPRM_C_F_DATA => patch.binary_data = Some(operand[0] == 1),
                 SPRM_C_F_SPEC => patch.special = Some(operand[0]),
                 SPRM_C_PIC_LOCATION => patch.pic = u32le(operand, 0),
+                SPRM_C_SYMBOL => {
+                    patch.symbol = InsertedSymbol::read(operand);
+                    patch.special = Some(1);
+                }
                 SPRM_C_F_ITALIC => patch.italic = Some(literal_toggle(operand)?),
                 SPRM_C_F_STRIKE => patch.strike = Some(literal_toggle(operand)?),
                 SPRM_C_F_VANISH => patch.hidden = Some(literal_toggle(operand)?),
@@ -351,6 +385,18 @@ fn compile_pcd_prm1_patch(grpprl: &[u8]) -> Option<PcdPrm1Patch> {
         pos = operand_end;
     }
     Some(patch)
+}
+
+/// The inserted symbol a compiled PRC can apply.
+pub(crate) fn patch_symbols(
+    patches: &[Option<PcdPrm1Patch>],
+) -> impl Iterator<Item = InsertedSymbol> + '_ {
+    patches.iter().flatten().filter_map(|patch| patch.symbol)
+}
+
+/// The font index set by the character properties of a list level.
+pub(crate) fn font_index(grpprl: &[u8]) -> Option<u16> {
+    scan_grpprl(grpprl).ftc
 }
 
 fn literal_toggle(operand: &[u8]) -> Option<bool> {
@@ -470,6 +516,11 @@ impl ChpxTable {
     /// Font indexes used by any range, with repeats.
     pub(crate) fn font_indexes(&self) -> impl Iterator<Item = u16> + '_ {
         self.entries.iter().filter_map(|entry| entry.chp.ftc)
+    }
+
+    /// Symbols inserted by any range, with repeats.
+    pub(crate) fn inserted_symbols(&self) -> impl Iterator<Item = InsertedSymbol> + '_ {
+        self.entries.iter().filter_map(|entry| entry.chp.symbol)
     }
 
     /// The character properties at `WordDocument` byte offset `fc`. Default
@@ -724,6 +775,10 @@ fn scan_grpprl(gp: &[u8]) -> Chp {
             SPRM_C_F_BIDI => apply_direct_toggle(&mut chp.rtl, operand[0]),
             SPRM_C_KUL => chp.underline = operand.first().copied().unwrap_or(0) != 0,
             SPRM_C_PIC_LOCATION => chp.pic = u32le(operand, 0),
+            SPRM_C_SYMBOL => {
+                chp.symbol = InsertedSymbol::read(operand);
+                chp.special = 1;
+            }
             SPRM_C_HPS => chp.size_half_pt = u16le(operand, 0),
             SPRM_C_RG_FTC0 => chp.ftc = u16le(operand, 0),
             SPRM_C_HIGHLIGHT => {

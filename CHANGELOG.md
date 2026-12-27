@@ -39,6 +39,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rwml::wasm::markdown` / `html` and `rwml-wasm` `toMarkdown` / `toHtml` now bound UTF-8
   export output to 16 MiB (`maxExportOutputBytes()`), throwing `RwmlError` with
   `kind: "output_too_large"` when exceeded.
+- Bulleted paragraphs of legacy `.doc` files are list items in the model, so PDF, DOCX,
+  Markdown and HTML output shows their bullets. Before, they were ordinary paragraphs. As
+  for `.docx`, `Document::text` contains list numbers but no bullets.
+
+### Fixed
+
+- Symbols inserted with Word's *Insert > Symbol* in legacy `.doc` files were read as `(`
+  without a warning: `160 °C` became `160 (C`, and check boxes in front of answers became
+  parentheses. They are now the Unicode character in text, Markdown, HTML, DOCX and PDF
+  output. One without a known equivalent keeps its stored code and is counted by the
+  `UnmappedSymbolCharacters` content warning. Extract affected documents again.
+- Font names of legacy `.doc` files are read correctly. Every name was garbled before,
+  for example `爀椀愀氀` instead of `Arial`, and was written to DOCX output like that. As a
+  result, private-use characters in Symbol and Wingdings text now convert to Unicode too.
+- Characters of the `WP TypographicSymbols` font, and some of `WP IconicSymbolsA`, which
+  WordPerfect conversions leave in Word files, convert to Unicode. Those of
+  `WP IconicSymbolsB`, `WP Phonetic` and the `WP Math` fonts are reported as unmapped
+  instead of passing as ordinary letters.
 
 ## [0.1.8] - 2026-12-26
 

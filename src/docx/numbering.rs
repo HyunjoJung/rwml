@@ -86,7 +86,11 @@ impl Numbering {
             if glyph.is_empty() || glyph.contains('%') {
                 return None;
             }
-            return Some(bullet_text(lvl.font.as_deref(), glyph));
+            // A private-use glyph without a declared font uses Symbol, as Word's default
+            // bullet does.
+            let font = lvl.font.as_deref();
+            let font = font.map_or(Some(SymbolFont::Symbol), SymbolFont::named);
+            return Some(symbols::bullet_text(font, glyph));
         }
         let pattern = if lvl.lvl_text.is_empty() {
             format!("%{}.", i + 1)
@@ -124,22 +128,6 @@ impl Numbering {
 
 /// Expand an `lvlText` pattern, replacing `%1`..`%9` with the corresponding
 /// level's counter formatted in that level's `numFmt`.
-/// A bullet glyph as Unicode text. The list label carries no font, so a glyph in a
-/// symbol font's encoding is decoded here. A private-use glyph without a declared
-/// font uses Symbol, as Word's default bullet does.
-fn bullet_text(font: Option<&str>, glyph: &str) -> String {
-    let font = font.map_or(Some(SymbolFont::Symbol), SymbolFont::named);
-    glyph
-        .chars()
-        .map(|ch| {
-            if !symbols::is_unmapped(font, ch) {
-                return font.and_then(|font| font.to_unicode(ch)).unwrap_or(ch);
-            }
-            symbols::private_use(u32::from(ch)).unwrap_or(ch)
-        })
-        .collect()
-}
-
 fn expand(pattern: &str, levels: &HashMap<u8, Level>, counters: &[u32; 9]) -> String {
     let mut out = String::new();
     let mut chars = pattern.chars().peekable();

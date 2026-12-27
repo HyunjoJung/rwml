@@ -8,14 +8,18 @@
 
 use std::collections::HashMap;
 
+use crate::ffn::{self, Font};
 use crate::numfmt;
-use crate::symbols;
+use crate::symbols::{self, SymbolFont};
 use crate::util::{u16le, u32le};
 
 /// Max UTF-16 units kept from a list level's number template (`LVL.xst`). Real templates are
 /// a handful of placeholders + separators; this bounds a crafted huge one so per-paragraph
 /// label generation can't amplify into O(template × paragraphs) output.
 const MAX_XST_LEN: usize = 256;
+
+/// `MSONFC` value of a bullet.
+const NFC_BULLET: u8 = 0x17;
 
 /// One list level: how to format its number and the surrounding template.
 #[derive(Debug, Clone, Default)]
@@ -32,12 +36,24 @@ struct Level {
     ixch_follow: u8,
     /// The number template: literal UTF-16 chars + placeholders (value = level).
     xst: Vec<u16>,
+    /// Font index of the number or bullet.
+    ftc: Option<u16>,
+    /// The bullet as Unicode text, set by [`Lists::decode_bullets`].
+    bullet: Option<String>,
+}
+
+/// What a list paragraph shows in front of its text.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Marker {
+    /// A number with its trailing follow character.
+    Number(String),
+    Bullet(String),
 }
 
 impl Level {
     /// Whether the level shows a bullet or nothing instead of a number.
     fn is_unnumbered(&self) -> bool {
-        matches!(self.nfc, 0x17 | 0xFF)
+        matches!(self.nfc, NFC_BULLET | 0xFF)
     }
 }
 
@@ -85,8 +101,31 @@ impl Lists {
         self.defs.is_empty() || self.lfos.is_empty()
     }
 
-    /// Whether a number label can contain a private-use character. Bullets never
-    /// become labels.
+    /// Decode the bullet of every level with the font it is set in. Without this, bullet
+    /// levels show nothing.
+    pub(crate) fn decode_bullets(&mut self, fonts: &[Font]) {
+        let overrides = self
+            .lfos
+            .iter_mut()
+            .flat_map(|lfo| &mut lfo.levels)
+            .filter_map(|(_, level)| level.formatting.as_mut());
+        let base = self.defs.iter_mut().flat_map(|def| &mut def.levels);
+        for level in base
+            .chain(overrides)
+            .filter(|level| level.nfc == NFC_BULLET)
+        {
+            let glyph = String::from_utf16_lossy(&level.xst);
+            let glyph: String = glyph.chars().filter(|ch| !ch.is_control()).collect();
+            // Word's default bullet uses Symbol, also when the level names no font.
+            let font = level.ftc.map_or(Some(SymbolFont::Symbol), |ftc| {
+                ffn::get(fonts, ftc).and_then(Font::encoding)
+            });
+            let text = symbols::bullet_text(font, glyph.trim());
+            level.bullet = (!text.trim().is_empty()).then_some(text);
+        }
+    }
+
+    /// Whether a number or bullet can contain a private-use character.
     pub(crate) fn may_label_private_use(&self) -> bool {
         let overrides = self
             .lfos
@@ -97,9 +136,15 @@ impl Lists {
             .iter()
             .flat_map(|def| &def.levels)
             .chain(overrides)
-            .filter(|level| !level.is_unnumbered())
-            .flat_map(|level| &level.xst)
-            .any(|unit| symbols::is_private_use_unit(*unit))
+            .any(|level| {
+                if level.is_unnumbered() {
+                    let mut bullet = level.bullet.iter().flat_map(|text| text.chars());
+                    bullet.any(symbols::is_private_use)
+                } else {
+                    let mut units = level.xst.iter();
+                    units.any(|unit| symbols::is_private_use_unit(*unit))
+                }
+            })
     }
 }
 
@@ -180,7 +225,8 @@ fn parse_lvl(table: &[u8], cur: &mut usize) -> Option<Level> {
     let grpprl_end = cur
         .checked_add(cb_grpprl_papx)?
         .checked_add(cb_grpprl_chpx)?;
-    table.get(*cur..grpprl_end)?;
+    let chpx = table.get(*cur..grpprl_end)?.get(cb_grpprl_papx..)?;
+    let ftc = crate::chpx::font_index(chpx);
     *cur = grpprl_end;
     // Xst: cch (u16) then cch UTF-16 chars.
     let cch = u16le(table, *cur)? as usize;
@@ -205,6 +251,8 @@ fn parse_lvl(table: &[u8], cur: &mut usize) -> Option<Level> {
         rgbxch_nums,
         ixch_follow,
         xst,
+        ftc,
+        bullet: None,
     })
 }
 
@@ -353,6 +401,14 @@ impl<'a> Numberer<'a> {
     /// (including the trailing follow character), or `None` for non-list /
     /// bullet / no-number paragraphs.
     pub(crate) fn label(&mut self, ilfo: u16, ilvl: u8) -> Option<String> {
+        match self.marker(ilfo, ilvl)? {
+            Marker::Number(label) => Some(label),
+            Marker::Bullet(_) => None,
+        }
+    }
+
+    /// As [`Self::label`], but also gives the bullet of a bulleted paragraph.
+    pub(crate) fn marker(&mut self, ilfo: u16, ilvl: u8) -> Option<Marker> {
         if ilfo == 0 {
             return None;
         }
@@ -415,9 +471,9 @@ impl<'a> Numberer<'a> {
         }
         let counters = *cnt;
 
-        // Bullet / none → no number prefix (kept out of the indexed text).
+        // Bullet / none → no number.
         if level.is_unnumbered() {
-            return None;
+            return level.bullet.clone().map(Marker::Bullet);
         }
 
         let placeholders: &[u8] = {
@@ -444,7 +500,7 @@ impl<'a> Numberer<'a> {
             1 => out.push(' '),
             _ => {}
         }
-        Some(out)
+        Some(Marker::Number(out))
     }
 }
 
@@ -461,6 +517,8 @@ mod tests {
             rgbxch_nums,
             ixch_follow,
             xst,
+            ftc: None,
+            bullet: None,
         }
     }
 
@@ -535,7 +593,7 @@ mod tests {
             (level(0, u16::from(b'.')), level(0, u16::from(b')')), false),
             (level(0, 0xF0B7), level(0, u16::from(b')')), true),
             (level(0, u16::from(b'.')), level(0, 0xF0B7), true),
-            // A bullet never becomes a label.
+            // A bullet never becomes a number label.
             (level(0x17, 0xF0B7), level(0x17, 0xF0B7), false),
         ] {
             let lists = lists(base, replacement);

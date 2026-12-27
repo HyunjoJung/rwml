@@ -5,6 +5,7 @@ use encoding_rs::{
     WINDOWS_1255, WINDOWS_1256, WINDOWS_1258, WINDOWS_874,
 };
 
+use crate::assemble::LegacySymbols;
 use crate::clx::Piece;
 use crate::list::Numberer;
 use crate::papx::PapxTable;
@@ -45,7 +46,8 @@ pub(crate) struct Decoded {
 /// resolved against `papx`: table cell marks (`0x07`) become a tab between cells
 /// and a newline at the row terminator; each list paragraph gets its computed
 /// autonumber (`numberer`) prefixed — in `labeled` only, so `raw` stays aligned
-/// with Word's CP counts for sub-document slicing.
+/// with Word's CP counts for sub-document slicing. Symbols become the Unicode character
+/// they show.
 #[cfg(test)]
 pub(crate) fn decode_pieces(
     word: &[u8],
@@ -60,6 +62,11 @@ pub(crate) fn decode_pieces(
         enc,
         papx,
         numberer,
+        &LegacySymbols {
+            chpx: &crate::chpx::ChpxTable::default(),
+            prm1_patches: &[],
+            fonts: &[],
+        },
         crate::limits::DEFAULT_MAX_TEXT_BYTES,
     )
     .0
@@ -74,6 +81,7 @@ pub(crate) fn decode_pieces_with_limit(
     enc: &'static Encoding,
     papx: &PapxTable,
     numberer: &mut Numberer<'_>,
+    symbols: &LegacySymbols<'_>,
     max_text_bytes: usize,
 ) -> (Decoded, bool) {
     let mut d = Decoded {
@@ -117,6 +125,11 @@ pub(crate) fn decode_pieces_with_limit(
                     if visible_non_ws > max_text_bytes || d.labeled.len() > raw_ceiling {
                         return (d, true);
                     }
+                } else if let Some(ch) =
+                    symbols.char_at(u16::from(b), (p.fc.saturating_add(j)) as u32, p.prm)
+                {
+                    flush_bytes(&mut d, &mut buf, enc, &mut visible_non_ws);
+                    push_text(&mut d, ch.encode_utf8(&mut [0; 4]), &mut visible_non_ws);
                 } else {
                     buf.push(b);
                 }
@@ -148,6 +161,10 @@ pub(crate) fn decode_pieces_with_limit(
                     if visible_non_ws > max_text_bytes || d.labeled.len() > raw_ceiling {
                         return (d, true);
                     }
+                } else if let Some(ch) =
+                    symbols.char_at(u, (p.fc.saturating_add(i * 2)) as u32, p.prm)
+                {
+                    buf.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
                 } else {
                     buf.push(u);
                 }
@@ -171,6 +188,12 @@ fn count_visible_non_ws(s: &str) -> usize {
     n
 }
 
+fn push_text(d: &mut Decoded, s: &str, visible_non_ws: &mut usize) {
+    *visible_non_ws = visible_non_ws.saturating_add(count_visible_non_ws(s));
+    d.raw.push_str(s);
+    d.labeled.push_str(s);
+}
+
 fn flush_bytes(
     d: &mut Decoded,
     buf: &mut Vec<u8>,
@@ -178,20 +201,14 @@ fn flush_bytes(
     visible_non_ws: &mut usize,
 ) {
     if !buf.is_empty() {
-        let s = enc.decode(buf).0;
-        *visible_non_ws = visible_non_ws.saturating_add(count_visible_non_ws(&s));
-        d.raw.push_str(&s);
-        d.labeled.push_str(&s);
+        push_text(d, &enc.decode(buf).0, visible_non_ws);
         buf.clear();
     }
 }
 
 fn flush_units(d: &mut Decoded, buf: &mut Vec<u16>, visible_non_ws: &mut usize) {
     if !buf.is_empty() {
-        let s = String::from_utf16_lossy(buf);
-        *visible_non_ws = visible_non_ws.saturating_add(count_visible_non_ws(&s));
-        d.raw.push_str(&s);
-        d.labeled.push_str(&s);
+        push_text(d, &String::from_utf16_lossy(buf), visible_non_ws);
         buf.clear();
     }
 }
