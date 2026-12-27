@@ -42,7 +42,7 @@ REVIEWED_ACTION_PINS: dict[str, set[tuple[str, str]]] = {
         ("6d4fd22b20465ccc0f7354476588e8df7c9ca0e0", "v7.1.0"),
     },
     "actions/setup-node": {
-        ("820762786026740c76f36085b0efc47a31fe5020", "v7.0.0"),
+        ("8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce", "v7.2.0"),
     },
     "actions/upload-artifact": {
         ("cf430e030ddbb5b0abf93d22962f4752f3646cd9", "v7.0.2"),
@@ -58,7 +58,7 @@ REVIEWED_ACTION_PINS: dict[str, set[tuple[str, str]]] = {
         ("3da603d4464771f1a8c3dd4acb41f03bc8107551", "1.92.0"),
     },
     "EmbarkStudios/cargo-deny-action": {
-        ("3c6349835b2b7b196a839186cb8b78e02f7b5f25", "v2.1.1"),
+        ("bb119f768ea239e765aeaef5769558d4f21213aa", "v2.1.5"),
     },
     "github/codeql-action/init": {
         ("536ab0cf61cdc964bbc218ac93b5274e7c297b2c", "v4.39.7"),
