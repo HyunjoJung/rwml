@@ -66,7 +66,7 @@ def _valid_metadata(version: str = "0.1.8") -> dict[str, object]:
         ],
         "sideEffects": False,
         "engines": {"node": ">=20"},
-        "publishConfig": {"access": "public"},
+        "publishConfig": {"access": "public", "provenance": True},
     }
 
 
@@ -224,6 +224,29 @@ class CheckWasmPackageTests(unittest.TestCase):
             errors, _ = wasm_gate.validate(pkg, archive=tgz, npm_pack=receipt)
 
         self.assertTrue(any("npm pack receipt differs: shasum" in err for err in errors))
+
+    def test_missing_or_non_true_provenance_fails(self) -> None:
+        for bad_config in (
+            {"access": "public"},
+            {"access": "public", "provenance": False},
+            {"access": "public", "provenance": "true"},
+        ):
+            with self.subTest(publishConfig=bad_config):
+                with tempfile.TemporaryDirectory() as tmp:
+                    pkg = pathlib.Path(tmp) / "pkg"
+                    _populate_package(pkg)
+                    meta = _valid_metadata()
+                    meta["publishConfig"] = bad_config
+                    (pkg / "package.json").write_text(
+                        json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+                    )
+                    errors, report = wasm_gate.validate(pkg)
+
+                self.assertFalse(report["passed"])
+                self.assertTrue(
+                    any("publishConfig.provenance must be true" in err for err in errors),
+                    errors,
+                )
 
 
 if __name__ == "__main__":

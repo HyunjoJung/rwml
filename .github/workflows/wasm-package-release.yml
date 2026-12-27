@@ -1,0 +1,579 @@
+name: WASM npm package release
+
+# Multi-stage OIDC Trusted Publishing workflow for `rwml-wasm`:
+# - `workflow_dispatch`: verification-only build and optional read-only handoff
+#   rehearsal (`rehearse_publication`). Never publishes and holds no OIDC token.
+# - `push` on `v*` or `wasm-v*` tags: verifies exact-SHA CI/CodeQL gates, builds
+#   and validates the immutable `.tgz` candidate, publishes to npm with OIDC
+#   Trusted Publishing and SLSA provenance (no long-lived npm token), and
+#   cryptographically verifies the live npm registry attestations.
+on:
+  push:
+    tags:
+      - "v*"
+      - "wasm-v*"
+  workflow_dispatch:
+    inputs:
+      rehearse_publication:
+        description: "Rehearse the exact verified publication handoff without publishing"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rwml-wasm-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "24.20.0"
+  MIN_NPM_OIDC_VERSION: "11.5.1"
+  NPM_UPGRADE_VERSION: "11.16.0"
+  RUST_VERSION: "1.92.0"
+  WASM_BINDGEN_VERSION: "0.2.126"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    name: Verify immutable rwml-wasm candidate
+    # Playwright 1.54.1 provides Chromium and its dependencies for Ubuntu 24.04.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      rehearse: ${{ steps.package.outputs.rehearse }}
+      source_attempt: ${{ steps.package.outputs.source_attempt }}
+      archive_sha256: ${{ steps.pack.outputs.archive_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Validate release event and package identity
+        id: package
+        env:
+          REQUEST_REHEARSAL: ${{ github.event_name == 'workflow_dispatch' && toJSON(inputs.rehearse_publication) || 'false' }}
+        run: |
+          set -euo pipefail
+          case "$REQUEST_REHEARSAL" in
+            true|false) ;;
+            *) echo "rehearsal input must be a boolean" >&2; exit 1 ;;
+          esac
+          if [[ "$REQUEST_REHEARSAL" == "true" ]]; then
+            test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          fi
+          test "$(git rev-parse --is-shallow-repository)" = "false"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code
+          git diff --cached --exit-code
+          git fetch origin main --no-tags
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "release revision $GITHUB_SHA is not on protected origin/main" >&2
+            exit 1
+          fi
+          npm_name=$(node -p 'require("./bindings/wasm/npm/package.json").name')
+          npm_version=$(node -p 'require("./bindings/wasm/npm/package.json").version')
+          cargo_version=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')
+          wasm_cargo_version=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("bindings/wasm/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')
+          test "$npm_name" = "rwml-wasm"
+          test -n "$npm_version"
+          if [[ "$npm_version" != "$cargo_version" || "$npm_version" != "$wasm_cargo_version" ]]; then
+            echo "version mismatch: package.json=${npm_version} Cargo.toml=${cargo_version} bindings/wasm/Cargo.toml=${wasm_cargo_version}" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            test "$GITHUB_REPOSITORY" = "HyunjoJung/rwml"
+            test "$GITHUB_REF_TYPE" = "tag"
+            if [[ "$GITHUB_REF_NAME" != "v${npm_version}" && "$GITHUB_REF_NAME" != "wasm-v${npm_version}" ]]; then
+              echo "tag $GITHUB_REF_NAME must be v${npm_version} or wasm-v${npm_version}" >&2
+              exit 1
+            fi
+            tag_commit=$(git rev-list -n 1 "$GITHUB_REF_NAME")
+            if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+              echo "tag $GITHUB_REF_NAME does not point at workflow revision $GITHUB_SHA" >&2
+              exit 1
+            fi
+          else
+            test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+            echo "workflow_dispatch is verification-only; npm publish will not run"
+          fi
+          echo "RWML_VERSION=${npm_version}" >> "$GITHUB_ENV"
+          echo "version=${npm_version}" >> "$GITHUB_OUTPUT"
+          echo "rehearse=${REQUEST_REHEARSAL}" >> "$GITHUB_OUTPUT"
+          echo "source_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+      - name: Require successful exact-SHA CI and CodeQL runs
+        if: github.event_name == 'push' || steps.package.outputs.rehearse == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          require_successful_push() {
+            local workflow_file="$1"
+            local expected_path="$2"
+            local label="$3"
+            local selected=""
+            mapfile -t runs < <(gh run list \
+              --repo "$GITHUB_REPOSITORY" \
+              --workflow "$workflow_file" \
+              --commit "$GITHUB_SHA" \
+              --status success \
+              --limit 100 \
+              --json databaseId,conclusion,event,headSha \
+              --jq '.[] | [.databaseId, .headSha, .conclusion, .event] | @tsv')
+            for row in "${runs[@]}"; do
+              IFS=$'\t' read -r run_id head_sha conclusion event <<< "$row"
+              [[ "$head_sha" == "$GITHUB_SHA" && \
+                "$conclusion" == "success" && "$event" == "push" ]] || continue
+              run_path=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .path)
+              [[ "$run_path" == "$expected_path" ]] || continue
+              selected="$run_id"
+              break
+            done
+            [[ -n "$selected" ]] || {
+              echo "$label has no successful push run for exact SHA $GITHUB_SHA" >&2
+              exit 1
+            }
+            echo "$label exact-SHA gate passed in run $selected"
+          }
+          require_successful_push ci.yml .github/workflows/ci.yml CI
+          require_successful_push codeql.yml .github/workflows/codeql.yml CodeQL
+
+      - name: Enforce workflow policy, release identity, and notices
+        run: |
+          set -euo pipefail
+          python3 scripts/check_workflow_policy.py
+          python3 scripts/check_release_identity.py
+          python3 scripts/generate_wasm_notices.py --check
+          python3 -m unittest \
+            tests.test_check_wasm_package \
+            tests.test_check_workflow_policy \
+            tests.test_check_npm_registry_evidence
+
+      - name: Bootstrap pinned build and test tools
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked
+          cargo +"$RUST_VERSION" fetch --manifest-path bindings/wasm/Cargo.toml --locked
+          npm install --prefix target/npm-tools --ignore-scripts --no-audit --no-fund --package-lock=false --save-exact playwright@1.54.1 typescript@5.9.3
+          node target/npm-tools/node_modules/playwright/cli.js install --with-deps chromium
+
+      - name: Build offline and generate native expectations
+        run: |
+          set -euo pipefail
+          node scripts/build_wasm_package.mjs
+          cargo +"$RUST_VERSION" run --manifest-path bindings/wasm/Cargo.toml --example package-fixtures --locked --offline -- target/wasm-fixtures
+
+      - name: Pack, test consumers, enforce gates, and generate SBOM
+        id: pack
+        run: |
+          set -euo pipefail
+          mkdir -p target/npm-artifact target/npm-consumer
+          npm pack ./target/wasm-package --offline --ignore-scripts --json --pack-destination target/npm-artifact > target/npm-artifact/pack.json
+          package_file=$(node -e 'const p=require("./target/npm-artifact/pack.json"); if(p.length!==1) throw Error("Expected one package"); process.stdout.write(p[0].filename)')
+          expected_file="rwml-wasm-${RWML_VERSION}.tgz"
+          test "$package_file" = "$expected_file"
+          test -f "target/npm-artifact/$package_file"
+          printf '{"private":true}\n' > target/npm-consumer/package.json
+          npm install --prefix target/npm-consumer --offline --ignore-scripts --no-audit --no-fund --package-lock=false "$GITHUB_WORKSPACE/target/npm-artifact/$package_file"
+          node tests/wasm_package_node.mjs target/npm-consumer/node_modules/rwml-wasm target/wasm-fixtures | tee target/npm-artifact/node.log
+          node tests/wasm_package_consumer.mjs target/npm-consumer target/npm-tools target/wasm-package-files.json | tee target/npm-artifact/consumer.log
+          node tests/wasm_package_browser.mjs target/npm-consumer/node_modules/rwml-wasm target/wasm-fixtures target/npm-tools | tee target/npm-artifact/browser.log
+          python3 scripts/check_wasm_package.py target/wasm-package \
+            --archive "target/npm-artifact/$package_file" \
+            --npm-pack target/npm-artifact/pack.json \
+            --git-rev "$GITHUB_SHA" \
+            --write-report target/npm-artifact/wasm-size-report.json
+          python3 scripts/public_hygiene_audit.py --archive "target/npm-artifact/$package_file"
+          python3 scripts/generate-sbom.py \
+            --manifest-path bindings/wasm/Cargo.toml \
+            --output target/npm-artifact/rwml-wasm-sbom.cdx.json
+          python3 -m json.tool target/npm-artifact/rwml-wasm-sbom.cdx.json > /dev/null
+          (
+            cd target/npm-artifact
+            sha256sum "$package_file" > "${package_file}.sha256"
+            sha256sum rwml-wasm-sbom.cdx.json > rwml-wasm-sbom.cdx.json.sha256
+          )
+          archive_sha256=$(awk '{print $1}' "target/npm-artifact/${package_file}.sha256")
+          echo "archive_sha256=${archive_sha256}" >> "$GITHUB_OUTPUT"
+          git rev-parse HEAD > target/npm-artifact/source-revision.txt
+          node --version > target/npm-artifact/tool-versions.txt
+          npm --version >> target/npm-artifact/tool-versions.txt
+          cargo +"$RUST_VERSION" --version >> target/npm-artifact/tool-versions.txt
+          wasm-bindgen --version >> target/npm-artifact/tool-versions.txt
+          cp target/wasm-package-files.json target/npm-artifact/
+          npm publish --dry-run --ignore-scripts --access public "target/npm-artifact/$package_file" \
+            | tee target/npm-artifact/npm-publish-dry-run.txt
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code
+          git diff --cached --exit-code
+
+      - name: Upload verified package candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-wasm-${{ steps.package.outputs.version }}-candidate-${{ github.run_attempt }}
+          path: target/npm-artifact/
+          if-no-files-found: error
+          retention-days: 14
+
+  rehearse:
+    name: Rehearse npm publication handoff (read-only)
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && needs.verify.outputs.rehearse == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      RWML_VERSION: ${{ needs.verify.outputs.version }}
+      ARCHIVE_SHA256: ${{ needs.verify.outputs.archive_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Download verified candidate artifact
+        uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: rwml-wasm-${{ needs.verify.outputs.version }}-candidate-${{ needs.verify.outputs.source_attempt }}
+          path: target/npm-artifact
+          digest-mismatch: error
+      - name: Rehearse handoff verification without publishing
+        run: |
+          set -euo pipefail
+          archive="rwml-wasm-${RWML_VERSION}.tgz"
+          (
+            cd target/npm-artifact
+            sha256sum --check --strict "${archive}.sha256"
+            sha256sum --check --strict rwml-wasm-sbom.cdx.json.sha256
+          )
+          actual_sha256=$(sha256sum "target/npm-artifact/${archive}" | awk '{print $1}')
+          test "$actual_sha256" = "$ARCHIVE_SHA256"
+          python3 scripts/public_hygiene_audit.py --archive "target/npm-artifact/${archive}"
+          npm publish --dry-run --ignore-scripts --access public "target/npm-artifact/${archive}" \
+            | tee target/npm-artifact/rehearsal-dry-run.txt
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          Path("target/rehearsal-receipt.json").write_text(
+              json.dumps(
+                  {
+                      "archive": f"rwml-wasm-{os.environ['RWML_VERSION']}.tgz",
+                      "archive_sha256": os.environ["ARCHIVE_SHA256"],
+                      "git_sha": os.environ["GITHUB_SHA"],
+                      "published": False,
+                      "rehearsal": True,
+                      "version": os.environ["RWML_VERSION"],
+                  },
+                  indent=2,
+                  sort_keys=True,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          PY
+      - name: Upload rehearsal receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-wasm-${{ needs.verify.outputs.version }}-rehearsal-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/rehearsal-receipt.json
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish protected tag to npm with OIDC provenance
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: npm-rwml-wasm
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      RWML_VERSION: ${{ needs.verify.outputs.version }}
+      ARCHIVE_SHA256: ${{ needs.verify.outputs.archive_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - name: Ensure npm version supports OIDC Trusted Publishing
+        run: |
+          set -euo pipefail
+          npm_version=$(npm --version)
+          echo "Detected npm version: $npm_version"
+          if ! node -e '
+            const parse = (v) => v.split("-")[0].split(".").map(Number);
+            const [a1, a2, a3] = parse(process.argv[1]);
+            const [b1, b2, b3] = parse(process.argv[2]);
+            const ok = a1 > b1 || (a1 === b1 && (a2 > b2 || (a2 === b2 && a3 >= b3)));
+            process.exit(ok ? 0 : 1);
+          ' "$npm_version" "$MIN_NPM_OIDC_VERSION"; then
+            echo "Upgrading npm to $NPM_UPGRADE_VERSION for OIDC Trusted Publishing (>= $MIN_NPM_OIDC_VERSION)"
+            npm install -g "npm@${NPM_UPGRADE_VERSION}"
+          fi
+          npm_version=$(npm --version)
+          echo "Using npm version: $npm_version"
+          node -e '
+            const parse = (v) => v.split("-")[0].split(".").map(Number);
+            const [a1, a2, a3] = parse(process.argv[1]);
+            const [b1, b2, b3] = parse(process.argv[2]);
+            const ok = a1 > b1 || (a1 === b1 && (a2 > b2 || (a2 === b2 && a3 >= b3)));
+            if (!ok) {
+              console.error(`npm >= ${process.argv[2]} is required for OIDC Trusted Publishing, got ${process.argv[1]}`);
+              process.exit(1);
+            }
+          ' "$npm_version" "$MIN_NPM_OIDC_VERSION"
+
+      - name: Download verified candidate artifact
+        uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: rwml-wasm-${{ needs.verify.outputs.version }}-candidate-${{ needs.verify.outputs.source_attempt }}
+          path: target/npm-artifact
+          digest-mismatch: error
+
+      - name: Reverify immutable candidate and hosted tag
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "HyunjoJung/rwml"
+          test "$(git rev-parse --is-shallow-repository)" = "false"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch origin main --no-tags
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          git fetch origin "refs/tags/$GITHUB_REF_NAME" --no-tags
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+          git diff --exit-code
+          git diff --cached --exit-code
+          npm_name=$(node -p 'require("./bindings/wasm/npm/package.json").name')
+          npm_version=$(node -p 'require("./bindings/wasm/npm/package.json").version')
+          test "$npm_name" = "rwml-wasm"
+          test "$npm_version" = "$RWML_VERSION"
+          if [[ "$GITHUB_REF_NAME" != "v${RWML_VERSION}" && "$GITHUB_REF_NAME" != "wasm-v${RWML_VERSION}" ]]; then
+            echo "tag $GITHUB_REF_NAME must be v${RWML_VERSION} or wasm-v${RWML_VERSION}" >&2
+            exit 1
+          fi
+          archive="rwml-wasm-${RWML_VERSION}.tgz"
+          (
+            cd target/npm-artifact
+            sha256sum --check --strict "${archive}.sha256"
+            sha256sum --check --strict rwml-wasm-sbom.cdx.json.sha256
+          )
+          actual_sha256=$(sha256sum "target/npm-artifact/${archive}" | awk '{print $1}')
+          test "$actual_sha256" = "$ARCHIVE_SHA256"
+          python3 scripts/public_hygiene_audit.py --archive "target/npm-artifact/${archive}"
+
+      - name: Detect an identical immutable registry release
+        id: registry
+        run: |
+          set -euo pipefail
+          spec="rwml-wasm@${RWML_VERSION}"
+          output="target/npm-artifact"
+          registry="$output/registry-preflight.json"
+          error_log="$output/registry-preflight.stderr"
+          if npm view "$spec" \
+            version dist.shasum dist.integrity repository.url dist.attestations --json \
+            > "$registry" 2> "$error_log"; then
+            python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          [packed] = json.loads(
+              Path("target/npm-artifact/pack.json").read_text(encoding="utf-8")
+          )
+          registry = json.loads(
+              Path("target/npm-artifact/registry-preflight.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+          attestations = registry.get("dist.attestations")
+          provenance = (
+              attestations.get("provenance")
+              if isinstance(attestations, dict)
+              else None
+          )
+          if (
+              registry.get("version") != os.environ["RWML_VERSION"]
+              or registry.get("dist.shasum") != packed.get("shasum")
+              or registry.get("dist.integrity") != packed.get("integrity")
+              or registry.get("repository.url")
+              != "git+https://github.com/HyunjoJung/rwml.git"
+              or not isinstance(provenance, dict)
+              or provenance.get("predicateType")
+              != "https://slsa.dev/provenance/v1"
+          ):
+              raise SystemExit(
+                  "existing immutable registry version differs from the verified candidate"
+              )
+          PY
+            rm -f "$error_log"
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            if ! grep -Eq '(^|[[:space:]])E404([[:space:]]|$)' "$error_log"; then
+              cat "$error_log" >&2
+              exit "$status"
+            fi
+            rm -f "$error_log"
+            python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          Path("target/npm-artifact/registry-preflight.json").write_text(
+              json.dumps(
+                  {"status": "absent", "version": os.environ["RWML_VERSION"]},
+                  sort_keys=True,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          PY
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish exact package with OIDC provenance
+        if: steps.registry.outputs.already_published != 'true'
+        run: |
+          set -euo pipefail
+          cd target/npm-artifact
+          npm publish "./rwml-wasm-${RWML_VERSION}.tgz" --provenance --access public --ignore-scripts
+
+      - name: Verify registry provenance and installed consumer
+        env:
+          ALREADY_PUBLISHED: ${{ steps.registry.outputs.already_published }}
+        run: |
+          set -euo pipefail
+          invocation_policy=current-run
+          if [[ "$ALREADY_PUBLISHED" == "true" ]]; then
+            invocation_policy=existing-release
+          elif [[ "$ALREADY_PUBLISHED" != "false" ]]; then
+            echo "registry preflight did not produce a valid publication state" >&2
+            exit 1
+          fi
+          spec="rwml-wasm@${RWML_VERSION}"
+          output="target/npm-artifact"
+          for attempt in {1..12}; do
+            if npm view "$spec" \
+              version dist.shasum dist.integrity repository.url dist.attestations --json \
+              > "$output/registry.json"; then
+              break
+            fi
+            test "$attempt" -lt 12
+            sleep 5
+          done
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          [packed] = json.loads(
+              Path("target/npm-artifact/pack.json").read_text(encoding="utf-8")
+          )
+          registry = json.loads(
+              Path("target/npm-artifact/registry.json").read_text(encoding="utf-8")
+          )
+          attestations = registry.get("dist.attestations")
+          provenance = (
+              attestations.get("provenance")
+              if isinstance(attestations, dict)
+              else None
+          )
+          if (
+              registry.get("version") != os.environ["RWML_VERSION"]
+              or registry.get("dist.shasum") != packed.get("shasum")
+              or registry.get("dist.integrity") != packed.get("integrity")
+              or registry.get("repository.url")
+              != "git+https://github.com/HyunjoJung/rwml.git"
+              or not isinstance(provenance, dict)
+              or provenance.get("predicateType")
+              != "https://slsa.dev/provenance/v1"
+          ):
+              raise SystemExit("registry distribution differs from verified candidate")
+          PY
+          consumer="$RUNNER_TEMP/rwml-wasm-registry-consumer"
+          rm -rf "$consumer"
+          mkdir -p "$consumer"
+          cd "$consumer"
+          npm init --yes >/dev/null
+          npm install --ignore-scripts "$spec"
+          npm audit signatures --json --include-attestations \
+            > "$GITHUB_WORKSPACE/$output/registry-signatures.json"
+          python3 "$GITHUB_WORKSPACE/scripts/check_npm_registry_evidence.py" \
+            --audit "$GITHUB_WORKSPACE/$output/registry-signatures.json" \
+            --pack "$GITHUB_WORKSPACE/$output/pack.json" \
+            --archive "$GITHUB_WORKSPACE/$output/rwml-wasm-${RWML_VERSION}.tgz" \
+            --repository "$GITHUB_REPOSITORY" \
+            --workflow .github/workflows/wasm-package-release.yml \
+            --git-sha "$GITHUB_SHA" \
+            --git-ref "$GITHUB_REF" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --invocation-policy "$invocation_policy"
+          RWML_WASM_FIXTURE="$GITHUB_WORKSPACE/corpus/public/synthetic/comments.docx" \
+            node - <<'JS'
+          "use strict";
+
+          const fs = require("node:fs");
+          const { maxInputBytes, maxExportOutputBytes, reportJson } = require("rwml-wasm");
+          const bytes = fs.readFileSync(process.env.RWML_WASM_FIXTURE);
+          if (maxInputBytes() !== 32 * 1024 * 1024) process.exit(1);
+          if (maxExportOutputBytes() !== 16 * 1024 * 1024) process.exit(1);
+          const report = JSON.parse(reportJson(bytes));
+          if (report.format !== "docx") process.exit(1);
+          JS
+
+      - name: Upload registry evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-wasm-registry-${{ github.sha }}
+          path: |
+            target/npm-artifact/pack.json
+            target/npm-artifact/rwml-wasm-*.tgz.sha256
+            target/npm-artifact/rwml-wasm-sbom.cdx.json
+            target/npm-artifact/rwml-wasm-sbom.cdx.json.sha256
+            target/npm-artifact/registry-preflight.json
+            target/npm-artifact/registry.json
+            target/npm-artifact/registry-signatures.json
+          if-no-files-found: warn
+          retention-days: 30

@@ -26,6 +26,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("baseline_run_id:", text)
         self.assertIn("rehearse_publication:", text)
         self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", text)
+        self.assertIn("    environment: crates-io\n", text)
         self.assertIn("if: github.event_name == 'workflow_dispatch' && needs.verify.outputs.rehearse == 'true'", text)
 
     def test_local_release_preflight_is_non_publishing_and_complete(self):
