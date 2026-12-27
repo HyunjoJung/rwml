@@ -20,7 +20,7 @@
 파서와 타입 오류를 반환합니다.
 
 ```sh
-cargo add rwml@0.1.8
+cargo add rwml@0.2.0
 ```
 
 ## rwml을 쓰는 이유
@@ -147,7 +147,7 @@ println!("updated package parts: {touched:?}");
 ### CLI 및 PDF 미리보기
 
 ```sh
-cargo install rwml --version =0.1.8 --locked
+cargo install rwml --version =0.2.0 --locked
 
 rwml extract file.docx
 rwml convert legacy.doc md
@@ -159,7 +159,7 @@ PDF 지원은 조판 및 PDF 스택을 추가하므로 선택 기능입니다. `
 한국어·한자, 아랍어, 히브리어를 위한 결정적 OFL Noto 서브셋을 함께 제공합니다.
 
 ```sh
-cargo install rwml --version =0.1.8 --locked --features bundled-fonts
+cargo install rwml --version =0.2.0 --locked --features bundled-fonts
 rwml to-pdf file.docx preview.pdf --report-json render.json
 ```
 
@@ -216,15 +216,15 @@ console.log(toMarkdown(readFileSync("report.docx")));
 
 ## 검증
 
-버전 `0.1.8`은 [crates.io](https://crates.io/crates/rwml/0.1.8)와
-[docs.rs](https://docs.rs/rwml/0.1.8/rwml/)에 배포되어 있습니다. 정확한 크레이트,
+버전 `0.2.0`은 [crates.io](https://crates.io/crates/rwml/0.2.0)와
+[docs.rs](https://docs.rs/rwml/0.2.0/rwml/)에 배포되어 있습니다. 정확한 크레이트,
 체크섬, 공개 위생 감사 결과, 추출 벤치마크, 렌더 검증, 리비전 고정 매니페스트는
-[`v0.1.8` 릴리스](https://github.com/HyunjoJung/rwml/releases/tag/v0.1.8)에
+[`v0.2.0` 릴리스](https://github.com/HyunjoJung/rwml/releases/tag/v0.2.0)에
 첨부되어 있습니다.
 
 | 릴리스 | 안전성 및 툴체인 | 공개 릴리스 근거 |
 |---|---|---|
-| `0.1.8` / MIT | `unsafe` 금지; 코어 MSRV 1.88; `render` MSRV 1.92 | DOCX 픽스처 21개, 렌더 페이지 27쪽, 생성된 DOC 오라클 픽스처 3개, 태그 고정 패키지 매니페스트 |
+| `0.2.0` / MIT | `unsafe` 금지; 코어 MSRV 1.88; `render` MSRV 1.92 | DOCX 픽스처 21개, 렌더 페이지 27쪽, 생성된 DOC 오라클 픽스처 3개, 태그 고정 패키지 매니페스트 |
 
 릴리스 계약은 재배포 가능한 공개 입력만 사용합니다.
 
@@ -290,7 +290,7 @@ PR CI는 기능/MSRV 매트릭스, 포맷팅, 엄격한 Clippy, 문서 빌드, �
 | [Validation](docs/validation.md) | 테스트, 공개 코퍼스, Render Oracle, WASM, 퍼징 및 릴리스 검증 (English) |
 | [Errors and warnings](docs/errors-and-warnings.md) | `Error`, `ContentWarning` 9종, 불완전 문서 판별 가이드 (English) |
 | [npm release](docs/npm-release.md) | `rwml-wasm` 오프라인 빌드, 검증 및 배포 절차 (English) |
-| [ROADMAP.md](ROADMAP.md) | v0.1.8 현황 및 향후 우선순위 (English) |
+| [ROADMAP.md](ROADMAP.md) | v0.2.0 현황 및 향후 우선순위 (English) |
 | [docs.rs](https://docs.rs/rwml/latest/rwml/) | 공개 Rust API 및 기능별 문서 |
 | [`examples/`](examples) | 읽기, 쓰기, 변환, 편집, 진단, 렌더링, WASM 예제 |
 | [`corpus/public/`](corpus/public) | 라이선스가 명확한 픽스처, 매니페스트, 오라클 및 출처 |
@@ -310,7 +310,7 @@ PR CI는 기능/MSRV 매트릭스, 포맷팅, 엄격한 Clippy, 문서 빌드, �
 사용하세요.
 
 ```toml
-rwml = { version = "0.1.8", default-features = false }
+rwml = { version = "0.2.0", default-features = false }
 ```
 
 Rust 1.88에서는 Cargo의 MSRV 인식 리졸버(예: `resolver = "3"` 또는

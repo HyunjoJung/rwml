@@ -6,8 +6,10 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shutil
 import tempfile
+import tomllib
 import unittest
 
 
@@ -50,18 +52,30 @@ class ReleaseIdentityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.identity = _load()
+        cls.version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))[
+            "package"
+        ]["version"]
+        cls.drifted_version = "0.0.0-drift"
 
     def test_repository_release_identity_passes(self) -> None:
         self.assertEqual(self.identity.validate(ROOT), [])
 
     def test_detects_manifest_version_drift(self) -> None:
         targets = (
-            ("rwml-fonts/Cargo.toml", 'version = "0.1.8"', 'version = "0.1.9"'),
-            ("bindings/wasm/Cargo.toml", 'version = "0.1.8"', 'version = "0.1.9"'),
+            (
+                "rwml-fonts/Cargo.toml",
+                f'version = "{self.version}"',
+                f'version = "{self.drifted_version}"',
+            ),
+            (
+                "bindings/wasm/Cargo.toml",
+                f'version = "{self.version}"',
+                f'version = "{self.drifted_version}"',
+            ),
             (
                 "bindings/wasm/npm/package.json",
-                '"version": "0.1.8"',
-                '"version": "0.1.9"',
+                f'"version": "{self.version}"',
+                f'"version": "{self.drifted_version}"',
             ),
         )
         for relative, old, new in targets:
@@ -87,8 +101,8 @@ class ReleaseIdentityTests(unittest.TestCase):
                     path = tree / relative
                     text = path.read_text(encoding="utf-8")
                     mutated = text.replace(
-                        'name = "rwml"\nversion = "0.1.8"',
-                        'name = "rwml"\nversion = "0.1.7"',
+                        f'name = "rwml"\nversion = "{self.version}"',
+                        f'name = "rwml"\nversion = "{self.drifted_version}"',
                         1,
                     )
                     self.assertNotEqual(mutated, text)
@@ -120,16 +134,27 @@ class ReleaseIdentityTests(unittest.TestCase):
             self.assertTrue(any("render MSRV 1.92.0" in err for err in errors))
 
     def test_detects_changelog_missing_heading_or_links(self) -> None:
+        changelog_text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        heading_match = re.search(
+            rf"^## \[{re.escape(self.version)}\] - \d{{4}}-\d{{2}}-\d{{2}}$",
+            changelog_text,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(heading_match)
+        release_link_match = re.search(
+            rf"^\[{re.escape(self.version)}\]: https://github\.com/HyunjoJung/rwml/.+$",
+            changelog_text,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(release_link_match)
+        assert heading_match is not None and release_link_match is not None
         mutations = (
-            ("## [0.1.8] - 2026-12-26", "## [0.1.8]"),
+            (heading_match.group(0), f"## [{self.version}]"),
             (
-                "[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v0.1.8...HEAD",
-                "[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v0.1.7...HEAD",
+                f"[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v{self.version}...HEAD",
+                f"[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v{self.drifted_version}...HEAD",
             ),
-            (
-                "[0.1.8]: https://github.com/HyunjoJung/rwml/compare/v0.1.7...v0.1.8",
-                "",
-            ),
+            (release_link_match.group(0), ""),
         )
         for old, new in mutations:
             with self.subTest(old=old):

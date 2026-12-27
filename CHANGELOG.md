@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### Added
 
 - Caller-configurable document resource limits via `DocumentLimits`, `OpenOptions`,
@@ -26,6 +28,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   helpers for programmatic host handling.
 - CLI `-V` / `--version` flag, pre-read 512 MiB input file size guard, and strict rejection
   of unexpected extra positional arguments (exit code `64`).
+- User and contributor documentation suite (`docs/`), Korean README (`README.ko.md`),
+  `ROADMAP.md`, and issue templates.
+- Public-API snapshot and rustdoc contract verification (`scripts/check_public_api.py`),
+  external pinned public corpus baseline (`327` files), panic-free Clippy lints,
+  `cargo-deny`, CodeQL, 3-OS install smoke, reproducible release rehearsal, CycloneDX SBOM
+  generation, native binary candidates, Poppler render-hardening and Peak RSS gates, and
+  `rwml-wasm` npm OIDC Trusted Publishing with SLSA provenance verification.
 
 ### Changed
 
@@ -42,8 +51,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Bulleted paragraphs of legacy `.doc` files are list items in the model, so PDF, DOCX,
   Markdown and HTML output shows their bullets. Before, they were ordinary paragraphs. As
   for `.docx`, `Document::text` contains list numbers but no bullets.
+- Updated MSRV-safe dependencies (`encoding_rs` 0.8.44, `thiserror` 2.0.24, `zip` 9.7.3,
+  `flate2` 1.1.11, `skrifa` 0.44), synchronized lockfiles and WASM third-party notices,
+  and updated pinned GitHub Actions.
 
 ### Fixed
+
+- PDF text rendering now clamps byte slices to valid UTF-8 character boundaries instead of
+  panicking on multi-byte characters or wrapped run offsets in long paragraphs.
 
 - Symbols inserted with Word's *Insert > Symbol* in legacy `.doc` files were read as `(`
   without a warning: `160 °C` became `160 (C`, and check boxes in front of answers became
@@ -2223,7 +2238,8 @@ with no JVM, no Apache POI, no other `.docx` crate, and no subprocess.
   preserve body-coordinated constructs, so package-preserving editing is
   element-tree only.
 
-[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/HyunjoJung/rwml/compare/v0.1.8...v0.2.0
 [0.1.8]: https://github.com/HyunjoJung/rwml/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/HyunjoJung/rwml/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/HyunjoJung/rwml/compare/v0.1.5...v0.1.6

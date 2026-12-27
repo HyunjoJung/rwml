@@ -2,8 +2,8 @@
 
 [Back to README](../README.md) · [First success](first-success.md) · [Errors and warnings](errors-and-warnings.md)
 
-This document describes the compatibility contract of **`rwml 0.1.8`** and
-**`rwml-wasm 0.1.8`**. Reading, authoring, package-preserving editing, and PDF
+This document describes the compatibility contract of **`rwml 0.2.0`** and
+**`rwml-wasm 0.2.0`**. Reading, authoring, package-preserving editing, and PDF
 preview are separate capabilities with distinct guarantees and limits.
 
 ## Format matrix
@@ -99,7 +99,7 @@ the file into memory. `rwml to-docx` writes footnotes and endnotes at the end of
 note formatting, links, images, and tables are preserved without dropping
 unsupported note constructs; see [Preservation and conversion](preservation.md#fresh-conversion-to_docx-and-write_docx).
 
-## WASM and npm (`rwml-wasm 0.1.8`)
+## WASM and npm (`rwml-wasm 0.2.0`)
 
 `rwml-wasm` wraps `rwml::wasm` through `bindings/wasm`:
 
