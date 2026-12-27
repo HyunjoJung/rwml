@@ -9,15 +9,16 @@
 //! character properties can be attached per run.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use encoding_rs::Encoding;
 
-use crate::chpx::{highlight_name, Chp, ChpxTable, PcdPrm1Patch};
+use crate::chpx::{highlight_name, patch_symbols, Chp, ChpxTable, InsertedSymbol, PcdPrm1Patch};
 use crate::clx::Piece;
+use crate::ffn::{self, Font};
 use crate::fib::{self, Fib};
 use crate::limits::DocumentLimits;
-use crate::list::{Lists, Numberer};
+use crate::list::{Lists, Marker, Numberer};
 use crate::model::{
     for_each_image_mut, normalize_field_instruction, Align, Block, CharProps, DocGrid, DocGridType,
     DocMeta, DocModel, DocSetup, FieldRole, FieldUnsupportedReason, Image, Indent, LineSpacingHint,
@@ -58,7 +59,7 @@ struct LegacySource<'a> {
     chpx: &'a ChpxTable,
     stylesheet: &'a StyleSheet,
     data: &'a [u8],
-    fonts: &'a [String],
+    fonts: &'a [Font],
     limits: &'a DocumentLimits,
 }
 
@@ -84,7 +85,7 @@ pub(crate) struct BuildInputs<'a> {
     pub prm1_patches: &'a [Option<PcdPrm1Patch>],
     pub stylesheet: &'a StyleSheet,
     pub data: &'a [u8],
-    pub fonts: &'a [String],
+    pub fonts: &'a [Font],
     pub fib: &'a Fib,
     pub limits: &'a DocumentLimits,
 }
@@ -2108,13 +2109,105 @@ fn legacy_region_specs(fib: &Fib) -> [(SourceRegionKind, usize); 6] {
 /// Decode every piece in CP order into UTF-16 code units, recording each unit's
 /// source byte offset in the `WordDocument` stream (so CHPX/PAPX FC lookups land
 /// on the right character).
-pub(crate) fn decode_with_fc(
+pub(crate) fn decode_with_symbols(
     word: &[u8],
     pieces: &[Piece],
     enc: &'static Encoding,
-) -> (Vec<u16>, Vec<u32>) {
-    let (units, fcs, _) = decode_piece_stream(word, pieces, enc, false);
-    (units, fcs)
+    symbols: &LegacySymbols<'_>,
+) -> LegacyText {
+    let (units, fcs, prms) = decode_with_fc_and_prm(word, pieces, enc);
+    let symbols = units
+        .iter()
+        .zip(fcs.iter().zip(&prms))
+        .enumerate()
+        .filter_map(|(cp, (unit, (fc, prm)))| Some((cp, symbols.char_at(*unit, *fc, *prm)?)))
+        .collect();
+    LegacyText { units, symbols }
+}
+
+/// Decoded code units by CP. Symbols are kept aside because one can need two units, which
+/// would shift every later CP.
+pub(crate) struct LegacyText {
+    units: Vec<u16>,
+    symbols: BTreeMap<usize, char>,
+}
+
+impl LegacyText {
+    pub(crate) fn units(&self) -> &[u16] {
+        &self.units
+    }
+
+    /// The text of the CP range, with the characters that symbols show.
+    pub(crate) fn text(&self, start: usize, end: usize) -> String {
+        let end = end.min(self.units.len());
+        let mut out = String::new();
+        let mut from = start;
+        for (&cp, &ch) in self.symbols.range(start..end.max(start)) {
+            out.push_str(&String::from_utf16_lossy(
+                self.units.get(from..cp).unwrap_or_default(),
+            ));
+            out.push(ch);
+            from = cp + 1;
+        }
+        out.push_str(&String::from_utf16_lossy(
+            self.units.get(from..end).unwrap_or_default(),
+        ));
+        out
+    }
+}
+
+/// Where symbols are stored, shared by every reader of the text so that they agree.
+pub(crate) struct LegacySymbols<'a> {
+    pub chpx: &'a ChpxTable,
+    pub prm1_patches: &'a [Option<PcdPrm1Patch>],
+    pub fonts: &'a [Font],
+}
+
+impl LegacySymbols<'_> {
+    /// The Unicode character shown for `unit`, if it is a symbol. `None` keeps the unit.
+    pub(crate) fn char_at(&self, unit: u16, fc: u32, prm: u16) -> Option<char> {
+        if !may_be_symbol(unit) {
+            return None;
+        }
+        let mut chp = self.chpx.chp_at(fc);
+        chp.apply_pcd_prm(prm, self.prm1_patches);
+        decode_symbol(unit, &mut chp, self.fonts)
+    }
+}
+
+/// The placeholder that `sprmCSymbol` replaces.
+const SYMBOL_PLACEHOLDER: u16 = 0x28;
+
+fn may_be_symbol(unit: u16) -> bool {
+    unit == SYMBOL_PLACEHOLDER || symbols::is_private_use_unit(unit)
+}
+
+/// The Unicode character shown for `unit` with the properties `chp`, if it is a symbol: a
+/// placeholder with `sprmCSymbol`, or a private-use code in a symbol font with a table.
+///
+/// The font in `chp` changes to one that fits the character. A Unicode character must not
+/// stay in a symbol font, which would decode it again, and an unmapped one needs its font.
+fn decode_symbol(unit: u16, chp: &mut Chp, fonts: &[Font]) -> Option<char> {
+    let encoding = |ftc| ffn::get(fonts, ftc).and_then(Font::encoding);
+    if unit != SYMBOL_PLACEHOLDER {
+        let mapped = encoding(chp.ftc?)?.to_unicode(char::from_u32(u32::from(unit))?)?;
+        chp.ftc = None;
+        return Some(mapped);
+    }
+    let symbol = chp.inserted_symbol()?;
+    let ch = inserted_symbol_char(symbol, fonts);
+    if symbols::is_private_use(ch) || encoding(symbol.ftc).is_none() {
+        chp.ftc = Some(symbol.ftc);
+    } else if chp.ftc.and_then(encoding).is_some() {
+        chp.ftc = None;
+    }
+    Some(ch)
+}
+
+fn inserted_symbol_char(symbol: InsertedSymbol, fonts: &[Font]) -> char {
+    // Without its font nothing tells what the code means.
+    let font = ffn::get(fonts, symbol.ftc).map_or(Some(SymbolFont::Unknown), Font::encoding);
+    symbols::inserted_char(font, symbol.xchar)
 }
 
 /// Whether the model built from these inputs can hold a symbol-font character
@@ -2122,24 +2215,26 @@ pub(crate) fn decode_with_fc(
 /// knows which text is hidden, belongs to a field instruction or is left out.
 ///
 /// Such a character is either private-use or set in a symbol font. Model text comes
-/// only from the pieces and the list labels, and model fonts only from CHPX ranges.
+/// only from the pieces, the inserted symbols and the list labels, and model fonts only
+/// from CHPX ranges and inserted symbols.
 pub(crate) fn may_have_unmapped_symbols(
     word: &[u8],
     pieces: &[Piece],
     enc: &'static Encoding,
     chpx: &ChpxTable,
-    fonts: &[String],
+    prm1_patches: &[Option<PcdPrm1Patch>],
+    fonts: &[Font],
     lists: &Lists,
 ) -> bool {
-    let symbol_fonts: Vec<bool> = fonts
-        .iter()
-        .map(|name| SymbolFont::named(name).is_some())
-        .collect();
-    let uses_symbol_font = symbol_fonts.contains(&true)
+    let uses_symbol_font = fonts.iter().any(Font::is_symbol)
         && chpx
             .font_indexes()
-            .any(|ftc| symbol_fonts.get(usize::from(ftc)) == Some(&true));
-    if uses_symbol_font || lists.may_label_private_use() {
+            .any(|ftc| ffn::get(fonts, ftc).is_some_and(Font::is_symbol));
+    let inserts_unmapped = chpx
+        .inserted_symbols()
+        .chain(patch_symbols(prm1_patches))
+        .any(|symbol| symbols::is_private_use(inserted_symbol_char(symbol, fonts)));
+    if uses_symbol_font || inserts_unmapped || lists.may_label_private_use() {
         return true;
     }
     piece_slices(word, pieces).any(|(piece, slice)| {
@@ -2342,7 +2437,7 @@ struct Asm<'a, 'l> {
     prm1_patches: &'a [Option<PcdPrm1Patch>],
     stylesheet: &'a StyleSheet,
     data: &'a [u8],
-    fonts: &'a [String],
+    fonts: &'a [Font],
     numberer: &'a mut Numberer<'l>,
 
     blocks: Vec<Block>,
@@ -2640,7 +2735,7 @@ impl<'a, 'l> Asm<'a, 'l> {
         chpx: &'a ChpxTable,
         stylesheet: &'a StyleSheet,
         data: &'a [u8],
-        fonts: &'a [String],
+        fonts: &'a [Font],
         numberer: &'a mut Numberer<'l>,
     ) -> Self {
         Asm {
@@ -2713,6 +2808,14 @@ impl<'a, 'l> Asm<'a, 'l> {
             .unwrap_or_default()
     }
 
+    fn symbols(&self) -> LegacySymbols<'a> {
+        LegacySymbols {
+            chpx: self.chpx,
+            prm1_patches: self.prm1_patches,
+            fonts: self.fonts,
+        }
+    }
+
     fn push_instruction_unit(&mut self, u: u16) {
         if let Some(field) = self
             .field_stack
@@ -2770,7 +2873,13 @@ impl<'a, 'l> Asm<'a, 'l> {
                             field.data_offset = self.chpx.field_data_at(fc, prm, self.prm1_patches);
                         }
                     }
-                    self.push_instruction_unit(u);
+                    match self.symbols().char_at(u, fc, prm) {
+                        Some(ch) => ch
+                            .encode_utf16(&mut [0; 2])
+                            .iter()
+                            .for_each(|unit| self.push_instruction_unit(*unit)),
+                        None => self.push_instruction_unit(u),
+                    }
                 }
                 PARA_MARK => self.end_paragraph(fc, false),
                 CELL_MARK => self.end_paragraph(fc, true),
@@ -2885,6 +2994,9 @@ impl<'a, 'l> Asm<'a, 'l> {
 
         let mut chp = self.chpx.chp_at(fc);
         chp.apply_pcd_prm(prm, self.prm1_patches);
+        let symbol = may_be_symbol(u)
+            .then(|| decode_symbol(u, &mut chp, self.fonts))
+            .flatten();
         chp.normalize_model_defaults();
         // Start a new run only when the (cheap) char properties change or after a flush
         // (e.g. a field mark, which is also the only place `active_url` changes). The owned
@@ -2906,7 +3018,7 @@ impl<'a, 'l> Asm<'a, 'l> {
                 small_caps: chp.small_caps.unwrap_or(false),
                 caps: chp.caps.unwrap_or(false),
                 rtl: chp.rtl.unwrap_or(false),
-                font: chp.ftc.and_then(|ftc| crate::ffn::name_of(self.fonts, ftc)),
+                font: chp.ftc.and_then(|ftc| ffn::name_of(self.fonts, ftc)),
             };
             self.run_field = self.active_field_role();
         }
@@ -2918,7 +3030,10 @@ impl<'a, 'l> Asm<'a, 'l> {
                 self.para_column_break_offsets.push(self.para_text_chars);
             }
         }
-        self.run_buf.push(unit);
+        match symbol {
+            Some(ch) => self.run_buf.extend_from_slice(ch.encode_utf16(&mut [0; 2])),
+            None => self.run_buf.push(unit),
+        }
     }
 
     fn flush_run(&mut self) {
@@ -2957,10 +3072,16 @@ impl<'a, 'l> Asm<'a, 'l> {
         let page_break_offsets = std::mem::take(&mut self.para_page_break_offsets);
         let (ilfo, ilvl) = self.papx.list_at(fc);
         let list = if ilfo > 0 {
-            self.numberer.label(ilfo, ilvl).map(|label| ListInfo {
-                level: ilvl,
-                ordered: !label.trim().is_empty(),
-                label,
+            self.numberer.marker(ilfo, ilvl).map(|marker| {
+                let (ordered, label) = match marker {
+                    Marker::Number(label) => (!label.trim().is_empty(), label),
+                    Marker::Bullet(label) => (false, label),
+                };
+                ListInfo {
+                    level: ilvl,
+                    ordered,
+                    label,
+                }
             })
         } else {
             None

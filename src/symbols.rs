@@ -1,4 +1,4 @@
-//! Unicode equivalents for text stored in the Symbol and Wingdings encodings.
+//! Unicode equivalents for text stored in the encodings of symbol fonts.
 //!
 //! These fonts assign their own pictures to the codes 0x20-0xFF. Word stores such a
 //! character either as that code or in the private-use range U+F020-U+F0FF, so
@@ -10,6 +10,10 @@
 pub(crate) enum SymbolFont {
     Symbol,
     Wingdings,
+    /// `WP TypographicSymbols`, WordPerfect character set 4.
+    WpTypographic,
+    /// `WP IconicSymbolsA`, the first part of WordPerfect character set 5.
+    WpIconicA,
     /// A related font with its own encoding that has no table here.
     Unknown,
 }
@@ -38,6 +42,18 @@ impl SymbolFont {
             Some(Self::Wingdings)
         } else if is("wingdings2") || is("wingdings3") || is("webdings") {
             Some(Self::Unknown)
+        } else if is("wptypographicsymbols") {
+            Some(Self::WpTypographic)
+        } else if is("wpiconicsymbolsa") {
+            Some(Self::WpIconicA)
+        } else if is("wpiconicsymbolsb")
+            || is("wpphonetic")
+            || is("wpmatha")
+            || is("wpmathb")
+            || is("wpmathextendeda")
+            || is("wpmathextendedb")
+        {
+            Some(Self::Unknown)
         } else {
             None
         }
@@ -52,18 +68,57 @@ impl SymbolFont {
     /// The Unicode character for `ch` as shown by this font, when its encoding is
     /// known. `None` leaves the character as it is.
     pub(crate) fn to_unicode(self, ch: char) -> Option<char> {
-        let table = match self {
+        let code = code(ch)?;
+        let table: &[char] = match self {
             Self::Symbol => &SYMBOL,
             Self::Wingdings => &WINGDINGS,
+            Self::WpTypographic => &WP_TYPOGRAPHIC,
+            Self::WpIconicA => return wp_iconic_a(code),
             Self::Unknown => return None,
         };
-        let mapped = *table.get(usize::try_from(code(ch)?).ok()?.checked_sub(0x20)?)?;
+        let mapped = *table.get(usize::try_from(code).ok()?.checked_sub(0x20)?)?;
         (mapped != '\0').then_some(mapped)
     }
 }
 
+/// A code no table maps, so it is reported as unmapped in every font. It stands for a
+/// stored value that is not a character at all.
+const NO_CHARACTER: char = '\u{F0FF}';
+
+/// The character of a `.doc` symbol inserted with `value` from `font`. One without a known
+/// Unicode equivalent is private-use, so that it is reported instead of being lost.
+/// `font` is `None` only for a font whose codes are ordinary Unicode.
+pub(crate) fn inserted_char(font: Option<SymbolFont>, value: u16) -> char {
+    let value = u32::from(value);
+    if let Some(font) = font {
+        if matches!(value, 0x20..=0xFF | 0xF020..=0xF0FF) {
+            return match private_use(value) {
+                Some('\u{F020}') => ' ',
+                Some(ch) => font.to_unicode(ch).unwrap_or(ch),
+                None => NO_CHARACTER,
+            };
+        }
+    }
+    char::from_u32(value)
+        .filter(|ch| !ch.is_control() && !matches!(value, 0xF000..=0xF01F | 0xFFFE..=0xFFFF))
+        .unwrap_or(NO_CHARACTER)
+}
+
+/// A bullet glyph as Unicode text. A list label carries no font, so a glyph in the
+/// encoding of a symbol font is decoded here.
+pub(crate) fn bullet_text(font: Option<SymbolFont>, glyph: &str) -> String {
+    glyph
+        .chars()
+        .map(|ch| {
+            if !is_unmapped(font, ch) {
+                return font.and_then(|font| font.to_unicode(ch)).unwrap_or(ch);
+            }
+            private_use(u32::from(ch)).unwrap_or(ch)
+        })
+        .collect()
+}
+
 /// The private-use character for a symbol-font code given in either form.
-#[cfg(feature = "docx")]
 pub(crate) fn private_use(code: u32) -> Option<char> {
     char::from_u32(0xF000 | (code & 0xFF)).filter(|ch| is_private_use(*ch))
 }
@@ -164,6 +219,45 @@ const WINGDINGS: [char; 224] = [
     '⬂', '▫', '▫', '✗', '✓', '☒', '☑', '\0', // F8
 ];
 
+// WordPerfect character set 4, from 0x21 in the font. Codes whose published mappings
+// disagree or have no Unicode character are left out.
+#[rustfmt::skip]
+const WP_TYPOGRAPHIC: [char; 80] = [
+    ' ', '●', '○', '■', '•', '*', '¶', '§', // 20
+    '¡', '¿', '«', '»', '£', '¥', '₧', 'ƒ', // 28
+    'ª', 'º', '½', '¼', '¢', '²', 'ⁿ', '®', // 30
+    '©', '¤', '¾', '³', '‛', '’', '‘', '‟', // 38
+    '”', '“', '–', '—', '‹', '›', '○', '□', // 40
+    '†', '‡', '™', '℠', '℞', '●', '◦', '■', // 48
+    '▪', '□', '▫', '‒', 'ﬀ', 'ﬃ', 'ﬄ', 'ﬁ', // 50
+    'ﬂ', '…', '$', '₣', '₢', '₠', '₤', '‚', // 58
+    '„', '⅓', '⅔', '⅛', '⅜', '⅝', '⅞', 'Ⓜ', // 60
+    '\0', '€', '℅', '℆', '‰', '№', '\0', '¹', // 68
+];
+
+/// WordPerfect character set 5. The font holds it from 0x21 and skips 0x7F. Only codes
+/// confirmed by a second source or by their use in real documents are listed.
+fn wp_iconic_a(code: u32) -> Option<char> {
+    Some(match code {
+        0x20 => ' ',
+        0x25 => '♂',
+        0x26 => '♀',
+        0x39 => '☐',
+        0x3A => '☒',
+        0x3C => '♯',
+        0x3D => '♭',
+        0x3E => '♮',
+        // Drawn like ❏, which PDF output finds no font for.
+        0x91 => '❑',
+        0xBA => '➔',
+        0xCA => '♣',
+        0xCB => '♦',
+        0xCC => '♥',
+        0xCD => '♠',
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +280,10 @@ mod tests {
             ("Wingdings 2", Some(SymbolFont::Unknown)),
             ("WINGDINGS3", Some(SymbolFont::Unknown)),
             ("Webdings", Some(SymbolFont::Unknown)),
+            ("WP TypographicSymbols", Some(SymbolFont::WpTypographic)),
+            ("WP IconicSymbolsA", Some(SymbolFont::WpIconicA)),
+            ("WP IconicSymbolsB", Some(SymbolFont::Unknown)),
+            ("WP Phonetic", Some(SymbolFont::Unknown)),
             ("Wingdings 4", None),
             ("Symbo", None),
             ("Segoe UI Symbol", None),
@@ -209,9 +307,55 @@ mod tests {
             ("Wingdings", '\u{F0FD}', '☒'),
             ("Wingdings", '\u{F0FE}', '☑'),
             ("Wingdings", '\u{F0E0}', '→'),
+            ("WP TypographicSymbols", '=', '’'),
+            ("WP TypographicSymbols", 'A', '“'),
+            ("WP TypographicSymbols", '@', '”'),
+            ("WP TypographicSymbols", 'C', '—'),
+            ("WP TypographicSymbols", '7', '®'),
+            ("WP TypographicSymbols", 'Y', '…'),
+            ("WP TypographicSymbols", 'o', '¹'),
+            ("WP IconicSymbolsA", '\u{F091}', '❑'),
+            ("WP IconicSymbolsA", '\u{F0BA}', '➔'),
         ] {
             assert_eq!(to_unicode(font, ch), Some(expected), "{font} {ch:?}");
             assert!(!is_unmapped(Some(font), ch));
+        }
+    }
+
+    #[test]
+    fn inserted_symbols_are_mapped_or_reported_but_never_lost() {
+        for (font, value, expected) in [
+            ("Wingdings", 0xF0FE, '☑'),
+            ("Wingdings", 0xFE, '☑'),
+            ("Wingdings", 0x2612, '☒'),
+            ("Webdings", 0xF061, '\u{F061}'),
+            ("Webdings", 0x61, '\u{F061}'),
+            ("Webdings", 0xF020, ' '),
+            ("Arial", 0x2612, '☒'),
+            ("Arial", 0x41, 'A'),
+            ("Arial", 0xF061, '\u{F061}'),
+        ] {
+            let ch = inserted_char(SymbolFont::named(font), value);
+            assert_eq!(ch, expected, "{font} {value:#x}");
+        }
+        // Not characters: they must not end a paragraph or break XML.
+        for font in [
+            "Symbol",
+            "Wingdings",
+            "WP TypographicSymbols",
+            "Webdings",
+            "Arial",
+        ] {
+            for value in [
+                0, 0x07, 0x0D, 0x13, 0xD800, 0xDFFF, 0xF000, 0xF01F, 0xFFFE, 0xFFFF,
+            ] {
+                let ch = inserted_char(SymbolFont::named(font), value);
+                assert_eq!(ch, NO_CHARACTER, "{font} {value:#x}");
+                assert!(
+                    is_unmapped(Some(font), ch) && is_unmapped(None, ch),
+                    "{font}"
+                );
+            }
         }
     }
 

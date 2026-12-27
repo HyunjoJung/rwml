@@ -693,7 +693,7 @@ struct DocState {
     stylesheet: stsh::StyleSheet,
     lists: list::Lists,
     /// Font-name table (`SttbfFfn`), for resolving CHPX font indices to names.
-    fonts: Vec<String>,
+    fonts: Vec<ffn::Font>,
     /// Legacy comment owner names from `GrpXstAtnOwners`.
     annotation_owners: Vec<String>,
     /// Legacy comment metadata from `PlcfandRef` ATRD records.
@@ -847,6 +847,7 @@ fn may_have_unmapped_symbols(state: &DocState) -> bool {
         &state.pieces,
         state.enc,
         &state.chpx,
+        &state.prm1_patches,
         &state.fonts,
         &state.lists,
     )
@@ -4942,15 +4943,14 @@ fn legacy_doc_body_cp_anchors(
     if source_cps.is_empty() {
         return Vec::new();
     }
-    let (units, _) = assemble::decode_with_fc(&state.word, &state.pieces, state.enc);
-    let main_len = (state.fib.ccp_text as usize).min(units.len());
-    let main_units = &units[..main_len];
+    let decoded = legacy_doc_decoded_text(state);
+    let main_len = (state.fib.ccp_text as usize).min(decoded.units().len());
     let mut anchors = Vec::with_capacity(source_cps.len());
     for &source_cp in source_cps {
-        if source_cp >= main_units.len() {
+        if source_cp >= main_len {
             return Vec::new();
         }
-        let Some(text) = legacy_doc_body_cp_anchor_text(main_units, source_cp) else {
+        let Some(text) = legacy_doc_body_cp_anchor_text(&decoded, main_len, source_cp) else {
             return Vec::new();
         };
         anchors.push(LegacyDocBodyCpAnchor { source_cp, text });
@@ -5001,29 +5001,40 @@ fn attach_legacy_doc_body_marker_anchors_to_notes(
 }
 
 fn legacy_doc_body_marker_anchors(state: &DocState, marker: u16) -> Vec<LegacyDocBodyCpAnchor> {
-    let (units, _) = assemble::decode_with_fc(&state.word, &state.pieces, state.enc);
-    let main_len = (state.fib.ccp_text as usize).min(units.len());
-    legacy_doc_body_marker_anchors_from_units(&units[..main_len], marker)
-}
-
-fn legacy_doc_body_marker_anchors_from_units(
-    units: &[u16],
-    marker: u16,
-) -> Vec<LegacyDocBodyCpAnchor> {
-    units
+    let decoded = legacy_doc_decoded_text(state);
+    let main_len = (state.fib.ccp_text as usize).min(decoded.units().len());
+    decoded.units()[..main_len]
         .iter()
         .enumerate()
         .filter_map(|(source_cp, unit)| {
             if *unit != marker {
                 return None;
             }
-            legacy_doc_body_cp_anchor_text(units, source_cp)
+            legacy_doc_body_cp_anchor_text(&decoded, main_len, source_cp)
                 .map(|text| LegacyDocBodyCpAnchor { source_cp, text })
         })
         .collect()
 }
 
-fn legacy_doc_body_cp_anchor_text(units: &[u16], source_cp: usize) -> Option<String> {
+fn legacy_doc_decoded_text(state: &DocState) -> assemble::LegacyText {
+    assemble::decode_with_symbols(
+        &state.word,
+        &state.pieces,
+        state.enc,
+        &assemble::LegacySymbols {
+            chpx: &state.chpx,
+            prm1_patches: &state.prm1_patches,
+            fonts: &state.fonts,
+        },
+    )
+}
+
+fn legacy_doc_body_cp_anchor_text(
+    decoded: &assemble::LegacyText,
+    main_len: usize,
+    source_cp: usize,
+) -> Option<String> {
+    let units = decoded.units().get(..main_len)?;
     if source_cp >= units.len() {
         return None;
     }
@@ -5034,8 +5045,7 @@ fn legacy_doc_body_cp_anchor_text(units: &[u16], source_cp: usize) -> Option<Str
     let end = (source_cp + 1..units.len())
         .find(|index| legacy_doc_body_marker_context_boundary(units[*index]))
         .unwrap_or(units.len());
-    let raw = String::from_utf16_lossy(&units[start..end]);
-    let text = text::finalize(&raw);
+    let text = text::finalize(&decoded.text(start, end));
     (!text.is_empty()).then_some(text)
 }
 
@@ -6637,13 +6647,14 @@ impl DocState {
         let data = container.stream("Data")?.unwrap_or_default();
         let damaged_stream = container.damaged_stream();
         // List tables for autonumber reconstruction.
-        let lists = list::parse(
+        let mut lists = list::parse(
             &table,
             fib.fc_plf_lst,
             fib.lcb_plf_lst,
             fib.fc_plf_lfo,
             fib.lcb_plf_lfo,
         );
+        lists.decode_bullets(&fonts);
 
         let enc = text::encoding_for_codepage(fib.ansi_codepage());
         let (decoded, exceeded) = {
@@ -6654,6 +6665,11 @@ impl DocState {
                 enc,
                 &papx,
                 &mut numberer,
+                &assemble::LegacySymbols {
+                    chpx: &chpx,
+                    prm1_patches: &prm1_patches,
+                    fonts: &fonts,
+                },
                 limits.max_text_bytes,
             )
         };
@@ -7078,14 +7094,8 @@ mod tests {
 
         if let Some(fonts) = tables.fonts {
             let offset = clx.len();
-            clx.extend_from_slice(&0xFFFFu16.to_le_bytes());
-            clx.extend_from_slice(&(fonts.len() as u16).to_le_bytes());
-            clx.extend_from_slice(&0u16.to_le_bytes());
-            for font in fonts {
-                let units: Vec<u16> = font.encode_utf16().chain([0]).collect();
-                clx.extend_from_slice(&(units.len() as u16).to_le_bytes());
-                clx.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
-            }
+            let fonts: Vec<_> = fonts.iter().map(|font| (*font, None, 0)).collect();
+            clx.extend(ffn::tests::sttbf_ffn(&fonts));
             word[fclcb + 15 * 8..fclcb + 15 * 8 + 4]
                 .copy_from_slice(&(offset as u32).to_le_bytes());
             word[fclcb + 15 * 8 + 4..fclcb + 15 * 8 + 8]
@@ -7181,6 +7191,10 @@ mod tests {
             ]
             .concat(),
         };
+        let symbol_run = |cp_lim, font, xchar| SyntheticChpxRun {
+            cp_lim,
+            grpprl: symbol_grpprl(font, xchar),
+        };
         let doc = |text: &str, ansi: &str, runs: &[SyntheticChpxRun]| {
             let ccp = [
                 (text.encode_utf16().count() + ansi.len()) as u32,
@@ -7265,6 +7279,33 @@ mod tests {
             // The model of a `.doc` holds a header both as blocks and as the running
             // surface, so one lost character has always counted twice.
             ("header", header, 2, 1),
+            // A symbol whose equivalent is known needs no model, wherever it is stored.
+            (
+                "inserted symbol",
+                doc(
+                    "(\r",
+                    "",
+                    &[symbol_run(1, 1, 0xF0B3), font_run(2, 0, false)],
+                ),
+                0,
+                0,
+            ),
+            (
+                "inserted symbol without an equivalent",
+                doc(
+                    "(\r",
+                    "",
+                    &[symbol_run(1, 2, 0xF061), font_run(2, 0, false)],
+                ),
+                1,
+                1,
+            ),
+            (
+                "inserted symbol of a missing font",
+                doc("(\r", "", &[symbol_run(1, 9, 0x61), font_run(2, 0, false)]),
+                1,
+                1,
+            ),
             // These have to be checked, but nothing is lost.
             (
                 "letter in Symbol",
@@ -7302,6 +7343,229 @@ mod tests {
             let (count, built) = count_during(&MODEL_BUILDS, || unmapped_symbols(&opened));
             assert_eq!((count, built), (reference, 0), "{name}");
             assert_eq!(reference, expected, "{name}");
+        }
+    }
+
+    /// `sprmCSymbol` as Word writes it, without `sprmCFSpec`.
+    fn symbol_grpprl(font: u16, xchar: u16) -> Vec<u8> {
+        [[0x09, 0x6A], font.to_le_bytes(), xchar.to_le_bytes()].concat()
+    }
+
+    const SYMBOL_FONTS: &[&str] = &[
+        "Arial",
+        "Symbol",
+        "Wingdings",
+        "WP IconicSymbolsA",
+        "WP TypographicSymbols",
+        "WP IconicSymbolsB",
+    ];
+
+    /// A document where each `(` in turn is the given symbol, or a plain parenthesis.
+    /// Other text is set in Arial.
+    fn doc_with_symbols(text: &str, ansi: &str, symbols: &[Option<(u16, u16)>]) -> Vec<u8> {
+        let mut symbols = symbols.iter();
+        let mut runs: Vec<_> = text
+            .chars()
+            .zip(1..)
+            .map(|(ch, cp_lim)| SyntheticChpxRun {
+                cp_lim,
+                grpprl: match (ch == '(').then(|| symbols.next()).flatten() {
+                    Some(Some((font, xchar))) => symbol_grpprl(*font, *xchar),
+                    _ => vec![0x4F, 0x4A, 0, 0],
+                },
+            })
+            .collect();
+        let units = text.encode_utf16().count() as u32;
+        if let Some(Some((font, xchar))) = symbols.next() {
+            // Two bytes at the start of the 8-bit piece.
+            runs.push(SyntheticChpxRun {
+                cp_lim: units + 1,
+                grpprl: symbol_grpprl(*font, *xchar),
+            });
+        }
+        synth_doc_with_ccp_and_tables(
+            text,
+            ansi,
+            0x00C1,
+            0,
+            0,
+            [units + ansi.len() as u32, 0, 0, 0, 0, 0],
+            SyntheticDocTables {
+                fonts: Some(SYMBOL_FONTS),
+                chpx_runs: Some(&runs),
+                ..SyntheticDocTables::default()
+            },
+        )
+    }
+
+    #[test]
+    fn inserted_symbols_reach_every_text_output() {
+        const CHECKED: Option<(u16, u16)> = Some((2, 0xF0FE));
+        const EMPTY: Option<(u16, u16)> = Some((2, 0xF0A8));
+        for (first, second, expected) in [
+            (CHECKED, EMPTY, "☑ Yes\n◻ No\n(plain)\n🕿 tail"),
+            (EMPTY, CHECKED, "◻ Yes\n☑ No\n(plain)\n🕿 tail"),
+        ] {
+            // The last symbol is outside the BMP, in the 8-bit piece.
+            let expected = expected.replace('🕿', "🖉");
+            let symbols = [first, second, None, Some((2, 0xF021))];
+            let bytes = doc_with_symbols("( Yes\r( No\r(plain)\r", "( tail\r", &symbols);
+            let doc = Document::open(&bytes).unwrap();
+            assert_eq!(doc.text(), expected);
+            assert_eq!(doc.main_text(), expected);
+            let (markdown, html) = (doc.to_markdown(), doc.to_html());
+            for line in expected.lines() {
+                assert!(markdown.contains(line), "{line}: {markdown}");
+                assert!(html.contains(line), "{line}: {html}");
+            }
+            assert_eq!(doc.content_warnings(), []);
+            #[cfg(feature = "docx")]
+            {
+                let docx = Document::open(&write_docx(&doc.model())).unwrap();
+                assert_eq!(docx.text(), expected);
+                assert_eq!(docx.content_warnings(), []);
+            }
+            #[cfg(feature = "render")]
+            assert!(doc.to_pdf().starts_with(b"%PDF"));
+        }
+    }
+
+    #[test]
+    fn inserted_symbols_use_the_encoding_of_their_font() {
+        for (symbol, expected, unmapped) in [
+            ((1, 0xF06D), '\u{3BC}', 0),
+            ((2, 0xF0E0), '→', 0),
+            ((3, 0xF091), '❑', 0),
+            ((4, 0x3D), '’', 0),
+            ((5, 0xF021), '\u{F021}', 1),
+            ((3, 0xF021), '\u{F021}', 1),
+            // Neither a paragraph mark nor half of a surrogate pair may leak out.
+            ((0, 0x0D), '\u{F0FF}', 1),
+            ((0, 0xD83D), '\u{F0FF}', 1),
+        ] {
+            let bytes = doc_with_symbols("a(b\r", "", &[Some(symbol)]);
+            let doc = Document::open(&bytes).unwrap();
+            let text = format!("a{expected}b");
+            assert_eq!(doc.text(), text, "{symbol:x?}");
+            assert_eq!(doc.main_text(), text, "{symbol:x?}");
+            assert_eq!(unmapped_symbols(&doc), unmapped, "{symbol:x?}");
+            let Block::Paragraph(paragraph) = &doc.model().blocks[0] else {
+                panic!("paragraph");
+            };
+            // Only an unmapped symbol needs its own font.
+            let mut runs = paragraph.runs.iter();
+            let run = runs.find(|run| run.text.contains(expected)).unwrap();
+            let font = run.props.font.as_deref();
+            let own = (unmapped == 1).then(|| SYMBOL_FONTS[usize::from(symbol.0)]);
+            assert_eq!(font, own, "{symbol:x?}");
+        }
+    }
+
+    #[test]
+    fn private_use_text_in_a_symbol_font_is_decoded() {
+        let runs = [1u8, 2, 0].map(|font| SyntheticChpxRun {
+            cp_lim: [3, 1, 2][usize::from(font)],
+            grpprl: vec![0x4F, 0x4A, font, 0],
+        });
+        let bytes = synth_doc_with_ccp_and_tables(
+            "\u{F0B7}\u{F0D8}\r",
+            "",
+            0x00C1,
+            0,
+            0,
+            [3, 0, 0, 0, 0, 0],
+            SyntheticDocTables {
+                fonts: Some(SYMBOL_FONTS),
+                chpx_runs: Some(&runs),
+                ..SyntheticDocTables::default()
+            },
+        );
+        let doc = Document::open(&bytes).unwrap();
+        assert_eq!(doc.text(), "•➢");
+        assert_eq!(doc.main_text(), "•➢");
+        assert_eq!(doc.content_warnings(), []);
+    }
+
+    #[test]
+    fn symbols_inserted_by_a_piece_modifier_are_read() {
+        let mapped = symbol_grpprl(2, 0xF0FC);
+        let unmapped = symbol_grpprl(5, 0xF021);
+        for (grpprl, expected, count) in [(&mapped, "✓b", 0), (&unmapped, "\u{F021}b", 1)] {
+            let prcs = [grpprl.as_slice()];
+            let bytes = synth_doc_with_ccp_and_tables(
+                "(b\r",
+                "",
+                0x00C1,
+                0,
+                0,
+                [3, 0, 0, 0, 0, 0],
+                SyntheticDocTables {
+                    fonts: Some(SYMBOL_FONTS),
+                    prcs: Some(&prcs),
+                    piece_prms: [1, 0],
+                    ..SyntheticDocTables::default()
+                },
+            );
+            let doc = Document::open(&bytes).unwrap();
+            assert_eq!(doc.text(), expected);
+            assert_eq!(doc.main_text(), expected);
+            assert_eq!(unmapped_symbols(&doc), count);
+        }
+    }
+
+    #[test]
+    fn note_anchors_show_symbols_around_the_reference() {
+        let text = "( Yes\u{2}\rNote\r";
+        let runs = [
+            SyntheticChpxRun {
+                cp_lim: 1,
+                grpprl: symbol_grpprl(2, 0xF021),
+            },
+            SyntheticChpxRun {
+                cp_lim: 12,
+                grpprl: vec![0x4F, 0x4A, 0, 0],
+            },
+        ];
+        let bytes = synth_doc_with_ccp_and_tables(
+            text,
+            "",
+            0x00C1,
+            0,
+            0,
+            [7, 5, 0, 0, 0, 0],
+            SyntheticDocTables {
+                fonts: Some(SYMBOL_FONTS),
+                chpx_runs: Some(&runs),
+                footnote_ref_cps: Some(&[5]),
+                ..SyntheticDocTables::default()
+            },
+        );
+        let notes = Document::open(&bytes).unwrap().notes();
+        let anchor = notes[0].anchor.as_ref().unwrap();
+        assert_eq!(anchor.text, "🖉 Yes");
+    }
+
+    #[test]
+    fn legacy_bullets_use_the_encoding_of_their_font() {
+        for (font, glyph, expected, unmapped) in [
+            (Some(2), 0xF0D8, "➢", 0),
+            (Some(1), 0xF0B7, "•", 0),
+            (None, 0xF0B7, "•", 0),
+            (Some(0), u16::from(b'o'), "o", 0),
+            (Some(5), 0xF021, "\u{F021}", 1),
+        ] {
+            let bytes = bulleted_legacy_doc("a\r", font, glyph);
+            let doc = Document::open(&bytes).unwrap();
+            assert_eq!(unmapped_symbols(&doc), unmapped, "{font:?}");
+            let model = doc.model();
+            let Block::Paragraph(paragraph) = &model.blocks[0] else {
+                panic!("paragraph");
+            };
+            let list = paragraph.props.list.as_ref().unwrap();
+            assert_eq!((list.ordered, list.label.as_str()), (false, expected));
+            assert_eq!(doc.to_markdown().trim(), "- a");
+            // Plain text holds numbers but no list bullets, as for `.docx`.
+            assert_eq!(doc.text(), "a");
         }
     }
 
@@ -12541,7 +12805,34 @@ mod tests {
 
     /// A `.doc` whose paragraphs are all numbered from 5, each number followed by
     /// `suffix` and a space.
+    fn bulleted_legacy_doc(text: &str, font: Option<u8>, glyph: u16) -> Vec<u8> {
+        let mut level = vec![0u8; 28];
+        level[0] = 1;
+        level[4] = 0x17;
+        // sprmPJc80 precedes the character properties.
+        level[25] = 3;
+        level.extend([0x03, 0x24, 0]);
+        if let Some(font) = font {
+            level[24] = 4;
+            level.extend([0x4F, 0x4A, font, 0]);
+        }
+        level.extend(1u16.to_le_bytes());
+        level.extend(glyph.to_le_bytes());
+        listed_legacy_doc(text, &level)
+    }
+
     fn numbered_legacy_doc(text: &str, suffix: char) -> Vec<u8> {
+        let mut list_level = vec![0u8; 28];
+        list_level[0..4].copy_from_slice(&1i32.to_le_bytes());
+        list_level[6] = 1;
+        list_level[15] = 1;
+        list_level.extend_from_slice(&2u16.to_le_bytes());
+        list_level.extend_from_slice(&0u16.to_le_bytes());
+        list_level.extend_from_slice(&(suffix as u16).to_le_bytes());
+        listed_legacy_doc(text, &list_level)
+    }
+
+    fn listed_legacy_doc(text: &str, list_level: &[u8]) -> Vec<u8> {
         let text_end = text.encode_utf16().count() as u32;
         let runs = [SyntheticPapxRun {
             cp_lim: text_end,
@@ -12557,14 +12848,6 @@ mod tests {
         lstf[0..4].copy_from_slice(&42i32.to_le_bytes());
         lstf[26] = 0x01;
         list_header.extend_from_slice(&lstf);
-
-        let mut list_level = vec![0u8; 28];
-        list_level[0..4].copy_from_slice(&1i32.to_le_bytes());
-        list_level[6] = 1;
-        list_level[15] = 1;
-        list_level.extend_from_slice(&2u16.to_le_bytes());
-        list_level.extend_from_slice(&0u16.to_le_bytes());
-        list_level.extend_from_slice(&(suffix as u16).to_le_bytes());
 
         let mut list_overrides = Vec::new();
         list_overrides.extend_from_slice(&1u32.to_le_bytes());
@@ -12585,7 +12868,8 @@ mod tests {
             [text_end, 0, 0, 0, 0, 0],
             SyntheticDocTables {
                 papx_runs: Some(&runs),
-                list_definition: Some((&list_header, &list_level)),
+                fonts: Some(SYMBOL_FONTS),
+                list_definition: Some((&list_header, list_level)),
                 list_overrides: Some(&list_overrides),
                 ..SyntheticDocTables::default()
             },
