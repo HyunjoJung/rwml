@@ -1402,20 +1402,51 @@ fn is_injected_directional_control(ch: char) -> bool {
     )
 }
 
-fn drawable_text_range(text: &str, mut range: std::ops::Range<usize>) -> std::ops::Range<usize> {
-    while range.start < range.end {
-        let Some(ch) = text[range.clone()].chars().next() else {
-            break;
-        };
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+fn clamp_char_range(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    if range.start >= range.end {
+        let pos = floor_char_boundary(text, range.start);
+        return pos..pos;
+    }
+    let start = floor_char_boundary(text, range.start);
+    let end = ceil_char_boundary(text, range.end);
+    if start >= end {
+        start..start
+    } else {
+        start..end
+    }
+}
+
+fn drawable_text_range(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let mut range = clamp_char_range(text, range);
+    while let Some(ch) = text
+        .get(range.clone())
+        .and_then(|slice| slice.chars().next())
+    {
         if !is_injected_directional_control(ch) {
             break;
         }
         range.start += ch.len_utf8();
     }
-    while range.start < range.end {
-        let Some(ch) = text[range.clone()].chars().next_back() else {
-            break;
-        };
+    while let Some(ch) = text
+        .get(range.clone())
+        .and_then(|slice| slice.chars().next_back())
+    {
         if !is_injected_directional_control(ch) {
             break;
         }
@@ -9138,6 +9169,51 @@ mod tests {
             lines[0].char_range.map(|range| (range.start, range.end)),
             Some((0, 3))
         );
+    }
+
+    #[test]
+    fn drawable_text_range_clamps_mid_character_and_out_of_bounds_utf8_ranges() {
+        use super::{
+            ceil_char_boundary, clamp_char_range, drawable_text_range, floor_char_boundary,
+        };
+
+        let korean = "가나다";
+        assert_eq!(floor_char_boundary(korean, 0), 0);
+        assert_eq!(floor_char_boundary(korean, 2), 0);
+        assert_eq!(floor_char_boundary(korean, 4), 3);
+        assert_eq!(floor_char_boundary(korean, 99), 9);
+        assert_eq!(ceil_char_boundary(korean, 0), 0);
+        assert_eq!(ceil_char_boundary(korean, 1), 3);
+        assert_eq!(ceil_char_boundary(korean, 3), 3);
+        assert_eq!(ceil_char_boundary(korean, 99), 9);
+        assert_eq!(clamp_char_range(korean, 2..5), 0..6);
+        assert_eq!(drawable_text_range(korean, 0..3), 0..3);
+        assert_eq!(drawable_text_range(korean, 1..2), 0..3);
+        assert_eq!(drawable_text_range(korean, 2..5), 0..6);
+        assert_eq!(drawable_text_range(korean, 2..99), 0..9);
+        assert_eq!(
+            drawable_text_range(korean, std::ops::Range { start: 5, end: 2 }),
+            3..3
+        );
+        assert_eq!(drawable_text_range(korean, 99..120), 9..9);
+
+        let mixed = "\u{2067}한글•😀e\u{0301}\u{2069}";
+        let rli_len = '\u{2067}'.len_utf8();
+        let pdi_start = mixed.len() - '\u{2069}'.len_utf8();
+        assert_eq!(
+            drawable_text_range(mixed, 0..mixed.len()),
+            rli_len..pdi_start
+        );
+        assert_eq!(drawable_text_range(mixed, 1..2), rli_len..rli_len);
+        for start in 0..=mixed.len() + 2 {
+            for end in 0..=mixed.len() + 2 {
+                let range = drawable_text_range(mixed, start..end);
+                assert!(range.start <= range.end && range.end <= mixed.len());
+                assert!(mixed.is_char_boundary(range.start));
+                assert!(mixed.is_char_boundary(range.end));
+                assert!(mixed.get(range).is_some());
+            }
+        }
     }
 
     #[test]

@@ -72,7 +72,9 @@ fn text_after_chars(text: &str, count: usize) -> String {
     }
     text.char_indices()
         .nth(count)
-        .map_or_else(String::new, |(byte, _)| text[byte..].to_owned())
+        .and_then(|(byte, _)| text.get(byte..))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn paragraph_tail(paragraph: &Paragraph, source_char: usize) -> (Paragraph, Vec<usize>) {

@@ -97,17 +97,24 @@ pub(super) fn shape_with_options(
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(700.0)));
     }
     for (s, e, props) in ranges {
+        let range = clamp_char_range(text, *s..*e);
+        if range.is_empty() {
+            continue;
+        }
         if props.bold && !heading {
-            builder.push(StyleProperty::FontWeight(FontWeight::new(700.0)), *s..*e);
+            builder.push(
+                StyleProperty::FontWeight(FontWeight::new(700.0)),
+                range.clone(),
+            );
         }
         if props.italic {
-            builder.push(StyleProperty::FontStyle(FontStyle::Italic), *s..*e);
+            builder.push(StyleProperty::FontStyle(FontStyle::Italic), range.clone());
         }
         if props.underline {
-            builder.push(StyleProperty::Underline(true), *s..*e);
+            builder.push(StyleProperty::Underline(true), range.clone());
         }
         if props.strike {
-            builder.push(StyleProperty::Strikethrough(true), *s..*e);
+            builder.push(StyleProperty::Strikethrough(true), range.clone());
         }
         // Authored size is the base for synthetic small capitals and vertical
         // alignment. Parley then shapes the reduced glyphs at their real advance.
@@ -119,13 +126,13 @@ pub(super) fn shape_with_options(
         if authored_size.is_some() || scale != 1.0 {
             builder.push(
                 StyleProperty::FontSize(authored_size.unwrap_or(base_size) * scale),
-                *s..*e,
+                range.clone(),
             );
         }
         // Authored font family, tried before the Korean-capable fallbacks.
         if let Some(name) = &props.font {
             if !name.is_empty() {
-                builder.push(StyleProperty::FontFamily(named_stack(name)), *s..*e);
+                builder.push(StyleProperty::FontFamily(named_stack(name)), range);
             }
         }
     }
@@ -296,9 +303,13 @@ fn shape_extract_lines(
                 line_end_byte = line_end_byte.max(range.end);
             }
         }
-        let char_range = (line_start_byte != usize::MAX).then(|| LineCharRange {
-            start: text[..line_start_byte].chars().count(),
-            end: text[..line_end_byte].chars().count(),
+        let char_range = (line_start_byte != usize::MAX).then(|| {
+            let start = floor_char_boundary(text, line_start_byte);
+            let end = ceil_char_boundary(text, line_end_byte).max(start);
+            LineCharRange {
+                start: text.get(..start).map_or(0, |slice| slice.chars().count()),
+                end: text.get(..end).map_or(0, |slice| slice.chars().count()),
+            }
         });
         let mut runs: Vec<RunDraw> = Vec::new();
         // `offset` is the line's alignment shift (0 for Start/left).
@@ -1038,5 +1049,59 @@ mod tests {
             (ligature.x - preceding.x - preceding.glyphs[0].x_advance * preceding.size).abs()
                 < 0.001
         );
+    }
+
+    #[test]
+    fn long_multibyte_paragraph_crossing_u16_byte_offset_does_not_panic() {
+        // Parley 0.11 stores per-cluster byte offsets as u16 within a run, so a
+        // single >65,535-byte multibyte run wraps `cluster.text_range()` onto
+        // mid-character UTF-8 byte offsets.
+        let korean = "가".repeat(22_000); // 66,000 bytes
+        let mixed = format!("가{}가나", "a".repeat(65_531)); // 65,540 bytes; byte 65,537 wraps to 1 (inside '가')
+        let long_line = format!("가{}가나", "a".repeat(65_531));
+
+        for (label, text, width) in [
+            ("korean_wrap", korean.as_str(), 320.0),
+            ("mixed_wrap", mixed.as_str(), 320.0),
+            ("mixed_wide", long_line.as_str(), 1_000_000.0),
+        ] {
+            let props = [(0, text.len(), CharProps::default())];
+            let lines = shape_bundled(text, StyledText::plain(&props), width);
+            assert!(!lines.is_empty(), "{label}: expected laid-out lines");
+            for line in &lines {
+                for run in &line.runs {
+                    for glyph in &run.glyphs {
+                        assert!(
+                            glyph.text_range.start < glyph.text_range.end
+                                && glyph.text_range.end <= text.len()
+                                && text.is_char_boundary(glyph.text_range.start)
+                                && text.is_char_boundary(glyph.text_range.end),
+                            "{label}: invalid glyph range {:?}",
+                            glyph.text_range
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shape_clamps_misaligned_style_ranges_without_panicking() {
+        let text = "가나다•e\u{0301}";
+        let bold = CharProps {
+            bold: true,
+            ..CharProps::default()
+        };
+        let props = [
+            (1, 5, bold),
+            (text.len() + 4, text.len() + 10, CharProps::default()),
+        ];
+        let lines = shape_bundled(text, StyledText::plain(&props), 320.0);
+        assert_eq!(lines.len(), 1);
+        for run in &lines[0].runs {
+            for glyph in &run.glyphs {
+                assert!(text.get(glyph.text_range.clone()).is_some());
+            }
+        }
     }
 }
