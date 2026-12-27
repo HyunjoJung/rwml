@@ -174,7 +174,7 @@ jobs:
           PACKAGE_VERSION: ${{ steps.package.outputs.version }}
         run: |
           set -euo pipefail
-          cargo install --path "target/package/rwml-${PACKAGE_VERSION}" --locked --root target/installed-product
+          cargo install --path "target/package/rwml-${PACKAGE_VERSION}" --locked --root target/installed-product --config 'patch.crates-io.rwml-fonts.path="rwml-fonts"'
       - name: Smoke installed rwml CLI (extract and diagnose JSON)
         shell: bash
         run: |
