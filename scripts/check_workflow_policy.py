@@ -48,7 +48,7 @@ REVIEWED_ACTION_PINS: dict[str, set[tuple[str, str]]] = {
         ("cf430e030ddbb5b0abf93d22962f4752f3646cd9", "v7.0.2"),
     },
     "actions/download-artifact": {
-        ("70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3", "v8.0.0"),
+        ("9000827ccba6bdab643e8b6fd33ac0654aef8333", "v8.0.2"),
     },
     "Swatinem/rust-cache": {
         ("d1527c8f67ef9af357290475d4af4b0fab8f12e0", "v2.9.3"),
