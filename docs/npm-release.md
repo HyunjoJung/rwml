@@ -2,7 +2,11 @@
 
 The npm package exposes synchronous DOC/DOCX text, Markdown, HTML and JSON
 diagnostics in Node and browsers. PDF rendering is outside this package. See
-[the package README](../bindings/wasm/npm/README.md) for API examples and limits.
+[the package README](../bindings/wasm/npm/README.md) for quick examples,
+[WASM response contracts](wasm-response-contracts.md) for exported signatures,
+limits, errors, and `reportJson` schema details, and
+[Binary distribution and artifact verification](binary-distribution.md) for
+consumer-side provenance and checksum checks.
 
 ## Build and verify
 
@@ -98,8 +102,9 @@ Publishing and SLSA provenance (no long-lived npm tokens or repository secrets).
    `.github/workflows/wasm-package-release.yml`, exact commit SHA, tag ref, and
    workflow run) with `scripts/check_npm_registry_evidence.py`.
 
-See [npm trusted publishers](https://docs.npmjs.com/trusted-publishers/) and
-[npm publish](https://docs.npmjs.com/cli/v11/commands/npm-publish/).
+See [npm trusted publishers](https://docs.npmjs.com/trusted-publishers/),
+[npm publish](https://docs.npmjs.com/cli/v11/commands/npm-publish/), and
+[Binary distribution and artifact verification](binary-distribution.md#npm-rwml-wasm-oidc-trusted-publishing-and-slsa-provenance-v1).
 
 ## First publication (bootstrap fallback)
 

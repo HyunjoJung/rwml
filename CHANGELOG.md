@@ -6,6 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Documentation for the `rwml-wasm` public API, limits, `RwmlErrorObject`, and
+  `reportJson` schema ([`docs/wasm-response-contracts.md`](docs/wasm-response-contracts.md)),
+  and for native binary candidates, crates.io / GitHub Release integrity, npm
+  SLSA Provenance v1 checks, and post-install local smoke verification
+  ([`docs/binary-distribution.md`](docs/binary-distribution.md)).
+
+### Changed
+
+- Hardened `.github/workflows/wasm-package-release.yml` to remove transient
+  WASM packaging and test outputs under `target/` in an `if: always()` step
+  before `Swatinem/rust-cache` saves the cache, and extended post-publish npm
+  registry propagation polling from 60 seconds (`12 x 5s`) to 240 seconds
+  (`24 x 10s`), covered by workflow policy regression tests.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added
