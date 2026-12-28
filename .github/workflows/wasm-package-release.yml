@@ -157,12 +157,11 @@ jobs:
           require_successful_push ci.yml .github/workflows/ci.yml CI
           require_successful_push codeql.yml .github/workflows/codeql.yml CodeQL
 
-      - name: Enforce workflow policy, release identity, and notices
+      - name: Enforce workflow policy and release identity
         run: |
           set -euo pipefail
           python3 scripts/check_workflow_policy.py
           python3 scripts/check_release_identity.py
-          python3 scripts/generate_wasm_notices.py --check
           python3 -m unittest \
             tests.test_check_wasm_package \
             tests.test_check_workflow_policy \
@@ -173,6 +172,7 @@ jobs:
           set -euo pipefail
           cargo +"$RUST_VERSION" install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked
           cargo +"$RUST_VERSION" fetch --manifest-path bindings/wasm/Cargo.toml --locked
+          python3 scripts/generate_wasm_notices.py --check
           npm install --prefix target/npm-tools --ignore-scripts --no-audit --no-fund --package-lock=false --save-exact playwright@1.54.1 typescript@5.9.3
           node target/npm-tools/node_modules/playwright/cli.js install --with-deps chromium
 
