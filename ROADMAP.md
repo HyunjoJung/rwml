@@ -1,11 +1,11 @@
 # rwml roadmap
 
-This document describes the current state of `rwml` (`v0.1.8`) and its
+This document describes the current state of `rwml` (`v0.2.0`) and its
 near-term priorities — not release dates or an exhaustive feature wish list.
 Follow [GitHub issues](https://github.com/HyunjoJung/rwml/issues) for current
 status and discussion.
 
-## Where `rwml 0.1.8` stands
+## Where `rwml 0.2.0` stands
 
 `rwml` is a native, `#![forbid(unsafe_code)]` Rust toolkit that reads both
 legacy `.doc` (Word 97–2003 binary) and modern `.docx` (OOXML WordprocessingML)

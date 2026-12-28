@@ -19,7 +19,7 @@ subprocess. It handles legacy codepages, including Korean cp949, in-process and
 uses bounded parsers with typed errors for malformed or unsupported input.
 
 ```sh
-cargo add rwml@0.1.8
+cargo add rwml@0.2.0
 ```
 
 ## Why rwml
@@ -140,7 +140,7 @@ println!("updated package parts: {touched:?}");
 ### CLI and PDF preview
 
 ```sh
-cargo install rwml --version =0.1.8 --locked
+cargo install rwml --version =0.2.0 --locked
 
 rwml extract file.docx
 rwml convert legacy.doc md
@@ -153,7 +153,7 @@ PDF support is opt-in because it adds the shaping and PDF stack. The
 hanja, Arabic, and Hebrew:
 
 ```sh
-cargo install rwml --version =0.1.8 --locked --features bundled-fonts
+cargo install rwml --version =0.2.0 --locked --features bundled-fonts
 rwml to-pdf file.docx preview.pdf --report-json render.json
 ```
 
@@ -209,16 +209,16 @@ Fresh DOCX generation is a separate path: `write_docx` serializes the supported
 
 ## Validation
 
-Version `0.1.8` is published on
-[crates.io](https://crates.io/crates/rwml/0.1.8) and
-[docs.rs](https://docs.rs/rwml/0.1.8/rwml/). Its exact crates, checksums,
+Version `0.2.0` is published on
+[crates.io](https://crates.io/crates/rwml/0.2.0) and
+[docs.rs](https://docs.rs/rwml/0.2.0/rwml/). Its exact crates, checksums,
 public-hygiene result, extraction benchmark, render validation, and strict
 revision-bound manifest are attached to the
-[`v0.1.8` release](https://github.com/HyunjoJung/rwml/releases/tag/v0.1.8).
+[`v0.2.0` release](https://github.com/HyunjoJung/rwml/releases/tag/v0.2.0).
 
 | Release | Safety and toolchain | Public release evidence |
 |---|---|---|
-| `0.1.8` / MIT | no `unsafe`; core MSRV 1.88; render MSRV 1.92 | 21 DOCX fixtures, 27 rendered pages, 3 generated DOC oracle fixtures, tag-bound package manifest |
+| `0.2.0` / MIT | no `unsafe`; core MSRV 1.88; render MSRV 1.92 | 21 DOCX fixtures, 27 rendered pages, 3 generated DOC oracle fixtures, tag-bound package manifest |
 
 The release contract uses only redistributable public inputs:
 
@@ -289,7 +289,7 @@ from the lossy common model.
 | [Validation](docs/validation.md) | Test matrix, public corpus, Render Oracle, WASM, fuzzing, and release gates |
 | [Errors and warnings](docs/errors-and-warnings.md) | `Error`, all 9 `ContentWarning` variants, and incomplete-document detection |
 | [npm release](docs/npm-release.md) | Building, verifying, and publishing `rwml-wasm` |
-| [ROADMAP.md](ROADMAP.md) | Current `v0.1.8` scope and near-term direction |
+| [ROADMAP.md](ROADMAP.md) | Current `v0.2.0` scope and near-term direction |
 | [docs.rs](https://docs.rs/rwml/latest/rwml/) | Public Rust API and feature-gated surfaces |
 | [`examples/`](examples) | Read, write, convert, edit, diagnose, render, and WASM programs |
 | [`corpus/public/`](corpus/public) | License-clean fixtures, manifests, oracles, and provenance |
@@ -308,7 +308,7 @@ from the lossy common model.
 Use `default-features = false` for the dependency-light legacy DOC reader:
 
 ```toml
-rwml = { version = "0.1.8", default-features = false }
+rwml = { version = "0.2.0", default-features = false }
 ```
 
 On Rust 1.88, resolve dependencies with Cargo's MSRV-aware resolver, for
