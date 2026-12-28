@@ -25,9 +25,9 @@ updates:
       # parlance 0.1.2+ (pulled in via parley) requires Rust 1.96; the render MSRV is Rust 1.92.
       - dependency-name: "parlance"
         versions: [">=0.1.2"]
-      # parley 0.14+ requires Rust 1.96 and introduces breaking API changes; the render MSRV is Rust 1.92.
+      # parley 0.12+/0.13 introduces breaking render API changes, and 0.14+ also requires Rust 1.96; the render MSRV is Rust 1.92.
       - dependency-name: "parley"
-        versions: [">=0.14"]
+        versions: [">=0.12"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
