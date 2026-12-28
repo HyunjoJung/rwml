@@ -70,7 +70,8 @@ cargo add rwml@0.2.0
 
 Node.js와 브라우저 애플리케이션에서는 네이티브 실행 파일 없이 텍스트,
 Markdown, HTML 및 JSON 진단을 제공하는 `rwml-wasm` 패키지를 사용할 수 있습니다.
-자세한 내용은 [패키지 API(English)](bindings/wasm/npm/README.md)와
+자세한 내용은 [패키지 API(English)](bindings/wasm/npm/README.md),
+[WASM 응답 계약(English)](docs/wasm-response-contracts.md),
 [빌드·검증·배포 가이드(English)](docs/npm-release.md)를 참고하세요.
 
 ## 빠른 시작
@@ -289,6 +290,8 @@ PR CI는 기능/MSRV 매트릭스, 포맷팅, 엄격한 Clippy, 문서 빌드, �
 | [Format internals](docs/format-internals.md) | OLE2/CFB(`.doc`) 및 OPC/OOXML(`.docx`) 내부 파이프라인과 `DocModel` 구조 (English) |
 | [Validation](docs/validation.md) | 테스트, 공개 코퍼스, Render Oracle, WASM, 퍼징 및 릴리스 검증 (English) |
 | [Errors and warnings](docs/errors-and-warnings.md) | `Error`, `ContentWarning` 9종, 불완전 문서 판별 가이드 (English) |
+| [WASM response contracts](docs/wasm-response-contracts.md) | `rwml-wasm` 공개 API, 크기·예산 상한, `RwmlErrorObject`, `reportJson` 스키마 (English) |
+| [Binary distribution](docs/binary-distribution.md) | 네이티브 바이너리 후보, crates.io·GitHub Release 무결성, npm SLSA provenance, 설치 후 스모크 (English) |
 | [npm release](docs/npm-release.md) | `rwml-wasm` 오프라인 빌드, 검증 및 배포 절차 (English) |
 | [ROADMAP.md](ROADMAP.md) | v0.2.0 현황 및 향후 우선순위 (English) |
 | [docs.rs](https://docs.rs/rwml/latest/rwml/) | 공개 Rust API 및 기능별 문서 |

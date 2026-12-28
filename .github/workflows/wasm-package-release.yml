@@ -234,6 +234,13 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # Remove transient WASM packaging and consumer-test outputs before
+      # rust-cache saves `target/` so a tag run immediately following a
+      # dispatch rehearsal does not see a restored `target/wasm-package` tree.
+      - name: Remove transient WASM outputs before cache save
+        if: always()
+        run: rm -rf -- target/wasm-package target/wasm-package-files.json target/wasm-fixtures target/npm-artifact target/npm-consumer target/npm-tools
+
   rehearse:
     name: Rehearse npm publication handoff (read-only)
     needs: verify
@@ -492,14 +499,14 @@ jobs:
           fi
           spec="rwml-wasm@${RWML_VERSION}"
           output="target/npm-artifact"
-          for attempt in {1..12}; do
+          for attempt in {1..24}; do
             if npm view "$spec" \
               version dist.shasum dist.integrity repository.url dist.attestations --json \
               > "$output/registry.json"; then
               break
             fi
-            test "$attempt" -lt 12
-            sleep 5
+            test "$attempt" -lt 24
+            sleep 10
           done
           python3 - <<'PY'
           import json

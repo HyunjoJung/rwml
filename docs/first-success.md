@@ -172,9 +172,11 @@ export async function inspectFile(file) {
 ```
 
 Serve `.wasm` with the `application/wasm` MIME type. See the
-[rwml-wasm package guide](../bindings/wasm/npm/README.md) and the static
-browser inspector in [`examples/wasm-demo/`](../examples/wasm-demo/README.md)
-for bundler asset paths and local testing.
+[rwml-wasm package guide](../bindings/wasm/npm/README.md),
+[WASM response contracts](wasm-response-contracts.md),
+[Binary distribution and artifact verification](binary-distribution.md#post-install-local-smoke-verification),
+and the static browser inspector in [`examples/wasm-demo/`](../examples/wasm-demo/README.md)
+for bundler asset paths, schema details, and local verification.
 
 ## If the first operation fails
 

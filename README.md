@@ -66,7 +66,8 @@ The source format changes the parser, not the application-facing model:
 
 For Node and browser applications, the `rwml-wasm` package provides text,
 Markdown, HTML and JSON diagnostics without a native executable. See the
-[package API](bindings/wasm/npm/README.md) and
+[package API](bindings/wasm/npm/README.md),
+[WASM response contracts](docs/wasm-response-contracts.md), and
 [build, verification and publication guide](docs/npm-release.md).
 
 ## Quick start
@@ -288,6 +289,8 @@ from the lossy common model.
 | [Format internals](docs/format-internals.md) | OLE2/CFB (`.doc`) and OPC/OOXML (`.docx`) parsing pipeline and `DocModel` |
 | [Validation](docs/validation.md) | Test matrix, public corpus, Render Oracle, WASM, fuzzing, and release gates |
 | [Errors and warnings](docs/errors-and-warnings.md) | `Error`, all 9 `ContentWarning` variants, and incomplete-document detection |
+| [WASM response contracts](docs/wasm-response-contracts.md) | `rwml-wasm` exports, size/budget limits, `RwmlErrorObject`, and `reportJson` schema |
+| [Binary distribution](docs/binary-distribution.md) | Native binary candidates, crates.io / GitHub Release checksums, SLSA provenance, and local smoke checks |
 | [npm release](docs/npm-release.md) | Building, verifying, and publishing `rwml-wasm` |
 | [ROADMAP.md](ROADMAP.md) | Current `v0.2.0` scope and near-term direction |
 | [docs.rs](https://docs.rs/rwml/latest/rwml/) | Public Rust API and feature-gated surfaces |

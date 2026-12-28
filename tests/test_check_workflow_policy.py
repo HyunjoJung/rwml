@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import re
 import unittest
 
 
@@ -235,6 +236,62 @@ class WorkflowPolicyTests(unittest.TestCase):
                 render_text.replace("--max-rss-mib", "--max-other"),
             )
         )
+
+    def test_wasm_release_workflow_cleans_transient_outputs_and_waits_for_npm_cdn(
+        self,
+    ) -> None:
+        wasm_release_text = (WORKFLOWS / "wasm-package-release.yml").read_text(
+            encoding="utf-8"
+        )
+        jobs = self.policy._job_blocks(wasm_release_text)
+
+        cached_jobs = [
+            name for name, body in jobs.items() if "Swatinem/rust-cache@" in body
+        ]
+        self.assertEqual(cached_jobs, ["verify"])
+
+        verify_job = jobs["verify"]
+        cleanup_marker = "      - name: Remove transient WASM outputs before cache save\n"
+        upload_marker = "      - name: Upload verified package candidate\n"
+        self.assertIn(cleanup_marker, verify_job)
+        self.assertLess(verify_job.index(upload_marker), verify_job.index(cleanup_marker))
+        cleanup_step = verify_job[verify_job.index(cleanup_marker) :]
+        self.assertIn("if: always()", cleanup_step)
+        for transient_path in (
+            "target/wasm-package",
+            "target/wasm-package-files.json",
+            "target/wasm-fixtures",
+            "target/npm-artifact",
+            "target/npm-consumer",
+            "target/npm-tools",
+        ):
+            self.assertIn(transient_path, cleanup_step)
+
+        publish_job = jobs["publish"]
+        verify_step_marker = (
+            "      - name: Verify registry provenance and installed consumer\n"
+        )
+        self.assertIn(verify_step_marker, publish_job)
+        verify_step = publish_job[publish_job.index(verify_step_marker) :]
+        next_step = verify_step.find("\n      - ", len(verify_step_marker))
+        if next_step != -1:
+            verify_step = verify_step[:next_step]
+
+        poll_match = re.search(
+            r'for attempt in \{1\.\.(\d+)\}; do.*?npm view "\$spec".*?'
+            r'test "\$attempt" -lt (\d+)\s+sleep (\d+)\s+done',
+            verify_step,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(
+            poll_match, "missing npm view CDN propagation polling loop"
+        )
+        assert poll_match is not None
+        attempts = int(poll_match.group(1))
+        bound = int(poll_match.group(2))
+        interval = int(poll_match.group(3))
+        self.assertEqual(attempts, bound)
+        self.assertGreaterEqual(attempts * interval, 240)
 
 
 if __name__ == "__main__":

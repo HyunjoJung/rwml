@@ -137,7 +137,8 @@ Two CI jobs verify WebAssembly support:
      via Playwright 1.54.1).
 
 See [docs/npm-release.md](npm-release.md) for the full offline build and
-consumer test commands.
+consumer test commands, and [docs/wasm-response-contracts.md](wasm-response-contracts.md)
+for the `rwml-wasm` API, error, and `reportJson` contract.
 
 ## Fuzzing
 
@@ -185,4 +186,6 @@ cargo +nightly fuzz run render corpus/public/synthetic -- -max_total_time=120 -r
   (`scripts/release_notes.py`), full CI + LibreOffice render validation
   (`--recall-min 0.97 --min-mean-recall 0.90 --max-skipped 0 --verify-oracle`),
   `rwml` + `rwml-fonts` crate packaging, checksums, and a revision-bound
-  release manifest.
+  release manifest. See [docs/binary-distribution.md](binary-distribution.md)
+  for native binary candidates, release asset checksums, SBOM inspection, and
+  npm SLSA provenance verification.
