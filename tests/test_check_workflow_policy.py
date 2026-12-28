@@ -169,6 +169,12 @@ class WorkflowPolicyTests(unittest.TestCase):
             ),
             [],
         )
+        self.assertLess(
+            wasm_release_text.index(
+                'cargo +"$RUST_VERSION" fetch --manifest-path bindings/wasm/Cargo.toml --locked'
+            ),
+            wasm_release_text.index("python3 scripts/generate_wasm_notices.py --check"),
+        )
         for old, new in (
             ("    environment: npm-rwml-wasm\n", ""),
             ("      id-token: write\n", "      contents: write\n"),
