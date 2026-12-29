@@ -19,6 +19,7 @@ EXPECTED_WORKFLOWS = (
     "release.yml",
     "render-hardening.yml",
     "render-oracle.yml",
+    "viewer-pages.yml",
     "wasm-package-release.yml",
     "wasm-package.yml",
 )
@@ -49,6 +50,15 @@ REVIEWED_ACTION_PINS: dict[str, set[tuple[str, str]]] = {
     },
     "actions/download-artifact": {
         ("9000827ccba6bdab643e8b6fd33ac0654aef8333", "v8.0.2"),
+    },
+    "actions/configure-pages": {
+        ("45bfe0192ca1faeb007ade9deae92b16b8254a0d", "v6.0.0"),
+    },
+    "actions/upload-pages-artifact": {
+        ("184611a949513b20f61dfa428290541c8711cfdf", "v5.0.1"),
+    },
+    "actions/deploy-pages": {
+        ("368f82528645a54fb793d4d04e342629a3f51346", "v5.0.1"),
     },
     "Swatinem/rust-cache": {
         ("d1527c8f67ef9af357290475d4af4b0fab8f12e0", "v2.9.3"),
@@ -452,11 +462,11 @@ def audit_permissions(path: Path, text: str) -> list[str]:
     active = _without_commented_lines(text)
     if re.search(r"^\s*permissions:\s*write-all\b", active, re.MULTILINE):
         errors.append(f"{path}: permissions: write-all is forbidden")
-    if path.name != "wasm-package-release.yml" and re.search(
+    if path.name not in {"wasm-package-release.yml", "viewer-pages.yml"} and re.search(
         r"\bid-token:\s*write\b", active
     ):
         errors.append(
-            f"{path}: id-token: write is restricted to the OIDC npm release workflow"
+            f"{path}: id-token: write is restricted to the OIDC npm release and GitHub Pages workflows"
         )
     return errors
 
@@ -782,6 +792,88 @@ def audit_render_hardening_workflow(path: Path, text: str) -> list[str]:
     return errors
 
 
+def audit_viewer_pages_workflow(path: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    triggers, trigger_errors = _workflow_trigger_names(text)
+    errors.extend(f"{path}: {err}" for err in trigger_errors)
+    for required in ("push", "pull_request", "workflow_dispatch"):
+        if required not in triggers:
+            errors.append(f"{path}: viewer pages workflow must trigger on {required}")
+
+    jobs = _job_blocks(text)
+    for required_job in ("build", "deploy"):
+        if required_job not in jobs:
+            errors.append(
+                f"{path}: viewer pages workflow is missing required job {required_job!r}"
+            )
+
+    for job_name, job_body in jobs.items():
+        perm_inline, perm_children = _job_mapping_block(job_body, "permissions")
+        perm_map = _parse_permissions_map(perm_inline, perm_children)
+        env_inline, env_children = _job_mapping_block(job_body, "environment")
+        env_name = _yaml_scalar_name(env_inline or "")
+        if not env_name:
+            for key, value in env_children:
+                if key == "name":
+                    env_name = _yaml_scalar_name(value)
+                    break
+
+        if job_name == "deploy":
+            if env_name != "github-pages":
+                errors.append(
+                    f"{path}: deploy job must target environment: github-pages"
+                )
+            if perm_map != {"pages": "write", "id-token": "write"}:
+                errors.append(
+                    f"{path}: deploy job permissions must be exactly pages: write and id-token: write"
+                )
+            needs_value, _ = _job_mapping_block(job_body, "needs")
+            if _yaml_scalar_name(needs_value or "") != "build":
+                errors.append(f"{path}: deploy job must depend on build job")
+            if_value, _ = _job_mapping_block(job_body, "if")
+            if not if_value or "needs.build.outputs.deploy_pages == 'true'" not in if_value:
+                errors.append(
+                    f"{path}: deploy job must be gated on needs.build.outputs.deploy_pages == 'true'"
+                )
+        else:
+            if re.search(r"\b(?:id-token|pages):\s*write\b", job_body):
+                errors.append(
+                    f"{path}: non-deploy job {job_name!r} must not grant pages/id-token write permissions"
+                )
+            if env_name == "github-pages":
+                errors.append(
+                    f"{path}: non-deploy job {job_name!r} must not bind environment: github-pages"
+                )
+            if perm_map is not None:
+                for scope, access in perm_map.items():
+                    if access != "read" or scope != "contents":
+                        errors.append(
+                            f"{path}: non-deploy job {job_name!r} may only grant contents: read (found {scope}: {access})"
+                        )
+
+    build_job = jobs.get("build", "")
+    for snippet, label in (
+        ("python3 scripts/check_workflow_policy.py", "workflow policy gate"),
+        ("node scripts/build_wasm_package.mjs", "WASM package build"),
+        ("npm --prefix viewer test", "viewer unit test step"),
+        ("npm --prefix viewer run build", "viewer static build step"),
+        ("python3 scripts/check_wasm_package.py", "WASM CSP and bundle check"),
+        ("npm --prefix viewer run test:browser", "Playwright browser E2E smoke step"),
+        ("actions/configure-pages@", "GitHub Pages configuration step"),
+        ("actions/upload-pages-artifact@", "GitHub Pages artifact upload step"),
+        ("if: always()", "always-run transient cache cleanup condition"),
+        ("target/wasm-package", "transient WASM output cleanup before rust-cache save"),
+    ):
+        if snippet not in build_job:
+            errors.append(f"{path}: build job missing {label} ({snippet!r})")
+
+    deploy_job = jobs.get("deploy", "")
+    if "actions/deploy-pages@" not in deploy_job:
+        errors.append(f"{path}: deploy job missing actions/deploy-pages step")
+
+    return errors
+
+
 def audit_repository(root: Path = ROOT) -> list[str]:
     workflow_dir = root / WORKFLOW_DIR
     if not workflow_dir.is_dir():
@@ -820,6 +912,8 @@ def audit_repository(root: Path = ROOT) -> list[str]:
             errors.extend(audit_binary_candidate_workflow(rel, text))
         elif path.name == "render-hardening.yml":
             errors.extend(audit_render_hardening_workflow(rel, text))
+        elif path.name == "viewer-pages.yml":
+            errors.extend(audit_viewer_pages_workflow(rel, text))
 
     return errors
 

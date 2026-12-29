@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  buildPreviewSrcdoc,
+  classifyWarning,
+  extractHeadings,
+  formatBytes,
+  formatDocumentType,
+  formatError,
+  normalizeZoom,
+  sanitizeDownloadName,
+  summarizeReport,
+  validateFileInput,
+} from "../src/format.mjs";
+import { getStrings, normalizeLang } from "../src/i18n.mjs";
+
+test("formatBytes formats B, KiB, and MiB", () => {
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytes(2048), "2.0 KiB");
+  assert.equal(formatBytes(32 * 1024 * 1024), "32.00 MiB");
+  assert.equal(formatBytes(-5), "0 B");
+});
+
+test("validateFileInput enforces supported extensions, non-empty, and size limit", () => {
+  const limit = 32 * 1024 * 1024;
+  assert.equal(validateFileInput({ name: "report.docx", size: 1024 }, limit).ok, true);
+  assert.equal(validateFileInput({ name: "legacy.DOC", size: 1024 }, limit).ok, true);
+  assert.equal(validateFileInput({ name: "draft.rtf", size: 1024 }, limit).ok, true);
+
+  const badExt = validateFileInput({ name: "sheet.xlsx", size: 1024 }, limit);
+  assert.equal(badExt.ok, false);
+  assert.equal(badExt.error.kind, "unsupported_extension");
+
+  const empty = validateFileInput({ name: "empty.docx", size: 0 }, limit);
+  assert.equal(empty.ok, false);
+  assert.equal(empty.error.kind, "empty_file");
+
+  const huge = validateFileInput({ name: "huge.docx", size: limit + 1 }, limit);
+  assert.equal(huge.ok, false);
+  assert.equal(huge.error.name, "RwmlError");
+  assert.equal(huge.error.kind, "input_too_large");
+});
+
+test("classifyWarning separates ContentWarning, symbol warnings, read-only, and feature notes", () => {
+  const truncated = classifyWarning({
+    kind: "TruncatedPart",
+    part: "word/document.xml",
+    byte_offset: 128,
+  });
+  assert.equal(truncated.category, "ContentWarning");
+  assert.equal(truncated.severity, "content-loss");
+  assert.equal(truncated.incomplete, true);
+  assert.match(truncated.detail, /word\/document\.xml/);
+
+  const symbol = classifyWarning({ kind: "UnmappedSymbolCharacters", count: 3 });
+  assert.equal(symbol.category, "ContentWarning");
+  assert.equal(symbol.severity, "symbol");
+  assert.equal(symbol.incomplete, false);
+
+  const readonly = classifyWarning({ kind: "PackageReadOnly", reasons: ["legacy_doc"] });
+  assert.equal(readonly.category, "DocumentWarning");
+  assert.equal(readonly.severity, "readonly");
+
+  const feature = classifyWarning({
+    kind: "UnsupportedFieldEvaluation",
+    count: 2,
+    field_kinds: [{ kind: "PAGE", count: 1 }],
+  });
+  assert.equal(feature.category, "DocumentWarning");
+  assert.equal(feature.severity, "feature");
+  assert.match(feature.detail, /PAGE\(1\)/);
+
+  const unknown = classifyWarning({ kind: "FutureAdditiveWarning", count: 1 });
+  assert.equal(unknown.kind, "FutureAdditiveWarning");
+  assert.equal(unknown.severity, "feature");
+});
+
+test("formatError formats structured RwmlErrorObject cleanly", () => {
+  const err = formatError(
+    {
+      name: "RwmlError",
+      kind: "docx",
+      location: "document",
+      cause: "XML nesting depth exceeded",
+      message: "malformed docx",
+    },
+    32 * 1024 * 1024,
+  );
+  assert.equal(err.title, "rwml-wasm rejected document");
+  assert.equal(err.code, "RwmlError · docx · @document");
+  assert.equal(err.message, "malformed docx");
+  assert.match(err.detail, /XML nesting depth exceeded/);
+});
+
+test("summarizeReport normalizes stats, metadata, and warnings", () => {
+  const summary = summarizeReport({
+    schema_version: 1,
+    format: "docx",
+    stats: { paragraphs: 4, tables: 1, figures: 2, text_chars: 120 },
+    core_properties: { title: "Quarterly Memo", creator: "Tester", subject: null },
+    custom_properties: { department: "Engineering" },
+    edit: { package_preserving: true, read_only_reasons: [] },
+    features: { fields: 3, hyperlinks: 1, metafiles: [] },
+    warnings: [
+      { kind: "ChartsPreservedButNotModeled", count: 1 },
+      { kind: "OmittedPictures", count: 2 },
+    ],
+  });
+  assert.equal(summary.schemaVersion, 1);
+  assert.equal(summary.format, "DOCX");
+  assert.equal(summary.stats.paragraphs, 4);
+  assert.equal(summary.stats.fields, 3);
+  assert.equal(summary.coreProperties.length, 2);
+  assert.equal(summary.customProperties.length, 1);
+  assert.equal(summary.warnings.length, 2);
+  assert.equal(summary.incompleteWarnings.length, 1);
+  assert.equal(formatDocumentType("rtf"), "RTF");
+});
+
+test("extractHeadings extracts clean headings without HTML tags", () => {
+  const headings = extractHeadings(
+    '<h1>Quarterly <strong>Report</strong></h1><p>Body</p><h2 style="text-align:center">A &amp; B</h2>',
+  );
+  assert.deepEqual(headings, [
+    { level: 1, text: "Quarterly Report" },
+    { level: 2, text: "A & B" },
+  ]);
+});
+
+test("buildPreviewSrcdoc rewrites rwml alignment inline styles and applies zoom class", () => {
+  const doc = buildPreviewSrcdoc(
+    '<h1 style="text-align:center">Title</h1><p style="text-align:right">Date</p>',
+    "http://127.0.0.1:4173/rwml/src/preview.css",
+    "125",
+  );
+  assert.ok(doc.includes('<body class="zoom-125">'));
+  assert.ok(doc.includes('<h1 class="align-center">Title</h1>'));
+  assert.ok(doc.includes('<p class="align-right">Date</p>'));
+  assert.equal(doc.includes('style="'), false);
+  assert.equal(normalizeZoom("fit"), "fit");
+  assert.equal(normalizeZoom("999"), "100");
+});
+
+test("sanitizeDownloadName strips path and original extension", () => {
+  assert.equal(sanitizeDownloadName("dir/quarterly report.docx", ".md"), "quarterly-report.md");
+  assert.equal(sanitizeDownloadName("legacy.doc", "txt"), "legacy.txt");
+});
+
+test("i18n supports EN and KO strings", () => {
+  assert.equal(normalizeLang("ko"), "ko");
+  assert.equal(normalizeLang("fr"), "en");
+  assert.match(getStrings("ko").privacyPill, /WebAssembly/);
+  assert.match(getStrings("en").privacyPill, /WebAssembly/);
+});

@@ -6,7 +6,9 @@
 
 `.doc`과 `.docx`를 하나의 문서 모델로 읽습니다. 서식이 있는 `.docx`를 새로 만들고,
 수정하지 않은 패키지 파트를 보존하면서 기존 DOCX 패키지를 편집하며, 시맨틱 텍스트
-내보내기와 네이티브 PDF 미리보기를 제공합니다.
+내보내기와 네이티브 PDF 미리보기를 제공합니다. 서버 업로드 없이 브라우저에서 바로
+실행되는 [라이브 웹 뷰어](https://hyunjojung.github.io/rwml/)([`viewer/README.md`](viewer/README.md))로
+체험할 수 있습니다.
 
 [![Crates.io](https://img.shields.io/crates/v/rwml.svg)](https://crates.io/crates/rwml)
 [![Docs.rs](https://docs.rs/rwml/badge.svg)](https://docs.rs/rwml)
@@ -293,6 +295,7 @@ PR CI는 기능/MSRV 매트릭스, 포맷팅, 엄격한 Clippy, 문서 빌드, �
 | [WASM response contracts](docs/wasm-response-contracts.md) | `rwml-wasm` 공개 API, 크기·예산 상한, `RwmlErrorObject`, `reportJson` 스키마 (English) |
 | [Binary distribution](docs/binary-distribution.md) | 네이티브 바이너리 후보, crates.io·GitHub Release 무결성, npm SLSA provenance, 설치 후 스모크 (English) |
 | [npm release](docs/npm-release.md) | `rwml-wasm` 오프라인 빌드, 검증 및 배포 절차 (English) |
+| [라이브 웹 뷰어](https://hyunjojung.github.io/rwml/) | `rwml-wasm` 기반 100% 브라우저 로컬 `.doc`/`.docx` 뷰어 ([`viewer/README.md`](viewer/README.md)) |
 | [ROADMAP.md](ROADMAP.md) | v0.2.0 현황 및 향후 우선순위 (English) |
 | [docs.rs](https://docs.rs/rwml/latest/rwml/) | 공개 Rust API 및 기능별 문서 |
 | [`examples/`](examples) | 읽기, 쓰기, 변환, 편집, 진단, 렌더링, WASM 예제 |

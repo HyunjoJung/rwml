@@ -151,6 +151,7 @@ class CorePackageGateTests(unittest.TestCase):
             "rwml-fonts/",
             "scripts/",
             "tests/",
+            "viewer/",
         ):
             self.assertIn(entry, excluded)
 
@@ -159,6 +160,7 @@ class CorePackageGateTests(unittest.TestCase):
             ("corpus/public/synthetic/comments.docx", "forbidden package subtree: corpus"),
             ("scripts/release_preflight.py", "forbidden package subtree: scripts"),
             ("tests/public_corpus.rs", "forbidden package subtree: tests"),
+            ("viewer/index.html", "forbidden package subtree: viewer"),
             ("bindings/wasm/Cargo.toml", "forbidden package subtree: bindings"),
             ("fuzz/Cargo.toml", "forbidden package subtree: fuzz"),
             ("rwml-fonts/Cargo.toml", "forbidden package subtree: rwml-fonts"),

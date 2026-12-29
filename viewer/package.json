@@ -1,0 +1,26 @@
+{
+  "name": "rwml-viewer",
+  "version": "0.2.0",
+  "private": true,
+  "description": "100% local browser WebAssembly viewer for Microsoft Word (.doc, .docx, future .rtf) files powered by rwml-wasm.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HyunjoJung/rwml.git",
+    "directory": "viewer"
+  },
+  "homepage": "https://hyunjojung.github.io/rwml/",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "preview": "node scripts/serve.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "test:browser": "node tests/browser.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.54.1"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
