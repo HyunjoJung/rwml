@@ -12,6 +12,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/rwml.svg)](https://crates.io/crates/rwml)
 [![Docs.rs](https://docs.rs/rwml/badge.svg)](https://docs.rs/rwml)
+[![Live viewer](https://img.shields.io/badge/live-viewer-176b3a.svg)](https://hyunjojung.github.io/rwml/)
 [![CI](https://github.com/HyunjoJung/rwml/actions/workflows/ci.yml/badge.svg)](https://github.com/HyunjoJung/rwml/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![MSRV](https://img.shields.io/badge/MSRV-1.88%20(render%201.92)-orange.svg)
@@ -381,6 +382,15 @@ Word 레이아웃이나 외부 상태가 필요한 값은 사유와 함께 캐�
 
 [행동 강령](.github/CODE_OF_CONDUCT.md)과 [보안 정책](.github/SECURITY.md)도 함께
 참고하세요.
+
+### 기여자
+
+`rwml`에 기여해 주신 분들입니다.
+
+- [@zgndia](https://github.com/zgndia)
+
+전체 목록은 [기여자 그래프](https://github.com/HyunjoJung/rwml/graphs/contributors)에서
+볼 수 있습니다.
 
 ## 라이선스
 
