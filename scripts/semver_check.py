@@ -90,6 +90,36 @@ def stable_version(text: str) -> tuple[int, int, int] | None:
     return tuple(int(part) for part in match.groups()) if match else None
 
 
+def infer_release_type(baseline_version: str, current_version: str) -> str:
+    """Infer the cargo-semver-checks `--release-type` from baseline and current versions.
+
+    In Cargo's 0.x SemVer convention, bumping `0.x.y -> 0.(x+1).0` is a breaking
+    release (`major` in cargo-semver-checks) while staying on `0.x.*` remains
+    patch-compatible (`patch`). For `>= 1.0.0`, major/minor/patch map directly.
+    """
+    baseline = stable_version(baseline_version.lstrip("v").split("-")[0].split("+")[0])
+    current = stable_version(current_version.lstrip("v").split("-")[0].split("+")[0])
+    if baseline is None or current is None:
+        return "patch"
+    if baseline[0] == 0 and current[0] == 0:
+        if current[1] > baseline[1]:
+            return "major"
+        return "patch"
+    if current[0] > baseline[0]:
+        return "major"
+    if current[1] > baseline[1]:
+        return "minor"
+    return "patch"
+
+
+def manifest_version(manifest: pathlib.Path) -> str | None:
+    if not manifest.is_file():
+        return None
+    data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    version = data.get("package", {}).get("version")
+    return version if isinstance(version, str) else None
+
+
 def select_baseline(tags: list[str], head_tags: list[str], version: str) -> str:
     """The newest stable tag up to `version` that is not the checked commit itself.
 
@@ -185,7 +215,12 @@ def main(argv: list[str] | None = None) -> int:
         "--baseline-rev",
         help="released tag, e.g. v0.1.4 (default: the newest stable tag before this version)",
     )
-    parser.add_argument("--release-type", default="patch", choices=["patch", "minor", "major"])
+    parser.add_argument(
+        "--release-type",
+        default=None,
+        choices=["patch", "minor", "major"],
+        help="SemVer compatibility level (default: inferred from baseline and current Cargo.toml versions)",
+    )
     parser.add_argument(
         "--output-dir",
         type=pathlib.Path,
@@ -202,6 +237,13 @@ def main(argv: list[str] | None = None) -> int:
     out = args.output_dir.resolve()
     safe_rev = re.sub(r"[^A-Za-z0-9._-]", "_", args.baseline_rev)
     baseline = export_baseline(args.baseline_rev, out / f"baseline-{safe_rev}")
+
+    release_type = args.release_type
+    if release_type is None:
+        baseline_ver = manifest_version(baseline / "Cargo.toml") or args.baseline_rev
+        current_ver = manifest_version(ROOT / "Cargo.toml") or baseline_ver
+        release_type = infer_release_type(baseline_ver, current_ver)
+    print(f"== SemVer release type: {release_type}", flush=True)
 
     problems = feature_problems(baseline / "Cargo.toml", ROOT / "Cargo.toml")
     if problems:
@@ -235,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
                 "--current-rustdoc",
                 str(current_json),
                 "--release-type",
-                args.release_type,
+                release_type,
             ]
         )
     return 0

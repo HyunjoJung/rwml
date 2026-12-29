@@ -65,6 +65,8 @@ class SemverCheckTests(unittest.TestCase):
                     [
                         "--baseline-rev",
                         "v0.1.4",
+                        "--release-type",
+                        "patch",
                         "--output-dir",
                         tmp,
                         "--toolchain",
@@ -204,6 +206,47 @@ wasm-bindgen = { version = "0.2", optional = true }
     def test_cargo_uses_the_default_toolchain_unless_one_is_named(self):
         self.assertEqual(self.module.cargo(None), ["cargo"])
         self.assertEqual(self.module.cargo("1.92.0"), ["cargo", "+1.92.0"])
+
+    def test_infer_release_type_handles_zero_x_breaking_and_stable_bumps(self):
+        infer = self.module.infer_release_type
+        self.assertEqual(infer("v0.2.0", "0.2.0"), "patch")
+        self.assertEqual(infer("0.2.0", "0.2.1"), "patch")
+        self.assertEqual(infer("0.2.0", "0.3.0"), "major")
+        self.assertEqual(infer("v0.2.0", "0.3.0-rc.1"), "major")
+        self.assertEqual(infer("0.3.0", "1.0.0"), "major")
+        self.assertEqual(infer("1.0.0", "1.0.1"), "patch")
+        self.assertEqual(infer("1.0.0", "1.1.0"), "minor")
+        self.assertEqual(infer("1.1.0", "2.0.0"), "major")
+
+    def test_main_infers_release_type_from_baseline_and_current_manifests(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline = pathlib.Path(tmp) / "baseline-v0.2.0"
+            baseline.mkdir()
+            self.write_manifest(baseline, '[package]\nname = "rwml"\nversion = "0.2.0"\n')
+            with mock.patch.object(
+                self.module, "export_baseline", return_value=baseline
+            ), mock.patch.object(
+                self.module, "feature_problems", return_value=[]
+            ), mock.patch.object(
+                self.module,
+                "rustdoc_json",
+                side_effect=lambda _d, _f, _t, out, _tc: out,
+            ), mock.patch.object(
+                self.module, "run", side_effect=lambda cmd, env=None: calls.append(cmd)
+            ):
+                status = self.module.main(
+                    ["--baseline-rev", "v0.2.0", "--output-dir", tmp]
+                )
+        self.assertEqual(status, 0)
+        self.assertEqual(len(calls), 3)
+        expected_type = self.module.infer_release_type(
+            "0.2.0", self.module.manifest_version(ROOT / "Cargo.toml") or "0.2.0"
+        )
+        for command in calls:
+            self.assertEqual(
+                command[command.index("--release-type") + 1], expected_type
+            )
 
 
 if __name__ == "__main__":

@@ -135,27 +135,41 @@ class ReleaseIdentityTests(unittest.TestCase):
 
     def test_detects_changelog_missing_heading_or_links(self) -> None:
         changelog_text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        heading_match = re.search(
-            rf"^## \[{re.escape(self.version)}\] - \d{{4}}-\d{{2}}-\d{{2}}$",
-            changelog_text,
-            re.MULTILINE,
+        dated_re = re.compile(
+            r"^## \[([^\]]+)\] - (\d{4}-\d{2}-\d{2})$", re.MULTILINE
         )
-        self.assertIsNotNone(heading_match)
+        latest_dated = dated_re.search(changelog_text)
+        self.assertIsNotNone(latest_dated)
+        assert latest_dated is not None
+        latest_version = latest_dated.group(1)
         release_link_match = re.search(
-            rf"^\[{re.escape(self.version)}\]: https://github\.com/HyunjoJung/rwml/.+$",
+            rf"^\[{re.escape(latest_version)}\]: https://github\.com/HyunjoJung/rwml/.+$",
             changelog_text,
             re.MULTILINE,
         )
         self.assertIsNotNone(release_link_match)
-        assert heading_match is not None and release_link_match is not None
-        mutations = (
-            (heading_match.group(0), f"## [{self.version}]"),
+        assert release_link_match is not None
+
+        mutations = [
             (
-                f"[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v{self.version}...HEAD",
+                f"[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v{latest_version}...HEAD",
                 f"[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v{self.drifted_version}...HEAD",
             ),
             (release_link_match.group(0), ""),
-        )
+        ]
+        if latest_version == self.version:
+            mutations.append((latest_dated.group(0), f"## [{self.version}]"))
+        else:
+            mutations.append(
+                ("## [Unreleased]", f"## [Unreleased]\n\n## [{self.version}]")
+            )
+            mutations.append(
+                (
+                    "## [Unreleased]",
+                    "## [Unreleased]\n\n## [99.0.0] - 2026-12-29",
+                )
+            )
+
         for old, new in mutations:
             with self.subTest(old=old):
                 with tempfile.TemporaryDirectory() as tmp:
@@ -166,6 +180,33 @@ class ReleaseIdentityTests(unittest.TestCase):
                     changelog.write_text(text.replace(old, new, 1), encoding="utf-8")
                     errors = self.identity.validate(tree)
                     self.assertTrue(any("CHANGELOG" in err for err in errors))
+
+    def test_validate_changelog_accepts_released_and_unreleased_modes(self) -> None:
+        released = (
+            "# Changelog\n\n"
+            "## [Unreleased]\n\n"
+            "## [0.2.0] - 2026-12-28\n\n"
+            "### Added\n\n- Something.\n\n"
+            "[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v0.2.0...HEAD\n"
+            "[0.2.0]: https://github.com/HyunjoJung/rwml/compare/v0.1.8...v0.2.0\n"
+        )
+        self.assertEqual(self.identity._validate_changelog(released, "0.2.0"), [])
+        self.assertTrue(
+            self.identity._validate_changelog(
+                released.replace("## [0.2.0] - 2026-12-28", "## [0.2.0]"), "0.2.0"
+            )
+        )
+        # Empty Unreleased section is rejected for an unreleased 0.3.0 bump.
+        self.assertTrue(self.identity._validate_changelog(released, "0.3.0"))
+        unreleased_dev = released.replace(
+            "## [Unreleased]\n\n",
+            "## [Unreleased]\n\n### Added\n\n- RTF support.\n\n",
+        )
+        self.assertEqual(
+            self.identity._validate_changelog(unreleased_dev, "0.3.0"), []
+        )
+        # Prior release cannot be newer than or equal to an unreleased target.
+        self.assertTrue(self.identity._validate_changelog(unreleased_dev, "0.1.9"))
 
     def test_detects_npm_package_and_wasm_bindgen_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

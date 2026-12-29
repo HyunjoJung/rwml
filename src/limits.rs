@@ -6,7 +6,6 @@
 //! picture payloads via [`DocumentLimits::skip_image_bytes`] — using
 //! [`DocumentLimits`] and [`OpenOptions`].
 
-#[cfg(feature = "docx")]
 use std::cell::Cell;
 
 use crate::error::Result;
@@ -94,6 +93,12 @@ pub const DEFAULT_MAX_RENDER_TABLE_DEPTH: usize = crate::model::MAX_MODEL_TABLE_
 ///   `max_text_bytes`, `skip_image_bytes`, `max_repeated_header_footer_bytes`,
 ///   `max_repeated_picture_bytes`, and tightened `max_total_media_bytes` apply
 ///   to `.doc` inputs.
+/// - **`.rtf` (Rich Text Format):** RTF inputs are uncompressed single-stream
+///   documents already provided as an in-memory `&[u8]` slice, so ZIP/OPC and
+///   XML budgets (`max_decompressed_bytes`, `max_part_bytes`,
+///   `max_archive_entries`, `max_xml_general_refs`) do not apply.
+///   `max_text_bytes` is enforced incrementally during parsing alongside
+///   built-in structural depth and table cell caps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DocumentLimits {
@@ -361,7 +366,7 @@ impl OpenOptions {
         self
     }
 
-    /// Open a `.doc` or `.docx` document using the configured limits.
+    /// Open a `.doc`, `.docx`, or `.rtf` document using the configured limits.
     ///
     /// # Errors
     ///
@@ -581,20 +586,18 @@ pub(crate) fn check_xml_general_refs(xml: &[u8], limit: usize) -> std::result::R
 /// Auxiliary raw UTF-8 byte ceiling matching legacy `.doc` decoding
 /// (`4 * max_text_bytes + 64 KiB`), bounding whitespace-only expansions before
 /// `text::finalize` collapses them.
-#[cfg(feature = "docx")]
 pub(crate) fn raw_text_ceiling(max_text_bytes: usize) -> usize {
     max_text_bytes.saturating_mul(4).saturating_add(64 << 10)
 }
 
-/// Incremental UTF-8 text budget shared while parsing `.docx` stories.
+/// Incremental UTF-8 text budget shared while parsing `.docx` stories and
+/// `.rtf` streams.
 ///
 /// Tracks both a strict lower bound on finalized visible (non-whitespace) text
 /// and an auxiliary raw-byte ceiling ([`raw_text_ceiling`]) so hostile
-/// expansions (including repeated large or whitespace-only bookmark references)
-/// abort during parsing before allocating unbounded memory. Callers still check
-/// the exact finalized total across body, notes, headers/footers, comments, and
-/// deleted revisions.
-#[cfg(feature = "docx")]
+/// expansions (including repeated large or whitespace-only runs) abort during
+/// parsing before allocating unbounded memory. Callers still check the exact
+/// finalized total across the opened document.
 #[derive(Debug)]
 pub(crate) struct TextBudget {
     max_bytes: usize,
@@ -604,7 +607,6 @@ pub(crate) struct TextBudget {
     exceeded: Cell<bool>,
 }
 
-#[cfg(feature = "docx")]
 impl TextBudget {
     pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
@@ -639,10 +641,12 @@ impl TextBudget {
         }
     }
 
+    #[cfg(feature = "docx")]
     pub(crate) fn is_exceeded(&self) -> bool {
         self.exceeded.get()
     }
 
+    #[cfg(feature = "docx")]
     pub(crate) fn ensure_within_limit(&self) -> Result<()> {
         if self.exceeded.get() {
             Err(crate::Error::Docx(format!(
@@ -653,10 +657,20 @@ impl TextBudget {
             Ok(())
         }
     }
+
+    pub(crate) fn ensure_within_rtf_limit(&self) -> Result<()> {
+        if self.exceeded.get() {
+            Err(crate::Error::Rtf(format!(
+                "extracted text exceeds limit ({} bytes)",
+                self.max_bytes
+            )))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Count UTF-8 bytes of visible (non-whitespace, non-control) characters in `s`.
-#[cfg(feature = "docx")]
 pub(crate) fn count_non_ws_bytes(s: &str) -> usize {
     let mut total = 0usize;
     for ch in s.chars() {

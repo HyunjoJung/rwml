@@ -817,7 +817,7 @@
       ]
     },
     {
-      "declaration": "pub enum DocumentFormat { Doc, Docx, }",
+      "declaration": "#[non_exhaustive]pub enum DocumentFormat { Doc, Docx, Rtf, }",
       "inherent_items": [],
       "kind": "enum",
       "path": "rwml::DocumentFormat",
@@ -874,7 +874,7 @@
       ]
     },
     {
-      "declaration": "pub enum DocumentWarning { UnsupportedFieldEvaluation { count: usize, field_kinds: Vec<FieldKindCount>, }, TrackedChangesPresent { insertions: usize, deletions: usize, moves: usize, }, IncompleteRevisionView { property_changes: usize, }, FloatingShapePlaceholderOnly { count: usize, }, ChartsPreservedButNotModeled { count: usize, }, OleObjectsPreservedButNotModeled { count: usize, }, UnsupportedMetafileImages { count: usize, }, LegacyDocFlattenedSubdocuments { footnotes: usize, headers_footers: usize, annotations: usize, endnotes: usize, text_boxes: usize, }, PackageReadOnly { reasons: Vec<EditReadOnlyReason>, }, }",
+      "declaration": "#[non_exhaustive]pub enum DocumentWarning { UnsupportedFieldEvaluation { count: usize, field_kinds: Vec<FieldKindCount>, }, TrackedChangesPresent { insertions: usize, deletions: usize, moves: usize, }, IncompleteRevisionView { property_changes: usize, }, FloatingShapePlaceholderOnly { count: usize, }, ChartsPreservedButNotModeled { count: usize, }, OleObjectsPreservedButNotModeled { count: usize, }, UnsupportedMetafileImages { count: usize, }, LegacyDocFlattenedSubdocuments { footnotes: usize, headers_footers: usize, annotations: usize, endnotes: usize, text_boxes: usize, }, PackageReadOnly { reasons: Vec<EditReadOnlyReason>, }, }",
       "inherent_items": [],
       "kind": "enum",
       "path": "rwml::DocumentWarning",
@@ -900,7 +900,7 @@
       ]
     },
     {
-      "declaration": "pub enum EditReadOnlyReason { LegacyDoc, IncompletePackage, LossyOpcMetadata, }",
+      "declaration": "#[non_exhaustive]pub enum EditReadOnlyReason { LegacyDoc, Rtf, IncompletePackage, LossyOpcMetadata, }",
       "inherent_items": [],
       "kind": "enum",
       "path": "rwml::EditReadOnlyReason",
@@ -1008,7 +1008,7 @@
       ]
     },
     {
-      "declaration": "pub enum Error { NotOle2, Cfb(Error), MissingStream(&'static str), Fib(&'static str), PieceTable(String), Encrypted { obfuscated: bool, }, UnsupportedVersion(u16), NoText, Docx(String), Render(String), }",
+      "declaration": "#[non_exhaustive]pub enum Error { NotOle2, Cfb(Error), MissingStream(&'static str), Fib(&'static str), PieceTable(String), Encrypted { obfuscated: bool, }, UnsupportedVersion(u16), NoText, Docx(String), Rtf(String), Render(String), }",
       "inherent_items": [
         "pub fn is_export_output_limit_exceeded(&self) -> bool",
         "pub fn is_limit_exceeded(&self) -> bool"

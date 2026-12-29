@@ -124,6 +124,25 @@ fn root_reexports_constants_and_error_helpers_remain_nameable() {
         assert!(!err.is_export_output_limit_exceeded());
     }
 
+    let rtf_doc = Document::open(b"{\\rtf1\\ansi Hello RTF}").ok();
+    assert!(rtf_doc.is_some());
+    if let Some(doc) = rtf_doc {
+        let report = doc.report();
+        assert_eq!(report.format, DocumentFormat::Rtf);
+        assert!(!report.edit.package_preserving);
+        assert_eq!(report.edit.read_only_reasons, vec![EditReadOnlyReason::Rtf]);
+    }
+
+    let rtf_limit_err = OpenOptions::new()
+        .with_max_text_bytes(4)
+        .open(b"{\\rtf1\\ansi Hello world}")
+        .err();
+    assert!(matches!(rtf_limit_err, Some(Error::Rtf(_))));
+    if let Some(err) = rtf_limit_err {
+        assert!(err.is_limit_exceeded());
+        assert!(!err.is_export_output_limit_exceeded());
+    }
+
     let _limits: DocumentLimits = OpenOptions::new().limits().clone();
     let _extract_fn: fn(&[u8]) -> rwml::Result<String> = rwml::extract_text;
     let _wasm_limit: usize = rwml::wasm::MAX_EXPORT_OUTPUT_BYTES;
