@@ -481,6 +481,77 @@ fn render_options_enforces_page_pdf_byte_and_table_depth_limits() {
         .starts_with(b"%PDF"));
 }
 
+#[cfg(all(feature = "docx", feature = "render"))]
+fn captioned_repeating_header_table_docx(body_rows: usize, last_row_keep_next: bool) -> Vec<u8> {
+    let mut rows_xml = String::from(
+        r#"<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p><w:r><w:t>Header Col</w:t></w:r></w:p></w:tc></w:tr>"#,
+    );
+    for i in 0..body_rows {
+        let keep_next = if last_row_keep_next && i + 1 == body_rows {
+            "<w:pPr><w:keepNext/></w:pPr>"
+        } else {
+            ""
+        };
+        rows_xml.push_str(&format!(
+            r#"<w:tr><w:tc><w:p>{keep_next}<w:r><w:t>Row {i}</w:t></w:r></w:p></w:tc></w:tr>"#
+        ));
+    }
+    let xml = format!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:t>Table Caption</w:t></w:r></w:p><w:tbl>{rows_xml}</w:tbl></w:body></w:document>"#
+    );
+    docx_package(&[("word/document.xml", xml.as_bytes())])
+}
+
+#[cfg(all(feature = "docx", feature = "render"))]
+#[test]
+fn render_max_pages_bounds_captioned_repeating_header_table() {
+    use rwml::RenderOptions;
+
+    let bytes = captioned_repeating_header_table_docx(120, false);
+    let doc = Document::open(&bytes).expect("open captioned table docx");
+    let baseline = doc
+        .to_pdf_with_options_and_report(&RenderOptions::default())
+        .expect("default render succeeds");
+    let pages = baseline.report.pages;
+    assert!(
+        pages >= 3,
+        "expected multi-page table spanning at least 3 pages, got {pages}"
+    );
+
+    for limit in [0, 1, pages - 1] {
+        let err = doc
+            .to_pdf_with_options(&RenderOptions::new().with_max_pages(limit))
+            .expect_err("table exceeding max_pages must fail");
+        assert!(
+            err.is_limit_exceeded(),
+            "limit={limit}: unexpected error: {err}"
+        );
+    }
+
+    let exact = doc
+        .to_pdf_with_options_and_report(&RenderOptions::new().with_max_pages(pages))
+        .expect("exact max_pages boundary should succeed");
+    assert_eq!(exact.report.pages, pages);
+    assert!(
+        exact.report.warnings.is_empty(),
+        "{:?}",
+        exact.report.warnings
+    );
+}
+
+#[cfg(all(feature = "docx", feature = "render"))]
+#[test]
+fn render_single_page_table_ending_with_keep_next_stays_one_page() {
+    use rwml::RenderOptions;
+
+    let bytes = captioned_repeating_header_table_docx(3, true);
+    let doc = Document::open(&bytes).expect("open single-page keepNext table docx");
+    let rendered = doc
+        .to_pdf_with_options_and_report(&RenderOptions::new().with_max_pages(1))
+        .expect("single-page table ending with keepNext should fit in 1 page");
+    assert_eq!(rendered.report.pages, 1);
+}
+
 #[cfg(feature = "docx")]
 #[test]
 fn cli_supports_version_rejects_extra_args_and_bounds_input_size() {
