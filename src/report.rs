@@ -60,11 +60,14 @@ pub const RENDER_REPORT_SCHEMA_VERSION: u32 = 1;
 
 /// Source document format detected by [`crate::Document::open`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DocumentFormat {
     /// Legacy Word 97-2003 binary `.doc`.
     Doc,
     /// Modern OOXML WordprocessingML `.docx`.
     Docx,
+    /// Rich Text Format (`.rtf`, including `.doc`-named RTF files).
+    Rtf,
 }
 
 impl DocumentFormat {
@@ -72,16 +75,21 @@ impl DocumentFormat {
         match self {
             DocumentFormat::Doc => "doc",
             DocumentFormat::Docx => "docx",
+            DocumentFormat::Rtf => "rtf",
         }
     }
 }
 
 /// Reason package-preserving edits are unavailable for an opened document.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EditReadOnlyReason {
     /// The source was a legacy binary `.doc`; rwml can convert it to `.docx`,
     /// but cannot preserve-edit the binary package in place.
     LegacyDoc,
+    /// The source was a Rich Text Format (`.rtf`) document; rwml can convert it
+    /// to `.docx`, but cannot preserve-edit RTF in place.
+    Rtf,
     /// The OPC ZIP contained one or more unreadable entries, or the document
     /// was opened with [`crate::DocumentLimits::skip_image_bytes`] enabled, so
     /// saving the retained package would silently drop parts.
@@ -95,6 +103,7 @@ impl EditReadOnlyReason {
     fn as_json_str(&self) -> &'static str {
         match self {
             EditReadOnlyReason::LegacyDoc => "legacy_doc",
+            EditReadOnlyReason::Rtf => "rtf",
             EditReadOnlyReason::IncompletePackage => "incomplete_package",
             EditReadOnlyReason::LossyOpcMetadata => "lossy_opc_metadata",
         }
@@ -271,6 +280,7 @@ impl FeatureInventory {
 
 /// Human- and machine-readable warnings derived from [`FeatureInventory`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DocumentWarning {
     /// Field instructions whose computed value rwml does not evaluate yet were
     /// found; cached visible text is preserved instead.
@@ -1360,6 +1370,10 @@ fn normalize_model_field_instruction(instruction: &str) -> String {
 
 pub(crate) fn doc_edit_capability() -> EditCapability {
     EditCapability::read_only(vec![EditReadOnlyReason::LegacyDoc])
+}
+
+pub(crate) fn rtf_edit_capability() -> EditCapability {
+    EditCapability::read_only(vec![EditReadOnlyReason::Rtf])
 }
 
 fn json_field_str(out: &mut String, name: &str, value: &str) {

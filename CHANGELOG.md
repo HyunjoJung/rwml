@@ -8,6 +8,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Read-only Rich Text Format (`.rtf`) core parser built directly into `rwml` with
+  zero additional external dependencies, automatically detected by magic bytes for
+  both `.rtf` files and `.doc`-named RTF files:
+  - Explicit-stack lexer and group state machine (depth cap 512, linear O(N) scan,
+    bounded `\binN` handling with `ContentWarning::TruncatedPart`, `\*` ignorable
+    destination skipping).
+  - Multi-codepage text decoding (`\ansicpgN`, `\ansi`/`\mac`/`\pc`/`\pca`,
+    `\fonttbl` `\fcharsetN` including CP949 DBCS `\'xx\'yy` buffering, `\uN`/`\ucN`
+    Unicode escapes with UTF-16 surrogate pairs, and Symbol/Wingdings mapping).
+  - Paragraph/run formatting, `\colortbl` colors, `\info` core metadata, flat tables
+    (`\trowd`, `\cellxN`, `\intbl`, `\cell`, `\row`, `\trhdr`, alignment, shading,
+    cell vertical alignment, bounded cell counts, and EOF flush), and incremental
+    `DocumentLimits::max_text_bytes` enforcement via core `TextBudget`.
+  - Wired through `Document` (`text`, `main_text`, `model`, `to_markdown*`, `to_html*`,
+    `to_docx*`, `to_pdf*`, `report`, `content_warnings`, `edit_capability`), CLI
+    (`rwml extract`/`diagnose`/`convert`/`to-docx`/`to-pdf`/`corpus-report`), and
+    `rwml-wasm` (`kind: "rtf"` errors).
+- `DocumentFormat::Rtf`, `EditReadOnlyReason::Rtf`, and `Error::Rtf(String)` public
+  variants for RTF detection, read-only reporting, and RTF parse/limit diagnostics.
 - Local-only WebAssembly web viewer (`viewer/`, live at
   `https://hyunjojung.github.io/rwml/`) with sandboxed HTML paper preview,
   zoom controls, KO/EN UI toggle, Markdown/text export, structured
@@ -21,6 +40,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Breaking (0.3.0):** Marked `DocumentFormat`, `EditReadOnlyReason`, `Error`, and
+  `DocumentWarning` as `#[non_exhaustive]`, and added `DocumentFormat::Rtf`,
+  `EditReadOnlyReason::Rtf`, and `Error::Rtf(String)`.
+- Updated `Error::NotOle2` display message to mention `.doc` (OLE2/CFB), `.docx` (ZIP),
+  and `.rtf` formats.
+- Updated `scripts/semver_check.py` to infer `--release-type` from the baseline and
+  current package versions when not explicitly specified (treating 0.x minor bumps such
+  as `0.2.0 -> 0.3.0` as breaking `--release-type major` while keeping `0.x.y` patch
+  lines strict), and updated `scripts/check_release_identity.py` to validate unreleased
+  development versions against `## [Unreleased]` and the latest prior dated release.
 - Hardened `.github/workflows/wasm-package-release.yml` to remove transient
   WASM packaging and test outputs under `target/` in an `if: always()` step
   before `Swatinem/rust-cache` saves the cache, and extended post-publish npm

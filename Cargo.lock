@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "rwml"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cfb",
  "encoding_rs",
@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "rwml-fonts"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "ryu"

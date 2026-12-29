@@ -204,21 +204,18 @@ def _validate_package_graph(root: Path) -> list[str]:
     return errors
 
 
-def _validate_changelog(changelog: str, version: str) -> list[str]:
-    errors: list[str] = []
-    heading_re = re.compile(rf"^## \[{re.escape(version)}\] - (\d{{4}}-\d{{2}}-\d{{2}})$", re.MULTILINE)
-    matches = heading_re.findall(changelog)
-    if len(matches) != 1:
-        errors.append(
-            f"CHANGELOG release heading: expected one dated `## [{version}] - YYYY-MM-DD`, found {len(matches)}"
-        )
-    else:
-        try:
-            datetime.date.fromisoformat(matches[0])
-        except ValueError:
-            errors.append(f"CHANGELOG release heading date is invalid: {matches[0]!r}")
+def _parse_stable_semver(version: str) -> tuple[int, int, int] | None:
+    match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.groups())
 
-    unreleased_link = f"[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v{version}...HEAD"
+
+def _validate_release_links(changelog: str, version: str) -> list[str]:
+    errors: list[str] = []
+    unreleased_link = (
+        f"[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v{version}...HEAD"
+    )
     if unreleased_link not in changelog:
         errors.append(f"CHANGELOG Unreleased comparison: expected {unreleased_link!r}")
 
@@ -231,7 +228,81 @@ def _validate_changelog(changelog: str, version: str) -> list[str]:
         errors.append(
             f"CHANGELOG release link: expected `[{version}]: https://github.com/HyunjoJung/rwml/...v{version}`"
         )
+    return errors
 
+
+def _validate_changelog(changelog: str, version: str) -> list[str]:
+    errors: list[str] = []
+    any_version_heading_re = re.compile(
+        rf"^## \[{re.escape(version)}\](.*)$", re.MULTILINE
+    )
+    dated_heading_re = re.compile(
+        rf"^## \[{re.escape(version)}\] - (\d{{4}}-\d{{2}}-\d{{2}})$", re.MULTILINE
+    )
+    any_matches = any_version_heading_re.findall(changelog)
+    if any_matches:
+        matches = dated_heading_re.findall(changelog)
+        if len(matches) != 1 or len(any_matches) != 1:
+            errors.append(
+                f"CHANGELOG release heading: expected one dated `## [{version}] - YYYY-MM-DD`, found {len(matches)}"
+            )
+        else:
+            try:
+                datetime.date.fromisoformat(matches[0])
+            except ValueError:
+                errors.append(
+                    f"CHANGELOG release heading date is invalid: {matches[0]!r}"
+                )
+        errors.extend(_validate_release_links(changelog, version))
+        return errors
+
+    # Unreleased development version (e.g. Cargo.toml bumped to 0.3.0 before tagging):
+    # require a non-empty `## [Unreleased]` section and a strictly older latest dated
+    # release whose `[Unreleased]` and version links are intact.
+    unreleased_match = re.search(r"^## \[Unreleased\]\s*$", changelog, re.MULTILINE)
+    if unreleased_match is None:
+        errors.append(
+            f"CHANGELOG release heading: missing dated `## [{version}] - YYYY-MM-DD` and missing `## [Unreleased]`"
+        )
+        return errors
+
+    after_unreleased = changelog[unreleased_match.end() :]
+    next_heading = re.search(r"^## ", after_unreleased, re.MULTILINE)
+    unreleased_body = (
+        after_unreleased[: next_heading.start()] if next_heading else after_unreleased
+    )
+    if not any(
+        line.strip() and not line.lstrip().startswith("#")
+        for line in unreleased_body.splitlines()
+    ):
+        errors.append(
+            f"CHANGELOG Unreleased section must document upcoming `{version}` changes before release"
+        )
+
+    prior_re = re.compile(
+        r"^## \[([^\]]+)\] - (\d{4}-\d{2}-\d{2})$", re.MULTILINE
+    )
+    prior_match = prior_re.search(after_unreleased)
+    if prior_match is None:
+        errors.append(
+            f"CHANGELOG release heading: expected a prior dated release heading before unreleased `{version}`"
+        )
+        return errors
+
+    prior_version, prior_date = prior_match.group(1), prior_match.group(2)
+    try:
+        datetime.date.fromisoformat(prior_date)
+    except ValueError:
+        errors.append(f"CHANGELOG prior release heading date is invalid: {prior_date!r}")
+
+    current_parsed = _parse_stable_semver(version.split("-")[0].split("+")[0])
+    prior_parsed = _parse_stable_semver(prior_version)
+    if current_parsed is None or prior_parsed is None or prior_parsed >= current_parsed:
+        errors.append(
+            f"CHANGELOG prior release `{prior_version}` must be older than unreleased version `{version}`"
+        )
+
+    errors.extend(_validate_release_links(changelog, prior_version))
     return errors
 
 

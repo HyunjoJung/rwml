@@ -185,6 +185,7 @@ fn warning_name(warning: &DocumentWarning) -> &'static str {
         DocumentWarning::UnsupportedMetafileImages { .. } => "UnsupportedMetafileImages",
         DocumentWarning::LegacyDocFlattenedSubdocuments { .. } => "LegacyDocFlattenedSubdocuments",
         DocumentWarning::PackageReadOnly { .. } => "PackageReadOnly",
+        _ => "Unknown",
     }
 }
 

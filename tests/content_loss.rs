@@ -306,8 +306,8 @@ fn unrecognized_input_error_names_both_word_formats() {
         let message = Document::open(bytes).unwrap_err().to_string();
         assert_eq!(
             message,
-            "not a Word document: the input is empty or is neither a .doc (OLE2/CFB) \
-             nor a .docx (ZIP) file"
+            "not a Word document: the input is empty or is neither a .doc (OLE2/CFB), \
+             .docx (ZIP), nor .rtf file"
         );
     }
 }

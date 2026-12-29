@@ -74,6 +74,7 @@ mod papx;
 #[cfg(feature = "render")]
 mod render;
 mod report;
+mod rtf;
 mod stsh;
 mod symbols;
 mod table;
@@ -674,6 +675,7 @@ enum Backend {
     Doc(Box<DocState>),
     #[cfg(feature = "docx")]
     Docx(Box<docx::DocxState>),
+    Rtf(Box<rtf::RtfState>),
 }
 
 /// Legacy `.doc` state: decoded text plus the FIB and retained structures for
@@ -870,15 +872,16 @@ impl Document {
     /// Open and decode a Word document from its raw bytes, detecting the format:
     /// the OLE2/CFB magic (`D0CF11E0`) routes to the legacy `.doc` parser, the
     /// ZIP magic (`PK\x03\x04`) to the `.docx` parser (when the `docx` feature is
-    /// enabled). Neither ⇒ [`Error::NotOle2`].
+    /// enabled), and the RTF header (`{\rtf`) to the core `.rtf` parser (for both
+    /// `.rtf` files and `.doc`-named RTF files). None of the above ⇒ [`Error::NotOle2`].
     ///
     /// Uses [`DocumentLimits::default`]. For custom budgets or lightweight
     /// text-only extraction, see [`Document::open_with_limits`] and [`OpenOptions`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::NotOle2`] if the bytes are neither an OLE2 `.doc` nor a
-    /// ZIP `.docx` file, [`Error::Encrypted`] for encrypted/obfuscated legacy
+    /// Returns [`Error::NotOle2`] if the bytes are neither an OLE2 `.doc`, a
+    /// ZIP `.docx`, nor an `.rtf` file, [`Error::Encrypted`] for encrypted/obfuscated legacy
     /// `.doc` files, [`Error::UnsupportedVersion`] for Word 6/95 files, or a
     /// format/limit [`Error`] when parsing fails or exceeds default limits.
     ///
@@ -958,6 +961,13 @@ impl Document {
             return Err(Error::Docx(
                 "`.docx` support not compiled in (enable the `docx` cargo feature)".into(),
             ));
+        }
+        if rtf::is_rtf(bytes) {
+            return Ok(Document {
+                backend: Backend::Rtf(Box::new(rtf::open_with_limits(bytes, limits)?)),
+                #[cfg(feature = "docx")]
+                edit_session_active: false,
+            });
         }
         Err(Error::NotOle2)
     }
@@ -1042,6 +1052,7 @@ impl Document {
                 m.blocks.extend(d.notes.iter().cloned());
                 m
             }
+            Backend::Rtf(r) => r.model.clone(),
         }
     }
 
@@ -1151,6 +1162,7 @@ impl Document {
             Backend::Doc(_) => report::doc_edit_capability(),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => report::docx_edit_capability(d),
+            Backend::Rtf(_) => report::rtf_edit_capability(),
         }
     }
 
@@ -1165,7 +1177,7 @@ impl Document {
     /// and return an empty list.
     pub fn edited_parts(&self) -> Vec<String> {
         match &self.backend {
-            Backend::Doc(_) => Vec::new(),
+            Backend::Doc(_) | Backend::Rtf(_) => Vec::new(),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => d.package.touched_parts(),
         }
@@ -1233,6 +1245,22 @@ impl Document {
                     warnings,
                 }
             }
+            Backend::Rtf(r) => {
+                let mut features = report::feature_inventory_for_model(&r.model.blocks);
+                features.ole_objects = features.ole_objects.saturating_add(r.features.ole_objects);
+                let edit = self.edit_capability();
+                let warnings = report::warnings_for(&features, &edit);
+                DocumentReport {
+                    format: DocumentFormat::Rtf,
+                    stats: r.model.meta.stats,
+                    core_properties: r.core_properties.clone(),
+                    custom_properties: Default::default(),
+                    edit,
+                    edited_parts: Vec::new(),
+                    features,
+                    warnings,
+                }
+            }
         }
     }
 
@@ -1273,6 +1301,10 @@ impl Document {
                 // The blocks of `Document::model`, without copying them.
                 report::unmapped_symbol_characters(&[&d.model.blocks, &d.notes], &d.model.setup)
             }
+            Backend::Rtf(r) => {
+                warnings.extend_from_slice(&r.content_warnings);
+                report::unmapped_symbol_characters(&[&r.model.blocks], &r.model.setup)
+            }
         };
         if count > 0 {
             warnings.push(ContentWarning::UnmappedSymbolCharacters { count });
@@ -1291,6 +1323,7 @@ impl Document {
             Backend::Doc(_) => CoreProperties::from_doc_setup(&self.model().setup),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => d.core_properties.clone(),
+            Backend::Rtf(r) => r.core_properties.clone(),
         }
     }
 
@@ -1307,6 +1340,7 @@ impl Document {
             Backend::Doc(d) => legacy_doc_comments_from_state(d),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => d.comments.clone(),
+            Backend::Rtf(_) => Vec::new(),
         }
     }
 
@@ -1327,6 +1361,7 @@ impl Document {
             Backend::Doc(d) => legacy_doc_notes_from_state(d),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => d.note_records.clone(),
+            Backend::Rtf(_) => Vec::new(),
         }
     }
 
@@ -1345,6 +1380,7 @@ impl Document {
             Backend::Doc(d) => legacy_doc_text_boxes_from_state(d),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => d.text_boxes.clone(),
+            Backend::Rtf(_) => Vec::new(),
         }
     }
 
@@ -1356,7 +1392,7 @@ impl Document {
     /// geometry is not decoded yet and returns an empty side table.
     pub fn floating_shapes(&self) -> Vec<FloatingShape> {
         match &self.backend {
-            Backend::Doc(_) => Vec::new(),
+            Backend::Doc(_) | Backend::Rtf(_) => Vec::new(),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => d.floating_shapes.clone(),
         }
@@ -1375,6 +1411,7 @@ impl Document {
             Backend::Doc(_) => legacy_doc_header_footers_from_model(&self.model()),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => d.header_footers.clone(),
+            Backend::Rtf(_) => Vec::new(),
         }
     }
 
@@ -1390,6 +1427,7 @@ impl Document {
             Backend::Doc(_) => report::fields_for_model(&self.model().blocks),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => d.fields.clone(),
+            Backend::Rtf(r) => report::fields_for_model(&r.model.blocks),
         }
     }
 
@@ -1438,7 +1476,7 @@ impl Document {
     /// exposed through this API yet.
     pub fn revisions(&self) -> Vec<Revision> {
         match &self.backend {
-            Backend::Doc(_) => Vec::new(),
+            Backend::Doc(_) | Backend::Rtf(_) => Vec::new(),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => d.revisions.clone(),
         }
@@ -1454,7 +1492,7 @@ impl Document {
     pub fn main_text_with_revision_view(&self, view: RevisionView) -> String {
         let _ = view;
         match &self.backend {
-            Backend::Doc(_) => self.main_text(),
+            Backend::Doc(_) | Backend::Rtf(_) => self.main_text(),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => docx::main_text_with_revision_view(d, view),
         }
@@ -1758,6 +1796,7 @@ impl Document {
                     },
                 )
             }
+            Backend::Rtf(r) => write::to_docx(&r.model),
         }
     }
 
@@ -1832,6 +1871,11 @@ impl Document {
             Backend::Doc(_) => Err(Error::Docx(
                 "save() preserves an opened .docx package; this document was opened \
                  from a legacy .doc — use to_docx() to convert it"
+                    .into(),
+            )),
+            Backend::Rtf(_) => Err(Error::Docx(
+                "save() preserves an opened .docx package; this document was opened \
+                 from an .rtf file — use to_docx() to convert it"
                     .into(),
             )),
         }
@@ -3515,7 +3559,7 @@ impl Document {
                 ensure_docx_tree_editable(d)?;
                 Ok(d)
             }
-            Backend::Doc(_) => Err(Error::Docx(
+            Backend::Doc(_) | Backend::Rtf(_) => Err(Error::Docx(
                 "element-tree editing requires a .docx-backed document".into(),
             )),
         }
@@ -3528,7 +3572,7 @@ impl Document {
                 ensure_docx_tree_editable(d)?;
                 Ok(d)
             }
-            Backend::Doc(_) => Err(Error::Docx(
+            Backend::Doc(_) | Backend::Rtf(_) => Err(Error::Docx(
                 "element-tree editing requires a .docx-backed document".into(),
             )),
         }
@@ -3545,7 +3589,7 @@ impl Document {
                 .part_tree_mut("word/document.xml")
                 .map(|t| t.node_count())
                 .unwrap_or(0),
-            Backend::Doc(_) => 0,
+            Backend::Doc(_) | Backend::Rtf(_) => 0,
         }
     }
 
@@ -3553,7 +3597,7 @@ impl Document {
     fn docx_render_blocks(&self) -> Option<(Vec<Block>, Vec<Block>)> {
         match &self.backend {
             Backend::Docx(document) => Some(document.render_blocks()),
-            Backend::Doc(_) => None,
+            Backend::Doc(_) | Backend::Rtf(_) => None,
         }
     }
 
@@ -3928,16 +3972,18 @@ impl Document {
                     },
                 )
             }
+            Backend::Rtf(r) => render_document(&r.model, render::SourceRenderHints::default()),
         }
     }
 
     /// Normalized plain text of the entire document (all sub-documents), with
-    /// reconstructed list autonumbers (`.doc`) or model-derived text (`.docx`).
+    /// reconstructed list autonumbers (`.doc`) or model-derived text (`.docx`/`.rtf`).
     pub fn text(&self) -> String {
         match &self.backend {
             Backend::Doc(d) => text::finalize(&d.labeled),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => d.text.clone(),
+            Backend::Rtf(r) => r.text.clone(),
         }
     }
 
@@ -3951,6 +3997,7 @@ impl Document {
             Backend::Doc(_) => self.model().source_region_kind_text(SourceRegionKind::Main),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => d.main_text.clone(),
+            Backend::Rtf(r) => r.text.clone(),
         }
     }
 
@@ -3972,6 +4019,7 @@ impl Document {
             }
             #[cfg(feature = "docx")]
             Backend::Docx(d) => note_kind_text(&d.note_records, NoteKind::Footnote),
+            Backend::Rtf(_) => String::new(),
         }
     }
 
@@ -3984,6 +4032,7 @@ impl Document {
                 .source_region_kind_text(SourceRegionKind::Endnote),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => note_kind_text(&d.note_records, NoteKind::Endnote),
+            Backend::Rtf(_) => String::new(),
         }
     }
 
@@ -3997,6 +4046,7 @@ impl Document {
                 .source_region_kind_text(SourceRegionKind::HeaderFooter),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => d.header_footer_text.clone(),
+            Backend::Rtf(_) => String::new(),
         }
     }
 
@@ -4010,6 +4060,7 @@ impl Document {
                 .source_region_kind_text(SourceRegionKind::Annotation),
             #[cfg(feature = "docx")]
             Backend::Docx(_) => String::new(),
+            Backend::Rtf(_) => String::new(),
         }
     }
 
@@ -4022,25 +4073,28 @@ impl Document {
                 .source_region_kind_text(SourceRegionKind::TextBox),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => text_box_records_text(&d.text_boxes),
+            Backend::Rtf(_) => String::new(),
         }
     }
 
     /// Total character count: the FIB CP space across all sub-documents (`.doc`)
-    /// or the model's visible character count (`.docx`).
+    /// or the model's visible character count (`.docx`/`.rtf`).
     pub fn char_count(&self) -> usize {
         match &self.backend {
             Backend::Doc(d) => d.fib.total_cp(),
             #[cfg(feature = "docx")]
             Backend::Docx(d) => d.model.meta.stats.text_chars,
+            Backend::Rtf(r) => r.model.meta.stats.text_chars,
         }
     }
 
-    /// `true` if a `.doc` is "complex" (fast-saved). Always `false` for `.docx`.
+    /// `true` if a `.doc` is "complex" (fast-saved). Always `false` for `.docx` and `.rtf`.
     pub fn is_complex(&self) -> bool {
         match &self.backend {
             Backend::Doc(d) => d.fib.complex,
             #[cfg(feature = "docx")]
             Backend::Docx(_) => false,
+            Backend::Rtf(_) => false,
         }
     }
 }
@@ -8514,6 +8568,7 @@ mod tests {
             Backend::Doc(state) => state,
             #[cfg(feature = "docx")]
             Backend::Docx(_) => panic!("synthetic legacy document must use the DOC backend"),
+            Backend::Rtf(_) => panic!("synthetic legacy document must use the DOC backend"),
         };
         let assembled = legacy_build_output_from_doc_state(state);
         assert_eq!(assembled.tab_stops.len(), assembled.model.blocks.len());
@@ -9539,7 +9594,9 @@ mod tests {
         assert_eq!(document.main_text(), "AABB\nCCDD");
         let state = match &document.backend {
             Backend::Doc(state) => state,
-            Backend::Docx(_) => panic!("synthetic legacy document must use the DOC backend"),
+            Backend::Docx(_) | Backend::Rtf(_) => {
+                panic!("synthetic legacy document must use the DOC backend")
+            }
         };
         let assembled = legacy_build_output_from_doc_state(state);
         assert_eq!(
@@ -18081,6 +18138,7 @@ mod tests {
                 .expect("synthetic legacy table-cell hint"),
             #[cfg(feature = "docx")]
             Backend::Docx(_) => unreachable!("synthetic fixture is OLE"),
+            Backend::Rtf(_) => unreachable!("synthetic fixture is OLE"),
         };
         assert_eq!(
             first_cell_hint(&split),
@@ -18693,7 +18751,9 @@ mod tests {
         let legacy = Document::open(&legacy_table_cell_column_break_conversion_doc()).unwrap();
         let assembled = legacy_build_output_from_doc_state(match &legacy.backend {
             Backend::Doc(state) => state,
-            Backend::Docx(_) => panic!("fixture must open through the legacy backend"),
+            Backend::Docx(_) | Backend::Rtf(_) => {
+                panic!("fixture must open through the legacy backend")
+            }
         });
         assert_eq!(
             assembled.table_cell_column_break_offsets,
@@ -18980,6 +19040,7 @@ mod tests {
             }
             #[cfg(feature = "docx")]
             Backend::Docx(_) => unreachable!("synthetic fixture is OLE"),
+            Backend::Rtf(_) => unreachable!("synthetic fixture is OLE"),
         };
 
         assert!(!first_table_hint(&splittable).cant_split);

@@ -34,10 +34,12 @@ fn error_details(error: &rwml::Error) -> (&'static str, &'static str, Option<Str
         Error::UnsupportedVersion(_) => ("unsupported_version", "document", None),
         Error::NoText => ("no_text", "document", None),
         Error::Docx(cause) => ("docx", "document", Some(cause.clone())),
+        Error::Rtf(cause) => ("rtf", "document", Some(cause.clone())),
         Error::Render(cause) if error.is_export_output_limit_exceeded() => {
             ("output_too_large", "output", Some(cause.clone()))
         }
         Error::Render(cause) => ("render", "output", Some(cause.clone())),
+        _ => ("unknown", "document", Some(error.to_string())),
     }
 }
 
@@ -135,6 +137,14 @@ mod tests {
         assert_eq!(
             error_details(&rwml::Error::Encrypted { obfuscated: true }),
             ("encrypted", "document", None)
+        );
+        assert_eq!(
+            error_details(&rwml::Error::Rtf("RTF group nesting exceeds 512 levels".into())),
+            (
+                "rtf",
+                "document",
+                Some("RTF group nesting exceeds 512 levels".into())
+            )
         );
         assert_eq!(
             error_details(&rwml::Error::Render(

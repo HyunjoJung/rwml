@@ -1,12 +1,13 @@
-//! Error type for `.doc` parsing.
+//! Error type for Word document (`.doc`, `.docx`, `.rtf`) parsing.
 
-/// Errors produced while opening or decoding a `.doc` file.
+/// Errors produced while opening, decoding, editing, or rendering a Word document.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
-    /// The input is neither an OLE2/CFB compound file (`.doc`) nor a ZIP package
-    /// (`.docx`): an empty file, plain text, or another format, whatever its
-    /// file extension says.
-    #[error("not a Word document: the input is empty or is neither a .doc (OLE2/CFB) nor a .docx (ZIP) file")]
+    /// The input is neither an OLE2/CFB compound file (`.doc`), a ZIP package
+    /// (`.docx`), nor a Rich Text Format (`.rtf`) document: an empty file, plain
+    /// text, or another format, whatever its file extension says.
+    #[error("not a Word document: the input is empty or is neither a .doc (OLE2/CFB), .docx (ZIP), nor .rtf file")]
     NotOle2,
 
     /// The OLE2 container could not be opened.
@@ -48,6 +49,11 @@ pub enum Error {
     /// (the `docx` cargo feature is disabled).
     #[error("malformed or unsupported .docx: {0}")]
     Docx(String),
+
+    /// A Rich Text Format (`.rtf`) document could not be read or exceeded a
+    /// configured or built-in resource limit.
+    #[error("malformed or unsupported .rtf: {0}")]
+    Rtf(String),
 
     /// Native PDF rendering or bounded export failed.
     #[error("{}", format_render_error(.0))]
@@ -110,6 +116,11 @@ impl Error {
                         && message.contains(" exceeds limit "))
                     || message.starts_with("Prc count exceeds limit ")
             }
+            Error::Rtf(message) => {
+                message.starts_with("extracted text exceeds limit (")
+                    || message.starts_with("RTF group nesting exceeds ")
+                    || message.starts_with("RTF table exceeds ")
+            }
             Error::Render(message) => {
                 self.is_export_output_limit_exceeded()
                     || message.starts_with("rendered page count exceeds limit (")
@@ -162,6 +173,11 @@ mod tests {
         )
         .is_limit_exceeded());
         assert!(!Error::Render("no font found for glyph".into()).is_limit_exceeded());
+        assert!(!Error::Rtf("unbalanced brace".into()).is_limit_exceeded());
+        assert!(
+            !Error::Rtf("unexpected token: extracted text exceeds limit (10)".into())
+                .is_limit_exceeded()
+        );
 
         // True resource-limit errors across open, write, edit, export, and render must match.
         for err in [
@@ -178,6 +194,10 @@ mod tests {
             Error::Docx("replace_body_text: edit would exceed the node budget".into()),
             Error::Docx("part word/media/big.bin exceeds the size budget".into()),
             Error::PieceTable("extracted text exceeds limit (1000 bytes)".into()),
+            Error::Rtf("extracted text exceeds limit (1000 bytes)".into()),
+            Error::Rtf("RTF group nesting exceeds 512 levels".into()),
+            Error::Rtf("RTF table exceeds 1024 cells per row".into()),
+            Error::Rtf("RTF table exceeds 1000000 total cells".into()),
             Error::Render("rendered page count exceeds limit (10)".into()),
             Error::Render("PDF output (1024 bytes) exceeds limit (16 bytes)".into()),
             Error::Render("document model: table nesting exceeds 64 levels".into()),

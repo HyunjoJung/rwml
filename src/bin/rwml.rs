@@ -19,12 +19,12 @@ fn main() -> ExitCode {
     match command.as_str() {
         "extract" => {
             let Some(path) = args.next() else {
-                eprintln!("usage: rwml extract <file.doc|.docx>");
+                eprintln!("usage: rwml extract <file.doc|.docx|.rtf>");
                 return ExitCode::from(64);
             };
             if let Some(extra) = args.next() {
                 eprintln!(
-                    "unexpected extra argument {extra:?}\nusage: rwml extract <file.doc|.docx>"
+                    "unexpected extra argument {extra:?}\nusage: rwml extract <file.doc|.docx|.rtf>"
                 );
                 return ExitCode::from(64);
             }
@@ -45,12 +45,12 @@ fn main() -> ExitCode {
         }
         "diagnose" => {
             let Some(path) = args.next() else {
-                eprintln!("usage: rwml diagnose <file.doc|.docx>");
+                eprintln!("usage: rwml diagnose <file.doc|.docx|.rtf>");
                 return ExitCode::from(64);
             };
             if let Some(extra) = args.next() {
                 eprintln!(
-                    "unexpected extra argument {extra:?}\nusage: rwml diagnose <file.doc|.docx>"
+                    "unexpected extra argument {extra:?}\nusage: rwml diagnose <file.doc|.docx|.rtf>"
                 );
                 return ExitCode::from(64);
             }
@@ -71,12 +71,12 @@ fn main() -> ExitCode {
         }
         "convert" => {
             let Some(path) = args.next() else {
-                eprintln!("usage: rwml convert <file.doc|.docx> [txt|md|html]");
+                eprintln!("usage: rwml convert <file.doc|.docx|.rtf> [txt|md|html]");
                 return ExitCode::from(64);
             };
             let format = args.next().unwrap_or_else(|| "md".to_string());
             if let Some(extra) = args.next() {
-                eprintln!("unexpected extra argument {extra:?}\nusage: rwml convert <file.doc|.docx> [txt|md|html]");
+                eprintln!("unexpected extra argument {extra:?}\nusage: rwml convert <file.doc|.docx|.rtf> [txt|md|html]");
                 return ExitCode::from(64);
             }
             match open_document(&path) {
@@ -108,15 +108,15 @@ fn main() -> ExitCode {
         }
         "to-docx" => {
             let Some(input) = args.next() else {
-                eprintln!("usage: rwml to-docx <input.doc|.docx> <output.docx>");
+                eprintln!("usage: rwml to-docx <input.doc|.docx|.rtf> <output.docx>");
                 return ExitCode::from(64);
             };
             let Some(output) = args.next() else {
-                eprintln!("usage: rwml to-docx <input.doc|.docx> <output.docx>");
+                eprintln!("usage: rwml to-docx <input.doc|.docx|.rtf> <output.docx>");
                 return ExitCode::from(64);
             };
             if let Some(extra) = args.next() {
-                eprintln!("unexpected extra argument {extra:?}\nusage: rwml to-docx <input.doc|.docx> <output.docx>");
+                eprintln!("unexpected extra argument {extra:?}\nusage: rwml to-docx <input.doc|.docx|.rtf> <output.docx>");
                 return ExitCode::from(64);
             }
             match open_document(&input)
@@ -138,13 +138,13 @@ fn main() -> ExitCode {
         "to-pdf" => {
             let Some(input) = args.next() else {
                 eprintln!(
-                    "usage: rwml to-pdf <input.doc|.docx> <output.pdf> [--report-json report.json]"
+                    "usage: rwml to-pdf <input.doc|.docx|.rtf> <output.pdf> [--report-json report.json]"
                 );
                 return ExitCode::from(64);
             };
             let Some(output) = args.next() else {
                 eprintln!(
-                    "usage: rwml to-pdf <input.doc|.docx> <output.pdf> [--report-json report.json]"
+                    "usage: rwml to-pdf <input.doc|.docx|.rtf> <output.pdf> [--report-json report.json]"
                 );
                 return ExitCode::from(64);
             };
@@ -152,7 +152,7 @@ fn main() -> ExitCode {
             while let Some(arg) = args.next() {
                 if arg == "--report-json" {
                     let Some(path) = args.next() else {
-                        eprintln!("usage: rwml to-pdf <input.doc|.docx> <output.pdf> [--report-json report.json]");
+                        eprintln!("usage: rwml to-pdf <input.doc|.docx|.rtf> <output.pdf> [--report-json report.json]");
                         return ExitCode::from(64);
                     };
                     report_json = Some(path);
@@ -206,7 +206,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> &'static str {
-    "usage: rwml <command> [args]\n\ncommands:\n  extract <file.doc|.docx>\n  diagnose <file.doc|.docx>\n  convert <file.doc|.docx> [txt|md|html]\n  to-docx <input.doc|.docx> <output.docx>\n  to-pdf <input.doc|.docx> <output.pdf> [--report-json report.json] (requires render)\n  corpus-report <dir>\n  -V, --version"
+    "usage: rwml <command> [args]\n\ncommands:\n  extract <file.doc|.docx|.rtf>\n  diagnose <file.doc|.docx|.rtf>\n  convert <file.doc|.docx|.rtf> [txt|md|html]\n  to-docx <input.doc|.docx|.rtf> <output.docx>\n  to-pdf <input.doc|.docx|.rtf> <output.pdf> [--report-json report.json] (requires render)\n  corpus-report <dir>\n  -V, --version"
 }
 
 fn read_file(path: &str) -> rwml::Result<Vec<u8>> {
@@ -351,6 +351,8 @@ fn corpus_report(root: &Path) -> ExitCode {
                 let format = match report.format {
                     rwml::DocumentFormat::Doc => "doc",
                     rwml::DocumentFormat::Docx => "docx",
+                    rwml::DocumentFormat::Rtf => "rtf",
+                    _ => "unknown",
                 };
                 let warnings = report.warnings.len();
                 let content_warnings = doc.content_warnings().len();
@@ -443,7 +445,7 @@ fn collect_word_files(
                 continue;
             };
             let lower = format!(".{}", ext.to_ascii_lowercase());
-            if lower != ".doc" && lower != ".docx" {
+            if lower != ".doc" && lower != ".docx" && lower != ".rtf" {
                 continue;
             }
             let rel = path.strip_prefix(root).unwrap_or(&path);
@@ -481,7 +483,9 @@ fn classify_corpus_error(err: &rwml::Error) -> &'static str {
                 "invalid_docx"
             }
         }
+        rwml::Error::Rtf(_) => "invalid_rtf",
         rwml::Error::Render(_) => "render_error",
+        _ => "unknown_error",
     }
 }
 
