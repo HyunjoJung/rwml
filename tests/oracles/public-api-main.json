@@ -2237,10 +2237,44 @@
       "trait_implementations": []
     },
     {
+      "declaration": "pub const MAX_EDIT_OPERATIONS: usize = 1_000;",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::wasm::MAX_EDIT_OPERATIONS",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub const MAX_EDIT_OPERATIONS_JSON_BYTES: usize = _; // 1_048_576usize",
+      "inherent_items": [],
+      "kind": "constant",
+      "path": "rwml::wasm::MAX_EDIT_OPERATIONS_JSON_BYTES",
+      "trait_implementations": []
+    },
+    {
       "declaration": "pub const MAX_EXPORT_OUTPUT_BYTES: usize = _; // 16_777_216usize",
       "inherent_items": [],
       "kind": "constant",
       "path": "rwml::wasm::MAX_EXPORT_OUTPUT_BYTES",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub struct WasmEditResult { pub bytes: Vec<u8>, pub report_json: String, pub edited_parts: Vec<String>, pub applied_operations: usize, }",
+      "inherent_items": [],
+      "kind": "struct",
+      "path": "rwml::wasm::WasmEditResult",
+      "trait_implementations": [
+        "impl Clone for WasmEditResult",
+        "impl Debug for WasmEditResult",
+        "impl Eq for WasmEditResult",
+        "impl PartialEq for WasmEditResult",
+        "impl StructuralPartialEq for WasmEditResult"
+      ]
+    },
+    {
+      "declaration": "pub fn edit_docx(bytes: &[u8], operations_json: &str) -> Result<WasmEditResult>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::wasm::edit_docx",
       "trait_implementations": []
     },
     {
@@ -2258,10 +2292,31 @@
       "trait_implementations": []
     },
     {
+      "declaration": "pub fn inspect_editable_paragraphs(bytes: &[u8]) -> Result<String>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::wasm::inspect_editable_paragraphs",
+      "trait_implementations": []
+    },
+    {
       "declaration": "pub fn markdown(bytes: &[u8]) -> Result<String>",
       "inherent_items": [],
       "kind": "fn",
       "path": "rwml::wasm::markdown",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn max_edit_operations() -> usize",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::wasm::max_edit_operations",
+      "trait_implementations": []
+    },
+    {
+      "declaration": "pub fn max_edit_operations_json_bytes() -> usize",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::wasm::max_edit_operations_json_bytes",
       "trait_implementations": []
     },
     {
@@ -2286,6 +2341,13 @@
       "trait_implementations": []
     },
     {
+      "declaration": "pub fn to_docx(bytes: &[u8]) -> Result<Vec<u8>>",
+      "inherent_items": [],
+      "kind": "fn",
+      "path": "rwml::wasm::to_docx",
+      "trait_implementations": []
+    },
+    {
       "declaration": "pub fn write_docx(model: &DocModel) -> Vec<u8> \u24d8",
       "inherent_items": [],
       "kind": "fn",
@@ -2296,13 +2358,13 @@
   "schema": "rwml.public-api.v1",
   "summary": {
     "by_kind": {
-      "constant": 16,
+      "constant": 18,
       "enum": 30,
-      "fn": 23,
+      "fn": 28,
       "module": 1,
-      "struct": 75,
+      "struct": 76,
       "type": 1
     },
-    "items": 146
+    "items": 154
   }
 }

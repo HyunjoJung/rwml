@@ -85,11 +85,18 @@ def _valid_notice() -> str:
 def _node_dts() -> str:
     return (
         "export interface RwmlErrorObject extends Error {}\n"
+        "export interface RwmlEditResult { readonly bytes: Uint8Array; readonly reportJson: string; readonly editedParts: string[]; readonly appliedOperations: number; }\n"
         "export function maxInputBytes(): number;\n"
+        "export function maxExportOutputBytes(): number;\n"
+        "export function maxEditOperationsJsonBytes(): number;\n"
+        "export function maxEditOperations(): number;\n"
         "export function extractText(bytes: Uint8Array): string;\n"
         "export function toMarkdown(bytes: Uint8Array): string;\n"
         "export function toHtml(bytes: Uint8Array): string;\n"
         "export function reportJson(bytes: Uint8Array): string;\n"
+        "export function toDocx(bytes: Uint8Array): Uint8Array;\n"
+        "export function inspectEditableParagraphs(bytes: Uint8Array): string;\n"
+        "export function editDocx(bytes: Uint8Array, operations_json: string): RwmlEditResult;\n"
     )
 
 

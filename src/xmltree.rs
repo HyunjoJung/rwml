@@ -2211,6 +2211,166 @@ impl XmlTree {
         self.wml_table_cell_text_runs(table, &mut scope, row_index, cell_index)
     }
 
+    /// Enumerate direct `<w:p>` children of `body` that can be safely edited as
+    /// plain text without touching embedded drawings, text boxes, fields, or
+    /// inline content controls. Returns `(direct_paragraph_index, visible_text)`.
+    pub(crate) fn wml_editable_direct_body_paragraphs_under(
+        &self,
+        body: NodeId,
+    ) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        let mut scope = self.ns_scope_at(body);
+        let mut para_index = 0usize;
+        for i in 0..self.nodes[body.0 as usize].children.len() {
+            let child = self.nodes[body.0 as usize].children[i];
+            let base = scope.len();
+            self.push_xmlns(child, &mut scope);
+            if self.resolves_to(child, WML_NS, b"p", &scope) {
+                let mut runs = Vec::new();
+                let mut unsafe_construct = false;
+                for j in 0..self.nodes[child.0 as usize].children.len() {
+                    let grand = self.nodes[child.0 as usize].children[j];
+                    self.collect_wml_direct_paragraph_t(
+                        grand,
+                        &mut scope,
+                        &mut runs,
+                        &mut unsafe_construct,
+                    );
+                    if unsafe_construct {
+                        break;
+                    }
+                }
+                if !unsafe_construct && !runs.is_empty() {
+                    let mut text = String::new();
+                    for id in runs {
+                        text.push_str(&self.text_of(id));
+                    }
+                    out.push((para_index, text));
+                }
+                para_index += 1;
+            }
+            scope.truncate(base);
+        }
+        out
+    }
+
+    /// Collect accepted-current direct `w:t` runs for the `paragraph_index`-th
+    /// direct `<w:p>` child of `body`. Rejects out-of-range indices, paragraphs
+    /// containing fields or inline content controls, and paragraphs with no
+    /// direct visible text runs.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "external-wasm-bindings"))]
+    pub(crate) fn wml_direct_body_paragraph_text_runs_under(
+        &self,
+        body: NodeId,
+        paragraph_index: usize,
+    ) -> Result<Vec<NodeId>> {
+        let mut scope = self.ns_scope_at(body);
+        let mut seen = 0usize;
+        for i in 0..self.nodes[body.0 as usize].children.len() {
+            let child = self.nodes[body.0 as usize].children[i];
+            let base = scope.len();
+            self.push_xmlns(child, &mut scope);
+            if self.resolves_to(child, WML_NS, b"p", &scope) {
+                if seen == paragraph_index {
+                    let mut runs = Vec::new();
+                    let mut unsafe_construct = false;
+                    for j in 0..self.nodes[child.0 as usize].children.len() {
+                        let grand = self.nodes[child.0 as usize].children[j];
+                        self.collect_wml_direct_paragraph_t(
+                            grand,
+                            &mut scope,
+                            &mut runs,
+                            &mut unsafe_construct,
+                        );
+                        if unsafe_construct {
+                            scope.truncate(base);
+                            return Err(Error::Docx(format!(
+                                "paragraph {paragraph_index} contains fields or content controls and cannot be edited as plain text"
+                            )));
+                        }
+                    }
+                    scope.truncate(base);
+                    if runs.is_empty() {
+                        return Err(Error::Docx(format!(
+                            "paragraph {paragraph_index} has no editable direct text runs"
+                        )));
+                    }
+                    return Ok(runs);
+                }
+                seen += 1;
+            }
+            scope.truncate(base);
+        }
+        Err(Error::Docx(format!(
+            "paragraph index {paragraph_index} is out of range for {seen} direct body paragraphs"
+        )))
+    }
+
+    fn collect_wml_direct_paragraph_t(
+        &self,
+        id: NodeId,
+        scope: &mut Vec<(Vec<u8>, Vec<u8>)>,
+        out: &mut Vec<NodeId>,
+        unsafe_construct: &mut bool,
+    ) {
+        if *unsafe_construct {
+            return;
+        }
+        let base = scope.len();
+        self.push_xmlns(id, scope);
+        if self.wml_revision_edit_action(id, scope, WmlRevisionEditPolicy::Accept)
+            == WmlRevisionEditAction::Remove
+        {
+            scope.truncate(base);
+            return;
+        }
+        // Leave embedded drawings, pictures, OLE objects, text boxes, and
+        // mc:AlternateContent branches completely untouched.
+        if !matches!(
+            self.selected_alternate_content_branch(id, scope),
+            AlternateContentBranch::NotAlternateContent
+        ) || [
+            b"drawing".as_slice(),
+            b"pict".as_slice(),
+            b"object".as_slice(),
+            b"txbxContent".as_slice(),
+            b"tbl".as_slice(),
+        ]
+        .into_iter()
+        .any(|local| self.resolves_to(id, WML_NS, local, scope))
+        {
+            scope.truncate(base);
+            return;
+        }
+        // Fail closed when a paragraph carries fields or inline content controls.
+        if [
+            b"fldChar".as_slice(),
+            b"instrText".as_slice(),
+            b"fldSimple".as_slice(),
+            b"sdt".as_slice(),
+        ]
+        .into_iter()
+        .any(|local| self.resolves_to(id, WML_NS, local, scope))
+        {
+            *unsafe_construct = true;
+            scope.truncate(base);
+            return;
+        }
+        if self.resolves_to(id, WML_NS, b"t", scope) {
+            out.push(id);
+            scope.truncate(base);
+            return;
+        }
+        for i in 0..self.nodes[id.0 as usize].children.len() {
+            let child = self.nodes[id.0 as usize].children[i];
+            self.collect_wml_direct_paragraph_t(child, scope, out, unsafe_construct);
+            if *unsafe_construct {
+                break;
+            }
+        }
+        scope.truncate(base);
+    }
+
     fn wml_body_table_at(&self, body: NodeId, table_index: usize) -> Option<NodeId> {
         let mut seen = 0usize;
         let mut scope = self.ns_scope_at(body);

@@ -71,7 +71,7 @@ pub enum DocumentFormat {
 }
 
 impl DocumentFormat {
-    fn as_json_str(self) -> &'static str {
+    pub(crate) fn as_json_str(self) -> &'static str {
         match self {
             DocumentFormat::Doc => "doc",
             DocumentFormat::Docx => "docx",
@@ -100,7 +100,7 @@ pub enum EditReadOnlyReason {
 }
 
 impl EditReadOnlyReason {
-    fn as_json_str(&self) -> &'static str {
+    pub(crate) fn as_json_str(&self) -> &'static str {
         match self {
             EditReadOnlyReason::LegacyDoc => "legacy_doc",
             EditReadOnlyReason::Rtf => "rtf",
@@ -1794,7 +1794,7 @@ fn field_evaluation_reason_count_json(out: &mut String, item: &FieldEvaluationRe
     out.push('}');
 }
 
-fn push_json_string(out: &mut String, value: &str) {
+pub(crate) fn push_json_string(out: &mut String, value: &str) {
     out.push('"');
     for ch in value.chars() {
         match ch {

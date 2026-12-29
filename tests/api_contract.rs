@@ -70,6 +70,12 @@ fn core_document_model_and_report_types_are_send_sync_static() {
         assert_send_sync_static::<rwml::EditSession<'static>>();
         assert_send_sync_static::<rwml::BodyBlockInfo>();
         assert_send_sync_static::<rwml::BodyBlockKind>();
+        assert_send_sync_static::<rwml::wasm::WasmEditResult>();
+    }
+
+    #[cfg(feature = "docx")]
+    {
+        assert_unwind_safe::<rwml::wasm::WasmEditResult>();
     }
 
     #[cfg(feature = "render")]
@@ -91,6 +97,11 @@ fn core_owned_types_are_unwind_safe() {
     assert_unwind_safe::<ContentWarning>();
     assert_unwind_safe::<RenderReport>();
     assert_unwind_safe::<RenderedPdf>();
+
+    #[cfg(feature = "docx")]
+    {
+        assert_unwind_safe::<rwml::wasm::WasmEditResult>();
+    }
 
     #[cfg(feature = "render")]
     {
@@ -146,11 +157,23 @@ fn root_reexports_constants_and_error_helpers_remain_nameable() {
     let _limits: DocumentLimits = OpenOptions::new().limits().clone();
     let _extract_fn: fn(&[u8]) -> rwml::Result<String> = rwml::extract_text;
     let _wasm_limit: usize = rwml::wasm::MAX_EXPORT_OUTPUT_BYTES;
+    let _wasm_ops_bytes: usize = rwml::wasm::MAX_EDIT_OPERATIONS_JSON_BYTES;
+    let _wasm_ops_max: usize = rwml::wasm::MAX_EDIT_OPERATIONS;
 
     #[cfg(feature = "docx")]
     {
         let _write_fn: fn(&DocModel) -> Vec<u8> = rwml::write_docx;
         let _try_write_fn: fn(&DocModel) -> rwml::Result<Vec<u8>> = rwml::try_write_docx;
+        let _wasm_to_docx: fn(&[u8]) -> rwml::Result<Vec<u8>> = rwml::wasm::to_docx;
+        let _wasm_inspect: fn(&[u8]) -> rwml::Result<String> =
+            rwml::wasm::inspect_editable_paragraphs;
+        let _wasm_edit: fn(&[u8], &str) -> rwml::Result<rwml::wasm::WasmEditResult> =
+            rwml::wasm::edit_docx;
+    }
+
+    #[cfg(feature = "docx")]
+    {
+        assert_unwind_safe::<rwml::wasm::WasmEditResult>();
     }
 
     #[cfg(feature = "render")]

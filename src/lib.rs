@@ -1720,6 +1720,11 @@ impl Document {
 
     #[cfg(feature = "docx")]
     fn to_fresh_docx(&self, promote_notes: bool) -> Vec<u8> {
+        self.try_to_fresh_docx(promote_notes).unwrap_or_default()
+    }
+
+    #[cfg(feature = "docx")]
+    pub(crate) fn try_to_fresh_docx(&self, promote_notes: bool) -> Result<Vec<u8>> {
         match &self.backend {
             Backend::Doc(state) => {
                 let mut assembled = legacy_build_output_from_doc_state(state);
@@ -1727,9 +1732,9 @@ impl Document {
                 if promote_notes {
                     legacy_promote_exact_notes_for_fresh_conversion(state, &mut assembled);
                 }
-                write::to_docx_with_source_hints(
+                write::try_to_docx_with_source_hints(
                     &assembled.model,
-                    write::SourceWriteHints {
+                    Some(write::SourceWriteHints {
                         gaps: &assembled.section_column_gap_pt,
                         layouts: &assembled.section_column_layouts,
                         separators: &assembled.section_column_separators,
@@ -1757,7 +1762,7 @@ impl Document {
                         table_cell_line_spacing: &assembled.table_cell_line_spacing,
                         table_nested_pagination: &[],
                         table_cell_tab_stops: &assembled.table_cell_tab_stops,
-                    },
+                    }),
                 )
             }
             Backend::Docx(state) => {
@@ -1773,9 +1778,9 @@ impl Document {
                     model.blocks.extend(state.notes.iter().cloned());
                     Vec::new()
                 };
-                write::to_docx_with_source_hints(
+                write::try_to_docx_with_source_hints(
                     &model,
-                    write::SourceWriteHints {
+                    Some(write::SourceWriteHints {
                         gaps: &state.section_column_gap_pt,
                         layouts: &state.section_column_layouts,
                         separators: &state.section_column_separators,
@@ -1803,10 +1808,10 @@ impl Document {
                         table_cell_line_spacing: &state.table_cell_line_spacing,
                         table_nested_pagination: &state.table_nested_pagination,
                         table_cell_tab_stops: &state.table_cell_tab_stops,
-                    },
+                    }),
                 )
             }
-            Backend::Rtf(r) => write::to_docx(&r.model),
+            Backend::Rtf(r) => write::try_to_docx(&r.model),
         }
     }
 
@@ -2053,6 +2058,23 @@ impl Document {
             // Nothing to do: don't promote/canonicalize the part or change edit mode.
             return Ok(0);
         }
+        // Part-size preflight before mutating or allocating replacement text so massive
+        // run amplification fails closed without triggering an OOM allocation.
+        let removed = matched.len().saturating_mul(old.len());
+        let added = matched
+            .len()
+            .checked_mul(wml_encoded_run_text_bytes(new))
+            .ok_or_else(|| Error::Docx("part word/document.xml exceeds the size budget".into()))?;
+        let projected_part_bytes = raw
+            .len()
+            .saturating_sub(removed)
+            .checked_add(added)
+            .ok_or_else(|| Error::Docx("part word/document.xml exceeds the size budget".into()))?;
+        if exceeds_part_byte_budget(projected_part_bytes) {
+            return Err(Error::Docx(
+                "part word/document.xml exceeds the size budget".into(),
+            ));
+        }
         // Each match without a reusable text carrier (e.g. an empty `<w:t/>`) allocates a
         // new node; preflight that against the node budget so the commit can't exceed it.
         // Count against the LIVE arena (which includes any detached nodes a prior edit
@@ -2101,6 +2123,180 @@ impl Document {
         pkg.ensure_content_type("word/document.xml", CT_DOCUMENT_MAIN);
         commit_docx_package(d, pkg)?;
         Ok(changed)
+    }
+
+    #[cfg(all(
+        feature = "docx",
+        any(not(target_arch = "wasm32"), feature = "external-wasm-bindings")
+    ))]
+    pub(crate) fn replace_body_substring(&mut self, old: &str, new: &str) -> Result<usize> {
+        let d = self.docx_tree_editable()?;
+        if old.is_empty() {
+            return Err(Error::Docx(
+                "replace_body_substring: search text must not be empty".into(),
+            ));
+        }
+        if old == new {
+            return Ok(0);
+        }
+        let raw = d
+            .package
+            .part("word/document.xml")
+            .ok_or_else(|| Error::Docx("missing word/document.xml".into()))?;
+        let probe = xmltree::XmlTree::parse(&raw)?;
+        let probe_body = probe.wml_body_strict()?;
+        let new_xml_len = wml_encoded_run_text_bytes(new);
+        let mut projected_part_bytes = raw.len();
+        let mut matched_ids = Vec::new();
+        for id in probe.wml_text_runs_under(probe_body) {
+            let current = probe.text_of(id);
+            let occurrences = current.matches(old).count();
+            if occurrences == 0 {
+                continue;
+            }
+            let removed = occurrences.saturating_mul(old.len());
+            let added = occurrences.checked_mul(new_xml_len).ok_or_else(|| {
+                Error::Docx("part word/document.xml exceeds the size budget".into())
+            })?;
+            let run_projected = current
+                .len()
+                .saturating_sub(removed)
+                .checked_add(added)
+                .ok_or_else(|| {
+                    Error::Docx("part word/document.xml exceeds the size budget".into())
+                })?;
+            projected_part_bytes = projected_part_bytes
+                .saturating_sub(removed)
+                .checked_add(added)
+                .ok_or_else(|| {
+                    Error::Docx("part word/document.xml exceeds the size budget".into())
+                })?;
+            if exceeds_part_byte_budget(run_projected)
+                || exceeds_part_byte_budget(projected_part_bytes)
+            {
+                return Err(Error::Docx(
+                    "part word/document.xml exceeds the size budget".into(),
+                ));
+            }
+            matched_ids.push(id);
+        }
+        if matched_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut new_nodes = 0usize;
+        for &id in &matched_ids {
+            let replacement = probe.text_of(id).replace(old, new);
+            let delta = wml_single_text_run_replacement_new_nodes(&probe, &[id], &replacement)?;
+            new_nodes = new_nodes.saturating_add(delta);
+            if wml_replacement_needs_space_attr_preflight(&replacement)
+                && !probe.can_set_attr(id, b"xml:space")
+            {
+                return Err(Error::Docx(
+                    "replace_body_substring: edit would exceed an element's attribute budget"
+                        .into(),
+                ));
+            }
+        }
+        let live_count = d
+            .package
+            .part_tree_ref("word/document.xml")
+            .map_or(probe.node_count(), |t| t.node_count());
+        if live_count.saturating_add(new_nodes) > xmltree::node_budget() {
+            return Err(Error::Docx(
+                "replace_body_substring: edit would exceed the node budget".into(),
+            ));
+        }
+        let mut pkg = d.package.clone();
+        let tree = pkg.part_tree_mut("word/document.xml")?;
+        let body = tree.wml_body_strict()?;
+        let mut changed = 0usize;
+        for id in tree.wml_text_runs_under(body) {
+            let current = tree.text_of(id);
+            if current.contains(old) {
+                let replacement = current.replace(old, new);
+                set_wml_text_runs(tree, [id], &replacement)?;
+                changed += 1;
+            }
+        }
+        pkg.ensure_content_type("word/document.xml", CT_DOCUMENT_MAIN);
+        commit_docx_package(d, pkg)?;
+        Ok(changed)
+    }
+
+    #[cfg(feature = "docx")]
+    pub(crate) fn editable_body_paragraphs(&self) -> Result<Vec<(usize, String)>> {
+        let d = self.docx_tree_editable_ref()?;
+        let raw = d
+            .package
+            .part("word/document.xml")
+            .ok_or_else(|| Error::Docx("missing word/document.xml".into()))?;
+        let tree = xmltree::XmlTree::parse(&raw)?;
+        let body = tree.wml_body_strict()?;
+        Ok(tree.wml_editable_direct_body_paragraphs_under(body))
+    }
+
+    #[cfg(all(
+        feature = "docx",
+        any(not(target_arch = "wasm32"), feature = "external-wasm-bindings")
+    ))]
+    pub(crate) fn set_body_paragraph_text(
+        &mut self,
+        paragraph_index: usize,
+        text: &str,
+    ) -> Result<bool> {
+        let d = self.docx_tree_editable()?;
+        let raw = d
+            .package
+            .part("word/document.xml")
+            .ok_or_else(|| Error::Docx("missing word/document.xml".into()))?;
+        let probe = xmltree::XmlTree::parse(&raw)?;
+        let probe_body = probe.wml_body_strict()?;
+        let probe_runs =
+            probe.wml_direct_body_paragraph_text_runs_under(probe_body, paragraph_index)?;
+        let mut current = String::new();
+        for &id in &probe_runs {
+            current.push_str(&probe.text_of(id));
+        }
+        if current == text {
+            return Ok(false);
+        }
+        let projected_part_bytes = raw
+            .len()
+            .saturating_sub(current.len())
+            .checked_add(wml_encoded_run_text_bytes(text))
+            .ok_or_else(|| Error::Docx("part word/document.xml exceeds the size budget".into()))?;
+        if exceeds_part_byte_budget(projected_part_bytes) {
+            return Err(Error::Docx(
+                "part word/document.xml exceeds the size budget".into(),
+            ));
+        }
+        let new_nodes = wml_grouped_text_run_replacement_new_nodes(&probe, &probe_runs, text)?;
+        let live_count = d
+            .package
+            .part_tree_ref("word/document.xml")
+            .map_or(probe.node_count(), |t| t.node_count());
+        if live_count.saturating_add(new_nodes) > xmltree::node_budget() {
+            return Err(Error::Docx(
+                "set_body_paragraph_text: edit would exceed the node budget".into(),
+            ));
+        }
+        if wml_replacement_needs_space_attr_preflight(text)
+            && !probe.can_set_attr(probe_runs[0], b"xml:space")
+        {
+            return Err(Error::Docx(
+                "set_body_paragraph_text: edit would exceed an element's attribute budget".into(),
+            ));
+        }
+        let mut pkg = d.package.clone();
+        {
+            let tree = pkg.part_tree_mut("word/document.xml")?;
+            let body = tree.wml_body_strict()?;
+            let runs = tree.wml_direct_body_paragraph_text_runs_under(body, paragraph_index)?;
+            set_wml_text_runs(tree, runs, text)?;
+        }
+        pkg.ensure_content_type("word/document.xml", CT_DOCUMENT_MAIN);
+        commit_docx_package(d, pkg)?;
+        Ok(true)
     }
 
     /// Enumerate atomic direct body blocks addressable by the conservative
@@ -5498,6 +5694,29 @@ fn apply_revision_edit(
         RevisionEditMode::Accept => tree.accept_wml_revisions_under(root),
         RevisionEditMode::Reject => tree.reject_wml_revisions_under(root),
     }
+}
+
+#[cfg(feature = "docx")]
+fn exceeds_part_byte_budget(bytes: usize) -> bool {
+    u64::try_from(bytes).map_or(true, |n| n > DEFAULT_MAX_PART_BYTES)
+}
+
+#[cfg(feature = "docx")]
+fn wml_encoded_run_text_bytes(text: &str) -> usize {
+    let mut total = 0usize;
+    for ch in text.chars() {
+        let add = match ch {
+            '&' => 5,       // &amp;
+            '<' | '>' => 4, // &lt; / &gt;
+            '\t' => 8,      // <w:tab/>
+            '\n' => 7,      // <w:br/>
+            '\r' => 0,      // dropped by WML text encoder
+            c if (c as u32) < 0x20 || matches!(c, '\u{FFFE}' | '\u{FFFF}') => 0,
+            c => c.len_utf8(),
+        };
+        total = total.saturating_add(add);
+    }
+    total
 }
 
 #[cfg(feature = "docx")]

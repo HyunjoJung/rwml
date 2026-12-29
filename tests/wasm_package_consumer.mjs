@@ -32,7 +32,21 @@ const requireConsumer = createRequire(resolve(consumer, "package.json"));
 const wasm = requireConsumer("rwml-wasm");
 assert.equal(wasm.maxInputBytes(), 32 * 1024 * 1024);
 assert.equal(wasm.maxExportOutputBytes(), 16 * 1024 * 1024);
-for (const name of ["extractText", "toMarkdown", "toHtml", "reportJson", "maxInputBytes", "maxExportOutputBytes"]) assert.equal(typeof wasm[name], "function");
+assert.equal(wasm.maxEditOperationsJsonBytes(), 1024 * 1024);
+assert.equal(wasm.maxEditOperations(), 1000);
+for (const name of [
+  "extractText",
+  "toMarkdown",
+  "toHtml",
+  "reportJson",
+  "toDocx",
+  "inspectEditableParagraphs",
+  "editDocx",
+  "maxInputBytes",
+  "maxExportOutputBytes",
+  "maxEditOperationsJsonBytes",
+  "maxEditOperations",
+]) assert.equal(typeof wasm[name], "function");
 // This licensed real-producer fixture has three PNG parts occurring five times.
 const imageFixture = new URL("../corpus/public/vendored/python-docx/having-images.docx", import.meta.url);
 const markdown = wasm.toMarkdown(new Uint8Array(await readFile(imageFixture)));
@@ -52,22 +66,30 @@ const scratch = await mkdtemp(resolve(scratchRoot, "rwml-typecheck-"));
 try {
   // Resolve the installed package by name without writing to its consumer tree.
   await symlink(resolve(consumer, "node_modules"), resolve(scratch, "node_modules"), process.platform === "win32" ? "junction" : "dir");
-  const nodeSource = `import { extractText, toMarkdown, toHtml, reportJson, maxInputBytes, maxExportOutputBytes, type RwmlErrorObject } from "rwml-wasm";
+  const nodeSource = `import { extractText, toMarkdown, toHtml, reportJson, toDocx, inspectEditableParagraphs, editDocx, maxInputBytes, maxExportOutputBytes, maxEditOperationsJsonBytes, maxEditOperations, type RwmlErrorObject, type RwmlEditResult } from "rwml-wasm";
 const data = new Uint8Array();
-const results: string[] = [extractText(data), toMarkdown(data), toHtml(data), reportJson(data)];
+const results: string[] = [extractText(data), toMarkdown(data), toHtml(data), reportJson(data), inspectEditableParagraphs(data)];
+const converted: Uint8Array = toDocx(data);
+const edited: RwmlEditResult = editDocx(data, "[]");
 const limit: number = maxInputBytes();
 const exportLimit: number = maxExportOutputBytes();
+const editJsonLimit: number = maxEditOperationsJsonBytes();
+const editOpsLimit: number = maxEditOperations();
 declare const failure: RwmlErrorObject;
 const kind: string = failure.kind;
-void [results, limit, exportLimit, kind];\n`;
-  const browserSource = `import init, { extractText, maxExportOutputBytes, type RwmlErrorObject } from "rwml-wasm";
-import initWeb, { toMarkdown, toHtml, reportJson, maxInputBytes } from "rwml-wasm/web";
+void [results, converted, edited.bytes, edited.editedParts, edited.reportJson, edited.appliedOperations, limit, exportLimit, editJsonLimit, editOpsLimit, kind];\n`;
+  const browserSource = `import init, { extractText, toDocx, editDocx, maxExportOutputBytes, type RwmlErrorObject, type RwmlEditResult } from "rwml-wasm";
+import initWeb, { toMarkdown, toHtml, reportJson, inspectEditableParagraphs, maxInputBytes, maxEditOperationsJsonBytes, maxEditOperations } from "rwml-wasm/web";
 await init(); await initWeb();
-const values: string[] = [extractText(new Uint8Array()), toMarkdown(new Uint8Array()), toHtml(new Uint8Array()), reportJson(new Uint8Array())];
+const values: string[] = [extractText(new Uint8Array()), toMarkdown(new Uint8Array()), toHtml(new Uint8Array()), reportJson(new Uint8Array()), inspectEditableParagraphs(new Uint8Array())];
+const converted: Uint8Array = toDocx(new Uint8Array());
+const edited: RwmlEditResult = editDocx(new Uint8Array(), "[]");
 const limit: number = maxInputBytes();
 const exportLimit: number = maxExportOutputBytes();
+const editJsonLimit: number = maxEditOperationsJsonBytes();
+const editOpsLimit: number = maxEditOperations();
 declare const failure: RwmlErrorObject;
-void [values, limit, exportLimit, failure.location];\n`;
+void [values, converted, edited.bytes, limit, exportLimit, editJsonLimit, editOpsLimit, failure.location];\n`;
   for (const [name, source, options] of [
     ["node", nodeSource, { module: "NodeNext", moduleResolution: "NodeNext" }],
     ["browser", browserSource, { module: "ESNext", moduleResolution: "Bundler", customConditions: ["browser"] }],
@@ -83,7 +105,7 @@ void [values, limit, exportLimit, failure.location];\n`;
   const checked = spawnSync(process.execPath, ["--conditions=browser", webEntry], { cwd: consumer, encoding: "utf8", timeout: 30_000 });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr + String(checked.error || ""));
   const nodeEntry = resolve(scratch, "node-entry.mjs");
-  await writeFile(nodeEntry, 'import { extractText, toMarkdown, toHtml, reportJson, maxInputBytes, maxExportOutputBytes } from "rwml-wasm"; import { createRequire } from "node:module"; const common = createRequire(import.meta.url)("rwml-wasm"); for (const [name, value] of Object.entries({extractText, toMarkdown, toHtml, reportJson, maxInputBytes, maxExportOutputBytes})) { if (common[name] !== value) throw new Error("ESM and CJS exports differ: " + name); }\n');
+  await writeFile(nodeEntry, 'import { extractText, toMarkdown, toHtml, reportJson, toDocx, inspectEditableParagraphs, editDocx, maxInputBytes, maxExportOutputBytes, maxEditOperationsJsonBytes, maxEditOperations } from "rwml-wasm"; import { createRequire } from "node:module"; const common = createRequire(import.meta.url)("rwml-wasm"); for (const [name, value] of Object.entries({extractText, toMarkdown, toHtml, reportJson, toDocx, inspectEditableParagraphs, editDocx, maxInputBytes, maxExportOutputBytes, maxEditOperationsJsonBytes, maxEditOperations})) { if (common[name] !== value) throw new Error("ESM and CJS exports differ: " + name); }\n');
   const nodeChecked = spawnSync(process.execPath, [nodeEntry], { cwd: consumer, encoding: "utf8", timeout: 30_000 });
   assert.equal(nodeChecked.status, 0, nodeChecked.stdout + nodeChecked.stderr + String(nodeChecked.error || ""));
   const metadata = JSON.parse(await readFile(resolve(consumer, "node_modules/rwml-wasm/package.json"), "utf8"));

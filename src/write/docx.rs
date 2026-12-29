@@ -5148,20 +5148,13 @@ pub(crate) fn to_docx(model: &crate::DocModel) -> Vec<u8> {
     try_to_docx(model).unwrap_or_default()
 }
 
-pub(crate) fn to_docx_with_source_hints(
-    model: &crate::DocModel,
-    source_hints: SourceWriteHints<'_>,
-) -> Vec<u8> {
-    try_to_docx_with_source_hints(model, Some(source_hints)).unwrap_or_default()
-}
-
 /// Fallible generator — used by the public `try_write_docx` so a serialization
 /// failure surfaces instead of becoming silent empty bytes.
 pub(crate) fn try_to_docx(model: &crate::DocModel) -> crate::Result<Vec<u8>> {
     try_to_docx_with_source_hints(model, None)
 }
 
-fn try_to_docx_with_source_hints(
+pub(crate) fn try_to_docx_with_source_hints(
     model: &crate::DocModel,
     source_hints: Option<SourceWriteHints<'_>>,
 ) -> crate::Result<Vec<u8>> {
