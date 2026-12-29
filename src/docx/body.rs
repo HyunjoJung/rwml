@@ -30,8 +30,8 @@ use super::{
     field_char_type, is_column_break_type, is_page_break_type, local, toggle_on,
 };
 use crate::annotation::{
-    barcode_field_syntax, direct_ref_field_syntax, instruction_parts, legacy_form_field_syntax,
-    merge_field_syntax, normalized_field_instruction, note_ref_field_syntax, opaque_field_syntax,
+    barcode_field_syntax, direct_ref_field_syntax, legacy_form_field_syntax, merge_field_syntax,
+    normalized_field_instruction, note_ref_field_syntax, opaque_field_syntax,
     page_ref_field_syntax, ref_field_syntax, toc_field_syntax, FieldKind,
 };
 use crate::model::{
@@ -6367,28 +6367,7 @@ fn sequence_heading_level(pp: &PPr, styles: &Styles) -> Option<u8> {
 /// Extract a URL from a `HYPERLINK "…"` field instruction (matches the `.doc`
 /// field-code parser).
 pub(crate) fn hyperlink_instr_url(instr: &str) -> Option<String> {
-    let target = crate::annotation::hyperlink_field_target(instr)?;
-    Some(if hyperlink_instr_uses_anchor_target(instr) {
-        format!("#{target}")
-    } else {
-        target
-    })
-}
-
-fn hyperlink_instr_uses_anchor_target(instr: &str) -> bool {
-    let tokens = instruction_parts(instr);
-    let mut parts = tokens.iter().map(String::as_str);
-    let Some(kind) = parts.next() else {
-        return false;
-    };
-    if !kind.eq_ignore_ascii_case("HYPERLINK") {
-        return false;
-    }
-    let Some(first_arg) = parts.next() else {
-        return false;
-    };
-    let lower = first_arg.to_ascii_lowercase();
-    lower == "\\l" || lower.starts_with("\\l")
+    crate::annotation::hyperlink_field_url(instr)
 }
 
 /// Resolve paragraph-level properties (heading level, alignment, list) from the

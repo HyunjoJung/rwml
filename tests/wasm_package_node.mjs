@@ -11,7 +11,7 @@ const require = createRequire(pathToFileURL(join(directory, "package.json")));
 const rwml = require(directory);
 assert.equal(rwml.maxInputBytes(), 32 * 1024 * 1024);
 assert.equal(rwml.maxExportOutputBytes(), 16 * 1024 * 1024);
-for (const name of ["korean-cp949.doc", "korean.docx"]) {
+for (const name of ["korean-cp949.doc", "korean.docx", "korean-cp949.rtf"]) {
   const bytes = new Uint8Array(await readFile(join(fixturePath, name)));
   for (const [api, suffix] of [["extractText", "txt"], ["toMarkdown", "md"], ["toHtml", "html"], ["reportJson", "report.json"]]) {
     const actual = rwml[api](bytes);
@@ -19,6 +19,16 @@ for (const name of ["korean-cp949.doc", "korean.docx"]) {
     assert.equal(actual, expected, `${name}: ${api} matches native Rust`);
   }
   assert.equal(rwml.extractText(bytes), "한글 문서 테스트");
+}
+const deepRtf = new TextEncoder().encode(`{\\rtf1${"{".repeat(512)}x${"}".repeat(513)}`);
+const goodRtf = new Uint8Array(await readFile(join(fixturePath, "korean-cp949.rtf")));
+for (const operation of [rwml.extractText, rwml.toMarkdown, rwml.toHtml, rwml.reportJson]) {
+  assert.throws(
+    () => operation(deepRtf),
+    (error) => error instanceof Error && error.name === "RwmlError" && error.kind === "rtf" && error.location === "document",
+    "RTF nesting overflow produces structured rtf error",
+  );
+  assert.equal(rwml.extractText(goodRtf), "한글 문서 테스트", "RTF error leaves WASM module reusable");
 }
 for (const operation of [rwml.extractText, rwml.toMarkdown, rwml.toHtml, rwml.reportJson]) {
   for (const invalid of [null, "text", [1, 2, 3], new ArrayBuffer(3)]) {

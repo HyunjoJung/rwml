@@ -33,7 +33,7 @@ REMOTE_ACTION_RE = re.compile(r"[^/\s]+/[^@\s]+@.+")
 
 FUZZ_NIGHTLY_VERSION = "nightly-2026-12-15"
 CARGO_FUZZ_VERSION = "0.13.2"
-FUZZ_TARGETS = ("parse", "author", "edit", "field", "render")
+FUZZ_TARGETS = ("parse", "author", "edit", "field", "render", "rtf")
 
 REVIEWED_ACTION_PINS: dict[str, set[tuple[str, str]]] = {
     "actions/checkout": {

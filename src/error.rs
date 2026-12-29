@@ -120,6 +120,7 @@ impl Error {
                 message.starts_with("extracted text exceeds limit (")
                     || message.starts_with("RTF group nesting exceeds ")
                     || message.starts_with("RTF table exceeds ")
+                    || message.starts_with("RTF document exceeds ")
             }
             Error::Render(message) => {
                 self.is_export_output_limit_exceeded()
@@ -198,6 +199,7 @@ mod tests {
             Error::Rtf("RTF group nesting exceeds 512 levels".into()),
             Error::Rtf("RTF table exceeds 1024 cells per row".into()),
             Error::Rtf("RTF table exceeds 1000000 total cells".into()),
+            Error::Rtf("RTF document exceeds 16384 pictures".into()),
             Error::Render("rendered page count exceeds limit (10)".into()),
             Error::Render("PDF output (1024 bytes) exceeds limit (16 bytes)".into()),
             Error::Render("document model: table nesting exceeds 64 levels".into()),

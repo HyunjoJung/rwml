@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use rwml::{
-    Align, Block, Color, ContentWarning, Document, DocumentFormat, DocumentLimits,
-    EditReadOnlyReason, Error, OpenOptions, VCell, VertAlign,
+    Align, Block, Color, ContentWarning, Document, DocumentFormat, DocumentLimits, DocumentWarning,
+    EditReadOnlyReason, Error, FieldKind, FieldRole, OpenOptions, VCell, VertAlign,
 };
 
 #[test]
@@ -87,10 +87,10 @@ fn skips_ignorable_and_non_body_destinations_without_leaking_garbage() {
 
     let doc = Document::open(rtf.as_bytes()).expect("open RTF with ignorable/non-body groups");
     assert_eq!(doc.text(), "Before After");
-    assert_eq!(
-        doc.content_warnings(),
-        vec![ContentWarning::OmittedPictures { count: 2 }]
-    );
+    assert_eq!(doc.model().meta.stats.figures, 2);
+    assert!(doc.content_warnings().is_empty());
+    // Adjacent \nonshppict WMF fallback must be deduplicated after \shppict.
+    assert_eq!(doc.report().features.unsupported_metafiles, 0);
 }
 
 #[test]
@@ -504,26 +504,374 @@ fn n1_n3_n4_orphan_table_controls_ansi_skip_reset_and_shppict_scope() {
     let short_fallback = Document::open(br"{\rtf1\ansi\uc2\u44032?\par Hello}").unwrap();
     assert_eq!(short_fallback.text(), "가\nHello");
 
-    // N4: Non-adjacent \nonshppict after \shppict counts separately, while adjacent deduplicates.
+    // N4: Non-adjacent \nonshppict after \shppict parses separately, while adjacent deduplicates.
     let separated = Document::open(
         br"{\rtf1\ansi{\*\shppict{\pict\pngblip 8950}} Between {\nonshppict{\pict\wmetafile8 0100}}}",
     )
     .unwrap();
     assert_eq!(separated.text(), "Between");
-    assert_eq!(
-        separated.content_warnings(),
-        vec![ContentWarning::OmittedPictures { count: 2 }]
-    );
+    assert_eq!(separated.model().meta.stats.figures, 2);
+    assert_eq!(separated.report().features.unsupported_metafiles, 1);
 
     let adjacent = Document::open(
         br"{\rtf1\ansi{\*\shppict{\pict\pngblip 8950}}{\nonshppict{\pict\wmetafile8 0100}} Ok}",
     )
     .unwrap();
     assert_eq!(adjacent.text(), "Ok");
+    assert_eq!(adjacent.model().meta.stats.figures, 1);
+    assert_eq!(adjacent.report().features.unsupported_metafiles, 0);
+}
+
+fn minimal_1x1_png() -> Vec<u8> {
+    vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ]
+}
+
+fn minimal_2x3_jpeg_header() -> Vec<u8> {
+    // Minimal SOI + SOF0 marker (width = 2, height = 3) + EOI accepted by crate::image::dims.
+    vec![
+        0xFF, 0xD8, // SOI
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x03, 0x00, 0x02, 0x01, 0x01, 0x11, 0x00, // SOF0
+        0xFF, 0xD9, // EOI
+    ]
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[test]
+fn extracts_png_and_jpeg_pict_hex_bin_shppict_dedup_and_standalone_nonshppict() {
+    let png = minimal_1x1_png();
+    let jpeg = minimal_2x3_jpeg_header();
+
+    // 1. Hex PNG inside \shppict + adjacent \nonshppict WMF fallback (must deduplicate)
+    //    plus standalone \nonshppict JPEG (must extract!) and \binN PNG.
+    let mut rtf = Vec::new();
+    rtf.extend_from_slice(
+        format!(
+            r"{{\rtf1\ansi{{\*\shppict{{\pict\pngblip\picwgoal1440\pichgoal720{{\*\blipuid deadbeef}}{}}}}}{{\nonshppict{{\pict\wmetafile8 01000900}}}}\par ",
+            to_hex(&png)
+        )
+        .as_bytes(),
+    );
+    rtf.extend_from_slice(
+        format!(r"{{\nonshppict{{\pict\jpegblip {}}}}}\par ", to_hex(&jpeg)).as_bytes(),
+    );
+    rtf.extend_from_slice(format!(r"{{\pict\pngblip\bin{} ", png.len()).as_bytes());
+    rtf.extend_from_slice(&png);
+    rtf.extend_from_slice(br"}\par}");
+
+    let doc = Document::open(&rtf).expect("open RTF with hex and binary pictures");
+    let model = doc.model();
+    assert_eq!(model.meta.stats.figures, 3);
+    assert_eq!(doc.report().features.unsupported_metafiles, 0);
+    assert!(doc.content_warnings().is_empty());
+
+    let images: Vec<_> = model
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Image(img) => Some(img),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images.len(), 3);
+    assert_eq!(images[0].mime.as_deref(), Some("image/png"));
+    assert_eq!(images[0].bytes.as_deref(), Some(png.as_slice()));
     assert_eq!(
-        adjacent.content_warnings(),
+        (images[0].width_px, images[0].height_px),
+        (Some(1), Some(1))
+    );
+
+    assert_eq!(images[1].mime.as_deref(), Some("image/jpeg"));
+    assert_eq!(images[1].bytes.as_deref(), Some(jpeg.as_slice()));
+    assert_eq!(
+        (images[1].width_px, images[1].height_px),
+        (Some(2), Some(3))
+    );
+
+    assert_eq!(images[2].mime.as_deref(), Some("image/png"));
+    assert_eq!(images[2].bytes.as_deref(), Some(png.as_slice()));
+    assert_eq!(
+        (images[2].width_px, images[2].height_px),
+        (Some(1), Some(1))
+    );
+
+    let md = doc.to_markdown();
+    assert!(md.contains("data:image/png;base64,"), "{md}");
+    assert!(md.contains("data:image/jpeg;base64,"), "{md}");
+    let html = doc.to_html();
+    assert!(html.contains("data:image/png;base64,"), "{html}");
+}
+
+#[test]
+fn pict_metafiles_skip_image_bytes_media_budget_and_picture_cap() {
+    let png = minimal_1x1_png();
+    let png_hex = to_hex(&png);
+
+    // 1. Standalone WMF / EMF / MacPict metafiles record unsupported_metafiles and keep placeholders.
+    let metafile_rtf = concat!(
+        r"{\rtf1\ansi",
+        r"{\pict\wmetafile8\picwgoal1440\pichgoal720 01000900}\par",
+        r"{\pict\emfblip 01000000}\par",
+        r"{\pict\macpict 001102ff}\par}"
+    );
+    let mf_doc = Document::open(metafile_rtf.as_bytes()).expect("open metafile RTF");
+    let mf_report = mf_doc.report();
+    assert_eq!(mf_report.features.unsupported_metafiles, 3);
+    assert!(mf_report
+        .warnings
+        .contains(&DocumentWarning::UnsupportedMetafileImages { count: 3 }));
+    assert_eq!(mf_doc.model().meta.stats.figures, 3);
+    if let Block::Image(img) = &mf_doc.model().blocks[0] {
+        assert!(img.bytes.is_none());
+        assert_eq!((img.width_px, img.height_px), (Some(96), Some(48)));
+    } else {
+        panic!("expected placeholder Block::Image");
+    }
+
+    // 2. skip_image_bytes keeps placeholder dimensions/MIME without bytes or OmittedPictures.
+    let single_png_rtf =
+        format!(r"{{\rtf1\ansi{{\pict\pngblip\picwgoal1440\pichgoal720 {png_hex}}}\par}}");
+    let skipped = OpenOptions::new()
+        .with_skip_image_bytes(true)
+        .open(single_png_rtf.as_bytes())
+        .expect("open RTF with skip_image_bytes");
+    assert!(skipped.content_warnings().is_empty());
+    assert_eq!(skipped.model().meta.stats.figures, 1);
+    if let Block::Image(img) = &skipped.model().blocks[0] {
+        assert!(img.bytes.is_none());
+        assert_eq!(img.mime.as_deref(), Some("image/png"));
+        assert_eq!((img.width_px, img.height_px), (Some(96), Some(48)));
+    } else {
+        panic!("expected skipped Block::Image");
+    }
+
+    // 3. max_total_media_bytes allows the first PNG and omits the second with OmittedPictures.
+    let two_png_rtf = format!(
+        r"{{\rtf1\ansi{{\pict\pngblip {png_hex}}}\par{{\pict\pngblip\picwgoal720\pichgoal720 {png_hex}}}\par}}"
+    );
+    let capped = OpenOptions::new()
+        .with_max_total_media_bytes(png.len() as u64)
+        .open(two_png_rtf.as_bytes())
+        .expect("open RTF under media budget");
+    assert_eq!(
+        capped.content_warnings(),
         vec![ContentWarning::OmittedPictures { count: 1 }]
     );
+    let model = capped.model();
+    assert_eq!(model.meta.stats.figures, 2);
+    match (&model.blocks[0], &model.blocks[1]) {
+        (Block::Image(first), Block::Image(second)) => {
+            assert_eq!(first.bytes.as_deref(), Some(png.as_slice()));
+            assert!(second.bytes.is_none());
+            assert_eq!((second.width_px, second.height_px), (Some(48), Some(48)));
+        }
+        other => panic!("expected two Block::Image blocks, got {other:?}"),
+    }
+
+    // 4. Exceeding 16,384 pictures rejects cleanly with is_limit_exceeded() == true.
+    let mut many_picts = b"{\\rtf1\\ansi".to_vec();
+    for _ in 0..16_385 {
+        many_picts.extend_from_slice(br"{\pict\wmetafile8 00}");
+    }
+    many_picts.push(b'}');
+    let err = Document::open(&many_picts).expect_err("16,385 pictures must be rejected");
+    assert!(matches!(err, Error::Rtf(_)), "got {err:?}");
+    assert!(err.is_limit_exceeded(), "got {err}");
+}
+
+#[test]
+fn parses_hyperlinks_anchors_and_non_hyperlink_fields() {
+    let rtf = concat!(
+        r"{\rtf1\ansi",
+        r"\pard Visit ",
+        r#"{\field{\*\fldinst {\rtlch\fcs1 HYPERLINK "https://example.com/docs" \\o "Docs"}}{\fldrslt {\ul Example Docs}}}"#,
+        r" and ",
+        r#"{\field{\*\fldinst HYPERLINK \\l "SectionOne"}{\fldrslt Section 1}}"#,
+        r" on page ",
+        r"{\field{\*\fldinst { PAGE }}{\fldrslt 7}}",
+        r"\par}"
+    );
+
+    let doc = Document::open(rtf.as_bytes()).expect("open RTF with fields");
+    assert_eq!(doc.text(), "Visit Example Docs and Section 1 on page 7");
+
+    let model = doc.model();
+    let Block::Paragraph(para) = &model.blocks[0] else {
+        panic!("expected paragraph");
+    };
+    assert!(para.runs.iter().any(|r| {
+        r.text == "Example Docs"
+            && r.props.underline
+            && r.field
+                == FieldRole::Hyperlink {
+                    url: "https://example.com/docs".into(),
+                }
+    }));
+    assert!(para.runs.iter().any(|r| {
+        r.text == "Section 1"
+            && r.field
+                == FieldRole::Hyperlink {
+                    url: "#SectionOne".into(),
+                }
+    }));
+    assert!(para.runs.iter().any(|r| {
+        r.text == "7"
+            && r.field
+                == FieldRole::Simple {
+                    instruction: "PAGE".into(),
+                }
+    }));
+
+    let report = doc.report();
+    assert_eq!(report.features.hyperlinks, 2);
+    assert_eq!(report.features.fields, 3);
+    let fields = doc.fields();
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[0].kind, FieldKind::Hyperlink);
+    assert_eq!(fields[2].kind, FieldKind::Page);
+
+    let md = doc.to_markdown();
+    assert!(
+        md.contains("[Example Docs](https://example.com/docs)"),
+        "{md}"
+    );
+    assert!(md.contains("[Section 1](#SectionOne)"), "{md}");
+    let html = doc.to_html();
+    assert!(
+        html.contains(r#"<a href="https://example.com/docs">"#),
+        "{html}"
+    );
+    assert!(html.contains(r##"<a href="#SectionOne">"##), "{html}");
+}
+
+#[test]
+fn parses_modern_listtable_and_legacy_pn_lists_without_duplicating_labels() {
+    let rtf = concat!(
+        r"{\rtf1\ansi\deff0",
+        r"{\fonttbl{\f0 Arial;}{\f1\fcharset2 Symbol;}}",
+        r"{\*\listtable",
+        r"{\list\listtemplateid1{\listlevel\levelnfc23\levelnfcn23{\leveltext\'01\u-3913 ?;}{\levelnumbers;}}",
+        r"{\listlevel\levelnfc0\levelnfcn0{\leveltext\'02\'01.;}{\levelnumbers\'01;}}\listid10}",
+        r"}",
+        r"{\*\listoverridetable{\listoverride\listid10\listoverridecount0\ls1}}",
+        r"\pard{\listtext\pard\plain\f1 \'b7\tab}\ls1\ilvl0 First bullet\par",
+        r"\pard{\listtext\pard\plain 1.\tab}\ls1\ilvl1 Nested numbered\par",
+        r"\pard{\pntext 2.\tab}{\*\pn\pnlvlbody\pndec{\pntxta .}}Legacy numbered\par",
+        r"\pard{\pntext \'b7\tab}{\*\pn\pnlvlblt{\pntxtb \'b7}}Legacy bullet\par",
+        r"\pard Plain body\par}"
+    );
+
+    let doc = Document::open(rtf.as_bytes()).expect("open RTF with lists");
+    // List labels from {\listtext} / {\pntext} must NOT be duplicated into paragraph body text.
+    assert_eq!(
+        doc.text(),
+        "First bullet\nNested numbered\nLegacy numbered\nLegacy bullet\nPlain body"
+    );
+
+    let model = doc.model();
+    let paras: Vec<_> = model
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Paragraph(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paras.len(), 5);
+
+    let l0 = paras[0].props.list.as_ref().expect("bullet list");
+    assert_eq!(l0.level, 0);
+    assert!(!l0.ordered);
+    assert_eq!(l0.label, "•");
+
+    let l1 = paras[1].props.list.as_ref().expect("nested ordered list");
+    assert_eq!(l1.level, 1);
+    assert!(l1.ordered);
+    assert_eq!(l1.label, "1.");
+
+    let l2 = paras[2].props.list.as_ref().expect("legacy ordered list");
+    assert_eq!(l2.level, 0);
+    assert!(l2.ordered);
+    assert_eq!(l2.label, "2.");
+
+    let l3 = paras[3].props.list.as_ref().expect("legacy bullet list");
+    assert_eq!(l3.level, 0);
+    assert!(!l3.ordered);
+    assert_eq!(l3.label, "·");
+
+    assert!(paras[4].props.list.is_none());
+
+    let md = doc.to_markdown();
+    assert!(md.contains("- First bullet"), "{md}");
+    assert!(md.contains("  1. Nested numbered"), "{md}");
+    assert!(md.contains("1. Legacy numbered"), "{md}");
+    assert!(md.contains("- Legacy bullet"), "{md}");
+}
+
+#[test]
+fn reports_ole_objects_and_unmodeled_phase1_constructs_explicitly() {
+    let rtf = concat!(
+        r"{\rtf1\ansi",
+        r"{\header Running Header}",
+        r"{\footer Running Footer}",
+        r"\pard Body text",
+        r"{\footnote Footnote body}",
+        r"{\shp{\*\shpinst{\sp{\sn shapeType}{\sv 1}}}}",
+        r"{\object\objemb{\*\objclass Package}{\*\objdata 01020304}{\result Embedded fallback}}",
+        r"\par",
+        r"\trowd\cellx2000\pard\intbl Outer",
+        r"\pard\intbl\itap2 Nested\nestcell{\*\nesttableprops\trowd\cellx1000}\nestrow",
+        r"\cell\row}"
+    );
+
+    let doc = Document::open(rtf.as_bytes()).expect("open RTF with unmodeled constructs");
+    let report = doc.report();
+    assert_eq!(report.features.ole_objects, 1);
+    assert_eq!(report.features.footnotes, 1);
+    assert_eq!(report.features.floating_shapes, 1);
+    assert_eq!(report.features.nested_tables, 1);
+    assert!(report
+        .warnings
+        .contains(&DocumentWarning::OleObjectsPreservedButNotModeled { count: 1 }));
+    assert!(report
+        .warnings
+        .contains(&DocumentWarning::FloatingShapePlaceholderOnly { count: 1 }));
+
+    let warnings = doc.content_warnings();
+    for expected_part in [
+        "rtf:header_footer",
+        "rtf:footnote",
+        "rtf:shape",
+        "rtf:nested_table",
+    ] {
+        assert!(
+            warnings
+                .iter()
+                .any(|w| matches!(w, ContentWarning::UnreadablePart { part, .. } if part == expected_part)),
+            "missing UnreadablePart warning for {expected_part}: {warnings:?}"
+        );
+    }
+
+    // Headers, footers, footnotes, and shape properties must not leak into body text.
+    assert!(!doc.text().contains("Running Header"));
+    assert!(!doc.text().contains("Running Footer"));
+    assert!(!doc.text().contains("Footnote body"));
+    assert!(!doc.text().contains("shapeType"));
+    assert!(doc.text().contains("Body text"));
+    assert!(doc.text().contains("Embedded fallback"));
 }
 
 #[cfg(feature = "docx")]

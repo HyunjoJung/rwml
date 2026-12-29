@@ -53,3 +53,10 @@ path = "fuzz_targets/render.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "rtf"
+path = "fuzz_targets/rtf.rs"
+test = false
+doc = false
+bench = false

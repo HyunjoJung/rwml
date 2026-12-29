@@ -17,7 +17,7 @@ from typing import Callable, Sequence
 SCHEMA = "rwml.fuzz-seeds.v1"
 REPORT_SCHEMA = "rwml.fuzz-seed-manifest.v1"
 REPLAY_SCHEMA = "rwml.fuzz-seed-replay.v1"
-TARGETS = ("parse", "author", "edit", "field", "render")
+TARGETS = ("parse", "author", "edit", "field", "render", "rtf")
 SEED_ID_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 

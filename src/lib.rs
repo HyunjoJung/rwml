@@ -1248,6 +1248,16 @@ impl Document {
             Backend::Rtf(r) => {
                 let mut features = report::feature_inventory_for_model(&r.model.blocks);
                 features.ole_objects = features.ole_objects.saturating_add(r.features.ole_objects);
+                features.unsupported_metafiles = features
+                    .unsupported_metafiles
+                    .saturating_add(r.features.unsupported_metafiles);
+                features.footnotes = features.footnotes.saturating_add(r.features.footnotes);
+                features.floating_shapes = features
+                    .floating_shapes
+                    .saturating_add(r.features.floating_shapes);
+                features.nested_tables = features
+                    .nested_tables
+                    .saturating_add(r.features.nested_tables);
                 let edit = self.edit_capability();
                 let warnings = report::warnings_for(&features, &edit);
                 DocumentReport {

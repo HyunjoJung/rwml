@@ -13,9 +13,10 @@ const packageRoot = resolve(packageArg), fixtureRoot = resolve(fixturesArg);
 const requireTools = createRequire(resolve(toolsArg, "package.json"));
 const { chromium } = requireTools("playwright");
 const hostile = createRequire(import.meta.url)("./wasm_deep_nesting.cjs");
-const fixtures = (await readdir(fixtureRoot)).filter((name) => /\.(doc|docx)$/.test(name)).sort();
+const fixtures = (await readdir(fixtureRoot)).filter((name) => /\.(doc|docx|rtf)$/.test(name)).sort();
 assert.ok(fixtures.some((name) => name.endsWith(".doc")));
 assert.ok(fixtures.some((name) => name.endsWith(".docx")));
+assert.ok(fixtures.some((name) => name.endsWith(".rtf")));
 const server = createServer(async (request, response) => {
   try {
     const pathname = decodeURIComponent(new URL(request.url, "http://localhost").pathname);
@@ -87,6 +88,15 @@ try {
     }
     const first = new Uint8Array(await (await fetch(`/fixtures/${encodeURIComponent(files[0])}`)).arrayBuffer());
     if (!wasm.extractText(first).length) throw new Error("Module did not recover after rejected input");
+    const deepRtf = new TextEncoder().encode(`{\\rtf1${"{".repeat(512)}x${"}".repeat(513)}`);
+    for (const fn of ["extractText", "toMarkdown", "toHtml", "reportJson"]) {
+      let error;
+      try { wasm[fn](deepRtf); } catch (caught) { error = caught; }
+      if (error?.name !== "RwmlError" || error.kind !== "rtf" || error.location !== "document") {
+        throw new Error(`hostile rtf: ${fn}: unexpected result ${error}`);
+      }
+      if (!wasm.extractText(first).length) throw new Error("Module did not recover after rejected RTF");
+    }
     // A trap here would break every later call: re-running init() cannot recover the module.
     const load = async (path) => new Uint8Array(await (await fetch(path)).arrayBuffer());
     const expected = wasm.extractText(first);

@@ -21,10 +21,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     (`\trowd`, `\cellxN`, `\intbl`, `\cell`, `\row`, `\trhdr`, alignment, shading,
     cell vertical alignment, bounded cell counts, and EOF flush), and incremental
     `DocumentLimits::max_text_bytes` enforcement via core `TextBudget`.
+  - Embedded `\pict` image extraction (`\pngblip`/`\jpegblip` hex and `\binN`
+    payloads, header dimension decoding plus `\picwgoal`/`\pichgoal`,
+    `{\*\shppict}` / `{\nonshppict}` deduplication, `\wmetafile`/`\emfblip`/
+    `\macpict` metafile placeholder diagnostics, `skip_image_bytes`, incremental
+    `max_total_media_bytes`, and 16,384 picture cap).
+  - Hyperlinks and cached fields (`{\field{\*\fldinst ...}{\fldrslt ...}}` with
+    external URL and `#anchor` target normalization), modern `\listtable` /
+    `\listoverridetable` / `\lsN` / `\ilvlN` and legacy `\pn` lists (extracting
+    `{\listtext}` / `{\pntext}` labels without duplicating body text), and explicit
+    `ContentWarning::UnreadablePart` / `FeatureInventory` diagnostics for
+    unmodeled Phase 1 RTF constructs (`\object`, `\footnote`, `\header*`/`\footer*`,
+    nested tables, `\shp`).
   - Wired through `Document` (`text`, `main_text`, `model`, `to_markdown*`, `to_html*`,
     `to_docx*`, `to_pdf*`, `report`, `content_warnings`, `edit_capability`), CLI
-    (`rwml extract`/`diagnose`/`convert`/`to-docx`/`to-pdf`/`corpus-report`), and
-    `rwml-wasm` (`kind: "rtf"` errors).
+    (`rwml extract`/`diagnose`/`convert`/`to-docx`/`to-pdf`/`corpus-report`),
+    `rwml-wasm` (`kind: "rtf"` errors plus Node/browser Korean CP949 RTF fixtures),
+    and continuous fuzzing (RTF seeds in `parse`/`render` plus dedicated `rtf`
+    fuzz target).
 - `DocumentFormat::Rtf`, `EditReadOnlyReason::Rtf`, and `Error::Rtf(String)` public
   variants for RTF detection, read-only reporting, and RTF parse/limit diagnostics.
 - Local-only WebAssembly web viewer (`viewer/`, live at
