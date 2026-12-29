@@ -12,6 +12,7 @@ local WebAssembly, no file upload) with the
 
 [![Crates.io](https://img.shields.io/crates/v/rwml.svg)](https://crates.io/crates/rwml)
 [![Docs.rs](https://docs.rs/rwml/badge.svg)](https://docs.rs/rwml)
+[![Live viewer](https://img.shields.io/badge/live-viewer-176b3a.svg)](https://hyunjojung.github.io/rwml/)
 [![CI](https://github.com/HyunjoJung/rwml/actions/workflows/ci.yml/badge.svg)](https://github.com/HyunjoJung/rwml/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![MSRV](https://img.shields.io/badge/MSRV-1.88%20(render%201.92)-orange.svg)
@@ -383,6 +384,15 @@ context; never upload a private document or planning artifact.
 
 See also the [Code of Conduct](.github/CODE_OF_CONDUCT.md) and
 [Security policy](.github/SECURITY.md).
+
+### Contributors
+
+Thank you to everyone who has contributed to `rwml`:
+
+- [@zgndia](https://github.com/zgndia)
+
+See the [contributors graph](https://github.com/HyunjoJung/rwml/graphs/contributors)
+for the complete list.
 
 ## License
 
