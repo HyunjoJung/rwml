@@ -1,4 +1,5 @@
 import {
+  buildEditOperations,
   buildPreviewSrcdoc,
   extractHeadings,
   formatBytes,
@@ -43,6 +44,7 @@ const elements = {
 
   ribbonOpenBtn: document.getElementById("ribbon-open-btn"),
   fileOpenBtn: document.getElementById("file-open-btn"),
+  fileConvertDocxBtn: document.getElementById("file-convert-docx-btn"),
   samplesMenuBtn: document.getElementById("samples-menu-btn"),
   samplesDropdown: document.getElementById("samples-dropdown"),
   samplesMenuHeading: document.getElementById("samples-menu-heading"),
@@ -53,6 +55,7 @@ const elements = {
 
   viewButtons: Array.from(document.querySelectorAll("[data-view]")),
   tabWarningCount: document.getElementById("tab-warning-count"),
+  ribbonEditBtn: document.getElementById("ribbon-edit-btn"),
   ribbonOutlineBtn: document.getElementById("ribbon-outline-btn"),
   ribbonPropertiesBtn: document.getElementById("ribbon-properties-btn"),
   viewOutlineBtn: document.getElementById("view-outline-btn"),
@@ -60,6 +63,7 @@ const elements = {
   ribbonCopyBtn: document.getElementById("ribbon-copy-btn"),
   downloadMenuBtn: document.getElementById("download-menu-btn"),
   downloadDropdown: document.getElementById("download-dropdown"),
+  downloadDocxBtn: document.getElementById("download-docx-btn"),
   downloadHtmlBtn: document.getElementById("download-html-btn"),
   downloadMdBtn: document.getElementById("download-md-btn"),
   downloadTextBtn: document.getElementById("download-text-btn"),
@@ -68,9 +72,11 @@ const elements = {
   ribbonOverflowBtn: document.getElementById("ribbon-overflow-btn"),
   ribbonOverflowMenu: document.getElementById("ribbon-overflow-menu"),
   overflowMenuHeading: document.getElementById("overflow-menu-heading"),
+  overflowEditBtn: document.getElementById("overflow-edit-btn"),
   overflowOutlineBtn: document.getElementById("overflow-outline-btn"),
   overflowPropertiesBtn: document.getElementById("overflow-properties-btn"),
   overflowCopyBtn: document.getElementById("overflow-copy-btn"),
+  overflowDlDocxBtn: document.getElementById("overflow-dl-docx-btn"),
   overflowDlHtmlBtn: document.getElementById("overflow-dl-html-btn"),
   overflowDlMdBtn: document.getElementById("overflow-dl-md-btn"),
   overflowDlTextBtn: document.getElementById("overflow-dl-text-btn"),
@@ -82,24 +88,29 @@ const elements = {
 
   lblRibbonOpen: document.getElementById("lbl-ribbon-open"),
   lblFileOpen: document.getElementById("lbl-file-open"),
+  lblFileSaveDocx: document.getElementById("lbl-file-save-docx"),
   lblRibbonSamples: document.getElementById("lbl-ribbon-samples"),
   lblViewDocument: document.getElementById("lbl-view-document"),
   lblViewMarkdown: document.getElementById("lbl-view-markdown"),
   lblViewText: document.getElementById("lbl-view-text"),
   lblViewDiagnostics: document.getElementById("lbl-view-diagnostics"),
+  lblRibbonEdit: document.getElementById("lbl-ribbon-edit"),
   lblRibbonOutline: document.getElementById("lbl-ribbon-outline"),
   lblRibbonProperties: document.getElementById("lbl-ribbon-properties"),
   lblRibbonCopy: document.getElementById("lbl-ribbon-copy"),
   lblRibbonDownload: document.getElementById("lbl-ribbon-download"),
   lblFileLicense: document.getElementById("lbl-file-license"),
   lblFileNotices: document.getElementById("lbl-file-notices"),
+  lblDlDocx: document.getElementById("lbl-dl-docx"),
   lblDlHtml: document.getElementById("lbl-dl-html"),
   lblDlMd: document.getElementById("lbl-dl-md"),
   lblDlText: document.getElementById("lbl-dl-text"),
   lblDlJson: document.getElementById("lbl-dl-json"),
+  lblOverflowEdit: document.getElementById("lbl-overflow-edit"),
   lblOverflowOutline: document.getElementById("lbl-overflow-outline"),
   lblOverflowProperties: document.getElementById("lbl-overflow-properties"),
   lblOverflowCopy: document.getElementById("lbl-overflow-copy"),
+  lblOverflowDlDocx: document.getElementById("lbl-overflow-dl-docx"),
   lblOverflowDlHtml: document.getElementById("lbl-overflow-dl-html"),
   lblOverflowDlMd: document.getElementById("lbl-overflow-dl-md"),
   lblOverflowDlText: document.getElementById("lbl-overflow-dl-text"),
@@ -177,12 +188,49 @@ const elements = {
   diagFeaturesTitle: document.getElementById("diag-features-title"),
   diagRawJsonSummary: document.getElementById("diag-raw-json-summary"),
   diagBadges: document.getElementById("diag-badges"),
+  diagEditedParts: document.getElementById("diag-edited-parts"),
   diagStats: document.getElementById("diag-stats"),
   diagWarnings: document.getElementById("diag-warnings"),
   diagMetadata: document.getElementById("diag-metadata"),
   diagFeatures: document.getElementById("diag-features"),
   rawJsonDetails: document.getElementById("raw-json-details"),
   jsonOutput: document.getElementById("json-output"),
+
+  editPanel: document.getElementById("edit-panel"),
+  editPanelTitle: document.getElementById("edit-panel-title"),
+  editPanelBadge: document.getElementById("edit-panel-badge"),
+  editModifiedBadge: document.getElementById("edit-modified-badge"),
+  editCloseBtn: document.getElementById("edit-close-btn"),
+  editFeedback: document.getElementById("edit-feedback"),
+  editReadonlyBox: document.getElementById("edit-readonly-box"),
+  editReadonlyHeading: document.getElementById("edit-readonly-heading"),
+  editReadonlyBody: document.getElementById("edit-readonly-body"),
+  editReadonlyReasonsLabel: document.getElementById("edit-readonly-reasons-label"),
+  editReadonlyReasons: document.getElementById("edit-readonly-reasons"),
+  convertToEditableBtn: document.getElementById("convert-to-editable-btn"),
+  editFormBox: document.getElementById("edit-form-box"),
+  editApplyBtn: document.getElementById("edit-apply-btn"),
+  editSaveDocxBtn: document.getElementById("edit-save-docx-btn"),
+  editUndoBtn: document.getElementById("edit-undo-btn"),
+  editResetBtn: document.getElementById("edit-reset-btn"),
+  editParagraphHeading: document.getElementById("edit-paragraph-heading"),
+  editParagraphControls: document.getElementById("edit-paragraph-controls"),
+  editParagraphSelectLabel: document.getElementById("edit-paragraph-select-label"),
+  editParagraphSelect: document.getElementById("edit-paragraph-select"),
+  editParagraphText: document.getElementById("edit-paragraph-text"),
+  editParagraphEmpty: document.getElementById("edit-paragraph-empty"),
+  editFindHeading: document.getElementById("edit-find-heading"),
+  editFindInput: document.getElementById("edit-find-input"),
+  editReplaceInput: document.getElementById("edit-replace-input"),
+  editExactRun: document.getElementById("edit-exact-run"),
+  editExactRunLabel: document.getElementById("edit-exact-run-label"),
+  editPropsHeading: document.getElementById("edit-props-heading"),
+  editPropTitleLabel: document.getElementById("edit-prop-title-label"),
+  editPropTitle: document.getElementById("edit-prop-title"),
+  editPropCreatorLabel: document.getElementById("edit-prop-creator-label"),
+  editPropCreator: document.getElementById("edit-prop-creator"),
+  editPropSubjectLabel: document.getElementById("edit-prop-subject-label"),
+  editPropSubject: document.getElementById("edit-prop-subject"),
 
   dropOverlay: document.getElementById("drop-overlay"),
   dropOverlayTitle: document.getElementById("drop-overlay-title"),
@@ -218,11 +266,20 @@ let currentNavTab = "headings";
 let currentZoom = window.innerWidth <= MOBILE_BREAKPOINT ? "fit" : "100";
 let ribbonCollapsed = false;
 let sidebarOpen = window.innerWidth >= 1024;
+let editPanelOpen = false;
+let editBusy = false;
 let rulerVisible = window.innerWidth > MOBILE_BREAKPOINT;
 let dragDepth = 0;
 let loadedSamples = [];
-let limits = { maxInputBytes: 32 * 1024 * 1024, maxExportOutputBytes: 16 * 1024 * 1024 };
+let limits = {
+  maxInputBytes: 32 * 1024 * 1024,
+  maxExportOutputBytes: 16 * 1024 * 1024,
+  maxEditOperationsJsonBytes: 1024 * 1024,
+  maxEditOperations: 1000,
+};
 let currentDoc = null;
+let originalDoc = null;
+let editHistory = [];
 const pending = new Map();
 
 function t() {
@@ -307,12 +364,38 @@ function setRibbonCollapsed(collapsed) {
   }
 }
 
+function syncOverlayBackdrop() {
+  const overlayActive = window.innerWidth < 1024 && (sidebarOpen || editPanelOpen);
+  elements.sidebarBackdrop.hidden = !overlayActive;
+}
+
 function setSidebarOpen(open) {
   sidebarOpen = Boolean(open);
+  if (sidebarOpen && window.innerWidth < 1024) {
+    editPanelOpen = false;
+    elements.editPanel.hidden = true;
+    elements.ribbonEditBtn.setAttribute("aria-pressed", "false");
+  }
   elements.outlineSidebar.classList.toggle("is-collapsed", !sidebarOpen);
-  elements.sidebarBackdrop.hidden = !(sidebarOpen && window.innerWidth < 1024);
   elements.ribbonOutlineBtn.setAttribute("aria-pressed", String(sidebarOpen));
   elements.viewOutlineBtn.setAttribute("aria-pressed", String(sidebarOpen));
+  syncOverlayBackdrop();
+}
+
+function setEditPanelOpen(open) {
+  editPanelOpen = Boolean(open);
+  if (editPanelOpen && window.innerWidth < 1024) {
+    sidebarOpen = false;
+    elements.outlineSidebar.classList.add("is-collapsed");
+    elements.ribbonOutlineBtn.setAttribute("aria-pressed", "false");
+    elements.viewOutlineBtn.setAttribute("aria-pressed", "false");
+  }
+  elements.editPanel.hidden = !editPanelOpen;
+  elements.ribbonEditBtn.setAttribute("aria-pressed", String(editPanelOpen));
+  syncOverlayBackdrop();
+  if (editPanelOpen && currentDoc) {
+    renderEditPanel(currentDoc);
+  }
 }
 
 function setNavTab(tab) {
@@ -420,24 +503,29 @@ function applyLanguage(lang) {
 
   elements.lblRibbonOpen.textContent = s.btnOpen;
   elements.lblFileOpen.textContent = s.btnOpen;
+  elements.lblFileSaveDocx.textContent = s.btnSaveDocx;
   elements.lblRibbonSamples.textContent = s.btnSamples;
   elements.lblViewDocument.textContent = s.btnDocument;
   elements.lblViewMarkdown.textContent = s.btnMarkdown;
   elements.lblViewText.textContent = s.btnPlainText;
   elements.lblViewDiagnostics.textContent = s.btnDiagnostics;
+  elements.lblRibbonEdit.textContent = s.btnEdit;
   elements.lblRibbonOutline.textContent = s.btnOutline;
   elements.lblRibbonProperties.textContent = s.btnProperties;
   elements.lblRibbonCopy.textContent = s.btnCopy;
   elements.lblRibbonDownload.textContent = s.btnDownload;
   elements.lblFileLicense.textContent = s.btnLicense;
   elements.lblFileNotices.textContent = s.btnNotices;
+  elements.lblDlDocx.textContent = s.downloadDocxItem;
   elements.lblDlHtml.textContent = s.downloadHtmlItem;
   elements.lblDlMd.textContent = s.downloadMdItem;
   elements.lblDlText.textContent = s.downloadTextItem;
   elements.lblDlJson.textContent = s.downloadJsonItem;
+  elements.lblOverflowEdit.textContent = s.btnEdit;
   elements.lblOverflowOutline.textContent = s.btnOutline;
   elements.lblOverflowProperties.textContent = s.btnProperties;
   elements.lblOverflowCopy.textContent = s.btnCopy;
+  elements.lblOverflowDlDocx.textContent = s.downloadDocxItem;
   elements.lblOverflowDlHtml.textContent = s.downloadHtmlItem;
   elements.lblOverflowDlMd.textContent = s.downloadMdItem;
   elements.lblOverflowDlText.textContent = s.downloadTextItem;
@@ -490,6 +578,31 @@ function applyLanguage(lang) {
   elements.diagMetadataTitle.textContent = s.diagMetadataTitle;
   elements.diagFeaturesTitle.textContent = s.diagFeaturesTitle;
   elements.diagRawJsonSummary.textContent = s.diagRawJsonSummary;
+
+  elements.editPanelTitle.textContent = s.editPanelTitle;
+  elements.editCloseBtn.setAttribute("aria-label", s.editCloseLabel);
+  elements.editModifiedBadge.textContent = s.editBadgeModified;
+  elements.editReadonlyHeading.textContent = s.editReadonlyHeading;
+  elements.editReadonlyBody.textContent = s.editReadonlyBody;
+  elements.editReadonlyReasonsLabel.textContent = s.editReadonlyReasonsLabel;
+  if (!editBusy) {
+    elements.convertToEditableBtn.textContent = s.editConvertBtn;
+    elements.editApplyBtn.textContent = s.editApplyBtn;
+  }
+  elements.editUndoBtn.textContent = s.editUndoBtn;
+  elements.editResetBtn.textContent = s.editResetBtn;
+  elements.editSaveDocxBtn.textContent = s.editSaveDocxBtn;
+  elements.editParagraphHeading.textContent = s.editParagraphHeading;
+  elements.editParagraphSelectLabel.textContent = s.editParagraphSelectLabel;
+  elements.editParagraphEmpty.textContent = s.editParagraphEmpty;
+  elements.editFindHeading.textContent = s.editFindHeading;
+  elements.editFindInput.placeholder = s.editFindPlaceholder;
+  elements.editReplaceInput.placeholder = s.editReplacePlaceholder;
+  elements.editExactRunLabel.textContent = s.editExactRunLabel;
+  elements.editPropsHeading.textContent = s.editPropsHeading;
+  elements.editPropTitleLabel.textContent = s.editPropTitle;
+  elements.editPropCreatorLabel.textContent = s.editPropCreator;
+  elements.editPropSubjectLabel.textContent = s.editPropSubject;
 
   elements.dropOverlayTitle.textContent = s.dropOverlayTitle;
   elements.dropOverlaySubtitle.textContent = s.dropOverlaySubtitle;
@@ -575,16 +688,20 @@ function activeViewPayload() {
 }
 
 function updateActiveExportButtons() {
+  const hasDoc = Boolean(currentDoc?.bytes && currentDoc.bytes.byteLength > 0);
   const htmlOk = Boolean(currentDoc?.html && !currentDoc?.htmlError);
   const mdOk = Boolean(currentDoc?.markdown && !currentDoc?.markdownError);
   const textOk = Boolean(currentDoc?.text && !currentDoc?.textError);
   const jsonOk = Boolean(currentDoc?.prettyJson);
-  const anyOk = htmlOk || mdOk || textOk || jsonOk;
+  const anyOk = hasDoc || htmlOk || mdOk || textOk || jsonOk;
   const activeOk = Boolean(activeViewPayload());
 
   elements.ribbonCopyBtn.disabled = !activeOk;
   elements.overflowCopyBtn.disabled = !activeOk;
   elements.downloadMenuBtn.disabled = !anyOk;
+  elements.downloadDocxBtn.disabled = !hasDoc || editBusy;
+  elements.overflowDlDocxBtn.disabled = !hasDoc || editBusy;
+  elements.fileConvertDocxBtn.disabled = !hasDoc || editBusy;
   elements.downloadHtmlBtn.disabled = !htmlOk;
   elements.downloadMdBtn.disabled = !mdOk;
   elements.downloadTextBtn.disabled = !textOk;
@@ -682,7 +799,7 @@ function renderDiagnostics(summary, prettyJson) {
   const s = t();
   elements.diagSchemaNote.textContent = s.diagSchemaNote(summary.schemaVersion ?? "unknown");
 
-  elements.diagBadges.replaceChildren(
+  const diagBadgeItems = [
     createBadge(summary.format, "format"),
     createBadge(`schema v${summary.schemaVersion ?? "?"}`, "neutral"),
     createBadge(
@@ -699,7 +816,29 @@ function renderDiagnostics(summary, prettyJson) {
           ? "warn"
           : "ok",
     ),
-  );
+  ];
+  if (summary.editedParts.length > 0) {
+    diagBadgeItems.push(createBadge(s.editedPartsBadge(summary.editedParts.length), "ok"));
+  }
+  elements.diagBadges.replaceChildren(...diagBadgeItems);
+
+  if (summary.editedParts.length > 0) {
+    const label = document.createElement("span");
+    label.className = "edited-parts-label";
+    label.textContent = `${s.editedPartsTitle}:`;
+    elements.diagEditedParts.replaceChildren(
+      label,
+      ...summary.editedParts.map((part) => {
+        const code = document.createElement("code");
+        code.textContent = part;
+        return code;
+      }),
+    );
+    elements.diagEditedParts.hidden = false;
+  } else {
+    elements.diagEditedParts.hidden = true;
+    elements.diagEditedParts.replaceChildren();
+  }
 
   const statItems = [
     [s.statParagraphs, summary.stats.paragraphs],
@@ -873,7 +1012,123 @@ function renderLoadedDocument(docState) {
 
   renderSidebarOverview(summary, docState.htmlError ? "" : docState.html);
   renderDiagnostics(summary, docState.prettyJson);
+  renderEditPanel(docState);
   updateActiveExportButtons();
+}
+
+function setEditFeedback(message = "", variant = "ok") {
+  if (!message) {
+    elements.editFeedback.hidden = true;
+    elements.editFeedback.textContent = "";
+    elements.editFeedback.className = "edit-feedback";
+    return;
+  }
+  elements.editFeedback.textContent = message;
+  elements.editFeedback.className = variant === "error"
+    ? "edit-feedback is-error"
+    : variant === "info"
+      ? "edit-feedback is-info"
+      : "edit-feedback";
+  elements.editFeedback.hidden = false;
+}
+
+function selectedEditableParagraph(docState) {
+  const paragraphs = docState?.editableInfo?.paragraphs;
+  if (!Array.isArray(paragraphs) || paragraphs.length === 0) return null;
+  const idx = Number(elements.editParagraphSelect.value);
+  return paragraphs.find((item) => item.index === idx) || paragraphs[0];
+}
+
+function syncParagraphTextarea(docState) {
+  const target = selectedEditableParagraph(docState);
+  elements.editParagraphText.value = target ? target.text : "";
+}
+
+function renderEditPanel(docState) {
+  const s = t();
+  if (!docState) {
+    elements.editReadonlyBox.hidden = true;
+    elements.editFormBox.hidden = true;
+    return;
+  }
+  const editable = Boolean(docState.summary.packagePreserving);
+  elements.editPanelBadge.textContent = editable ? s.editBadgePreserving : s.editBadgeReadOnly;
+  elements.editPanelBadge.className = editable ? "badge badge-ok" : "badge badge-neutral";
+  elements.editModifiedBadge.hidden = !docState.modified;
+
+  if (!editable) {
+    elements.editReadonlyBox.hidden = false;
+    elements.editFormBox.hidden = true;
+    const reasons = docState.summary.readOnlyReasons.length > 0
+      ? docState.summary.readOnlyReasons
+      : ["read_only"];
+    elements.editReadonlyReasons.replaceChildren(
+      ...reasons.map((reason) => createBadge(reason, "neutral")),
+    );
+    elements.convertToEditableBtn.disabled = editBusy;
+    elements.convertToEditableBtn.textContent = editBusy ? s.editConverting : s.editConvertBtn;
+    return;
+  }
+
+  elements.editReadonlyBox.hidden = true;
+  elements.editFormBox.hidden = false;
+
+  const paragraphs = Array.isArray(docState.editableInfo?.paragraphs)
+    ? docState.editableInfo.paragraphs
+    : [];
+  if (paragraphs.length === 0) {
+    elements.editParagraphControls.hidden = true;
+    elements.editParagraphEmpty.hidden = false;
+    elements.editParagraphSelect.replaceChildren();
+    elements.editParagraphText.value = "";
+  } else {
+    const previousIdx = Number(elements.editParagraphSelect.value);
+    elements.editParagraphControls.hidden = false;
+    elements.editParagraphEmpty.hidden = true;
+    elements.editParagraphSelect.replaceChildren(
+      ...paragraphs.map((item, pos) => {
+        const option = document.createElement("option");
+        option.value = String(item.index);
+        const snippet = item.text.length > 44 ? `${item.text.slice(0, 44)}…` : item.text;
+        option.textContent = `#${pos + 1} (${item.index}): ${snippet}`;
+        return option;
+      }),
+    );
+    const keep = paragraphs.find((item) => item.index === previousIdx);
+    elements.editParagraphSelect.value = String(keep ? keep.index : paragraphs[0].index);
+    syncParagraphTextarea(docState);
+  }
+
+  const coreProps = docState.editableInfo?.core_properties || {};
+  elements.editPropTitle.value = coreProps.title ?? "";
+  elements.editPropCreator.value = coreProps.creator ?? "";
+  elements.editPropSubject.value = coreProps.subject ?? "";
+
+  elements.editApplyBtn.disabled = editBusy;
+  elements.editApplyBtn.textContent = editBusy ? s.editApplying : s.editApplyBtn;
+  elements.editSaveDocxBtn.disabled = editBusy;
+  elements.editUndoBtn.disabled = editBusy || editHistory.length === 0;
+  elements.editResetBtn.disabled = editBusy || !docState.modified;
+}
+
+function buildDocState(name, sampleTitle, bytes, parsed, { modified = false } = {}) {
+  return {
+    name,
+    sampleTitle,
+    bytes,
+    modified,
+    byteLength: parsed.byteLength,
+    elapsedMs: parsed.elapsedMs,
+    editableInfo: parsed.editableInfo,
+    html: parsed.html,
+    htmlError: parsed.htmlError,
+    markdown: parsed.markdown,
+    markdownError: parsed.markdownError,
+    text: parsed.text,
+    textError: parsed.textError,
+    prettyJson: JSON.stringify(parsed.report, null, 2),
+    summary: summarizeReport(parsed.report),
+  };
 }
 
 function updateActiveSampleUI() {
@@ -882,33 +1137,28 @@ function updateActiveSampleUI() {
   }
 }
 
-async function openBytes(name, sampleTitle, arrayBuffer, sampleId = null) {
+async function openBytes(name, sampleTitle, arrayBuffer, sampleId = null, { keepEditFeedback = false } = {}) {
   const token = ++activeLoadToken;
   activeSampleId = sampleId;
   updateActiveSampleUI();
   hideError();
+  if (!keepEditFeedback) {
+    setEditFeedback("");
+  }
   elements.docName.textContent = name;
   elements.statusSummary.textContent = t().statusParsing(formatBytes(arrayBuffer.byteLength));
   elements.statusSummaryCompact.textContent = "…";
 
+  const sourceBytes = new Uint8Array(arrayBuffer);
+  const workerCopy = sourceBytes.slice();
   try {
-    const response = await callWorker("parse", { buffer: arrayBuffer }, [arrayBuffer]);
+    const response = await callWorker("parse", { buffer: workerCopy.buffer }, [workerCopy.buffer]);
     if (token !== activeLoadToken) return;
-    const parsed = response.result;
-    currentDoc = {
-      name,
-      sampleTitle,
-      byteLength: parsed.byteLength,
-      elapsedMs: parsed.elapsedMs,
-      html: parsed.html,
-      htmlError: parsed.htmlError,
-      markdown: parsed.markdown,
-      markdownError: parsed.markdownError,
-      text: parsed.text,
-      textError: parsed.textError,
-      prettyJson: JSON.stringify(parsed.report, null, 2),
-      summary: summarizeReport(parsed.report),
-    };
+    currentDoc = buildDocState(name, sampleTitle, sourceBytes, response.result, { modified: false });
+    originalDoc = currentDoc;
+    editHistory = [];
+    elements.editFindInput.value = "";
+    elements.editReplaceInput.value = "";
     renderLoadedDocument(currentDoc);
   } catch (error) {
     if (token !== activeLoadToken) return;
@@ -1052,8 +1302,8 @@ async function copyWithFeedback(labelNode, text) {
   }, 1400);
 }
 
-function downloadText(filename, content, mimeType) {
-  const blob = new Blob([content], { type: mimeType });
+function downloadBlob(filename, data, mimeType) {
+  const blob = new Blob([data], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
@@ -1062,6 +1312,146 @@ function downloadText(filename, content, mimeType) {
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadText(filename, content, mimeType) {
+  downloadBlob(filename, content, mimeType);
+}
+
+const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+async function triggerDownloadDocx() {
+  if (!currentDoc?.bytes || editBusy) return;
+  const filename = sanitizeDownloadName(currentDoc.name, ".docx");
+  // Already a package-preserving .docx: download exact preserved bytes verbatim.
+  if (currentDoc.summary.format === "DOCX" && currentDoc.summary.packagePreserving) {
+    downloadBlob(filename, currentDoc.bytes, DOCX_MIME);
+    return;
+  }
+  editBusy = true;
+  updateActiveExportButtons();
+  try {
+    const copy = currentDoc.bytes.slice();
+    const response = await callWorker("toDocx", { buffer: copy.buffer }, [copy.buffer]);
+    const converted = new Uint8Array(response.buffer);
+    downloadBlob(filename, converted, DOCX_MIME);
+  } catch (error) {
+    showError(error);
+  } finally {
+    editBusy = false;
+    updateActiveExportButtons();
+    if (currentDoc) renderEditPanel(currentDoc);
+  }
+}
+
+async function convertCurrentToEditableDocx() {
+  if (!currentDoc?.bytes || editBusy) return;
+  editBusy = true;
+  setEditFeedback("");
+  renderEditPanel(currentDoc);
+  updateActiveExportButtons();
+  try {
+    const copy = currentDoc.bytes.slice();
+    const response = await callWorker("toDocx", { buffer: copy.buffer }, [copy.buffer]);
+    const nextName = sanitizeDownloadName(currentDoc.name, ".docx");
+    await openBytes(nextName, null, response.buffer, null, { keepEditFeedback: true });
+    setEditFeedback(t().editConvertedNotice, "info");
+  } catch (error) {
+    const formatted = formatError(error, limits.maxInputBytes);
+    setEditFeedback(
+      formatted.code ? `${formatted.code}: ${formatted.message}` : formatted.message,
+      "error",
+    );
+  } finally {
+    editBusy = false;
+    updateActiveExportButtons();
+    if (currentDoc) renderEditPanel(currentDoc);
+  }
+}
+
+async function applyDocxEdits() {
+  if (!currentDoc?.bytes || !currentDoc.summary.packagePreserving || editBusy) return;
+  const selectedPara = selectedEditableParagraph(currentDoc);
+  const coreBefore = currentDoc.editableInfo?.core_properties || {};
+  const operations = buildEditOperations({
+    paragraphIndex: selectedPara ? selectedPara.index : null,
+    originalParagraphText: selectedPara ? selectedPara.text : "",
+    nextParagraphText: elements.editParagraphText.value,
+    findText: elements.editFindInput.value,
+    replaceText: elements.editReplaceInput.value,
+    exactRunMatch: elements.editExactRun.checked,
+    corePropertiesDraft: {
+      title: elements.editPropTitle.value,
+      creator: elements.editPropCreator.value,
+      subject: elements.editPropSubject.value,
+    },
+    originalCoreProperties: coreBefore,
+  });
+
+  if (operations.length === 0) {
+    setEditFeedback(t().editNoChanges, "info");
+    return;
+  }
+
+  editBusy = true;
+  setEditFeedback("");
+  renderEditPanel(currentDoc);
+  updateActiveExportButtons();
+
+  const previousDoc = currentDoc;
+  try {
+    const copy = previousDoc.bytes.slice();
+    const response = await callWorker(
+      "editDocx",
+      { buffer: copy.buffer, operationsJson: JSON.stringify(operations) },
+      [copy.buffer],
+    );
+    const updatedBytes = new Uint8Array(response.buffer);
+    editHistory.push(previousDoc);
+    currentDoc = buildDocState(
+      previousDoc.name,
+      previousDoc.sampleTitle,
+      updatedBytes,
+      response.result,
+      { modified: true },
+    );
+    elements.editFindInput.value = "";
+    elements.editReplaceInput.value = "";
+    renderLoadedDocument(currentDoc);
+    setEditFeedback(
+      t().editAppliedSummary(response.appliedOperations, response.editedParts),
+      "ok",
+    );
+  } catch (error) {
+    const formatted = formatError(error, limits.maxInputBytes);
+    setEditFeedback(
+      formatted.code ? `${formatted.code}: ${formatted.message}` : formatted.message,
+      "error",
+    );
+  } finally {
+    editBusy = false;
+    updateActiveExportButtons();
+    if (currentDoc) renderEditPanel(currentDoc);
+  }
+}
+
+function undoDocxEdit() {
+  if (editBusy || editHistory.length === 0) return;
+  currentDoc = editHistory.pop();
+  elements.editFindInput.value = "";
+  elements.editReplaceInput.value = "";
+  renderLoadedDocument(currentDoc);
+  setEditFeedback(t().editUndoneNotice, "info");
+}
+
+function resetDocxEdits() {
+  if (editBusy || !originalDoc || !currentDoc?.modified) return;
+  currentDoc = originalDoc;
+  editHistory = [];
+  elements.editFindInput.value = "";
+  elements.editReplaceInput.value = "";
+  renderLoadedDocument(currentDoc);
+  setEditFeedback(t().editResetNotice, "info");
 }
 
 function triggerDownloadHtml() {
@@ -1158,6 +1548,28 @@ function bindEvents() {
     button.addEventListener("click", () => setActiveView(button.dataset.view));
   }
 
+  const toggleEditPanel = () => {
+    closeDropdowns();
+    setEditPanelOpen(!editPanelOpen);
+  };
+  elements.ribbonEditBtn.addEventListener("click", toggleEditPanel);
+  elements.overflowEditBtn.addEventListener("click", toggleEditPanel);
+  elements.editCloseBtn.addEventListener("click", () => setEditPanelOpen(false));
+  elements.editParagraphSelect.addEventListener("change", () => {
+    if (currentDoc) syncParagraphTextarea(currentDoc);
+  });
+  elements.convertToEditableBtn.addEventListener("click", () => {
+    void convertCurrentToEditableDocx();
+  });
+  elements.editApplyBtn.addEventListener("click", () => {
+    void applyDocxEdits();
+  });
+  elements.editUndoBtn.addEventListener("click", undoDocxEdit);
+  elements.editResetBtn.addEventListener("click", resetDocxEdits);
+  elements.editSaveDocxBtn.addEventListener("click", () => {
+    void triggerDownloadDocx();
+  });
+
   const toggleSidebar = () => {
     closeDropdowns();
     setSidebarOpen(!sidebarOpen);
@@ -1166,7 +1578,10 @@ function bindEvents() {
   elements.viewOutlineBtn.addEventListener("click", toggleSidebar);
   elements.overflowOutlineBtn.addEventListener("click", toggleSidebar);
   elements.sidebarCloseBtn.addEventListener("click", () => setSidebarOpen(false));
-  elements.sidebarBackdrop.addEventListener("click", () => setSidebarOpen(false));
+  elements.sidebarBackdrop.addEventListener("click", () => {
+    setSidebarOpen(false);
+    setEditPanelOpen(false);
+  });
 
   elements.viewRulerBtn.addEventListener("click", () => setRulerVisible(!rulerVisible));
 
@@ -1245,6 +1660,13 @@ function bindEvents() {
     copyActiveView(elements.lblOverflowCopy);
   });
 
+  elements.downloadDocxBtn.addEventListener("click", () => {
+    closeDropdowns();
+    void triggerDownloadDocx();
+  });
+  elements.fileConvertDocxBtn.addEventListener("click", () => {
+    void triggerDownloadDocx();
+  });
   elements.downloadHtmlBtn.addEventListener("click", () => {
     closeDropdowns();
     triggerDownloadHtml();
@@ -1262,6 +1684,10 @@ function bindEvents() {
     triggerDownloadJson();
   });
 
+  elements.overflowDlDocxBtn.addEventListener("click", () => {
+    closeDropdowns();
+    void triggerDownloadDocx();
+  });
   elements.overflowDlHtmlBtn.addEventListener("click", () => {
     closeDropdowns();
     triggerDownloadHtml();
@@ -1328,7 +1754,7 @@ function bindEvents() {
   });
 
   window.addEventListener("resize", () => {
-    elements.sidebarBackdrop.hidden = !(sidebarOpen && window.innerWidth < 1024);
+    syncOverlayBackdrop();
   });
 }
 

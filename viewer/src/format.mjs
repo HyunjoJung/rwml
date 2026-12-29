@@ -48,7 +48,7 @@ export const CONTENT_WARNING_KINDS = new Set([
 const ERROR_GUIDANCE = {
   input_too_large: "This file exceeds the rwml-wasm 32 MiB browser input limit.",
   input_type: "Input must be a binary Uint8Array.",
-  not_ole2: "This file is not a supported Word document (.doc OLE2 or .docx ZIP container).",
+  not_ole2: "This file is not a supported Word document (.doc OLE2, .docx ZIP, or .rtf container).",
   cfb: "The legacy .doc OLE2 compound file could not be read.",
   missing_stream: "The legacy .doc container is missing a required Word stream.",
   fib: "The legacy .doc File Information Block is truncated or invalid.",
@@ -57,7 +57,10 @@ const ERROR_GUIDANCE = {
   unsupported_version: "Pre-Word-97 (.doc Word 6/95) files are not supported.",
   no_text: "The document contains no alphanumeric plain text.",
   docx: "The .docx archive is malformed or exceeds rwml safety limits.",
-  output_too_large: "The exported HTML or Markdown exceeds the 16 MiB WASM output budget.",
+  rtf: "The .rtf file is malformed or exceeds rwml safety limits.",
+  read_only_document: "This document is read-only. Convert it to an editable .docx package first.",
+  invalid_edit_operations: "The edit operation batch is invalid or exceeds the operation limit.",
+  output_too_large: "The exported HTML, Markdown, or .docx exceeds the 16 MiB WASM output budget.",
   render: "Document export failed inside rwml.",
 };
 
@@ -334,6 +337,9 @@ export function summarizeReport(report) {
     readOnlyReasons: Array.isArray(safe.edit?.read_only_reasons)
       ? safe.edit.read_only_reasons
       : [],
+    editedParts: Array.isArray(safe.edited_parts)
+      ? safe.edited_parts.map((part) => String(part))
+      : [],
     coreProperties,
     customProperties,
     features: summarizeFeatures(features),
@@ -427,4 +433,48 @@ export function sanitizeDownloadName(sourceName, extension) {
     .replace(/^-+|-+$/g, "");
   const cleanExt = extension.startsWith(".") ? extension : `.${extension}`;
   return `${base || "document"}${cleanExt}`;
+}
+
+export function buildEditOperations({
+  paragraphIndex = null,
+  originalParagraphText = "",
+  nextParagraphText = "",
+  findText = "",
+  replaceText = "",
+  exactRunMatch = false,
+  corePropertiesDraft = {},
+  originalCoreProperties = {},
+} = {}) {
+  const operations = [];
+  if (
+    typeof paragraphIndex === "number" &&
+    Number.isInteger(paragraphIndex) &&
+    paragraphIndex >= 0 &&
+    nextParagraphText !== originalParagraphText
+  ) {
+    operations.push({
+      op: "set_paragraph_text",
+      index: paragraphIndex,
+      text: String(nextParagraphText),
+    });
+  }
+  if (typeof findText === "string" && findText.length > 0 && findText !== replaceText) {
+    operations.push({
+      op: exactRunMatch ? "replace_body_text" : "replace_body_substring",
+      old: findText,
+      new: String(replaceText ?? ""),
+    });
+  }
+  for (const key of ["title", "creator", "subject"]) {
+    const before = String(originalCoreProperties?.[key] ?? "");
+    const after = String(corePropertiesDraft?.[key] ?? "");
+    if (after !== before) {
+      operations.push({
+        op: "set_core_property",
+        property: key,
+        value: after,
+      });
+    }
+  }
+  return operations;
 }

@@ -33,6 +33,16 @@ const SAMPLES = [
     descriptionKo: "중첩 표와 읽기 전용 패키지 진단이 포함된 Word 97-2003 바이너리 .doc 문서.",
   },
   {
+    id: "korean-sample-rtf",
+    file: "korean_sample.rtf",
+    source: "corpus/public/synthetic/korean_sample.rtf",
+    format: "RTF",
+    title: "Korean Rich Text Sample (RTF)",
+    titleKo: "한글 RTF 샘플 문서 (RTF)",
+    description: "Synthetic Korean .rtf document with lists, table, hyperlink, and one-click conversion to editable .docx.",
+    descriptionKo: "목록, 표, 하이퍼링크가 포함된 합성 한글 .rtf 샘플과 편집용 .docx 원클릭 변환.",
+  },
+  {
     id: "unsupported-objects",
     file: "unsupported_objects.docx",
     source: "corpus/public/synthetic/unsupported_objects.docx",

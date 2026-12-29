@@ -11,6 +11,8 @@ const require = createRequire(pathToFileURL(join(directory, "package.json")));
 const rwml = require(directory);
 assert.equal(rwml.maxInputBytes(), 32 * 1024 * 1024);
 assert.equal(rwml.maxExportOutputBytes(), 16 * 1024 * 1024);
+assert.equal(rwml.maxEditOperationsJsonBytes(), 1024 * 1024);
+assert.equal(rwml.maxEditOperations(), 1000);
 for (const name of ["korean-cp949.doc", "korean.docx", "korean-cp949.rtf"]) {
   const bytes = new Uint8Array(await readFile(join(fixturePath, name)));
   for (const [api, suffix] of [["extractText", "txt"], ["toMarkdown", "md"], ["toHtml", "html"], ["reportJson", "report.json"]]) {
@@ -19,10 +21,74 @@ for (const name of ["korean-cp949.doc", "korean.docx", "korean-cp949.rtf"]) {
     assert.equal(actual, expected, `${name}: ${api} matches native Rust`);
   }
   assert.equal(rwml.extractText(bytes), "한글 문서 테스트");
+
+  // toDocx conversion and reopen check for all three formats (.doc, .docx, .rtf)
+  const converted = rwml.toDocx(bytes);
+  assert.ok(converted instanceof Uint8Array && converted.length > 0, `${name}: toDocx returned non-empty Uint8Array`);
+  assert.deepEqual(Array.from(converted.subarray(0, 4)), [0x50, 0x4b, 0x03, 0x04], `${name}: toDocx output is a ZIP/.docx`);
+  const convertedReport = JSON.parse(rwml.reportJson(converted));
+  assert.equal(convertedReport.format, "docx", `${name}: converted document reopens as docx`);
+  assert.equal(convertedReport.edit.package_preserving, true, `${name}: converted docx is package-preserving editable`);
+  assert.equal(rwml.extractText(converted), "한글 문서 테스트", `${name}: converted docx preserves Korean text`);
 }
-const deepRtf = new TextEncoder().encode(`{\\rtf1${"{".repeat(512)}x${"}".repeat(513)}`);
+
+// Package-preserving editDocx on editable .docx -> save -> reopen verification
+const good = new Uint8Array(await readFile(join(fixturePath, "korean.docx")));
+const inspected = JSON.parse(rwml.inspectEditableParagraphs(good));
+assert.equal(inspected.package_preserving, true);
+assert.equal(inspected.paragraphs.length, 1);
+assert.equal(inspected.paragraphs[0].text, "한글 문서 테스트");
+const edited = rwml.editDocx(
+  good,
+  JSON.stringify([
+    { op: "set_paragraph_text", index: 0, text: "한글 편집 완료 테스트" },
+    { op: "set_core_property", property: "title", value: "편집된 제목" },
+    { op: "set_core_property", property: "creator", value: "테스터" },
+  ]),
+);
+assert.ok(edited.bytes instanceof Uint8Array && edited.bytes.length > 0);
+assert.ok(edited.editedParts.includes("word/document.xml"), `editedParts missing word/document.xml: ${edited.editedParts}`);
+assert.ok(edited.editedParts.includes("docProps/core.xml"), `editedParts missing docProps/core.xml: ${edited.editedParts}`);
+assert.equal(edited.appliedOperations, 3);
+const editedReport = JSON.parse(edited.reportJson);
+assert.ok(editedReport.edited_parts.includes("word/document.xml"));
+assert.ok(editedReport.edited_parts.includes("docProps/core.xml"));
+assert.equal(editedReport.core_properties.title, "편집된 제목");
+assert.equal(editedReport.core_properties.creator, "테스터");
+assert.equal(rwml.extractText(edited.bytes), "한글 편집 완료 테스트");
+const reopenedReport = JSON.parse(rwml.reportJson(edited.bytes));
+assert.equal(reopenedReport.core_properties.title, "편집된 제목");
+assert.equal(reopenedReport.core_properties.creator, "테스터");
+
+// Fail-closed structured error when editing read-only .doc or .rtf
+const goodDoc = new Uint8Array(await readFile(join(fixturePath, "korean-cp949.doc")));
 const goodRtf = new Uint8Array(await readFile(join(fixturePath, "korean-cp949.rtf")));
-for (const operation of [rwml.extractText, rwml.toMarkdown, rwml.toHtml, rwml.reportJson]) {
+for (const [label, bytes, expectedReason] of [
+  ["doc", goodDoc, "legacy_doc"],
+  ["rtf", goodRtf, "rtf"],
+]) {
+  const info = JSON.parse(rwml.inspectEditableParagraphs(bytes));
+  assert.equal(info.package_preserving, false, `${label}: read-only`);
+  assert.ok(info.read_only_reasons.includes(expectedReason), `${label}: reason ${expectedReason}`);
+  assert.throws(
+    () => rwml.editDocx(bytes, "[]"),
+    (error) => error instanceof Error && error.name === "RwmlError" && error.kind === "read_only_document" && error.location === "document",
+    `${label}: editDocx rejects read-only input with structured read_only_document error`,
+  );
+}
+assert.throws(
+  () => rwml.editDocx(good, "{not-an-array}"),
+  (error) => error instanceof Error && error.name === "RwmlError" && error.kind === "invalid_edit_operations" && error.location === "input",
+  "editDocx rejects malformed operations JSON",
+);
+assert.throws(
+  () => rwml.editDocx(good, null),
+  (error) => error instanceof Error && error.name === "RwmlError" && error.kind === "input_type" && error.location === "input",
+  "editDocx rejects non-string operations JSON",
+);
+
+const deepRtf = new TextEncoder().encode(`{\\rtf1${"{".repeat(512)}x${"}".repeat(513)}`);
+for (const operation of [rwml.extractText, rwml.toMarkdown, rwml.toHtml, rwml.reportJson, rwml.toDocx, rwml.inspectEditableParagraphs]) {
   assert.throws(
     () => operation(deepRtf),
     (error) => error instanceof Error && error.name === "RwmlError" && error.kind === "rtf" && error.location === "document",
@@ -30,7 +96,7 @@ for (const operation of [rwml.extractText, rwml.toMarkdown, rwml.toHtml, rwml.re
   );
   assert.equal(rwml.extractText(goodRtf), "한글 문서 테스트", "RTF error leaves WASM module reusable");
 }
-for (const operation of [rwml.extractText, rwml.toMarkdown, rwml.toHtml, rwml.reportJson]) {
+for (const operation of [rwml.extractText, rwml.toMarkdown, rwml.toHtml, rwml.reportJson, rwml.toDocx, rwml.inspectEditableParagraphs]) {
   for (const invalid of [null, "text", [1, 2, 3], new ArrayBuffer(3)]) {
     assert.throws(() => operation(invalid), (error) => error.kind === "input_type");
   }
@@ -42,7 +108,6 @@ for (const operation of [rwml.extractText, rwml.toMarkdown, rwml.toHtml, rwml.re
   }
 }
 const hostile = createRequire(import.meta.url)("./wasm_deep_nesting.cjs");
-const good = new Uint8Array(await readFile(join(fixturePath, "korean.docx")));
 for (const operation of [rwml.extractText, rwml.toMarkdown, rwml.toHtml, rwml.reportJson]) {
   for (const [label, bytes, cause] of hostile.rejected) {
     assert.throws(() => operation(bytes), (error) => error.name === "RwmlError" && error.kind === "docx"
@@ -60,4 +125,7 @@ for (const [label, bytes, expected] of hostile.partial) {
 const esm = await import(pathToFileURL(join(directory, "node/rwml_wasm.js")));
 assert.equal(esm.extractText, rwml.extractText);
 assert.equal(esm.maxExportOutputBytes, rwml.maxExportOutputBytes);
-console.log("wasm_package_node: DOC cp949 + DOCX; four native-matched APIs; CJS/ESM; structured errors and exact/over input limit passed");
+assert.equal(esm.toDocx, rwml.toDocx);
+assert.equal(esm.inspectEditableParagraphs, rwml.inspectEditableParagraphs);
+assert.equal(esm.editDocx, rwml.editDocx);
+console.log("wasm_package_node: DOC cp949 + DOCX + RTF; read + toDocx + package-preserving editDocx; CJS/ESM; structured errors passed");

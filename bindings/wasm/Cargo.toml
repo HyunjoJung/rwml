@@ -4,7 +4,7 @@ version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
-description = "Read-only Node.js and browser WebAssembly bindings for rwml"
+description = "Node.js and browser WebAssembly bindings for rwml (.doc/.docx/.rtf reading, .docx conversion, and package-preserving .docx editing)"
 repository = "https://github.com/HyunjoJung/rwml"
 publish = false
 

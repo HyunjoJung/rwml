@@ -1,8 +1,13 @@
 import init, {
+  editDocx,
   extractText,
+  inspectEditableParagraphs,
+  maxEditOperations,
+  maxEditOperationsJsonBytes,
   maxExportOutputBytes,
   maxInputBytes,
   reportJson,
+  toDocx,
   toHtml,
   toMarkdown,
 } from "../runtime/rwml-wasm/rwml_wasm.js";
@@ -35,6 +40,8 @@ async function ensureReady() {
       cachedLimits = {
         maxInputBytes: maxInputBytes(),
         maxExportOutputBytes: maxExportOutputBytes(),
+        maxEditOperationsJsonBytes: maxEditOperationsJsonBytes(),
+        maxEditOperations: maxEditOperations(),
       };
       return cachedLimits;
     });
@@ -42,8 +49,7 @@ async function ensureReady() {
   return initPromise;
 }
 
-function parseDocument(bytes) {
-  const started = performance.now();
+function checkInputLimit(bytes) {
   const limits = cachedLimits;
   if (bytes.byteLength > limits.maxInputBytes) {
     throw Object.assign(
@@ -56,9 +62,33 @@ function parseDocument(bytes) {
       },
     );
   }
+}
 
-  const rawReportJson = reportJson(bytes);
+function parseDocument(bytes, overrideReportJson = null) {
+  const started = performance.now();
+  checkInputLimit(bytes);
+
+  const rawReportJson = typeof overrideReportJson === "string"
+    ? overrideReportJson
+    : reportJson(bytes);
   const report = JSON.parse(rawReportJson);
+
+  let editableInfo = null;
+  try {
+    editableInfo = JSON.parse(inspectEditableParagraphs(bytes));
+  } catch {
+    editableInfo = {
+      schema_version: 1,
+      format: report.format,
+      package_preserving: Boolean(report.edit?.package_preserving),
+      read_only_reasons: Array.isArray(report.edit?.read_only_reasons)
+        ? report.edit.read_only_reasons
+        : [],
+      core_properties: report.core_properties || {},
+      body_block_count: 0,
+      paragraphs: [],
+    };
+  }
 
   let html = "";
   let htmlError = null;
@@ -88,6 +118,7 @@ function parseDocument(bytes) {
   return {
     report,
     rawReportJson,
+    editableInfo,
     html,
     htmlError,
     markdown,
@@ -99,8 +130,14 @@ function parseDocument(bytes) {
   };
 }
 
+function toBytes(buffer) {
+  return buffer instanceof Uint8Array
+    ? buffer
+    : new Uint8Array(buffer || new ArrayBuffer(0));
+}
+
 self.addEventListener("message", async (event) => {
-  const { id, type, buffer } = event.data || {};
+  const { id, type, buffer, operationsJson } = event.data || {};
   try {
     const limits = await ensureReady();
     if (type === "init") {
@@ -108,11 +145,43 @@ self.addEventListener("message", async (event) => {
       return;
     }
     if (type === "parse") {
-      const bytes = buffer instanceof Uint8Array
-        ? buffer
-        : new Uint8Array(buffer || new ArrayBuffer(0));
+      const bytes = toBytes(buffer);
       const result = parseDocument(bytes);
       self.postMessage({ id, ok: true, result, limits });
+      return;
+    }
+    if (type === "toDocx") {
+      const bytes = toBytes(buffer);
+      checkInputLimit(bytes);
+      const converted = toDocx(bytes);
+      const transferable = converted.slice();
+      self.postMessage(
+        { id, ok: true, buffer: transferable.buffer, limits },
+        [transferable.buffer],
+      );
+      return;
+    }
+    if (type === "editDocx") {
+      const bytes = toBytes(buffer);
+      checkInputLimit(bytes);
+      const edited = editDocx(bytes, String(operationsJson ?? "[]"));
+      const editedBytes = edited.bytes instanceof Uint8Array
+        ? edited.bytes
+        : new Uint8Array(edited.bytes);
+      const result = parseDocument(editedBytes, edited.reportJson);
+      const transferable = editedBytes.slice();
+      self.postMessage(
+        {
+          id,
+          ok: true,
+          buffer: transferable.buffer,
+          editedParts: Array.isArray(edited.editedParts) ? edited.editedParts : [],
+          appliedOperations: Number(edited.appliedOperations) || 0,
+          result,
+          limits,
+        },
+        [transferable.buffer],
+      );
       return;
     }
     throw new Error(`Unsupported worker request type: ${String(type)}`);

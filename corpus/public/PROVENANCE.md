@@ -24,3 +24,4 @@ content is included.
 | `synthetic/rtl-table.docx` | Mixed Arabic/Hebrew paragraph direction, run isolation, and RTL table cells. |
 | `synthetic/table-cell-lists.docx` | Numbered and bullet paragraphs across body, direct cells, and a recursively nested cell in source-logical visual-RTL table order. |
 | `synthetic/wrap-top-bottom.docx` | One bounded top-and-bottom floating-shape exclusion band. |
+| `synthetic/korean_sample.rtf` | Repository-owned synthetic Korean RTF sample with metadata, bullet list, table, and hyperlink for viewer and WASM conversion testing. |

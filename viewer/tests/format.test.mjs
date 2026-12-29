@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  buildEditOperations,
   buildPreviewSrcdoc,
   classifyWarning,
   extractHeadings,
@@ -162,4 +163,61 @@ test("i18n supports EN and KO office shell strings", () => {
   assert.equal(getStrings("ko").privacyShort, "이 기기에서 처리");
   assert.match(getStrings("en").privacyTooltip, /WebAssembly/);
   assert.match(getStrings("ko").privacyTooltip, /WebAssembly/);
+  assert.equal(getStrings("en").btnEdit, "Edit");
+  assert.equal(getStrings("ko").btnEdit, "편집");
+});
+
+test("buildEditOperations creates deterministic minimal edit batches", () => {
+  assert.deepEqual(
+    buildEditOperations({
+      paragraphIndex: 0,
+      originalParagraphText: "Same",
+      nextParagraphText: "Same",
+      findText: "",
+      replaceText: "",
+      corePropertiesDraft: { title: "T", creator: "A", subject: "" },
+      originalCoreProperties: { title: "T", creator: "A", subject: null },
+    }),
+    [],
+  );
+
+  assert.deepEqual(
+    buildEditOperations({
+      paragraphIndex: 1,
+      originalParagraphText: "Old line",
+      nextParagraphText: "New line",
+      findText: "foo",
+      replaceText: "bar",
+      exactRunMatch: false,
+      corePropertiesDraft: { title: "Updated", creator: "Alice", subject: "Memo" },
+      originalCoreProperties: { title: "Draft", creator: "Alice", subject: null },
+    }),
+    [
+      { op: "set_paragraph_text", index: 1, text: "New line" },
+      { op: "replace_body_substring", old: "foo", new: "bar" },
+      { op: "set_core_property", property: "title", value: "Updated" },
+      { op: "set_core_property", property: "subject", value: "Memo" },
+    ],
+  );
+
+  assert.deepEqual(
+    buildEditOperations({
+      findText: "EXACT",
+      replaceText: "REPLACED",
+      exactRunMatch: true,
+    }),
+    [{ op: "replace_body_text", old: "EXACT", new: "REPLACED" }],
+  );
+});
+
+test("summarizeReport includes edited_parts when present", () => {
+  const summary = summarizeReport({
+    schema_version: 1,
+    format: "docx",
+    stats: { paragraphs: 1, tables: 0, figures: 0, text_chars: 10 },
+    edit: { package_preserving: true, read_only_reasons: [] },
+    edited_parts: ["word/document.xml", "docProps/core.xml"],
+    warnings: [],
+  });
+  assert.deepEqual(summary.editedParts, ["word/document.xml", "docProps/core.xml"]);
 });

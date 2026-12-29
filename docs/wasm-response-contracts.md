@@ -6,10 +6,11 @@ This document specifies the public JavaScript/TypeScript API, size and resource
 ceilings, structured error shape, JSON report schema, and compatibility rules
 for **`rwml-wasm 0.3.0`** (built from `bindings/wasm/` over `rwml::wasm`).
 
-`rwml-wasm` is a **synchronous, read-only** adapter over the shared `rwml`
-document parser and exporters for legacy Word 97–2003 `.doc`, modern `.docx`,
-and Rich Text Format (`.rtf`, including `.doc`-named RTF) files. Authoring,
-package-preserving editing, and PDF rendering are outside `rwml-wasm`.
+`rwml-wasm` is a **synchronous** adapter over the shared `rwml` document
+parser, exporters, `.docx` converter, and package-preserving `.docx` editor for
+legacy Word 97–2003 `.doc`, modern `.docx`, and Rich Text Format (`.rtf`,
+including `.doc`-named RTF) files. PDF rendering and bundled fonts remain
+native-only (`rwml` with the `render` / `bundled-fonts` features).
 
 ## Package entry points and runtime targets
 
@@ -29,18 +30,47 @@ same synchronous binding.
 
 ## Public exported API
 
-`bindings/wasm/src/lib.rs` exports six functions and one TypeScript error
-interface:
+`bindings/wasm/src/lib.rs` exports eleven functions and two TypeScript
+interfaces:
 
 | Export | Signature | Return / behavior | Core Rust backing |
 |---|---|---|---|
 | `maxInputBytes` | `maxInputBytes(): number` | Returns `33554432` (32 MiB), the maximum accepted input `Uint8Array` length. | `MAX_INPUT_BYTES` |
-| `maxExportOutputBytes` | `maxExportOutputBytes(): number` | Returns `16777216` (16 MiB), the maximum UTF-8 byte length for `toMarkdown` and `toHtml`. | `rwml::wasm::MAX_EXPORT_OUTPUT_BYTES` |
+| `maxExportOutputBytes` | `maxExportOutputBytes(): number` | Returns `16777216` (16 MiB), the maximum byte length for `toMarkdown`, `toHtml`, `toDocx`, and `editDocx` outputs. | `rwml::wasm::MAX_EXPORT_OUTPUT_BYTES` |
+| `maxEditOperationsJsonBytes` | `maxEditOperationsJsonBytes(): number` | Returns `1048576` (1 MiB), the maximum UTF-8 byte length for `operationsJson` passed to `editDocx`. | `rwml::wasm::MAX_EDIT_OPERATIONS_JSON_BYTES` |
+| `maxEditOperations` | `maxEditOperations(): number` | Returns `1000`, the maximum number of operations in one `editDocx` JSON array. | `rwml::wasm::MAX_EDIT_OPERATIONS` |
 | `extractText` | `extractText(bytes: Uint8Array): string` | Extracts normalized plain text from `.doc`, `.docx`, or `.rtf`. Throws `RwmlError` with `kind: "no_text"` if no alphanumeric text is present. | `rwml::wasm::extract_text` |
 | `toMarkdown` | `toMarkdown(bytes: Uint8Array): string` | Exports Markdown with inline base64 `data:` URIs for supported raster images, bounded to `maxExportOutputBytes()`. | `rwml::wasm::markdown` |
 | `toHtml` | `toHtml(bytes: Uint8Array): string` | Exports an HTML fragment with inline base64 `data:` URIs for supported raster images, bounded to `maxExportOutputBytes()`. | `rwml::wasm::html` |
 | `reportJson` | `reportJson(bytes: Uint8Array): string` | Returns compact UTF-8 JSON combining `DocumentReport` and `ContentWarning` entries. | `rwml::wasm::report_json` |
-| `RwmlErrorObject` | `interface RwmlErrorObject extends Error` | TypeScript declaration for structured errors thrown by the four read functions. | `ERROR_TYPES` custom section |
+| `toDocx` | `toDocx(bytes: Uint8Array): Uint8Array` | Converts `.doc`, `.docx`, or `.rtf` into a fresh `.docx` package bounded to `maxExportOutputBytes()`. | `rwml::wasm::to_docx` |
+| `inspectEditableParagraphs` | `inspectEditableParagraphs(bytes: Uint8Array): string` | Returns compact JSON `{ schema_version, format, package_preserving, read_only_reasons, core_properties, body_block_count, paragraphs }`. | `rwml::wasm::inspect_editable_paragraphs` |
+| `editDocx` | `editDocx(bytes: Uint8Array, operationsJson: string): RwmlEditResult` | Runs a JSON array of package-preserving edit operations inside an atomic `EditSession`, preserving untouched OOXML parts byte-for-byte. Fails closed with `kind: "read_only_document"` on `.doc`, `.rtf`, or non-package-preserving `.docx`. | `rwml::wasm::edit_docx` |
+| `RwmlErrorObject` | `interface RwmlErrorObject extends Error` | TypeScript declaration for structured errors thrown by `rwml-wasm` functions. | `ERROR_TYPES` custom section |
+| `RwmlEditResult` | `interface RwmlEditResult` | TypeScript declaration `{ readonly bytes: Uint8Array; readonly reportJson: string; readonly editedParts: string[]; readonly appliedOperations: number }` returned by `editDocx`. | `ERROR_TYPES` custom section |
+
+### `editDocx` JSON operation schema
+
+`operationsJson` must be a UTF-8 JSON array (`<= 1 MiB`, `<= 1,000` operations)
+of objects discriminated by `"op"`. Unknown operations, missing/extra fields,
+duplicate keys, or non-integer indices fail closed with
+`kind: "invalid_edit_operations"`. Any failing operation rolls back the entire
+`EditSession`:
+
+| `"op"` | Required fields | Core behavior |
+|---|---|---|
+| `"set_paragraph_text"` | `index: number`, `text: string` | Rewrites the visible direct `w:t` text of the `index`-th direct `<w:p>` body child while preserving untouched parts and non-text siblings. Rejects paragraphs containing fields or inline content controls. |
+| `"replace_body_text"` | `old: string`, `new: string` | Calls `Document::replace_body_text(old, new)` (exact `w:t` run replacement). |
+| `"replace_body_substring"` | `old: string` (non-empty), `new: string` | Replaces matching substrings within accepted-current body `w:t` runs under node and attribute budgets. |
+| `"replace_header_footer_text"` | `old: string`, `new: string` | Calls `Document::replace_header_footer_text(old, new)`. |
+| `"replace_note_text"` | `old: string`, `new: string` | Calls `Document::replace_note_text(old, new)`. |
+| `"set_core_property"` | `property: string`, `value: string` | Calls `Document::set_core_property(property, value)` for any of the 13 `core_properties` snake_case keys. |
+| `"insert_body_paragraph"` | `block_index: number`, `text: string` | Calls `Document::insert_body_paragraph(block_index, text)`. |
+| `"remove_body_block"` | `block_index: number` | Calls `Document::remove_body_block(block_index)`. |
+| `"move_body_block"` | `from_index: number`, `to_index: number` | Calls `Document::move_body_block(from_index, to_index)`. |
+| `"set_table_cell_text"` | `table_index: number`, `row_index: number`, `cell_index: number`, `text: string` | Calls `Document::set_table_cell_text(...)`. |
+| `"accept_all_revisions"` | *(none)* | Calls `Document::accept_all_revisions()`. |
+| `"reject_all_revisions"` | *(none)* | Calls `Document::reject_all_revisions()`. |
 
 On the browser entry (`rwml-wasm/web` or the `"browser"` export condition),
 `wasm-bindgen --target web` also generates the default async initializer
@@ -54,8 +84,10 @@ the async browser initializer.
 | Limit | Value | Checked by | Error when exceeded |
 |---|---:|---|---|
 | Maximum input length (`maxInputBytes()`) | `33,554,432` bytes (32 MiB) | Checked on `Uint8Array.length` **before** copying bytes into WASM linear memory | Throws `RwmlError` with `kind: "input_too_large"`, `location: "input"`, `cause: null` |
-| Input type check | Must be `Uint8Array` (Node `Buffer` is a `Uint8Array` subclass) | `is_instance_of::<Uint8Array>()` before copy | Throws `RwmlError` with `kind: "input_type"`, `location: "input"`, `cause: null` |
-| Maximum Markdown/HTML export (`maxExportOutputBytes()`) | `16,777,216` bytes (16 MiB UTF-8) | `toMarkdown` and `toHtml` (`to_markdown_with_max_bytes` / `to_html_with_max_bytes`) | Throws `RwmlError` with `kind: "output_too_large"`, `location: "output"`, non-null `cause` |
+| Input type check | Must be `Uint8Array` (and `string` for `editDocx` `operationsJson`) | Checked before copying bytes into WASM linear memory | Throws `RwmlError` with `kind: "input_type"`, `location: "input"`, `cause: null` |
+| Maximum Markdown/HTML/`.docx` export (`maxExportOutputBytes()`) | `16,777,216` bytes (16 MiB) | `toMarkdown`, `toHtml`, `toDocx`, and `editDocx` | Throws `RwmlError` with `kind: "output_too_large"`, `location: "output"`, non-null `cause` |
+| Maximum edit operations JSON (`maxEditOperationsJsonBytes()`) | `1,048,576` bytes (1 MiB) | `editDocx` | Throws `RwmlError` with `kind: "input_too_large"`, `location: "input"` |
+| Maximum edit operations per batch (`maxEditOperations()`) | `1,000` operations | `editDocx` | Throws `RwmlError` with `kind: "invalid_edit_operations"`, `location: "input"`, non-null `cause` |
 
 `maxExportOutputBytes()` is intentionally smaller than native Rust's
 `DEFAULT_MAX_EXPORT_BYTES` (256 MiB) because WebAssembly retains the Rust
@@ -121,9 +153,11 @@ export interface RwmlErrorObject extends Error {
 | `"encrypted"` | `"document"` | `null` | Legacy `.doc` is encrypted or XOR-obfuscated. |
 | `"unsupported_version"` | `"document"` | `null` | Pre-Word-97 `.doc` (Word 6/95). |
 | `"no_text"` | `"document"` | `null` | `extractText` found no alphanumeric text in the opened document. |
-| `"docx"` | `"document"` | detail string | Malformed `.docx`/ZIP, unsupported compression method, core-part XML nesting > 512, or exceeded `.docx` `DocumentLimits`. |
+| `"docx"` | `"document"` | detail string | Malformed `.docx`/ZIP, unsupported compression method, core-part XML nesting > 512, exceeded `.docx` `DocumentLimits`, or edit target/constraint violation. |
+| `"read_only_document"` | `"document"` | detail string | `editDocx` was called on a document whose `edit.package_preserving` is `false` (`.doc`, `.rtf`, incomplete package, or lossy OPC metadata). |
+| `"invalid_edit_operations"` | `"input"` | detail string | Malformed `operationsJson`, unknown `"op"`, missing/extra field, invalid property name, or operation count exceeding `maxEditOperations()`. |
 | `"rtf"` | `"document"` | detail string | Malformed `.rtf` or exceeded RTF resource limits (group nesting > 512, table cell limits, picture count > 16,384, or `max_text_bytes`). |
-| `"output_too_large"` | `"output"` | detail string | `toMarkdown` or `toHtml` output exceeded `maxExportOutputBytes()` (16 MiB). |
+| `"output_too_large"` | `"output"` | detail string | `toMarkdown`, `toHtml`, `toDocx`, or `editDocx` output exceeded `maxExportOutputBytes()` (16 MiB). |
 | `"render"` | `"output"` | detail string | Other `rwml::Error::Render` failure. |
 
 ## JSON response schema (`reportJson`)
@@ -143,8 +177,8 @@ PDF report emitted by `rwml to-pdf --report-json` and is not produced by
 | `stats` | object | Visible model counts: `{ paragraphs, tables, figures, text_chars }` (all non-negative integers). |
 | `core_properties` | object | Standard document metadata; all 13 keys are always present with value `string \| null`: `title`, `subject`, `creator`, `description`, `keywords`, `category`, `content_status`, `last_modified_by`, `created`, `modified`, `last_printed`, `revision`, `version`. |
 | `custom_properties` | `Record<string, string>` | Custom string metadata sorted lexicographically by key (`{}` when absent). |
-| `edit` | object | Core package-preservation capability: `{ package_preserving: boolean, read_only_reasons: Array<"legacy_doc" \| "rtf" \| "incomplete_package" \| "lossy_opc_metadata"> }`. Reflects whether the opened document would be preserve-editable in Rust; `rwml-wasm` itself is read-only. |
-| `edited_parts` | `string[]` | Package part paths modified in the current session (always `[]` in `rwml-wasm`). |
+| `edit` | object | Core package-preservation capability: `{ package_preserving: boolean, read_only_reasons: Array<"legacy_doc" \| "rtf" \| "incomplete_package" \| "lossy_opc_metadata"> }`. |
+| `edited_parts` | `string[]` | Package part paths modified in the committed edit session (`[]` for `reportJson(bytes)`, populated in `editDocx(bytes, ops).reportJson`). |
 | `features` | object | Observed feature inventory (see below). Counts reflect observed format markers, not full layout fidelity. |
 | `warnings` | array of objects | Combined list of `DocumentWarning` entries followed by `ContentWarning` entries, each discriminated by a string `kind` field. |
 

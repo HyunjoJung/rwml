@@ -61,7 +61,10 @@ pub enum Error {
 }
 
 fn format_render_error(message: &str) -> std::borrow::Cow<'_, str> {
-    if message.starts_with("Markdown export ") || message.starts_with("HTML export ") {
+    if message.starts_with("Markdown export ")
+        || message.starts_with("HTML export ")
+        || message.starts_with("DOCX export ")
+    {
         std::borrow::Cow::Borrowed(message)
     } else {
         std::borrow::Cow::Owned(format!("render failed: {message}"))
@@ -141,14 +144,15 @@ impl Error {
         }
     }
 
-    /// Return `true` when this error was returned by a bounded Markdown or HTML
-    /// export exceeding its configured UTF-8 output byte limit.
+    /// Return `true` when this error was returned by a bounded Markdown, HTML,
+    /// or DOCX export exceeding its configured output byte limit.
     pub fn is_export_output_limit_exceeded(&self) -> bool {
         matches!(
             self,
             Error::Render(message)
                 if (message.starts_with("Markdown export ")
-                    || message.starts_with("HTML export "))
+                    || message.starts_with("HTML export ")
+                    || message.starts_with("DOCX export "))
                     && message.contains("exceeds the configured")
         )
     }
@@ -204,8 +208,19 @@ mod tests {
             Error::Render("PDF output (1024 bytes) exceeds limit (16 bytes)".into()),
             Error::Render("document model: table nesting exceeds 64 levels".into()),
             Error::Render("Markdown export output exceeds the configured 16-byte limit".into()),
+            Error::Render(
+                "DOCX export output (32 bytes) exceeds the configured 16-byte limit".into(),
+            ),
         ] {
             assert!(err.is_limit_exceeded(), "expected limit error: {err}");
         }
+        let docx_limit = Error::Render(
+            "DOCX export output (32 bytes) exceeds the configured 16-byte limit".into(),
+        );
+        assert!(docx_limit.is_export_output_limit_exceeded());
+        assert_eq!(
+            docx_limit.to_string(),
+            "DOCX export output (32 bytes) exceeds the configured 16-byte limit"
+        );
     }
 }

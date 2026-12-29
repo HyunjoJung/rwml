@@ -42,10 +42,17 @@ REQUIRED_FILES = (
 )
 EXPECTED_FILES = frozenset(REQUIRED_FILES)
 REQUIRED_TYPES = (
+    "RwmlEditResult",
     "RwmlErrorObject",
+    "editDocx",
     "extractText",
+    "inspectEditableParagraphs",
+    "maxEditOperations",
+    "maxEditOperationsJsonBytes",
+    "maxExportOutputBytes",
     "maxInputBytes",
     "reportJson",
+    "toDocx",
     "toHtml",
     "toMarkdown",
 )

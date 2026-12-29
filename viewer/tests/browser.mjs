@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { access, readFile } from "node:fs/promises";
+import { access, mkdir, readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
@@ -9,6 +9,9 @@ import { startViewerServer } from "../scripts/serve.mjs";
 const viewerRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = resolve(viewerRoot, "..");
 const distDir = join(viewerRoot, "dist");
+const screenshotDir = process.env.RWML_SCREENSHOT_DIR
+  ? resolve(process.env.RWML_SCREENSHOT_DIR)
+  : null;
 
 function sha256(buffer) {
   return createHash("sha256").update(buffer).digest("hex");
@@ -80,6 +83,10 @@ async function run() {
   const launchOptions = { headless: true };
   if (process.env.RWML_CHROMIUM_EXECUTABLE) {
     launchOptions.executablePath = process.env.RWML_CHROMIUM_EXECUTABLE;
+  }
+
+  if (screenshotDir) {
+    await mkdir(screenshotDir, { recursive: true });
   }
 
   let browser;
@@ -255,6 +262,96 @@ async function run() {
     );
     const docDiagText = await page.textContent("#diag-warnings");
     assert.ok(docDiagText.includes("PackageReadOnly"), "Legacy .doc should report PackageReadOnly warning");
+
+    // 2b. Switch to synthetic Korean .rtf sample, convert to editable .docx, edit, verify, undo & reset
+    await page.click("#ribbon-tab-home");
+    await page.click("#samples-menu-btn");
+    await page.click('#samples-dropdown-list [data-sample-id="korean-sample-rtf"]');
+    await waitUntil(
+      async () =>
+        (await page.textContent("#doc-name")) === "korean_sample.rtf" &&
+        (await page.textContent("#format-badge")) === "RTF",
+      "synthetic Korean .rtf sample loaded",
+    );
+    await page.click("#tab-text");
+    const rtfText = await page.textContent("#text-output");
+    assert.ok(rtfText.includes("한글 RTF 샘플"), "Korean RTF sample text should be decoded");
+    await page.click("#tab-preview");
+
+    // Verify File tab exposes Save .docx
+    await page.click("#ribbon-tab-file");
+    assert.equal(await page.isEnabled("#file-convert-docx-btn"), true, "File tab Save .docx should be enabled");
+    await page.click("#ribbon-tab-home");
+
+    // Open Edit panel -> read-only RTF -> one-click convert to editable .docx
+    await page.click("#ribbon-edit-btn");
+    await waitUntil(
+      async () => await page.isVisible("#edit-readonly-box"),
+      "read-only guidance shown in Edit panel for RTF",
+    );
+    const readonlyReasons = await page.textContent("#edit-readonly-reasons");
+    assert.ok(readonlyReasons.includes("rtf"), `Expected rtf read-only reason, got ${readonlyReasons}`);
+
+    await page.click("#convert-to-editable-btn");
+    await waitUntil(
+      async () =>
+        (await page.textContent("#doc-name")) === "korean_sample.docx" &&
+        (await page.textContent("#format-badge")) === "DOCX" &&
+        (await page.isVisible("#edit-form-box")),
+      "RTF converted to editable .docx inside viewer",
+    );
+
+    // Apply paragraph edit + Find/Replace + Title/Author property edits
+    await page.fill("#edit-paragraph-text", "rwml 한글 편집 완료 제목");
+    await page.fill("#edit-find-input", "합성 한글 RTF 샘플");
+    await page.fill("#edit-replace-input", "브라우저 편집 DOCX 문서");
+    await page.fill("#edit-prop-title", "브라우저 편집 완료");
+    await page.fill("#edit-prop-creator", "rwml-viewer");
+    await page.click("#edit-apply-btn");
+
+    await waitUntil(
+      async () => {
+        const feedback = (await page.textContent("#edit-feedback")) || "";
+        return feedback.includes("word/document.xml") && feedback.includes("docProps/core.xml");
+      },
+      "editDocx applied and reported edited parts",
+    );
+    assert.equal(await page.isVisible("#edit-modified-badge"), true, "Modified badge should be visible");
+
+    const desktopEditScrollW = await page.evaluate(() => document.documentElement.scrollWidth);
+    assert.ok(desktopEditScrollW <= 1280, `Desktop edit mode scrollWidth ${desktopEditScrollW} exceeds 1280`);
+
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, "viewer-edit-desktop.png") });
+    }
+
+    // Confirm edited text is reflected in Plain Text & Markdown views and Diagnostics edited_parts
+    await page.click("#tab-text");
+    const editedPlain = await page.textContent("#text-output");
+    assert.ok(editedPlain.includes("rwml 한글 편집 완료 제목"), "Edited paragraph text should appear in Plain Text");
+    assert.ok(editedPlain.includes("브라우저 편집 DOCX 문서"), "Find & Replace text should appear in Plain Text");
+
+    await page.click("#tab-diagnostics");
+    assert.equal(await page.isVisible("#diag-edited-parts"), true, "Diagnostics should show edited parts bar");
+    const editedPartsText = await page.textContent("#diag-edited-parts");
+    assert.ok(editedPartsText.includes("word/document.xml"), `Missing word/document.xml in ${editedPartsText}`);
+    assert.ok(editedPartsText.includes("docProps/core.xml"), `Missing docProps/core.xml in ${editedPartsText}`);
+    const editedDiagReport = JSON.parse(await page.textContent("#json-output"));
+    assert.equal(editedDiagReport.core_properties.title, "브라우저 편집 완료");
+    assert.equal(editedDiagReport.core_properties.creator, "rwml-viewer");
+    assert.ok(editedDiagReport.edited_parts.includes("word/document.xml"));
+
+    // Undo restores pre-edit text
+    await page.click("#edit-undo-btn");
+    await waitUntil(
+      async () => ((await page.textContent("#text-output")) || "").includes("합성 한글 RTF 샘플"),
+      "Undo restored previous document state",
+    );
+
+    // Close Edit panel and switch back to Print Layout
+    await page.click("#edit-close-btn");
+    assert.equal(await page.isVisible("#edit-panel"), false, "Edit panel should close");
+    await page.click("#tab-preview");
 
     // 3. Switch to warnings showcase sample via Navigation Pane Samples sub-tab
     await page.click("#nav-tab-samples");
@@ -440,6 +537,56 @@ async function run() {
     );
     await mobilePage.keyboard.press("Escape");
     assert.equal(await mobilePage.isVisible("#ribbon-overflow-menu"), false, "Escape should close overflow menu");
+
+    // 7. Mobile RTF sample -> Edit panel -> Convert to editable .docx -> Apply edit -> zero overflow
+    await mobilePage.click("#samples-menu-btn");
+    await mobilePage.click('#samples-dropdown-list [data-sample-id="korean-sample-rtf"]');
+    await waitUntil(
+      async () => (await mobilePage.textContent("#doc-name")) === "korean_sample.rtf",
+      "mobile Korean RTF sample loaded",
+    );
+    await mobilePage.click("#ribbon-edit-btn");
+    await waitUntil(
+      async () => await mobilePage.isVisible("#edit-readonly-box"),
+      "mobile Edit panel opened for RTF",
+    );
+    const mobileEditDrawerBox = await mobilePage.locator("#edit-panel").boundingBox();
+    assert.ok(
+      mobileEditDrawerBox && mobileEditDrawerBox.x >= 0 && mobileEditDrawerBox.x + mobileEditDrawerBox.width <= 390.5,
+      `Mobile edit panel must fit within 390px, got ${JSON.stringify(mobileEditDrawerBox)}`,
+    );
+    await mobilePage.click("#convert-to-editable-btn");
+    await waitUntil(
+      async () =>
+        (await mobilePage.textContent("#doc-name")) === "korean_sample.docx" &&
+        (await mobilePage.isVisible("#edit-form-box")),
+      "mobile RTF converted to editable .docx",
+    );
+    await mobilePage.fill("#edit-paragraph-text", "모바일 편집 완료 테스트");
+    await mobilePage.click("#edit-apply-btn");
+    await waitUntil(
+      async () => ((await mobilePage.textContent("#edit-feedback")) || "").includes("word/document.xml"),
+      "mobile edit applied",
+    );
+    const mobileAfterEditScrollW = await mobilePage.evaluate(() => document.documentElement.scrollWidth);
+    assert.ok(
+      mobileAfterEditScrollW <= 390,
+      `Mobile scrollWidth in edit mode must be <= 390, got ${mobileAfterEditScrollW}`,
+    );
+    if (screenshotDir) {
+      await mobilePage.screenshot({ path: join(screenshotDir, "viewer-edit-mobile.png") });
+    }
+    await mobilePage.click("#edit-close-btn");
+    assert.equal(await mobilePage.isVisible("#edit-panel"), false, "Mobile edit panel should close cleanly");
+
+    const mobileEditedFrame = await getPreviewInnerFrame(mobilePage);
+    await waitUntil(
+      async () => {
+        const text = await mobileEditedFrame.evaluate(() => document.body.innerText || "");
+        return text.includes("모바일 편집 완료 테스트");
+      },
+      "mobile preview iframe updated with edited Korean text",
+    );
 
     cspViolations.push(...(await mobilePage.evaluate(() => window.__cspViolations || [])));
     await mobileContext.close();

@@ -42,10 +42,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `DocumentFormat::Rtf`, `EditReadOnlyReason::Rtf`, and `Error::Rtf(String)` public
   variants for RTF detection, read-only reporting, and RTF parse/limit diagnostics.
 - Local-only WebAssembly web viewer (`viewer/`, live at
-  `https://hyunjojung.github.io/rwml/`) with sandboxed HTML paper preview,
-  zoom controls, KO/EN UI toggle, Markdown/text export, structured
-  `reportJson` diagnostics, and automated GitHub Pages verification and
-  deployment (`.github/workflows/viewer-pages.yml`).
+  `https://hyunjojung.github.io/rwml/`) with `rhwp`-inspired light monochrome
+  desktop/mobile (`390×844`) office UI, sandboxed HTML paper preview, zoom
+  controls, KO/EN UI toggle, Markdown/text/HTML/JSON and `.docx` conversion
+  downloads, synthetic Korean `.rtf` sample alongside `.docx`/`.doc` samples,
+  in-browser package-preserving `.docx` editing (paragraph text, Find & Replace,
+  core properties, Undo/Reset, edited-parts diagnostics, and one-click
+  conversion from read-only `.doc`/`.rtf` to editable `.docx`), and automated
+  GitHub Pages verification and deployment (`.github/workflows/viewer-pages.yml`).
+- `rwml::wasm` and `rwml-wasm` conversion and package-preserving `.docx` editing
+  APIs: `toDocx` (`rwml::wasm::to_docx`), `inspectEditableParagraphs`
+  (`rwml::wasm::inspect_editable_paragraphs`), `editDocx`
+  (`rwml::wasm::edit_docx`, `WasmEditResult`, `RwmlEditResult`), and edit batch
+  limit inspection (`maxEditOperationsJsonBytes`, `maxEditOperations`,
+  `MAX_EDIT_OPERATIONS_JSON_BYTES`, `MAX_EDIT_OPERATIONS`), with fail-closed
+  `read_only_document` / `invalid_edit_operations` / `output_too_large`
+  structured errors, `EditSession` atomic rollback, and byte-exact preservation
+  of untouched OOXML parts.
 - Documentation for the `rwml-wasm` public API, limits, `RwmlErrorObject`, and
   `reportJson` schema ([`docs/wasm-response-contracts.md`](docs/wasm-response-contracts.md)),
   and for native binary candidates, crates.io / GitHub Release integrity, npm
