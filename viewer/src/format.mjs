@@ -1,5 +1,29 @@
 export const SUPPORTED_EXTENSIONS = [".doc", ".docx", ".rtf"];
-export const SUPPORTED_ZOOMS = ["75", "100", "125", "fit"];
+export const MIN_ZOOM = 60;
+export const MAX_ZOOM = 150;
+export const ZOOM_STEP = 5;
+export const SUPPORTED_ZOOMS = [
+  "60",
+  "65",
+  "70",
+  "75",
+  "80",
+  "85",
+  "90",
+  "95",
+  "100",
+  "105",
+  "110",
+  "115",
+  "120",
+  "125",
+  "130",
+  "135",
+  "140",
+  "145",
+  "150",
+  "fit",
+];
 
 export const INCOMPLETE_CONTENT_WARNING_KINDS = new Set([
   "TruncatedPart",
@@ -38,8 +62,21 @@ const ERROR_GUIDANCE = {
 };
 
 export function normalizeZoom(zoom) {
-  const value = String(zoom || "100");
-  return SUPPORTED_ZOOMS.includes(value) ? value : "100";
+  const value = String(zoom ?? "100").trim().toLowerCase();
+  if (value === "fit") return "fit";
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < MIN_ZOOM || parsed > MAX_ZOOM) {
+    return "100";
+  }
+  const snapped = Math.round(parsed / ZOOM_STEP) * ZOOM_STEP;
+  const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, snapped));
+  return String(clamped);
+}
+
+export function stepZoom(currentZoom, delta) {
+  const base = currentZoom === "fit" ? 100 : Number(normalizeZoom(currentZoom));
+  const next = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, base + delta));
+  return normalizeZoom(next);
 }
 
 export function formatBytes(bytes) {

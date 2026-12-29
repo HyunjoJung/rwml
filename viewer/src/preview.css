@@ -7,78 +7,79 @@ body {
   margin: 0;
   padding: 0;
   min-height: 100%;
-  background: #dfe5ee;
-  color: #1a202c;
-  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
-    "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif;
-  line-height: 1.65;
+  background: #e3e5e8;
+  color: #1f1f1f;
+  font-family: "Malgun Gothic", "Segoe UI", "Calibri", ui-sans-serif, system-ui,
+    -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+  line-height: 1.56;
+  scrollbar-width: thin;
 }
 
 .canvas-desk {
   min-height: 100vh;
-  padding: 28px 20px 44px;
+  padding: 18px 24px 44px;
   box-sizing: border-box;
 }
 
+/* Authentic Microsoft Word Print Layout A4 Paper Sheet */
 .doc-page {
   width: 100%;
-  max-width: 794px;
-  min-height: 680px;
+  max-width: 816px;
+  min-height: 1056px;
   margin: 0 auto;
-  padding: 56px 64px;
+  padding: 64px 76px;
   box-sizing: border-box;
   background: #ffffff;
-  border: 1px solid #cbd5e1;
-  border-radius: 3px;
-  box-shadow:
-    0 1px 3px rgba(15, 23, 42, 0.08),
-    0 10px 28px rgba(15, 23, 42, 0.1);
-  font-size: 15px;
+  border: 1px solid #c6c6c6;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+  font-size: 14.5px;
   word-wrap: break-word;
   overflow-wrap: anywhere;
 }
 
-body.zoom-75 .doc-page {
-  max-width: 610px;
-  min-height: 520px;
-  padding: 40px 46px;
-  font-size: 12px;
-}
-
-body.zoom-100 .doc-page {
-  max-width: 794px;
-  min-height: 680px;
-  padding: 56px 64px;
-  font-size: 15px;
-}
-
-body.zoom-125 .doc-page {
-  max-width: 980px;
-  min-height: 820px;
-  padding: 68px 78px;
-  font-size: 18.5px;
-}
+/* Stepped zoom presets (60%–150% + fit) without inline styles for strict CSP */
+body.zoom-60 .doc-page { max-width: 490px; min-height: 634px; padding: 38px 46px; font-size: 9.2px; }
+body.zoom-65 .doc-page { max-width: 530px; min-height: 686px; padding: 42px 49px; font-size: 9.8px; }
+body.zoom-70 .doc-page { max-width: 571px; min-height: 739px; padding: 45px 53px; font-size: 10.4px; }
+body.zoom-75 .doc-page { max-width: 612px; min-height: 792px; padding: 48px 57px; font-size: 11px; }
+body.zoom-80 .doc-page { max-width: 653px; min-height: 845px; padding: 51px 61px; font-size: 11.7px; }
+body.zoom-85 .doc-page { max-width: 694px; min-height: 898px; padding: 54px 65px; font-size: 12.4px; }
+body.zoom-90 .doc-page { max-width: 734px; min-height: 950px; padding: 58px 68px; font-size: 13.1px; }
+body.zoom-95 .doc-page { max-width: 775px; min-height: 1003px; padding: 61px 72px; font-size: 13.8px; }
+body.zoom-100 .doc-page { max-width: 816px; min-height: 1056px; padding: 64px 76px; font-size: 14.5px; }
+body.zoom-105 .doc-page { max-width: 857px; min-height: 1109px; padding: 67px 80px; font-size: 15.2px; }
+body.zoom-110 .doc-page { max-width: 898px; min-height: 1162px; padding: 70px 84px; font-size: 16px; }
+body.zoom-115 .doc-page { max-width: 938px; min-height: 1214px; padding: 74px 87px; font-size: 16.7px; }
+body.zoom-120 .doc-page { max-width: 979px; min-height: 1267px; padding: 77px 91px; font-size: 17.4px; }
+body.zoom-125 .doc-page { max-width: 1020px; min-height: 1320px; padding: 80px 95px; font-size: 18.1px; }
+body.zoom-130 .doc-page { max-width: 1061px; min-height: 1373px; padding: 83px 99px; font-size: 18.9px; }
+body.zoom-135 .doc-page { max-width: 1102px; min-height: 1426px; padding: 86px 103px; font-size: 19.6px; }
+body.zoom-140 .doc-page { max-width: 1142px; min-height: 1478px; padding: 90px 106px; font-size: 20.3px; }
+body.zoom-145 .doc-page { max-width: 1183px; min-height: 1531px; padding: 93px 110px; font-size: 21px; }
+body.zoom-150 .doc-page { max-width: 1224px; min-height: 1584px; padding: 96px 114px; font-size: 21.8px; }
 
 body.zoom-fit .canvas-desk {
-  padding: 16px 14px 28px;
+  padding: 14px 16px 32px;
 }
 
 body.zoom-fit .doc-page {
   max-width: 100%;
-  min-height: 560px;
-  padding: 36px 42px;
-  font-size: 15px;
+  min-height: 760px;
+  padding: 40px 52px;
+  font-size: 14.5px;
 }
 
+/* Word-style Heading hierarchy (#2f5496 Word Accent Blue) */
 h1,
 h2,
 h3,
 h4,
 h5,
 h6 {
-  color: #0f172a;
-  line-height: 1.3;
-  margin: 1.35em 0 0.55em;
+  color: #2f5496;
+  font-weight: 600;
+  line-height: 1.28;
+  margin: 1.15em 0 0.45em;
 }
 
 h1:first-child,
@@ -88,21 +89,29 @@ p:first-child {
 }
 
 h1 {
-  font-size: 1.75em;
-  border-bottom: 1px solid #e2e8f0;
-  padding-bottom: 0.25em;
+  font-size: 1.65em;
+  border-bottom: 1px solid #d9e2f3;
+  padding-bottom: 0.22em;
 }
 
 h2 {
-  font-size: 1.4em;
+  font-size: 1.32em;
 }
 
 h3 {
-  font-size: 1.18em;
+  font-size: 1.14em;
+  color: #1f3864;
+}
+
+h4,
+h5,
+h6 {
+  font-size: 1.02em;
+  color: #2f5496;
 }
 
 p {
-  margin: 0.65em 0;
+  margin: 0.55em 0;
 }
 
 .align-center {
@@ -119,16 +128,16 @@ p {
 
 ul,
 ol {
-  margin: 0.65em 0;
+  margin: 0.55em 0;
   padding-left: 1.6em;
 }
 
 li {
-  margin: 0.25em 0;
+  margin: 0.2em 0;
 }
 
 a {
-  color: #1d4ed8;
+  color: #0563c1;
   text-decoration: underline;
 }
 
@@ -142,20 +151,21 @@ img {
 table {
   width: 100%;
   border-collapse: collapse;
-  margin: 1em 0;
-  font-size: 0.94em;
+  margin: 0.9em 0;
+  font-size: 0.93em;
 }
 
 th,
 td {
-  border: 1px solid #cbd5e1;
-  padding: 7px 10px;
+  border: 1px solid #bfbfbf;
+  padding: 6px 9px;
   vertical-align: top;
   text-align: left;
 }
 
 th {
-  background: #f8fafc;
+  background: #edf2fa;
+  color: #1f3864;
   font-weight: 600;
 }
 
@@ -172,28 +182,28 @@ th p:last-child {
 hr.page-break,
 hr.section-break {
   border: 0;
-  border-top: 2px dashed #94a3b8;
-  margin: 2.2em 0;
+  border-top: 1px dashed #a6a6a6;
+  margin: 2em 0;
 }
 
 .image-placeholder {
   display: inline-block;
-  padding: 2px 8px;
-  border-radius: 4px;
-  background: #fef3c7;
-  border: 1px solid #fcd34d;
-  color: #92400e;
+  padding: 2px 7px;
+  border-radius: 2px;
+  background: #fffbea;
+  border: 1px solid #f0d060;
+  color: #7a6200;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.85em;
 }
 
 figure.chart {
-  margin: 1em 0;
-  padding: 14px 16px;
-  border: 1px dashed #94a3b8;
-  border-radius: 6px;
-  background: #f8fafc;
-  color: #475569;
+  margin: 0.9em 0;
+  padding: 12px 14px;
+  border: 1px dashed #a6a6a6;
+  border-radius: 2px;
+  background: #f8f9fb;
+  color: #525860;
   font-size: 0.9em;
 }
 
@@ -202,21 +212,19 @@ figure.chart::before {
 }
 
 .empty-preview {
-  color: #64748b;
+  color: #6b7280;
   font-style: italic;
 }
 
 @media (max-width: 640px) {
   .canvas-desk {
-    padding: 10px 8px 20px;
+    padding: 10px 8px 24px;
   }
 
   .doc-page,
-  body.zoom-75 .doc-page,
-  body.zoom-100 .doc-page,
-  body.zoom-125 .doc-page,
-  body.zoom-fit .doc-page {
+  body[class*="zoom-"] .doc-page {
+    max-width: 100%;
     padding: 22px 18px;
-    min-height: 360px;
+    min-height: 400px;
   }
 }
