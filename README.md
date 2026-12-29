@@ -6,7 +6,9 @@
 
 Read `.doc` and `.docx` through one document model. Create styled `.docx`,
 modify existing DOCX packages while preserving untouched parts, export semantic
-text, and render native preview PDFs.
+text, and render native preview PDFs. Try it directly in your browser (100%
+local WebAssembly, no file upload) with the
+[live web viewer](https://hyunjojung.github.io/rwml/) ([`viewer/README.md`](viewer/README.md)).
 
 [![Crates.io](https://img.shields.io/crates/v/rwml.svg)](https://crates.io/crates/rwml)
 [![Docs.rs](https://docs.rs/rwml/badge.svg)](https://docs.rs/rwml)
@@ -292,6 +294,7 @@ from the lossy common model.
 | [WASM response contracts](docs/wasm-response-contracts.md) | `rwml-wasm` exports, size/budget limits, `RwmlErrorObject`, and `reportJson` schema |
 | [Binary distribution](docs/binary-distribution.md) | Native binary candidates, crates.io / GitHub Release checksums, SLSA provenance, and local smoke checks |
 | [npm release](docs/npm-release.md) | Building, verifying, and publishing `rwml-wasm` |
+| [Live Web Viewer](https://hyunjojung.github.io/rwml/) | 100% local browser `.doc`/`.docx` viewer powered by `rwml-wasm` ([`viewer/README.md`](viewer/README.md)) |
 | [ROADMAP.md](ROADMAP.md) | Current `v0.2.0` scope and near-term direction |
 | [docs.rs](https://docs.rs/rwml/latest/rwml/) | Public Rust API and feature-gated surfaces |
 | [`examples/`](examples) | Read, write, convert, edit, diagnose, render, and WASM programs |

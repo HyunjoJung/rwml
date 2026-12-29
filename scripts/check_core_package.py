@@ -52,6 +52,7 @@ FORBIDDEN_TOP_LEVEL = {
     "scripts",
     "target",
     "tests",
+    "viewer",
 }
 
 INTERNAL_PLANNING_PREFIXES = (

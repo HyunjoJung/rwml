@@ -8,6 +8,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Local-only WebAssembly web viewer (`viewer/`, live at
+  `https://hyunjojung.github.io/rwml/`) with sandboxed HTML paper preview,
+  zoom controls, KO/EN UI toggle, Markdown/text export, structured
+  `reportJson` diagnostics, and automated GitHub Pages verification and
+  deployment (`.github/workflows/viewer-pages.yml`).
 - Documentation for the `rwml-wasm` public API, limits, `RwmlErrorObject`, and
   `reportJson` schema ([`docs/wasm-response-contracts.md`](docs/wasm-response-contracts.md)),
   and for native binary candidates, crates.io / GitHub Release integrity, npm

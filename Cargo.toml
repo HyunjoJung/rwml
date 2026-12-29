@@ -31,6 +31,7 @@ exclude = [
     "rwml-fonts/",
     "scripts/",
     "tests/",
+    "viewer/",
 ]
 
 [package.metadata.docs.rs]

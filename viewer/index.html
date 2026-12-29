@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <meta
+      name="description"
+      content="Open and inspect Microsoft Word (.doc, .docx) documents 100% locally in your browser with rwml WebAssembly. No files are uploaded."
+    />
+    <meta name="referrer" content="no-referrer" />
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="./src/styles.css" />
+    <title>rwml — Local Word Document Viewer</title>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand-group">
+          <a
+            class="brand"
+            href="https://github.com/HyunjoJung/rwml"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <span class="brand-mark" aria-hidden="true">rw</span>
+            <span class="brand-text">
+              <strong>rwml</strong>
+              <span id="brand-subtitle">Word Document Viewer</span>
+            </span>
+          </a>
+        </div>
+        <div class="privacy-pill" role="status">
+          <span class="privacy-dot" aria-hidden="true"></span>
+          <span id="privacy-pill-text">100% local WebAssembly (rwml-wasm) — files never leave your browser</span>
+        </div>
+        <div class="topbar-right">
+          <div class="segmented" role="group" aria-label="Language">
+            <button
+              id="lang-en-btn"
+              class="segmented-btn"
+              type="button"
+              data-lang="en"
+              aria-pressed="true"
+            >EN</button>
+            <button
+              id="lang-ko-btn"
+              class="segmented-btn"
+              type="button"
+              data-lang="ko"
+              aria-pressed="false"
+            >한국어</button>
+          </div>
+          <nav class="topbar-links" aria-label="Project links">
+            <a
+              href="https://github.com/HyunjoJung/rwml"
+              target="_blank"
+              rel="noopener noreferrer"
+            >GitHub</a>
+            <a
+              href="https://docs.rs/rwml"
+              target="_blank"
+              rel="noopener noreferrer"
+            >docs.rs</a>
+          </nav>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <aside class="sidebar" aria-label="Document source and overview">
+          <section class="card">
+            <h2 id="open-local-title" class="section-title">Open Local File</h2>
+            <div
+              id="dropzone"
+              class="dropzone"
+              tabindex="0"
+              role="button"
+              aria-label="Drop a Word file here or choose a file"
+            >
+              <p id="drop-title" class="dropzone-title">Drop a Word file here</p>
+              <p id="drop-subtitle" class="dropzone-subtitle">Supports .docx, .doc, and upcoming .rtf</p>
+              <button id="choose-file-btn" class="btn btn-primary" type="button">
+                Choose File
+              </button>
+              <p id="limit-hint" class="dropzone-hint">Max input: 32.00 MiB · Export budget: 16.00 MiB</p>
+              <input
+                id="file-input"
+                class="sr-only"
+                type="file"
+                accept=".doc,.docx,.rtf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/rtf,text/rtf"
+              />
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="section-header">
+              <h2 id="samples-title" class="section-title">Sample Documents</h2>
+              <span id="samples-subtitle" class="muted-label">MIT public corpus</span>
+            </div>
+            <div id="sample-list" class="sample-list" role="list"></div>
+          </section>
+
+          <section class="card">
+            <h2 id="overview-title" class="section-title">Document Overview</h2>
+            <div class="overview-group">
+              <h3 id="outline-heading" class="overview-subhead">Outline</h3>
+              <ul id="sidebar-outline" class="outline-list"></ul>
+            </div>
+            <div class="overview-group">
+              <h3 id="metadata-heading" class="overview-subhead">Key Metadata</h3>
+              <dl id="sidebar-metadata" class="sidebar-meta-list"></dl>
+            </div>
+          </section>
+
+          <section class="card privacy-card">
+            <h2 id="privacy-title" class="section-title">Privacy &amp; Security</h2>
+            <p id="privacy-copy" class="privacy-copy">
+              Files are never uploaded to any server. Parsing, Markdown/HTML export,
+              and diagnostics run inside a local Web Worker using rwml-wasm, and HTML
+              previews are isolated inside a script-disabled sandboxed &lt;iframe sandbox=""&gt;.
+            </p>
+          </section>
+        </aside>
+
+        <main class="main-pane">
+          <section class="doc-header card" aria-live="polite">
+            <div class="doc-identity">
+              <div class="doc-title-row">
+                <h1 id="doc-name" class="doc-name">Loading sample document…</h1>
+                <span id="format-badge" class="badge badge-neutral" hidden>—</span>
+                <button id="warning-pill" class="badge badge-warn badge-button" type="button" hidden>0 warnings</button>
+              </div>
+              <p id="doc-meta" class="doc-meta">Initializing rwml WebAssembly runtime…</p>
+            </div>
+            <div class="doc-stats-inline" id="quick-stats" aria-label="Quick document statistics">
+              <div class="mini-stat">
+                <span id="stat-label-paragraphs">Paragraphs</span>
+                <strong id="quick-paragraphs">—</strong>
+              </div>
+              <div class="mini-stat">
+                <span id="stat-label-tables">Tables</span>
+                <strong id="quick-tables">—</strong>
+              </div>
+              <div class="mini-stat">
+                <span id="stat-label-chars">Characters</span>
+                <strong id="quick-chars">—</strong>
+              </div>
+              <div class="mini-stat">
+                <span id="stat-label-images">Images</span>
+                <strong id="quick-figures">—</strong>
+              </div>
+            </div>
+          </section>
+
+          <section id="error-banner" class="alert alert-error" role="alert" hidden>
+            <div class="alert-header">
+              <strong id="error-title">Unable to open document</strong>
+              <span id="error-code" class="badge badge-error" hidden></span>
+            </div>
+            <p id="error-message" class="alert-body"></p>
+            <p id="error-detail" class="alert-detail" hidden></p>
+          </section>
+
+          <section id="content-loss-banner" class="alert alert-warn" role="status" hidden>
+            <div class="alert-header">
+              <strong id="incomplete-title">Incomplete extraction warning</strong>
+              <button id="jump-diagnostics-btn" class="btn btn-sm" type="button">
+                View Diagnostics
+              </button>
+            </div>
+            <p id="content-loss-message" class="alert-body"></p>
+          </section>
+
+          <section class="viewer-card card">
+            <div class="tab-bar" role="tablist" aria-label="Document output views">
+              <button
+                id="tab-preview"
+                class="tab-btn"
+                type="button"
+                role="tab"
+                aria-selected="true"
+                aria-controls="panel-preview"
+                data-tab="preview"
+              >Preview (HTML)</button>
+              <button
+                id="tab-markdown"
+                class="tab-btn"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-markdown"
+                data-tab="markdown"
+              >Markdown</button>
+              <button
+                id="tab-text"
+                class="tab-btn"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-text"
+                data-tab="text"
+              >Plain text</button>
+              <button
+                id="tab-diagnostics"
+                class="tab-btn"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-diagnostics"
+                data-tab="diagnostics"
+              >
+                <span id="tab-diagnostics-label">Diagnostics</span>
+                <span id="tab-warning-count" class="tab-count" hidden>0</span>
+              </button>
+            </div>
+
+            <div
+              id="panel-preview"
+              class="tab-panel"
+              role="tabpanel"
+              aria-labelledby="tab-preview"
+            >
+              <div class="panel-toolbar">
+                <span id="preview-toolbar-note" class="toolbar-note">
+                  Sandboxed paper preview from toHtml(bytes) (scripts blocked, inline data: images enabled).
+                </span>
+                <div class="toolbar-actions">
+                  <div class="zoom-group" role="group" aria-label="Preview zoom">
+                    <span id="zoom-label" class="zoom-label">Zoom</span>
+                    <div class="segmented">
+                      <button class="segmented-btn zoom-btn" type="button" data-zoom="75" aria-pressed="false">75%</button>
+                      <button class="segmented-btn zoom-btn" type="button" data-zoom="100" aria-pressed="true">100%</button>
+                      <button class="segmented-btn zoom-btn" type="button" data-zoom="125" aria-pressed="false">125%</button>
+                      <button id="zoom-fit-btn" class="segmented-btn zoom-btn" type="button" data-zoom="fit" aria-pressed="false">Fit</button>
+                    </div>
+                  </div>
+                  <button id="copy-html-btn" class="btn btn-sm" type="button" disabled>Copy HTML</button>
+                  <button id="download-html-btn" class="btn btn-sm" type="button" disabled>Download .html</button>
+                </div>
+              </div>
+              <div id="preview-notice" class="panel-notice" hidden></div>
+              <div class="preview-stage">
+                <iframe
+                  id="preview-frame"
+                  class="preview-frame"
+                  sandbox=""
+                  referrerpolicy="no-referrer"
+                  title="Sandboxed HTML document preview"
+                ></iframe>
+              </div>
+            </div>
+
+            <div
+              id="panel-markdown"
+              class="tab-panel"
+              role="tabpanel"
+              aria-labelledby="tab-markdown"
+              hidden
+            >
+              <div class="panel-toolbar">
+                <span id="markdown-toolbar-note" class="toolbar-note">Semantic Markdown from toMarkdown(bytes)</span>
+                <div class="toolbar-actions">
+                  <button id="copy-md-btn" class="btn btn-sm" type="button" disabled>Copy Markdown</button>
+                  <button id="download-md-btn" class="btn btn-sm" type="button" disabled>Download .md</button>
+                </div>
+              </div>
+              <div id="markdown-notice" class="panel-notice" hidden></div>
+              <pre id="markdown-output" class="code-view"></pre>
+            </div>
+
+            <div
+              id="panel-text"
+              class="tab-panel"
+              role="tabpanel"
+              aria-labelledby="tab-text"
+              hidden
+            >
+              <div class="panel-toolbar">
+                <span id="text-toolbar-note" class="toolbar-note">Normalized plain text from extractText(bytes)</span>
+                <div class="toolbar-actions">
+                  <button id="copy-text-btn" class="btn btn-sm" type="button" disabled>Copy text</button>
+                  <button id="download-text-btn" class="btn btn-sm" type="button" disabled>Download .txt</button>
+                </div>
+              </div>
+              <div id="text-notice" class="panel-notice" hidden></div>
+              <pre id="text-output" class="code-view"></pre>
+            </div>
+
+            <div
+              id="panel-diagnostics"
+              class="tab-panel"
+              role="tabpanel"
+              aria-labelledby="tab-diagnostics"
+              hidden
+            >
+              <div class="panel-toolbar">
+                <span id="diag-schema-note" class="toolbar-note">
+                  Structured diagnostics from reportJson(bytes) (schema_version: 1)
+                </span>
+                <div class="toolbar-actions">
+                  <button id="copy-json-btn" class="btn btn-sm" type="button" disabled>Copy JSON</button>
+                  <button id="download-json-btn" class="btn btn-sm" type="button" disabled>Download .json</button>
+                </div>
+              </div>
+              <div class="diagnostics-body">
+                <section class="diag-section">
+                  <h3 id="diag-summary-title">Summary &amp; Counts</h3>
+                  <div id="diag-badges" class="badge-row"></div>
+                  <div id="diag-stats" class="stat-grid"></div>
+                </section>
+
+                <section class="diag-section">
+                  <h3 id="diag-warnings-title">Warnings</h3>
+                  <div id="diag-warnings" class="warning-list"></div>
+                </section>
+
+                <section class="diag-section">
+                  <h3 id="diag-metadata-title">Metadata (core_properties)</h3>
+                  <div id="diag-metadata" class="meta-table-wrap"></div>
+                </section>
+
+                <section class="diag-section">
+                  <h3 id="diag-features-title">Observed Features</h3>
+                  <div id="diag-features" class="feature-list"></div>
+                </section>
+
+                <section class="diag-section">
+                  <details id="raw-json-details" class="raw-json-details">
+                    <summary id="diag-raw-json-summary">Raw reportJson output</summary>
+                    <pre id="json-output" class="code-view code-view-compact"></pre>
+                  </details>
+                </section>
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <script type="module" src="./src/main.mjs"></script>
+  </body>
+</html>

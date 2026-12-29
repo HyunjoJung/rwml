@@ -293,6 +293,30 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(attempts, bound)
         self.assertGreaterEqual(attempts * interval, 240)
 
+    def test_viewer_pages_workflow_passes_and_rejects_mutations(self) -> None:
+        viewer_text = (WORKFLOWS / "viewer-pages.yml").read_text(encoding="utf-8")
+        self.assertEqual(
+            self.policy.audit_viewer_pages_workflow(
+                Path("viewer-pages.yml"), viewer_text
+            ),
+            [],
+        )
+        for old, new in (
+            ("      name: github-pages\n", "      name: other\n"),
+            ("      id-token: write\n", "      contents: write\n"),
+            ("    permissions:\n      contents: read\n", "    permissions:\n      contents: read\n      pages: write\n"),
+            ("npm --prefix viewer run test:browser", "true"),
+            ("if: always()", "if: success()"),
+        ):
+            with self.subTest(viewer_mutation=old):
+                mutated = viewer_text.replace(old, new, 1)
+                self.assertNotEqual(mutated, viewer_text)
+                self.assertTrue(
+                    self.policy.audit_viewer_pages_workflow(
+                        Path("viewer-pages.yml"), mutated
+                    )
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

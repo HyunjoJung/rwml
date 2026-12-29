@@ -1,6 +1,8 @@
 /target
 /local
 /bindings/wasm/target
+/viewer/dist
+/viewer/node_modules
 fuzz/target
 __pycache__/
 .pytest_cache/
