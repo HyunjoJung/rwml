@@ -31,7 +31,7 @@ class FuzzSeedTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.seeds = _load()
 
-    def test_manifest_covers_all_five_targets_and_formats(self) -> None:
+    def test_manifest_covers_all_six_targets_and_formats(self) -> None:
         _, records = self.seeds.load_manifest(MANIFEST, ROOT)
         by_target = {
             record["target"]: {seed["name"] for seed in record["seeds"]}
@@ -39,10 +39,17 @@ class FuzzSeedTests(unittest.TestCase):
         }
 
         self.assertEqual(
-            set(by_target), {"parse", "author", "edit", "field", "render"}
+            set(by_target), {"parse", "author", "edit", "field", "render", "rtf"}
         )
         self.assertTrue(
-            {"floating_text_bearing.doc", "nested_tables.doc", "kitchen_sink.docx", "truncated-zip.bin"}
+            {
+                "floating_text_bearing.doc",
+                "nested_tables.doc",
+                "kitchen_sink.docx",
+                "korean-cp949.rtf",
+                "rich-features.rtf",
+                "truncated-zip.bin",
+            }
             <= by_target["parse"]
         )
         self.assertIn("bounded-authoring.bin", by_target["author"])
@@ -51,8 +58,18 @@ class FuzzSeedTests(unittest.TestCase):
             {"field-expression.bin", "fields.docx"} <= by_target["field"]
         )
         self.assertTrue(
-            {"kitchen_sink.docx", "rtl-table.docx", "two-columns.docx"}
+            {
+                "kitchen_sink.docx",
+                "rtl-table.docx",
+                "two-columns.docx",
+                "korean-cp949.rtf",
+                "rich-features.rtf",
+            }
             <= by_target["render"]
+        )
+        self.assertTrue(
+            {"korean-cp949.rtf", "rich-features.rtf", "hostile-edges.rtf"}
+            <= by_target["rtf"]
         )
 
     def test_materialization_report_and_files_are_deterministic(self) -> None:

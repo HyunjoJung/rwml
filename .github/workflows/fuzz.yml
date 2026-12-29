@@ -83,6 +83,12 @@ jobs:
         run: |
           set -o pipefail
           cargo +"$FUZZ_NIGHTLY_VERSION" fuzz run render target/fuzz-seeds/render -- -seed=1 -max_total_time="$FUZZ_SECONDS" -timeout=10 -rss_limit_mb=2048 2>&1 | tee target/fuzz-render.log
+      - name: Fuzz the RTF reader
+        if: ${{ always() && steps.replay.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo +"$FUZZ_NIGHTLY_VERSION" fuzz run rtf target/fuzz-seeds/rtf -- -seed=1 -max_total_time="$FUZZ_SECONDS" -timeout=10 -rss_limit_mb=2048 2>&1 | tee target/fuzz-rtf.log
       - name: Upload fuzz diagnostics and crash artifacts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

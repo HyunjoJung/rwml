@@ -3,18 +3,20 @@
 //! Built directly into `rwml`'s core without external RTF crates or extra
 //! dependencies. Detects both `.rtf` files and `.doc`-named RTF files by their
 //! leading `{\rtf` magic bytes and enforces explicit stack depth, table cell,
-//! and incremental text budgets.
+//! media byte, picture count, and incremental text budgets.
 
 mod encoding;
 mod lexer;
+mod pict;
 
 use std::collections::HashMap;
 
+use crate::annotation::hyperlink_field_url;
 use crate::error::{Error, Result};
 use crate::limits::{DocumentLimits, TextBudget};
 use crate::model::{
-    Align, Block, Cell, CharProps, Color, DocMeta, DocModel, DocSetup, ParaProps, Paragraph, Row,
-    Run, Stats, Table, VCell, VertAlign,
+    normalize_field_instruction, Align, Block, Cell, CharProps, Color, DocMeta, DocModel, DocSetup,
+    FieldRole, Image, ListInfo, ParaProps, Paragraph, Row, Run, Stats, Table, VCell, VertAlign,
 };
 use crate::report::{ContentWarning, FeatureInventory};
 use crate::symbols::SymbolFont;
@@ -25,6 +27,7 @@ use self::encoding::{
     color_to_highlight_name, FontDef, RtfEncoding, StreamDecoder, MAX_TABLE_ENTRIES,
 };
 use self::lexer::{Lexer, Token};
+use self::pict::{PictBuilder, PictOutcome, MAX_PICTURES};
 
 /// Maximum `{ ... }` group nesting depth (mirrors DOCX `XML_MAX_DEPTH = 512`).
 const MAX_GROUP_DEPTH: usize = 512;
@@ -58,6 +61,15 @@ const STRUCTURAL_BLOCK_RAW_BYTES: usize = 32;
 /// Maximum bytes retained for a single font family name in `\fonttbl`.
 const MAX_FONT_NAME_BYTES: usize = 512;
 
+/// Maximum bytes retained for a single `\fldinst` instruction buffer.
+const MAX_FIELD_INST_BYTES: usize = 8_192;
+
+/// Maximum bytes retained for a single `{\listtext ...}` / `{\pntext ...}` label.
+const MAX_LIST_LABEL_BYTES: usize = 128;
+
+/// Maximum levels tracked per `\list` definition in `\listtable` (RTF spec max is 9).
+const MAX_LIST_LEVELS: usize = 9;
+
 /// Parsed read-only state for an opened RTF document.
 #[derive(Debug)]
 pub(crate) struct RtfState {
@@ -67,9 +79,9 @@ pub(crate) struct RtfState {
     pub(crate) text: String,
     /// Core document properties extracted from `\info`.
     pub(crate) core_properties: CoreProperties,
-    /// Observed format features (e.g. OLE objects).
+    /// Observed format features (OLE objects, metafiles, footnotes, shapes, nested tables).
     pub(crate) features: FeatureInventory,
-    /// Content loss warnings (e.g. truncated `\binN`, omitted `\pict` groups).
+    /// Content loss warnings (truncated `\binN`, omitted pictures, unsupported constructs).
     pub(crate) content_warnings: Vec<ContentWarning>,
 }
 
@@ -127,6 +139,18 @@ enum Destination {
     ColorTable,
     Info,
     InfoField(InfoFieldKind),
+    ShpPict,
+    NonShpPict,
+    Pict,
+    Field,
+    FieldInst,
+    ListTable,
+    ListEntry,
+    ListLevel,
+    ListOverrideTable,
+    ListOverride,
+    ListText,
+    Pn,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +159,7 @@ struct GroupState {
     group_just_started: bool,
     ignorable_pending: bool,
     char_props: CharProps,
+    field_role: FieldRole,
     font_id: Option<i32>,
     uc: u8,
     ansi_skip: u8,
@@ -147,6 +172,7 @@ impl GroupState {
             group_just_started: false,
             ignorable_pending: false,
             char_props: CharProps::default(),
+            field_role: FieldRole::None,
             font_id: None,
             uc: 1,
             ansi_skip: 0,
@@ -154,15 +180,20 @@ impl GroupState {
     }
 
     fn child(&self) -> Self {
+        let dest = match self.dest {
+            Destination::FontTable => Destination::FontEntry,
+            Destination::Pict
+            | Destination::ListLevel
+            | Destination::ListOverride
+            | Destination::Pn => Destination::Skip,
+            other => other,
+        };
         Self {
-            dest: if self.dest == Destination::FontTable {
-                Destination::FontEntry
-            } else {
-                self.dest
-            },
+            dest,
             group_just_started: true,
             ignorable_pending: false,
             char_props: self.char_props.clone(),
+            field_role: self.field_role.clone(),
             font_id: self.font_id,
             uc: self.uc,
             ansi_skip: 0,
@@ -204,6 +235,52 @@ impl ColorBuilder {
     }
 }
 
+#[derive(Debug, Default)]
+struct ListEntryBuilder {
+    id: Option<i32>,
+    levels: Vec<bool>,
+}
+
+impl ListEntryBuilder {
+    fn reset(&mut self) {
+        self.id = None;
+        self.levels.clear();
+    }
+}
+
+#[derive(Debug, Default)]
+struct ListOverrideBuilder {
+    ls: Option<i32>,
+    list_id: Option<i32>,
+}
+
+impl ListOverrideBuilder {
+    fn reset(&mut self) {
+        self.ls = None;
+        self.list_id = None;
+    }
+}
+
+#[derive(Debug, Default)]
+struct PnBuilder {
+    ordered: Option<bool>,
+    level: u8,
+}
+
+impl PnBuilder {
+    fn reset(&mut self) {
+        self.ordered = None;
+        self.level = 0;
+    }
+}
+
+#[derive(Debug)]
+struct FieldContext {
+    group_depth: usize,
+    inst_buf: String,
+    saw_inst: bool,
+}
+
 #[derive(Debug, Clone)]
 struct CellDef {
     right_twips: i32,
@@ -222,6 +299,11 @@ struct RowDef {
 
 struct Parser {
     budget: TextBudget,
+    skip_image_bytes: bool,
+    max_total_media_bytes: u64,
+    media_bytes_used: u64,
+    media_budget_exhausted: bool,
+    picture_count: usize,
 
     stack: Vec<GroupState>,
     default_codepage: u16,
@@ -229,10 +311,21 @@ struct Parser {
     default_font_id: Option<i32>,
     font_table: HashMap<i32, FontDef>,
     color_table: Vec<Option<Color>>,
+    list_table: HashMap<i32, Vec<bool>>,
+    list_overrides: HashMap<i32, i32>,
 
     font_builder: FontBuilder,
     color_builder: ColorBuilder,
+    list_builder: ListEntryBuilder,
+    list_level_nfc: Option<i32>,
+    list_override_builder: ListOverrideBuilder,
+    pn_builder: PnBuilder,
+    pict_builder: Option<PictBuilder>,
+    field_stack: Vec<FieldContext>,
+
     info_buf: String,
+    list_text_buf: String,
+    pending_list_label: String,
     core_properties: CoreProperties,
 
     pending_bytes: Vec<u8>,
@@ -242,13 +335,15 @@ struct Parser {
 
     // Paragraph state (paragraph-scoped, reset by `\pard`).
     para_props: ParaProps,
+    para_ls: Option<i32>,
+    para_ilvl: u8,
     raw_sl: Option<i32>,
     sl_mult: bool,
     in_table: bool,
     current_runs: Vec<Run>,
     para_touched: bool,
 
-    // Table state (flat 1-level tables in PR 1).
+    // Table state (flat 1-level tables in Phase 1).
     row_def: RowDef,
     current_cell_blocks: Vec<Block>,
     current_row_cells: Vec<Cell>,
@@ -261,27 +356,49 @@ struct Parser {
     truncated_recorded: bool,
     omitted_pictures: usize,
     saw_shppict: bool,
+    shppict_emitted: bool,
+    warned_footnote: bool,
+    warned_header_footer: bool,
+    warned_nested_table: bool,
+    warned_shape: bool,
 }
 
 impl Parser {
     fn new(limits: &DocumentLimits) -> Self {
         Self {
             budget: TextBudget::new(limits.max_text_bytes),
+            skip_image_bytes: limits.skip_image_bytes,
+            max_total_media_bytes: limits.max_total_media_bytes,
+            media_bytes_used: 0,
+            media_budget_exhausted: false,
+            picture_count: 0,
             stack: Vec::new(),
             default_codepage: 1252,
             default_encoding: RtfEncoding::default(),
             default_font_id: None,
             font_table: HashMap::new(),
             color_table: Vec::new(),
+            list_table: HashMap::new(),
+            list_overrides: HashMap::new(),
             font_builder: FontBuilder::default(),
             color_builder: ColorBuilder::default(),
+            list_builder: ListEntryBuilder::default(),
+            list_level_nfc: None,
+            list_override_builder: ListOverrideBuilder::default(),
+            pn_builder: PnBuilder::default(),
+            pict_builder: None,
+            field_stack: Vec::new(),
             info_buf: String::new(),
+            list_text_buf: String::new(),
+            pending_list_label: String::new(),
             core_properties: CoreProperties::default(),
             pending_bytes: Vec::new(),
             stream_decoder: None,
             decode_scratch: String::new(),
             pending_high_surrogate: None,
             para_props: ParaProps::default(),
+            para_ls: None,
+            para_ilvl: 0,
             raw_sl: None,
             sl_mult: false,
             in_table: false,
@@ -298,6 +415,11 @@ impl Parser {
             truncated_recorded: false,
             omitted_pictures: 0,
             saw_shppict: false,
+            shppict_emitted: false,
+            warned_footnote: false,
+            warned_header_footer: false,
+            warned_nested_table: false,
+            warned_shape: false,
         }
     }
 
@@ -338,13 +460,13 @@ impl Parser {
                     self.flush_pending_bytes()?;
                     self.flush_dangling_surrogate()?;
                     if let Some(popped) = self.stack.pop() {
-                        self.on_group_exit(popped);
+                        self.on_group_exit(popped)?;
                     }
                     if self.stack.is_empty() {
                         root_closed = true;
                     }
                 }
-                Token::Binary { truncated_at, .. } => {
+                Token::Binary { data, truncated_at } => {
                     self.flush_pending_bytes()?;
                     self.flush_dangling_surrogate()?;
                     if let Some(offset) = truncated_at {
@@ -354,6 +476,19 @@ impl Parser {
                                 part: "rtf".into(),
                                 byte_offset: offset,
                             });
+                        }
+                    }
+                    if self.current_dest() == Destination::Pict {
+                        let remaining = self
+                            .max_total_media_bytes
+                            .saturating_sub(self.media_bytes_used);
+                        if let Some(builder) = self.pict_builder.as_mut() {
+                            builder.push_binary(
+                                data,
+                                self.skip_image_bytes,
+                                self.media_budget_exhausted,
+                                remaining,
+                            );
                         }
                     }
                     if let Some(top) = self.stack.last_mut() {
@@ -379,7 +514,7 @@ impl Parser {
         self.flush_pending_bytes()?;
         self.flush_dangling_surrogate()?;
         while let Some(popped) = self.stack.pop() {
-            self.on_group_exit(popped);
+            self.on_group_exit(popped)?;
         }
         Ok(())
     }
@@ -468,7 +603,16 @@ impl Parser {
         (self.default_encoding, None)
     }
 
-    fn on_group_exit(&mut self, popped: GroupState) {
+    fn on_group_exit(&mut self, popped: GroupState) -> Result<()> {
+        let exited_depth = self.stack.len() + 1;
+        while let Some(top_field) = self.field_stack.last() {
+            if top_field.group_depth >= exited_depth {
+                self.field_stack.pop();
+            } else {
+                break;
+            }
+        }
+
         match popped.dest {
             Destination::FontEntry => {
                 if self.current_dest() == Destination::FontTable {
@@ -493,8 +637,150 @@ impl Parser {
                     }
                 }
             }
-            Destination::Body | Destination::Skip | Destination::FontTable | Destination::Info => {}
+            Destination::Pict => {
+                if let Some(builder) = self.pict_builder.take() {
+                    let outcome = builder.finish(self.skip_image_bytes);
+                    self.commit_pict_outcome(outcome)?;
+                }
+            }
+            Destination::ShpPict => {
+                if self.current_dest() == Destination::Body {
+                    self.saw_shppict = self.shppict_emitted;
+                    self.shppict_emitted = false;
+                }
+            }
+            Destination::ListLevel => {
+                if self.current_dest() == Destination::ListEntry
+                    && self.list_builder.levels.len() < MAX_LIST_LEVELS
+                {
+                    let ordered = !matches!(self.list_level_nfc, Some(23) | Some(255));
+                    self.list_builder.levels.push(ordered);
+                }
+                self.list_level_nfc = None;
+            }
+            Destination::ListEntry => {
+                if self.current_dest() == Destination::ListTable {
+                    if let Some(id) = self.list_builder.id {
+                        if self.list_table.len() < MAX_TABLE_ENTRIES
+                            || self.list_table.contains_key(&id)
+                        {
+                            let levels = std::mem::take(&mut self.list_builder.levels);
+                            self.list_table.insert(id, levels);
+                        }
+                    }
+                    self.list_builder.reset();
+                }
+            }
+            Destination::ListOverride => {
+                if self.current_dest() == Destination::ListOverrideTable {
+                    if let (Some(ls), Some(list_id)) = (
+                        self.list_override_builder.ls,
+                        self.list_override_builder.list_id,
+                    ) {
+                        if self.list_overrides.len() < MAX_TABLE_ENTRIES
+                            || self.list_overrides.contains_key(&ls)
+                        {
+                            self.list_overrides.insert(ls, list_id);
+                        }
+                    }
+                    self.list_override_builder.reset();
+                }
+            }
+            Destination::ListText => {
+                let label = self.list_text_buf.trim().to_string();
+                self.list_text_buf.clear();
+                if let Some(list) = self.para_props.list.as_mut() {
+                    if !label.is_empty() {
+                        list.label = label;
+                    }
+                } else {
+                    self.pending_list_label = label;
+                }
+            }
+            Destination::Pn => {
+                if let Some(ordered) = self.pn_builder.ordered {
+                    if self.para_props.list.is_none() {
+                        let label = std::mem::take(&mut self.pending_list_label);
+                        self.para_props.list = Some(ListInfo {
+                            level: self.pn_builder.level,
+                            ordered,
+                            label,
+                        });
+                    }
+                }
+                self.pn_builder.reset();
+            }
+            Destination::Body
+            | Destination::Skip
+            | Destination::FontTable
+            | Destination::Info
+            | Destination::NonShpPict
+            | Destination::Field
+            | Destination::FieldInst
+            | Destination::ListTable
+            | Destination::ListOverrideTable => {}
         }
+        Ok(())
+    }
+
+    fn commit_pict_outcome(&mut self, outcome: PictOutcome) -> Result<()> {
+        let in_shppict = self.current_dest() == Destination::ShpPict;
+        match outcome {
+            PictOutcome::Extracted { image, byte_len } => {
+                self.media_bytes_used = self.media_bytes_used.saturating_add(byte_len);
+                if in_shppict {
+                    self.shppict_emitted = true;
+                }
+                self.emit_image(image)?;
+            }
+            PictOutcome::PlaceholderRaster(image) => {
+                if in_shppict {
+                    self.shppict_emitted = true;
+                }
+                self.emit_image(image)?;
+            }
+            PictOutcome::OmittedRaster(image) => {
+                self.media_budget_exhausted = true;
+                self.omitted_pictures = self.omitted_pictures.saturating_add(1);
+                if in_shppict {
+                    self.shppict_emitted = true;
+                }
+                self.emit_image(image)?;
+            }
+            PictOutcome::UnsupportedMetafile(image) => {
+                self.features.unsupported_metafiles =
+                    self.features.unsupported_metafiles.saturating_add(1);
+                if in_shppict {
+                    self.shppict_emitted = true;
+                }
+                self.emit_image(image)?;
+            }
+            PictOutcome::OmittedOther => {
+                self.omitted_pictures = self.omitted_pictures.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_image(&mut self, image: Image) -> Result<()> {
+        if !self.budget.charge_raw_bytes(STRUCTURAL_BLOCK_RAW_BYTES) {
+            return self.budget.ensure_within_rtf_limit();
+        }
+        if !self.in_table {
+            self.flush_table()?;
+        }
+        self.para_touched = true;
+        let field = self
+            .stack
+            .last()
+            .map(|top| top.field_role.clone())
+            .unwrap_or(FieldRole::None);
+        self.current_runs.push(Run {
+            image: Some(image),
+            field,
+            ..Run::default()
+        });
+        Ok(())
     }
 
     fn handle_control_symbol(&mut self, sym: u8) -> Result<()> {
@@ -523,6 +809,16 @@ impl Parser {
 
         if dest == Destination::Body {
             self.saw_shppict = false;
+        }
+
+        if !matches!(
+            dest,
+            Destination::Body
+                | Destination::InfoField(_)
+                | Destination::FieldInst
+                | Destination::ListText
+        ) {
+            return Ok(());
         }
 
         match sym {
@@ -583,43 +879,33 @@ impl Parser {
             state
         });
 
-        // Handle `\*` ignorable destinations first.
+        // Handle `\*` ignorable destinations first, preserving known ones we model.
         if ignorable {
-            if dest == Destination::Body {
-                if word == b"shppict" {
-                    self.omitted_pictures = self.omitted_pictures.saturating_add(1);
-                    self.saw_shppict = true;
-                } else {
-                    self.saw_shppict = false;
-                }
-            }
-            if let Some(top) = self.stack.last_mut() {
-                top.dest = Destination::Skip;
-            }
-            return Ok(());
+            return self.handle_ignorable_destination(dest, word);
         }
 
         // Handle group-opening destination switches.
         if just_started {
-            if let Some(new_dest) = self.classify_destination(dest, word) {
+            if let Some(new_dest) = self.classify_destination(dest, word)? {
                 self.flush_pending_bytes()?;
                 self.flush_dangling_surrogate()?;
                 if let Some(top) = self.stack.last_mut() {
                     top.dest = new_dest;
                 }
-                match new_dest {
-                    Destination::FontTable => self.font_builder.reset(),
-                    Destination::ColorTable => self.color_builder.reset(),
-                    Destination::InfoField(_) => self.info_buf.clear(),
-                    _ => {}
-                }
+                self.on_destination_enter(new_dest);
                 return Ok(());
             }
         }
 
         // Dispatch by current destination.
         match dest {
-            Destination::Skip => Ok(()),
+            Destination::Skip | Destination::ShpPict | Destination::NonShpPict => Ok(()),
+            Destination::Pict => {
+                if let Some(builder) = self.pict_builder.as_mut() {
+                    builder.handle_control_word(word, param);
+                }
+                Ok(())
+            }
             Destination::FontTable | Destination::FontEntry => {
                 self.handle_font_table_word(word, param);
                 Ok(())
@@ -628,14 +914,184 @@ impl Parser {
                 self.handle_color_table_word(word, param);
                 Ok(())
             }
-            Destination::Info => Ok(()),
-            Destination::InfoField(_) => self.handle_text_escape_word(word, param),
+            Destination::ListTable | Destination::ListOverrideTable => Ok(()),
+            Destination::ListEntry => {
+                if word == b"listid" {
+                    self.list_builder.id = param;
+                }
+                Ok(())
+            }
+            Destination::ListLevel => {
+                if matches!(word, b"levelnfc" | b"levelnfcn") {
+                    self.list_level_nfc = param;
+                }
+                Ok(())
+            }
+            Destination::ListOverride => {
+                match word {
+                    b"ls" => self.list_override_builder.ls = param,
+                    b"listid" => self.list_override_builder.list_id = param,
+                    _ => {}
+                }
+                Ok(())
+            }
+            Destination::Pn => {
+                self.handle_pn_word(word, param);
+                Ok(())
+            }
+            Destination::Info | Destination::Field => Ok(()),
+            Destination::InfoField(_) | Destination::FieldInst => {
+                self.handle_text_escape_word(word, param)
+            }
+            Destination::ListText => self.handle_list_text_word(word, param),
             Destination::Body => self.handle_body_word(word, param),
         }
     }
 
-    fn classify_destination(&mut self, parent: Destination, word: &[u8]) -> Option<Destination> {
-        match parent {
+    fn handle_ignorable_destination(&mut self, dest: Destination, word: &[u8]) -> Result<()> {
+        match dest {
+            Destination::Body => match word {
+                b"shppict" => {
+                    self.flush_pending_bytes()?;
+                    self.flush_dangling_surrogate()?;
+                    self.shppict_emitted = false;
+                    if let Some(top) = self.stack.last_mut() {
+                        top.dest = Destination::ShpPict;
+                    }
+                    return Ok(());
+                }
+                b"nonshppict" => {
+                    self.flush_pending_bytes()?;
+                    self.flush_dangling_surrogate()?;
+                    let target = if self.saw_shppict {
+                        self.saw_shppict = false;
+                        Destination::Skip
+                    } else {
+                        Destination::NonShpPict
+                    };
+                    if let Some(top) = self.stack.last_mut() {
+                        top.dest = target;
+                    }
+                    return Ok(());
+                }
+                b"listtable" => {
+                    self.saw_shppict = false;
+                    if let Some(top) = self.stack.last_mut() {
+                        top.dest = Destination::ListTable;
+                    }
+                    return Ok(());
+                }
+                b"listoverridetable" => {
+                    self.saw_shppict = false;
+                    if let Some(top) = self.stack.last_mut() {
+                        top.dest = Destination::ListOverrideTable;
+                    }
+                    return Ok(());
+                }
+                b"listtext" | b"pntext" => {
+                    self.saw_shppict = false;
+                    self.list_text_buf.clear();
+                    if let Some(top) = self.stack.last_mut() {
+                        top.dest = Destination::ListText;
+                    }
+                    return Ok(());
+                }
+                b"pn" => {
+                    self.saw_shppict = false;
+                    self.pn_builder.reset();
+                    if let Some(top) = self.stack.last_mut() {
+                        top.dest = Destination::Pn;
+                    }
+                    return Ok(());
+                }
+                b"nesttableprops" => {
+                    self.saw_shppict = false;
+                    self.warn_nested_table();
+                }
+                b"footnote" => {
+                    self.saw_shppict = false;
+                    self.record_unsupported_footnote();
+                }
+                b"shp" | b"shpinst" => {
+                    self.saw_shppict = false;
+                    self.record_unsupported_shape();
+                }
+                b"object" => {
+                    self.saw_shppict = false;
+                    self.features.ole_objects = self.features.ole_objects.saturating_add(1);
+                }
+                _ if is_header_or_footer(word) => {
+                    self.saw_shppict = false;
+                    self.warn_header_footer();
+                }
+                _ => {
+                    self.saw_shppict = false;
+                }
+            },
+            Destination::Field if word == b"fldinst" => {
+                if let Some(ctx) = self.field_stack.last_mut() {
+                    ctx.inst_buf.clear();
+                    ctx.saw_inst = true;
+                }
+                if let Some(top) = self.stack.last_mut() {
+                    top.dest = Destination::FieldInst;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        if let Some(top) = self.stack.last_mut() {
+            top.dest = Destination::Skip;
+        }
+        Ok(())
+    }
+
+    fn on_destination_enter(&mut self, dest: Destination) {
+        match dest {
+            Destination::FontTable => self.font_builder.reset(),
+            Destination::ColorTable => self.color_builder.reset(),
+            Destination::InfoField(_) => self.info_buf.clear(),
+            Destination::ShpPict => self.shppict_emitted = false,
+            Destination::ListEntry => self.list_builder.reset(),
+            Destination::ListLevel => self.list_level_nfc = None,
+            Destination::ListOverride => self.list_override_builder.reset(),
+            Destination::ListText => self.list_text_buf.clear(),
+            Destination::Pn => self.pn_builder.reset(),
+            Destination::Field => {
+                self.field_stack.push(FieldContext {
+                    group_depth: self.stack.len(),
+                    inst_buf: String::new(),
+                    saw_inst: false,
+                });
+            }
+            Destination::FieldInst => {
+                if let Some(ctx) = self.field_stack.last_mut() {
+                    ctx.inst_buf.clear();
+                    ctx.saw_inst = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn enter_pict(&mut self) -> Result<Destination> {
+        if self.picture_count >= MAX_PICTURES {
+            return Err(Error::Rtf(format!(
+                "RTF document exceeds {MAX_PICTURES} pictures"
+            )));
+        }
+        self.picture_count = self.picture_count.saturating_add(1);
+        self.pict_builder = Some(PictBuilder::new());
+        Ok(Destination::Pict)
+    }
+
+    fn classify_destination(
+        &mut self,
+        parent: Destination,
+        word: &[u8],
+    ) -> Result<Option<Destination>> {
+        let next = match parent {
             Destination::Info => match word {
                 b"title" => Some(Destination::InfoField(InfoFieldKind::Title)),
                 b"subject" => Some(Destination::InfoField(InfoFieldKind::Subject)),
@@ -651,6 +1107,40 @@ impl Parser {
                     None
                 }
             }
+            Destination::ShpPict | Destination::NonShpPict => match word {
+                b"pict" => Some(self.enter_pict()?),
+                _ if is_skip_destination(word) => Some(Destination::Skip),
+                _ => None,
+            },
+            Destination::Field => match word {
+                b"fldinst" => Some(Destination::FieldInst),
+                b"fldrslt" => {
+                    let role = self
+                        .field_stack
+                        .last()
+                        .map(|ctx| resolve_field_role(&ctx.inst_buf, ctx.saw_inst))
+                        .unwrap_or(FieldRole::None);
+                    if let Some(top) = self.stack.last_mut() {
+                        top.field_role = role;
+                    }
+                    Some(Destination::Body)
+                }
+                _ if is_skip_destination(word) => Some(Destination::Skip),
+                _ => None,
+            },
+            Destination::ListTable => match word {
+                b"list" => Some(Destination::ListEntry),
+                _ => Some(Destination::Skip),
+            },
+            Destination::ListEntry => match word {
+                b"listlevel" => Some(Destination::ListLevel),
+                b"list" => None,
+                _ => Some(Destination::Skip),
+            },
+            Destination::ListOverrideTable => match word {
+                b"listoverride" => Some(Destination::ListOverride),
+                _ => Some(Destination::Skip),
+            },
             Destination::Body => match word {
                 b"fonttbl" => {
                     self.saw_shppict = false;
@@ -664,22 +1154,57 @@ impl Parser {
                     self.saw_shppict = false;
                     Some(Destination::Info)
                 }
+                b"listtable" => {
+                    self.saw_shppict = false;
+                    Some(Destination::ListTable)
+                }
+                b"listoverridetable" => {
+                    self.saw_shppict = false;
+                    Some(Destination::ListOverrideTable)
+                }
+                b"listtext" | b"pntext" => {
+                    self.saw_shppict = false;
+                    Some(Destination::ListText)
+                }
+                b"pn" => {
+                    self.saw_shppict = false;
+                    Some(Destination::Pn)
+                }
+                b"field" => {
+                    self.saw_shppict = false;
+                    Some(Destination::Field)
+                }
                 b"pict" => {
                     self.saw_shppict = false;
-                    self.omitted_pictures = self.omitted_pictures.saturating_add(1);
-                    Some(Destination::Skip)
+                    Some(self.enter_pict()?)
                 }
+                b"shppict" => Some(Destination::ShpPict),
                 b"nonshppict" => {
                     if self.saw_shppict {
                         self.saw_shppict = false;
+                        Some(Destination::Skip)
                     } else {
-                        self.omitted_pictures = self.omitted_pictures.saturating_add(1);
+                        Some(Destination::NonShpPict)
                     }
+                }
+                b"footnote" => {
+                    self.saw_shppict = false;
+                    self.record_unsupported_footnote();
                     Some(Destination::Skip)
                 }
-                b"shppict" => {
-                    self.omitted_pictures = self.omitted_pictures.saturating_add(1);
-                    self.saw_shppict = true;
+                b"shp" | b"shpinst" => {
+                    self.saw_shppict = false;
+                    self.record_unsupported_shape();
+                    Some(Destination::Skip)
+                }
+                b"nesttableprops" => {
+                    self.saw_shppict = false;
+                    self.warn_nested_table();
+                    Some(Destination::Skip)
+                }
+                _ if is_header_or_footer(word) => {
+                    self.saw_shppict = false;
+                    self.warn_header_footer();
                     Some(Destination::Skip)
                 }
                 _ if is_skip_destination(word) => {
@@ -688,7 +1213,58 @@ impl Parser {
                 }
                 _ => None,
             },
-            Destination::ColorTable | Destination::InfoField(_) | Destination::Skip => None,
+            Destination::ColorTable
+            | Destination::InfoField(_)
+            | Destination::Pict
+            | Destination::FieldInst
+            | Destination::ListLevel
+            | Destination::ListOverride
+            | Destination::ListText
+            | Destination::Pn
+            | Destination::Skip => None,
+        };
+        Ok(next)
+    }
+
+    fn record_unsupported_footnote(&mut self) {
+        self.features.footnotes = self.features.footnotes.saturating_add(1);
+        if !self.warned_footnote {
+            self.warned_footnote = true;
+            self.content_warnings.push(ContentWarning::UnreadablePart {
+                part: "rtf:footnote".into(),
+                reason: "RTF footnotes are not modeled yet".into(),
+            });
+        }
+    }
+
+    fn warn_header_footer(&mut self) {
+        if !self.warned_header_footer {
+            self.warned_header_footer = true;
+            self.content_warnings.push(ContentWarning::UnreadablePart {
+                part: "rtf:header_footer".into(),
+                reason: "RTF headers and footers are not modeled yet".into(),
+            });
+        }
+    }
+
+    fn warn_nested_table(&mut self) {
+        if !self.warned_nested_table {
+            self.warned_nested_table = true;
+            self.content_warnings.push(ContentWarning::UnreadablePart {
+                part: "rtf:nested_table".into(),
+                reason: "RTF nested tables are not modeled yet".into(),
+            });
+        }
+    }
+
+    fn record_unsupported_shape(&mut self) {
+        self.features.floating_shapes = self.features.floating_shapes.saturating_add(1);
+        if !self.warned_shape {
+            self.warned_shape = true;
+            self.content_warnings.push(ContentWarning::UnreadablePart {
+                part: "rtf:shape".into(),
+                reason: "RTF drawing shapes are not modeled yet".into(),
+            });
         }
     }
 
@@ -779,6 +1355,55 @@ impl Parser {
             self.color_table.push(entry);
         }
         self.color_builder.reset();
+    }
+
+    fn handle_pn_word(&mut self, word: &[u8], param: Option<i32>) {
+        match word {
+            b"pnlvlblt" => {
+                self.pn_builder.ordered = Some(false);
+                self.pn_builder.level = 0;
+            }
+            b"pnlvlbody" | b"pndec" | b"pnlcltr" | b"pnucltr" | b"pnlcrm" | b"pnucrm" => {
+                self.pn_builder.ordered = Some(true);
+            }
+            b"pnlvl" => {
+                self.pn_builder.ordered = Some(true);
+                if let Some(level) = param {
+                    if (1..=9).contains(&level) {
+                        self.pn_builder.level = (level - 1) as u8;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_list_text_word(&mut self, word: &[u8], param: Option<i32>) -> Result<()> {
+        self.flush_pending_bytes()?;
+        if !matches!(word, b"u" | b"uc") {
+            self.flush_dangling_surrogate()?;
+        }
+        match word {
+            b"f" => {
+                if let Some(top) = self.stack.last_mut() {
+                    top.font_id = param;
+                }
+                Ok(())
+            }
+            b"plain" => {
+                let default_font_id = self
+                    .default_font_id
+                    .or_else(|| self.font_table.contains_key(&0).then_some(0));
+                if let Some(top) = self.stack.last_mut() {
+                    top.font_id = default_font_id;
+                }
+                Ok(())
+            }
+            // Ignore `\pard` inside `{\listtext\pard\plain ...}` so it never
+            // resets the enclosing paragraph's properties.
+            b"pard" => Ok(()),
+            _ => self.handle_text_escape_word(word, param),
+        }
     }
 
     fn handle_text_escape_word(&mut self, word: &[u8], param: Option<i32>) -> Result<()> {
@@ -1034,9 +1659,31 @@ impl Parser {
                     self.finish_paragraph()?;
                 }
                 self.para_props = ParaProps::default();
+                self.para_ls = None;
+                self.para_ilvl = 0;
+                self.pending_list_label.clear();
                 self.raw_sl = None;
                 self.sl_mult = false;
                 self.in_table = false;
+            }
+            b"ls" => {
+                let ls = param.unwrap_or(0);
+                if ls > 0 {
+                    self.para_ls = Some(ls);
+                    self.refresh_para_list();
+                } else {
+                    self.para_ls = None;
+                    self.para_props.list = None;
+                }
+            }
+            b"ilvl" => {
+                let level = param.unwrap_or(0).clamp(0, 8) as u8;
+                self.para_ilvl = level;
+                if self.para_ls.is_some() {
+                    self.refresh_para_list();
+                } else if let Some(list) = self.para_props.list.as_mut() {
+                    list.level = level;
+                }
             }
             b"ql" => self.para_props.align = Align::Left,
             b"qc" => self.para_props.align = Align::Center,
@@ -1121,15 +1768,67 @@ impl Parser {
             b"row" => {
                 self.finish_row()?;
             }
+            b"itap" if param.unwrap_or(1) >= 2 => {
+                self.warn_nested_table();
+            }
+            b"nestcell" => {
+                self.warn_nested_table();
+                if !self.current_runs.is_empty() || self.para_touched {
+                    self.finish_paragraph()?;
+                }
+            }
+            b"nestrow" => {
+                self.warn_nested_table();
+                self.features.nested_tables = self.features.nested_tables.saturating_add(1);
+                if !self.current_runs.is_empty() || self.para_touched {
+                    self.finish_paragraph()?;
+                }
+            }
             _ => {}
         }
         Ok(())
     }
 
+    fn refresh_para_list(&mut self) {
+        let Some(ls) = self.para_ls else {
+            return;
+        };
+        let ordered = self
+            .list_overrides
+            .get(&ls)
+            .and_then(|list_id| self.list_table.get(list_id))
+            .and_then(|levels| levels.get(usize::from(self.para_ilvl)).copied())
+            .unwrap_or(true);
+        let existing_label = self
+            .para_props
+            .list
+            .as_mut()
+            .map(|l| std::mem::take(&mut l.label))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| std::mem::take(&mut self.pending_list_label));
+        self.para_props.list = Some(ListInfo {
+            level: self.para_ilvl,
+            ordered,
+            label: existing_label,
+        });
+    }
+
     fn handle_hex_byte(&mut self, byte: u8) -> Result<()> {
         let dest = self.current_dest();
         match dest {
-            Destination::Skip | Destination::ColorTable | Destination::Info => return Ok(()),
+            Destination::Skip
+            | Destination::ColorTable
+            | Destination::Info
+            | Destination::ShpPict
+            | Destination::NonShpPict
+            | Destination::Pict
+            | Destination::Field
+            | Destination::ListTable
+            | Destination::ListEntry
+            | Destination::ListLevel
+            | Destination::ListOverrideTable
+            | Destination::ListOverride
+            | Destination::Pn => return Ok(()),
             Destination::FontTable | Destination::FontEntry => {
                 if self.font_builder.active
                     && self.font_builder.name_bytes.len() < MAX_FONT_NAME_BYTES
@@ -1138,7 +1837,10 @@ impl Parser {
                 }
                 return Ok(());
             }
-            Destination::Body | Destination::InfoField(_) => {}
+            Destination::Body
+            | Destination::InfoField(_)
+            | Destination::FieldInst
+            | Destination::ListText => {}
         }
 
         if dest == Destination::Body {
@@ -1162,7 +1864,31 @@ impl Parser {
     fn handle_text_bytes(&mut self, slice: &[u8]) -> Result<()> {
         let dest = self.current_dest();
         match dest {
-            Destination::Skip | Destination::Info => return Ok(()),
+            Destination::Skip
+            | Destination::Info
+            | Destination::ShpPict
+            | Destination::NonShpPict
+            | Destination::Field
+            | Destination::ListTable
+            | Destination::ListEntry
+            | Destination::ListLevel
+            | Destination::ListOverrideTable
+            | Destination::ListOverride
+            | Destination::Pn => return Ok(()),
+            Destination::Pict => {
+                let remaining = self
+                    .max_total_media_bytes
+                    .saturating_sub(self.media_bytes_used);
+                if let Some(builder) = self.pict_builder.as_mut() {
+                    builder.push_hex_text(
+                        slice,
+                        self.skip_image_bytes,
+                        self.media_budget_exhausted,
+                        remaining,
+                    );
+                }
+                return Ok(());
+            }
             Destination::ColorTable => {
                 for &b in slice {
                     if b == b';' {
@@ -1183,7 +1909,10 @@ impl Parser {
                 }
                 return Ok(());
             }
-            Destination::Body | Destination::InfoField(_) => {}
+            Destination::Body
+            | Destination::InfoField(_)
+            | Destination::FieldInst
+            | Destination::ListText => {}
         }
 
         if dest == Destination::Body {
@@ -1349,6 +2078,20 @@ impl Parser {
                 }
                 self.info_buf.push_str(s);
             }
+            Destination::FieldInst => {
+                if !self.budget.charge_str(s) {
+                    return self.budget.ensure_within_rtf_limit();
+                }
+                if let Some(ctx) = self.field_stack.last_mut() {
+                    push_capped_str(&mut ctx.inst_buf, s, MAX_FIELD_INST_BYTES);
+                }
+            }
+            Destination::ListText => {
+                if !self.budget.charge_str(s) {
+                    return self.budget.ensure_within_rtf_limit();
+                }
+                push_capped_str(&mut self.list_text_buf, s, MAX_LIST_LABEL_BYTES);
+            }
             Destination::Body => {
                 if !self.budget.charge_str(s) {
                     return self.budget.ensure_within_rtf_limit();
@@ -1357,11 +2100,11 @@ impl Parser {
                     self.flush_table()?;
                 }
                 self.para_touched = true;
-                let mut props = self
+                let (mut props, field_role) = self
                     .stack
                     .last()
-                    .map(|top| top.char_props.clone())
-                    .unwrap_or_default();
+                    .map(|top| (top.char_props.clone(), top.field_role.clone()))
+                    .unwrap_or_else(|| (CharProps::default(), FieldRole::None));
                 if props.font.is_none() {
                     if let Some(font_id) = self.stack.last().and_then(|top| top.font_id) {
                         if let Some(font) = self.font_table.get(&font_id) {
@@ -1372,7 +2115,7 @@ impl Parser {
                     }
                 }
                 if let Some(last) = self.current_runs.last_mut() {
-                    if last.props == props && last.image.is_none() {
+                    if last.props == props && last.field == field_role && last.image.is_none() {
                         last.text.push_str(s);
                         return Ok(());
                     }
@@ -1380,6 +2123,7 @@ impl Parser {
                 self.current_runs.push(Run {
                     text: s.to_string(),
                     props,
+                    field: field_role,
                     ..Run::default()
                 });
             }
@@ -1393,12 +2137,32 @@ impl Parser {
         if !self.budget.charge_raw_bytes(STRUCTURAL_BLOCK_RAW_BYTES) {
             return self.budget.ensure_within_rtf_limit();
         }
-        let runs = std::mem::take(&mut self.current_runs);
+        let mut runs = std::mem::take(&mut self.current_runs);
         self.para_touched = false;
-        let paragraph = Paragraph {
-            props: self.para_props.clone(),
-            runs,
-        };
+        self.pending_list_label.clear();
+        let props = self.para_props.clone();
+        if let Some(list) = self.para_props.list.as_mut() {
+            list.label.clear();
+        }
+
+        // Promote a standalone image-only body paragraph to `Block::Image`,
+        // matching the `.doc`/`.docx` model convention.
+        if !self.in_table
+            && props.heading_level.is_none()
+            && props.list.is_none()
+            && runs.len() == 1
+            && runs[0].text.is_empty()
+            && runs[0].field == FieldRole::None
+            && runs[0].image.is_some()
+        {
+            if let Some(image) = runs.pop().and_then(|run| run.image) {
+                self.flush_table()?;
+                self.blocks.push(Block::Image(image));
+                return Ok(());
+            }
+        }
+
+        let paragraph = Paragraph { props, runs };
         if self.in_table {
             self.current_cell_blocks.push(Block::Paragraph(paragraph));
         } else {
@@ -1426,10 +2190,13 @@ impl Parser {
         if !self.current_runs.is_empty() || self.para_touched {
             let runs = std::mem::take(&mut self.current_runs);
             self.para_touched = false;
-            self.current_cell_blocks.push(Block::Paragraph(Paragraph {
-                props: self.para_props.clone(),
-                runs,
-            }));
+            self.pending_list_label.clear();
+            let props = self.para_props.clone();
+            if let Some(list) = self.para_props.list.as_mut() {
+                list.label.clear();
+            }
+            self.current_cell_blocks
+                .push(Block::Paragraph(Paragraph { props, runs }));
         }
         if self.current_row_cells.len() >= MAX_ROW_CELLS {
             return Err(Error::Rtf(format!(
@@ -1526,6 +2293,39 @@ impl Parser {
     }
 }
 
+fn push_capped_str(buf: &mut String, s: &str, max_bytes: usize) {
+    if buf.len() >= max_bytes {
+        return;
+    }
+    let remaining = max_bytes - buf.len();
+    if s.len() <= remaining {
+        buf.push_str(s);
+        return;
+    }
+    let mut end = remaining;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    buf.push_str(&s[..end]);
+}
+
+fn resolve_field_role(instruction: &str, saw_inst: bool) -> FieldRole {
+    if !saw_inst {
+        return FieldRole::None;
+    }
+    if let Some(url) = hyperlink_field_url(instruction) {
+        return FieldRole::Hyperlink { url };
+    }
+    let normalized = normalize_field_instruction(instruction);
+    if normalized.is_empty() {
+        FieldRole::Other
+    } else {
+        FieldRole::Simple {
+            instruction: normalized,
+        }
+    }
+}
+
 fn non_negative_twips_to_pt(param: Option<i32>) -> Option<f32> {
     let v = param?;
     if v >= 0 {
@@ -1564,6 +2364,20 @@ fn compute_col_widths(defs: &[CellDef]) -> Vec<f32> {
     raw.into_iter().map(|w| (w / total) as f32).collect()
 }
 
+fn is_header_or_footer(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"header"
+            | b"headerl"
+            | b"headerr"
+            | b"headerf"
+            | b"footer"
+            | b"footerl"
+            | b"footerr"
+            | b"footerf"
+    )
+}
+
 fn is_skip_destination(word: &[u8]) -> bool {
     matches!(
         word,
@@ -1583,26 +2397,12 @@ fn is_skip_destination(word: &[u8]) -> bool {
             | b"tc"
             | b"rxe"
             | b"tcn"
-            | b"listtable"
-            | b"listoverridetable"
             | b"pgdsctbl"
             | b"filetbl"
-            | b"pntext"
-            | b"listtext"
-            | b"fldinst"
             | b"datafield"
             | b"objdata"
             | b"objclass"
             | b"objname"
-            | b"header"
-            | b"headerl"
-            | b"headerr"
-            | b"headerf"
-            | b"footer"
-            | b"footerl"
-            | b"footerr"
-            | b"footerf"
-            | b"footnote"
             | b"atnid"
             | b"atnauthor"
             | b"annotation"
@@ -1625,10 +2425,16 @@ fn is_skip_destination(word: &[u8]) -> bool {
             | b"pgptbl"
             | b"defchp"
             | b"defpap"
-            | b"shpinst"
             | b"sp"
             | b"sn"
             | b"sv"
+            | b"blipuid"
+            | b"picprop"
+            | b"leveltext"
+            | b"levelnumbers"
+            | b"listname"
+            | b"pntxtb"
+            | b"pntxta"
     )
 }
 
@@ -1727,16 +2533,14 @@ mod tests {
     }
 
     #[test]
-    fn skips_ignorable_and_non_body_destinations() {
+    fn skips_ignorable_and_extracts_png_pict_without_hex_leak() {
         let rtf = br#"{\rtf1\ansi{\*\generator TestGen 1.0}{\stylesheet{\s0 Normal;}}{\pict\pngblip 89504e470d0a1a0a}Visible body}"#;
         let state = open_with_limits(rtf, &DocumentLimits::default()).ok();
         assert!(state.is_some());
         if let Some(state) = state {
             assert_eq!(state.text, "Visible body");
-            assert_eq!(
-                state.content_warnings,
-                vec![ContentWarning::OmittedPictures { count: 1 }]
-            );
+            assert_eq!(state.model.meta.stats.figures, 1);
+            assert!(state.content_warnings.is_empty());
         }
     }
 

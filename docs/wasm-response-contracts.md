@@ -4,12 +4,12 @@
 
 This document specifies the public JavaScript/TypeScript API, size and resource
 ceilings, structured error shape, JSON report schema, and compatibility rules
-for **`rwml-wasm 0.2.0`** (built from `bindings/wasm/` over `rwml::wasm`).
+for **`rwml-wasm 0.3.0`** (built from `bindings/wasm/` over `rwml::wasm`).
 
 `rwml-wasm` is a **synchronous, read-only** adapter over the shared `rwml`
-document parser and exporters for legacy Word 97–2003 `.doc` and modern `.docx`
-files. Authoring, package-preserving editing, and PDF rendering are outside
-`rwml-wasm`.
+document parser and exporters for legacy Word 97–2003 `.doc`, modern `.docx`,
+and Rich Text Format (`.rtf`, including `.doc`-named RTF) files. Authoring,
+package-preserving editing, and PDF rendering are outside `rwml-wasm`.
 
 ## Package entry points and runtime targets
 
@@ -36,7 +36,7 @@ interface:
 |---|---|---|---|
 | `maxInputBytes` | `maxInputBytes(): number` | Returns `33554432` (32 MiB), the maximum accepted input `Uint8Array` length. | `MAX_INPUT_BYTES` |
 | `maxExportOutputBytes` | `maxExportOutputBytes(): number` | Returns `16777216` (16 MiB), the maximum UTF-8 byte length for `toMarkdown` and `toHtml`. | `rwml::wasm::MAX_EXPORT_OUTPUT_BYTES` |
-| `extractText` | `extractText(bytes: Uint8Array): string` | Extracts normalized plain text from `.doc` or `.docx`. Throws `RwmlError` with `kind: "no_text"` if no alphanumeric text is present. | `rwml::wasm::extract_text` |
+| `extractText` | `extractText(bytes: Uint8Array): string` | Extracts normalized plain text from `.doc`, `.docx`, or `.rtf`. Throws `RwmlError` with `kind: "no_text"` if no alphanumeric text is present. | `rwml::wasm::extract_text` |
 | `toMarkdown` | `toMarkdown(bytes: Uint8Array): string` | Exports Markdown with inline base64 `data:` URIs for supported raster images, bounded to `maxExportOutputBytes()`. | `rwml::wasm::markdown` |
 | `toHtml` | `toHtml(bytes: Uint8Array): string` | Exports an HTML fragment with inline base64 `data:` URIs for supported raster images, bounded to `maxExportOutputBytes()`. | `rwml::wasm::html` |
 | `reportJson` | `reportJson(bytes: Uint8Array): string` | Returns compact UTF-8 JSON combining `DocumentReport` and `ContentWarning` entries. | `rwml::wasm::report_json` |
@@ -63,7 +63,7 @@ the async browser initializer.
 
 ### Built-in core parsing limits
 
-`rwml-wasm 0.2.0` opens documents with `Document::open` using `rwml`'s default
+`rwml-wasm 0.3.0` opens documents with `Document::open` using `rwml`'s default
 `DocumentLimits` (per-call limit overrides are currently a Rust-only API):
 
 | Core limit | Default | Behavior when exceeded |
@@ -72,12 +72,13 @@ the async browser initializer.
 | Whole OPC archive (decompressed) | 512 MiB | Throws `RwmlError` (`kind: "docx"`) |
 | OPC ZIP entry count | 65,536 | Throws `RwmlError` (`kind: "docx"`) |
 | OPC ZIP compression method | `Stored` or `Deflated` only | Throws `RwmlError` (`kind: "docx"`) before payload read |
-| Global extracted UTF-8 text | 256 MiB | Throws `RwmlError` (`kind: "docx"` for `.docx`, `"piece_table"` for `.doc`) |
+| Global extracted UTF-8 text | 256 MiB | Throws `RwmlError` (`kind: "docx"` for `.docx`, `"piece_table"` for `.doc`, `"rtf"` for `.rtf`) |
 | XML `&` entity/character references per part | 1,048,576 | Throws `RwmlError` (`kind: "docx"`) on any `.docx` XML part |
 | WordprocessingML XML element nesting | 512 | Throws `RwmlError` (`kind: "docx"`) for body, styles, numbering, settings, or extended comments; records `UnreadablePart` warning for active headers, footers, footnotes, endnotes, or comments |
+| RTF group nesting / table cells (row / doc) / pictures | 512 / 1,024 / 1,000,000 / 16,384 | Throws `RwmlError` (`kind: "rtf"`, `location: "document"`) |
 | OPC metadata XML element nesting | 128 | Throws `RwmlError` (`kind: "docx"`) or marks package read-only |
 | Nested table depth | 64 | Deeper `.docx` tables are omitted with a `TooDeepPart` warning |
-| Unique embedded `.docx` picture data | 256 MiB | Further pictures omit bytes and emit `OmittedPictures` |
+| Embedded picture data (unique `.docx` parts / cumulative `.rtf` `\pict`) | 256 MiB | Further pictures omit bytes and emit `OmittedPictures` |
 | Repeated model copies (headers/footers, charts, pictures) | 128 MiB / 128 MiB / 512 MiB | First copy kept; later copies omitted with `OmittedRepeatedHeadersFooters`, `OmittedCharts`, or `OmittedPictures` |
 
 ### Synchronous execution and recovery
@@ -112,7 +113,7 @@ export interface RwmlErrorObject extends Error {
 |---|---|---|---|
 | `"input_type"` | `"input"` | `null` | Value passed to a read function is not a `Uint8Array`. |
 | `"input_too_large"` | `"input"` | `null` | Input length exceeds `maxInputBytes()` (32 MiB). |
-| `"not_ole2"` | `"container"` | `null` | Input is empty or has neither OLE2/CFB nor ZIP magic bytes. |
+| `"not_ole2"` | `"container"` | `null` | Input is empty or has neither OLE2/CFB, ZIP, nor RTF (`{\rtf`) magic bytes. |
 | `"cfb"` | `"container"` | detail string | OLE2/CFB compound file could not be opened or read. |
 | `"missing_stream"` | `"container"` | stream name | Required legacy `.doc` stream (`WordDocument`, `0Table`, or `1Table`) is absent. |
 | `"fib"` | `"document"` | detail string | Legacy `.doc` File Information Block is truncated or invalid. |
@@ -121,6 +122,7 @@ export interface RwmlErrorObject extends Error {
 | `"unsupported_version"` | `"document"` | `null` | Pre-Word-97 `.doc` (Word 6/95). |
 | `"no_text"` | `"document"` | `null` | `extractText` found no alphanumeric text in the opened document. |
 | `"docx"` | `"document"` | detail string | Malformed `.docx`/ZIP, unsupported compression method, core-part XML nesting > 512, or exceeded `.docx` `DocumentLimits`. |
+| `"rtf"` | `"document"` | detail string | Malformed `.rtf` or exceeded RTF resource limits (group nesting > 512, table cell limits, picture count > 16,384, or `max_text_bytes`). |
 | `"output_too_large"` | `"output"` | detail string | `toMarkdown` or `toHtml` output exceeded `maxExportOutputBytes()` (16 MiB). |
 | `"render"` | `"output"` | detail string | Other `rwml::Error::Render` failure. |
 
@@ -137,11 +139,11 @@ PDF report emitted by `rwml to-pdf --report-json` and is not produced by
 | Field | JSON type | Contract |
 |---|---|---|
 | `schema_version` | integer (`1`) | Schema version constant (`DOCUMENT_REPORT_SCHEMA_VERSION = 1`). |
-| `format` | `"doc" \| "docx"` | Detected source container format. |
+| `format` | `"doc" \| "docx" \| "rtf"` | Detected source container format. |
 | `stats` | object | Visible model counts: `{ paragraphs, tables, figures, text_chars }` (all non-negative integers). |
 | `core_properties` | object | Standard document metadata; all 13 keys are always present with value `string \| null`: `title`, `subject`, `creator`, `description`, `keywords`, `category`, `content_status`, `last_modified_by`, `created`, `modified`, `last_printed`, `revision`, `version`. |
 | `custom_properties` | `Record<string, string>` | Custom string metadata sorted lexicographically by key (`{}` when absent). |
-| `edit` | object | Core package-preservation capability: `{ package_preserving: boolean, read_only_reasons: Array<"legacy_doc" \| "incomplete_package" \| "lossy_opc_metadata"> }`. Reflects whether the opened document would be preserve-editable in Rust; `rwml-wasm` itself is read-only. |
+| `edit` | object | Core package-preservation capability: `{ package_preserving: boolean, read_only_reasons: Array<"legacy_doc" \| "rtf" \| "incomplete_package" \| "lossy_opc_metadata"> }`. Reflects whether the opened document would be preserve-editable in Rust; `rwml-wasm` itself is read-only. |
 | `edited_parts` | `string[]` | Package part paths modified in the current session (always `[]` in `rwml-wasm`). |
 | `features` | object | Observed feature inventory (see below). Counts reflect observed format markers, not full layout fidelity. |
 | `warnings` | array of objects | Combined list of `DocumentWarning` entries followed by `ContentWarning` entries, each discriminated by a string `kind` field. |
@@ -190,7 +192,7 @@ entries in the same `warnings` array. Each entry is a JSON object containing a
 | `"OleObjectsPreservedButNotModeled"` | `count: number` |
 | `"UnsupportedMetafileImages"` | `count: number` |
 | `"LegacyDocFlattenedSubdocuments"` | `footnotes: number`, `headers_footers: number`, `annotations: number`, `endnotes: number`, `text_boxes: number` |
-| `"PackageReadOnly"` | `reasons: Array<"legacy_doc" \| "incomplete_package" \| "lossy_opc_metadata">` |
+| `"PackageReadOnly"` | `reasons: Array<"legacy_doc" \| "rtf" \| "incomplete_package" \| "lossy_opc_metadata">` |
 
 #### Content-loss and symbol warnings (`ContentWarning`)
 
@@ -356,7 +358,7 @@ export function readAndValidateDocument(path) {
   try {
     const report = JSON.parse(reportJson(bytes));
     assert.equal(report.schema_version, 1, "Unsupported report schema_version");
-    assert.ok(report.format === "doc" || report.format === "docx");
+    assert.ok(report.format === "doc" || report.format === "docx" || report.format === "rtf");
 
     const incomplete = report.warnings.filter((w) => INCOMPLETE_KINDS.has(w.kind));
     const text = extractText(bytes);

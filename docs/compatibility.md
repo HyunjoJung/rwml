@@ -2,8 +2,8 @@
 
 [Back to README](../README.md) · [First success](first-success.md) · [Errors and warnings](errors-and-warnings.md)
 
-This document describes the compatibility contract of **`rwml 0.2.0`** and
-**`rwml-wasm 0.2.0`**. Reading, authoring, package-preserving editing, and PDF
+This document describes the compatibility contract of **`rwml 0.3.0`** and
+**`rwml-wasm 0.3.0`**. Reading, authoring, package-preserving editing, and PDF
 preview are separate capabilities with distinct guarantees and limits.
 
 ## Format matrix
@@ -14,11 +14,14 @@ preview are separate capabilities with distinct guarantees and limits.
 | `.doc` (Word 6/95, `nFib < 0x00C1`) | Rejected (`Error::UnsupportedVersion`) | No | No | No | Always available |
 | Encrypted or XOR-obfuscated `.doc` | Rejected (`Error::Encrypted`) | No | No | No | Always available |
 | `.docx` (OOXML WordprocessingML) | Yes | Fresh conversion (`to_docx`) or new authoring (`write_docx`) | Yes, when package and OPC metadata are complete | text, Markdown, HTML, PDF preview | `docx` (default) |
+| `.rtf` (Rich Text Format, including `.doc`-named RTF) | Yes | Convert (`Document::to_docx`, `rwml to-docx`) | No (`EditReadOnlyReason::Rtf`) | text, Markdown, HTML, PDF preview | Always available |
 | `DocModel` built in Rust | Already modeled | `write_docx` / `try_write_docx` | Not applicable | Markdown, HTML, PDF preview | `docx` for write; `render` for PDF |
 
 `Document::open` inspects magic bytes rather than filenames: OLE2/CFB
-(`D0 CF 11 E0 A1 B1 1A E1`) routes to the `.doc` parser and ZIP (`PK\x03\x04`)
-routes to the `.docx` parser when `docx` is enabled.
+(`D0 CF 11 E0 A1 B1 1A E1`) routes to the `.doc` parser, ZIP (`PK\x03\x04`)
+routes to the `.docx` parser when `docx` is enabled, and `{\rtf` (after an
+optional UTF-8 BOM and up to 64 bytes of leading ASCII whitespace) routes to
+the core `.rtf` parser.
 
 ### Reading coverage
 
@@ -40,6 +43,15 @@ and expose shared text, Markdown, HTML, image, and report APIs:
 - **Legacy `.doc` codepages:** compressed 8-bit pieces decode from the FIB
   language ID (including Korean cp949 and Western cp1252) in-process via
   `encoding_rs`; uncompressed pieces decode as UTF-16LE.
+- **Rich Text Format (`.rtf`):** decodes multi-codepage text (`\ansicpgN`,
+  `\ansi`/`\mac`/`\pc`/`\pca`, `\fonttbl` `\fcharsetN` including CP949 DBCS,
+  `\uN`/`\ucN` Unicode escapes and surrogate pairs, Symbol/Wingdings mapping),
+  paragraph/run formatting, `\colortbl` colors, `\info` metadata, flat tables,
+  `\pngblip`/`\jpegblip` images (with `{\*\shppict}` / `{\nonshppict}`
+  deduplication), `\field` hyperlinks and cached non-hyperlink fields, and
+  `\listtable`/`\pn` lists. Phase 1 unsupported constructs (`\footnote`,
+  `\header*`/`\footer*`, nested tables, `\shp`) emit explicit `ContentWarning`
+  and `FeatureInventory` diagnostics instead of being dropped silently.
 - **Charts and metafiles:** literal-cache core OOXML and ChartEx charts are
   modeled; WMF/EMF/EMZ/WMZ parts extract a single-raster fallback when bounded
   and otherwise remain preserved with `MetafileInfo` diagnostics and
@@ -54,7 +66,7 @@ helpers, while the rich model flattens them into the block stream and emits
 
 | Cargo feature | Default | MSRV | Additional dependencies | Surface |
 |---|:---:|:---:|---|---|
-| *(none / `--no-default-features`)* | — | **1.88** | `cfb`, `encoding_rs`, `thiserror` | Legacy `.doc` reader, `DocModel`, text/Markdown/HTML export, `DocumentReport`, `rwml::wasm` |
+| *(none / `--no-default-features`)* | — | **1.88** | `cfb`, `encoding_rs`, `thiserror` | Legacy `.doc` and `.rtf` readers, `DocModel`, text/Markdown/HTML export, `DocumentReport`, `rwml::wasm` |
 | `docx` | Yes | **1.88** | `zip`, `quick-xml`, `flate2` | `.docx` reader, `write_docx`/`try_write_docx`, `Document::to_docx`, package-preserving edits and `EditSession`, `rwml` CLI binary |
 | `render` | No | **1.92** | `krilla`, `parley`, `skrifa` | Native PDF rendering (`render_pdf*`, `try_render_pdf*`, `Document::to_pdf*`), `layout_pages_with_fonts`, `rwml to-pdf` |
 | `bundled-fonts` | No | **1.92** | `render` + `rwml-fonts` | Registers bundled OFL Noto subsets (Korean/hanja, Arabic, Hebrew) via `render_pdf_bundled`, `try_render_pdf_bundled`, and `rwml to-pdf` |
@@ -85,11 +97,11 @@ additionally requires `render` (and benefits from `bundled-fonts`).
 
 | Command | Stdout | Stderr | Exit codes |
 |---|---|---|---|
-| `rwml extract <file.doc\|.docx>` | Normalized plain text | `ContentWarning` lines; error messages | `0` success, `1` open/`NoText`/I/O error, `64` usage |
-| `rwml convert <file.doc\|.docx> [txt\|md\|html]` | Converted output (`md` default) | `ContentWarning` lines; error messages | `0` success, `1` open/I/O error, `64` usage or unknown format |
-| `rwml diagnose <file.doc\|.docx>` | Compact `DocumentReport` JSON (includes `ContentWarning` entries in `warnings`) | Error messages | `0` success, `1` open/I/O error, `64` usage |
-| `rwml to-docx <input.doc\|.docx> <output.docx>` | *(none)* | `ContentWarning` lines; error messages | `0` success, `1` open/write error, `64` usage |
-| `rwml to-pdf <input.doc\|.docx> <output.pdf> [--report-json report.json]` | *(none)* | `ContentWarning` lines; error messages | `0` success, `1` open/render/write error, `64` usage or missing `render` feature |
+| `rwml extract <file.doc\|.docx\|.rtf>` | Normalized plain text | `ContentWarning` lines; error messages | `0` success, `1` open/`NoText`/I/O error, `64` usage |
+| `rwml convert <file.doc\|.docx\|.rtf> [txt\|md\|html]` | Converted output (`md` default) | `ContentWarning` lines; error messages | `0` success, `1` open/I/O error, `64` usage or unknown format |
+| `rwml diagnose <file.doc\|.docx\|.rtf>` | Compact `DocumentReport` JSON (includes `ContentWarning` entries in `warnings`) | Error messages | `0` success, `1` open/I/O error, `64` usage |
+| `rwml to-docx <input.doc\|.docx\|.rtf> <output.docx>` | *(none)* | `ContentWarning` lines; error messages | `0` success, `1` open/write error, `64` usage |
+| `rwml to-pdf <input.doc\|.docx\|.rtf> <output.pdf> [--report-json report.json]` | *(none)* | `ContentWarning` lines; error messages | `0` success, `1` open/render/write error, `64` usage or missing `render` feature |
 | `rwml --version` / `-V` | `rwml <version>` | *(none)* | `0` success, `64` unexpected extra arguments |
 | `rwml help` / `-h` / `--help` | Usage summary | *(none)* | `0` |
 
@@ -99,7 +111,7 @@ the file into memory. `rwml to-docx` writes footnotes and endnotes at the end of
 note formatting, links, images, and tables are preserved without dropping
 unsupported note constructs; see [Preservation and conversion](preservation.md#fresh-conversion-to_docx-and-write_docx).
 
-## WASM and npm (`rwml-wasm 0.2.0`)
+## WASM and npm (`rwml-wasm 0.3.0`)
 
 `rwml-wasm` wraps `rwml::wasm` through `bindings/wasm`:
 
@@ -203,15 +215,16 @@ optionally skip image payload loading via `skip_image_bytes`) with
 | Whole OPC archive (decompressed) | 512 MiB | `DocumentLimits::max_decompressed_bytes` | `Error::Docx` (`.docx` only; cumulative across all ZIP reads, including failed CRC reads) |
 | OPC ZIP entry count | 65,536 | `DocumentLimits::max_archive_entries` | `Error::Docx` (`.docx` only) |
 | OPC ZIP compression method | `Stored` / `Deflated` | *(fixed)* | `Error::Docx` before payload read |
-| Global extracted text (UTF-8 bytes) | 256 MiB | `DocumentLimits::max_text_bytes` | `Error::Docx` (`.docx`, including body, notes, headers/footers, comments, and deleted revisions) or `Error::PieceTable` (`.doc`) |
+| Global extracted text (UTF-8 bytes) | 256 MiB | `DocumentLimits::max_text_bytes` | `Error::Docx` (`.docx`, including body, notes, headers/footers, comments, and deleted revisions), `Error::PieceTable` (`.doc`), or `Error::Rtf` (`.rtf`, enforced incrementally during streaming) |
 | XML `&` entity/character references per part | 1,048,576 | `DocumentLimits::max_xml_general_refs` | `Error::Docx` on every `.docx` XML part (`[Content_Types].xml`, `.rels`, body, styles, numbering, headers/footers, notes, comments, charts, properties, customXml) |
-| Skip image payloads | `false` | `DocumentLimits::skip_image_bytes` | Skips image decompression in `.docx` (and marks package read-only for `save()`); skips image payload extraction in `.doc` while keeping the `Data` stream readable for fields |
+| Skip image payloads | `false` | `DocumentLimits::skip_image_bytes` | Skips image decompression in `.docx` (and marks package read-only for `save()`); skips image payload extraction in `.doc` (keeping `Data` readable for fields) and `.rtf` (keeping placeholders without allocating payloads) |
 | OPC metadata records (`[Content_Types].xml`, `.rels`) | 65,536 | *(fixed)* | Lossy/read-only metadata or `Error::Docx` |
 | WordprocessingML XML element nesting | 512 | *(fixed)* | `Error::Docx` for body/styles/numbering/settings/extended comments; `UnreadablePart` for header/footer/note/comment parts |
+| RTF group nesting / table cells (row / doc) / pictures / table entries | 512 / 1,024 / 1,000,000 / 16,384 / 65,536 | *(fixed)* | `Error::Rtf` (`is_limit_exceeded() == true`) for group depth, cell counts, and picture count; excess `\fonttbl`/`\colortbl`/`\listtable`/`\listoverridetable` entries ignored |
 | OPC metadata XML element nesting | 128 | *(fixed)* | `Error::Docx` / read-only metadata |
 | `XmlTree` edit nesting / nodes / attrs per element | 256 / 8,000,000 / 65,536 | *(fixed)* | Edit returns `Error::Docx` |
 | Nested table depth | 64 | `RenderLimits::max_table_depth` (for `*_with_options` PDF) | Deeper DOCX tables skipped with `TooDeepPart`; `try_write_docx`/`try_render_pdf` return error |
-| Embedded DOCX picture data (unique parts) | 256 MiB | `DocumentLimits::max_total_media_bytes` | Further pictures omit bytes and emit `OmittedPictures` (for `.doc`, enforced only when explicitly lowered below the 256 MiB default) |
+| Embedded picture data (unique `.docx` parts / cumulative `.rtf` `\pict`) | 256 MiB | `DocumentLimits::max_total_media_bytes` | Further pictures omit bytes and emit `OmittedPictures` (for `.doc`, enforced only when explicitly lowered below the 256 MiB default) |
 | Repeated model copies (headers/footers, charts, pictures) | 128 MiB / 128 MiB / 512 MiB | `DocumentLimits::max_repeated_*_bytes` | First copy always kept; later copies omitted with `OmittedRepeatedHeadersFooters` / `OmittedCharts` / `OmittedPictures` |
 | Field expression nesting / reads | 64 / 1,048,576 | *(fixed)* | Keeps cached text, reported as unsupported |
 | Table formula cells (per formula / per document) | 1,048,576 / 16,777,216 | *(fixed)* | Keeps cached text, reported as unsupported |

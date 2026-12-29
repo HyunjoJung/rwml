@@ -25,7 +25,7 @@ In `rwml-wasm`, errors are thrown as JavaScript `Error` objects implementing
 
 | Rust `Error` variant | WASM `kind` | WASM `location` | When it occurs |
 |---|---|---|---|
-| `Error::NotOle2` | `"not_ole2"` | `"container"` | Input is empty or has neither OLE2/CFB nor ZIP magic bytes. |
+| `Error::NotOle2` | `"not_ole2"` | `"container"` | Input is empty or has neither OLE2/CFB, ZIP, nor RTF (`{\rtf`) magic bytes. |
 | `Error::Cfb(io::Error)` | `"cfb"` | `"container"` | OLE2/CFB compound file container could not be opened or read. |
 | `Error::MissingStream(&'static str)` | `"missing_stream"` | `"container"` | Required legacy `.doc` stream (`WordDocument`, `0Table`, or `1Table`) is absent. |
 | `Error::Fib(&'static str)` | `"fib"` | `"document"` | Legacy `.doc` File Information Block has a bad `wIdent` (not `0xA5EC`) or is truncated. |
@@ -34,6 +34,7 @@ In `rwml-wasm`, errors are thrown as JavaScript `Error` objects implementing
 | `Error::UnsupportedVersion(u16)` | `"unsupported_version"` | `"document"` | Pre-Word-97 `.doc` (`nFib < 0x00C1`, Word 6/95). |
 | `Error::NoText` | `"no_text"` | `"document"` | `extract_text` or `rwml extract` parsed the document but found no alphanumeric text. |
 | `Error::Docx(String)` | `"docx"` | `"document"` | Malformed/oversized ZIP, unsupported ZIP compression method, missing `word/document.xml`, XML nesting > 512 in required `.docx` parts, exceeded `DocumentLimits` (decompression, entry count, XML general refs, extracted text), `.docx` feature disabled, invalid edit/save operation (including saving a document opened with `skip_image_bytes`), or `try_write_docx` failure (including > 64 nested tables). |
+| `Error::Rtf(String)` | `"rtf"` | `"document"` | Malformed or unsupported `.rtf` document, or exceeded RTF resource limits (group nesting > 512, table cells > 1,024 per row or 1,000,000 total, pictures > 16,384, or incremental `max_text_bytes`). |
 | `Error::Render(String)` (export byte cap) | `"output_too_large"` | `"output"` | Markdown or HTML export exceeded a configured `*_with_max_bytes` limit or WASM `maxExportOutputBytes()` (`16,777,216` bytes / 16 MiB). Detectable in Rust with `Error::is_export_output_limit_exceeded()` and `Error::is_limit_exceeded()`. |
 | `Error::Render(String)` (PDF render) | `"render"` | `"output"` | PDF rendering failed (`try_render_pdf*`, `try_to_pdf*`, `*_with_options*`, `layout_pages_with_fonts`), such as exceeded `RenderLimits` (`max_pages`, `max_pdf_bytes`, `max_table_depth`), no registered fixed font, unembeddable face, or missing visible glyph in fixed-font mode. |
 | *(WASM guard only)* | `"input_type"` | `"input"` | Argument passed to `rwml-wasm` is not a `Uint8Array`. |
@@ -54,15 +55,15 @@ the entire file was read cleanly**.
 
 | Variant | JSON `kind` & payload fields | Formats | Meaning |
 |---|---|---|---|
-| `TruncatedPart { part, byte_offset }` | `kind: "TruncatedPart"`, `part`, `byte_offset` | `.docx` | Uncompressed XML part ended or failed to parse at `byte_offset`; content before that point was read, anything after is missing. |
+| `TruncatedPart { part, byte_offset }` | `kind: "TruncatedPart"`, `part`, `byte_offset` | `.docx`, `.rtf` | Uncompressed XML part (`.docx`) or `\binN` payload (`.rtf`, `part: "rtf"`) ended early at `byte_offset`; content before that point was read, anything after is missing. |
 | `MalformedPart { part, byte_offset }` | `kind: "MalformedPart"`, `part`, `byte_offset` | `.docx` | Markup error (for example a mismatched end tag) at `byte_offset`; parsing continued, but later content may be missing or misplaced. |
-| `UnreadablePart { part, reason }` | `kind: "UnreadablePart"`, `part`, `reason` | `.docx` | An active header, footer, footnote, endnote, or comment part could not be read at all (missing from ZIP, > 64 MiB, invalid UTF-8, or nested deeper than 512 XML elements). Unused header/footer parts are not read and not reported. |
+| `UnreadablePart { part, reason }` | `kind: "UnreadablePart"`, `part`, `reason` | `.docx`, `.rtf` | An active `.docx` header, footer, footnote, endnote, or comment part could not be read at all, or an `.rtf` document contained a Phase 1 unmodeled construct (`part`: `"rtf:footnote"`, `"rtf:header_footer"`, `"rtf:nested_table"`, or `"rtf:shape"`). |
 | `TooDeepPart { part }` | `kind: "TooDeepPart"`, `part` | `.docx` | Part contains content nested deeper than rwml reads (for example > 64 nested tables); only the over-deep content is missing. |
 | `OmittedRepeatedHeadersFooters { sections }` | `kind: "OmittedRepeatedHeadersFooters"`, `sections` | `.doc`, `.docx` | Document repeated shared headers/footers past the ~128 MiB model-copy limit (`v0.1.8`). Every header/footer is complete in the first section that shows it; `sections` counts later sections missing a header/footer or its fields. |
-| `OmittedPictures { count }` | `kind: "OmittedPictures"`, `count` | `.doc`, `.docx` | Document held more than 256 MiB of unique embedded picture bytes (`.docx`) or repeated picture bytes past the 512 MiB model-copy limit (`v0.1.8`). `count` pictures remain in the model without bytes (PDF renders a placeholder; Markdown/HTML emits `[image unavailable: ...]`; converted `.docx` writes `[rwml image placeholder: bytes unavailable]`). |
+| `OmittedPictures { count }` | `kind: "OmittedPictures"`, `count` | `.doc`, `.docx`, `.rtf` | Document held more than 256 MiB of embedded picture bytes (`.docx`/`.rtf`, or tightened `max_total_media_bytes`), repeated picture bytes past the 512 MiB model-copy limit, or contained an unsupported/empty RTF `\pict`. `count` pictures remain in the model without bytes (PDF renders a placeholder; Markdown/HTML emits `[image unavailable: ...]`; converted `.docx` writes `[rwml image placeholder: bytes unavailable]`). |
 | `OmittedCharts { count }` | `kind: "OmittedCharts"`, `count` | `.docx` | Document repeated chart data past the ~128 MiB model-copy limit (`v0.1.8`). The first copy of each chart is complete; `count` later occurrences remain in the model without title, categories, and series. |
 | `DamagedStream { stream }` | `kind: "DamagedStream"`, `stream` | `.doc` | Legacy `.doc` FAT/MiniFAT chains overlap, are cut short, or leave a stream unreachable (`v0.1.8`). `stream` names the first affected stream; required streams still opened, but text or pictures may be missing or wrong. |
-| `UnmappedSymbolCharacters { count }` | `kind: "UnmappedSymbolCharacters"`, `count` | `.doc`, `.docx` | `count` characters in symbol fonts (such as Wingdings 2 or Webdings), or symbols inserted in a `.doc`, have no known Unicode mapping. Text output preserves their stored codepoints; PDFs show the glyph only if the font is available. |
+| `UnmappedSymbolCharacters { count }` | `kind: "UnmappedSymbolCharacters"`, `count` | `.doc`, `.docx`, `.rtf` | `count` characters in symbol fonts (such as Wingdings 2 or Webdings), or symbols inserted in a `.doc`/`.rtf`, have no known Unicode mapping. Text output preserves their stored codepoints; PDFs show the glyph only if the font is available. |
 
 ### Error vs `UnreadablePart` for deep XML nesting (> 512 elements)
 
@@ -96,7 +97,7 @@ Returned in `DocumentReport::warnings`:
 | `OleObjectsPreservedButNotModeled` | `count` | Embedded OLE object markers are preserved but not modeled. |
 | `UnsupportedMetafileImages` | `count` | WMF/EMF/EMZ/WMZ parts without an extracted single-raster fallback. |
 | `LegacyDocFlattenedSubdocuments` | `footnotes`, `headers_footers`, `annotations`, `endnotes`, `text_boxes` | Legacy `.doc` subdocuments flattened into the body flow (also addressable via `DocModel::regions`). |
-| `PackageReadOnly` | `reasons` (`legacy_doc`, `incomplete_package`, `lossy_opc_metadata`) | Package-preserving edits and `save()` are unavailable. |
+| `PackageReadOnly` | `reasons` (`legacy_doc`, `rtf`, `incomplete_package`, `lossy_opc_metadata`) | Package-preserving edits and `save()` are unavailable. |
 
 ## PDF renderer warnings (`RenderWarning`)
 

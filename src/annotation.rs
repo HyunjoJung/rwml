@@ -840,6 +840,33 @@ pub(crate) fn hyperlink_field_target(instruction: &str) -> Option<String> {
     (!target.is_empty()).then(|| target.to_string())
 }
 
+/// Extract a hyperlink URL from a `HYPERLINK` field instruction, prefixing
+/// bookmark-only `\l "Anchor"` targets with `#`.
+pub(crate) fn hyperlink_field_url(instruction: &str) -> Option<String> {
+    let target = hyperlink_field_target(instruction)?;
+    Some(if hyperlink_instr_uses_anchor_target(instruction) {
+        format!("#{target}")
+    } else {
+        target
+    })
+}
+
+fn hyperlink_instr_uses_anchor_target(instruction: &str) -> bool {
+    let tokens = instruction_parts(instruction);
+    let mut parts = tokens.iter().map(String::as_str);
+    let Some(kind) = parts.next() else {
+        return false;
+    };
+    if !kind.eq_ignore_ascii_case("HYPERLINK") {
+        return false;
+    }
+    let Some(first_arg) = parts.next() else {
+        return false;
+    };
+    let lower = first_arg.to_ascii_lowercase();
+    lower == "\\l" || lower.starts_with("\\l")
+}
+
 fn hyperlink_tail_syntax(tail: &str) -> bool {
     let tokens = instruction_parts(tail);
     let mut parts = tokens.iter().map(String::as_str).peekable();

@@ -97,8 +97,9 @@ pub const DEFAULT_MAX_RENDER_TABLE_DEPTH: usize = crate::model::MAX_MODEL_TABLE_
 ///   documents already provided as an in-memory `&[u8]` slice, so ZIP/OPC and
 ///   XML budgets (`max_decompressed_bytes`, `max_part_bytes`,
 ///   `max_archive_entries`, `max_xml_general_refs`) do not apply.
-///   `max_text_bytes` is enforced incrementally during parsing alongside
-///   built-in structural depth and table cell caps.
+///   `max_text_bytes`, `skip_image_bytes`, and `max_total_media_bytes` are
+///   enforced incrementally during parsing alongside built-in structural depth,
+///   table cell, and picture count caps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DocumentLimits {

@@ -41,6 +41,16 @@ fn korean_doc() -> Vec<u8> {
     compound.into_inner().into_inner()
 }
 
+fn korean_rtf() -> Vec<u8> {
+    concat!(
+        r"{\rtf1\ansi\ansicpg949\deff0",
+        r"{\fonttbl{\f0\fcharset129 Batang;}}",
+        r"\pard\f0 \'c7\'d1\'b1\'db \'b9\'ae\'bc\'ad \'c5\'d7\'bd\'ba\'c6\'ae\par}"
+    )
+    .as_bytes()
+    .to_vec()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = std::path::PathBuf::from(
         std::env::args()
@@ -57,7 +67,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .paragraph("한글 문서 테스트")
             .build(),
     );
-    for (name, bytes) in [("korean-cp949.doc", legacy), ("korean.docx", modern)] {
+    let rtf = korean_rtf();
+    let rtf_doc = rwml::Document::open(&rtf)?;
+    assert_eq!(rtf_doc.model().meta.codepage, 949);
+    assert_eq!(rtf_doc.text(), "한글 문서 테스트");
+    for (name, bytes) in [
+        ("korean-cp949.doc", legacy),
+        ("korean.docx", modern),
+        ("korean-cp949.rtf", rtf),
+    ] {
         std::fs::write(output.join(name), &bytes)?;
         for (suffix, value) in [
             ("txt", rwml::wasm::extract_text(&bytes)?),
