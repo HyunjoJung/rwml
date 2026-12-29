@@ -189,7 +189,7 @@ pub fn edit_docx(
     #[wasm_bindgen(unchecked_param_type = "string")] operations_json: &JsValue,
 ) -> Result<JsValue, JsValue> {
     let input = checked_input_bytes(bytes)?;
-    let Some(ops) = operations_json.as_string() else {
+    let Some(js_ops) = operations_json.dyn_ref::<js_sys::JsString>() else {
         return Err(make_error(
             "input_type",
             "Expected string operationsJson input",
@@ -197,6 +197,17 @@ pub fn edit_docx(
             None,
         ));
     };
+    // UTF-16 code-unit length is always <= UTF-8 byte length; reject oversized
+    // JS strings before copying them into WASM linear memory.
+    if (js_ops.length() as usize) > MAX_EDIT_OPERATIONS_JSON_BYTES {
+        return Err(make_error(
+            "input_too_large",
+            "rwml-wasm accepts at most 1048576 bytes (1 MiB) of edit operations JSON",
+            "input",
+            None,
+        ));
+    }
+    let ops = String::from(js_ops);
     if ops.len() > MAX_EDIT_OPERATIONS_JSON_BYTES {
         return Err(make_error(
             "input_too_large",

@@ -1328,15 +1328,19 @@ async function triggerDownloadDocx() {
     downloadBlob(filename, currentDoc.bytes, DOCX_MIME);
     return;
   }
+  const token = activeLoadToken;
   editBusy = true;
   updateActiveExportButtons();
   try {
     const copy = currentDoc.bytes.slice();
     const response = await callWorker("toDocx", { buffer: copy.buffer }, [copy.buffer]);
+    if (token !== activeLoadToken) return;
     const converted = new Uint8Array(response.buffer);
     downloadBlob(filename, converted, DOCX_MIME);
   } catch (error) {
-    showError(error);
+    if (token === activeLoadToken) {
+      showError(error);
+    }
   } finally {
     editBusy = false;
     updateActiveExportButtons();
@@ -1346,6 +1350,7 @@ async function triggerDownloadDocx() {
 
 async function convertCurrentToEditableDocx() {
   if (!currentDoc?.bytes || editBusy) return;
+  const token = activeLoadToken;
   editBusy = true;
   setEditFeedback("");
   renderEditPanel(currentDoc);
@@ -1353,15 +1358,18 @@ async function convertCurrentToEditableDocx() {
   try {
     const copy = currentDoc.bytes.slice();
     const response = await callWorker("toDocx", { buffer: copy.buffer }, [copy.buffer]);
+    if (token !== activeLoadToken) return;
     const nextName = sanitizeDownloadName(currentDoc.name, ".docx");
     await openBytes(nextName, null, response.buffer, null, { keepEditFeedback: true });
     setEditFeedback(t().editConvertedNotice, "info");
   } catch (error) {
-    const formatted = formatError(error, limits.maxInputBytes);
-    setEditFeedback(
-      formatted.code ? `${formatted.code}: ${formatted.message}` : formatted.message,
-      "error",
-    );
+    if (token === activeLoadToken) {
+      const formatted = formatError(error, limits.maxInputBytes);
+      setEditFeedback(
+        formatted.code ? `${formatted.code}: ${formatted.message}` : formatted.message,
+        "error",
+      );
+    }
   } finally {
     editBusy = false;
     updateActiveExportButtons();
@@ -1393,6 +1401,7 @@ async function applyDocxEdits() {
     return;
   }
 
+  const token = activeLoadToken;
   editBusy = true;
   setEditFeedback("");
   renderEditPanel(currentDoc);
@@ -1406,6 +1415,7 @@ async function applyDocxEdits() {
       { buffer: copy.buffer, operationsJson: JSON.stringify(operations) },
       [copy.buffer],
     );
+    if (token !== activeLoadToken) return;
     const updatedBytes = new Uint8Array(response.buffer);
     editHistory.push(previousDoc);
     currentDoc = buildDocState(
@@ -1423,11 +1433,13 @@ async function applyDocxEdits() {
       "ok",
     );
   } catch (error) {
-    const formatted = formatError(error, limits.maxInputBytes);
-    setEditFeedback(
-      formatted.code ? `${formatted.code}: ${formatted.message}` : formatted.message,
-      "error",
-    );
+    if (token === activeLoadToken) {
+      const formatted = formatError(error, limits.maxInputBytes);
+      setEditFeedback(
+        formatted.code ? `${formatted.code}: ${formatted.message}` : formatted.message,
+        "error",
+      );
+    }
   } finally {
     editBusy = false;
     updateActiveExportButtons();

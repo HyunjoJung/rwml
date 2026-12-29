@@ -97,6 +97,19 @@ try {
         if (wasm.extractText(edited.bytes) !== "브라우저 편집 성공") {
           throw new Error(`${name}: reopened edited DOCX text mismatch`);
         }
+        for (const [badOps, expectedKind] of [
+          [null, "input_type"],
+          [123, "input_type"],
+          ["a".repeat(wasm.maxEditOperationsJsonBytes() + 1), "input_too_large"],
+          ["한".repeat(400_000), "input_too_large"],
+          ["{bad}", "invalid_edit_operations"],
+        ]) {
+          let err;
+          try { wasm.editDocx(bytes, badOps); } catch (caught) { err = caught; }
+          if (err?.name !== "RwmlError" || err.kind !== expectedKind || err.location !== "input") {
+            throw new Error(`${name}: editDocx badOps expected ${expectedKind}, got ${err}`);
+          }
+        }
       } else {
         let editError;
         try { wasm.editDocx(bytes, "[]"); } catch (caught) { editError = caught; }

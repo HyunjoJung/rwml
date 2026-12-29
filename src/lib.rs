@@ -2058,6 +2058,23 @@ impl Document {
             // Nothing to do: don't promote/canonicalize the part or change edit mode.
             return Ok(0);
         }
+        // Part-size preflight before mutating or allocating replacement text so massive
+        // run amplification fails closed without triggering an OOM allocation.
+        let removed = matched.len().saturating_mul(old.len());
+        let added = matched
+            .len()
+            .checked_mul(wml_encoded_run_text_bytes(new))
+            .ok_or_else(|| Error::Docx("part word/document.xml exceeds the size budget".into()))?;
+        let projected_part_bytes = raw
+            .len()
+            .saturating_sub(removed)
+            .checked_add(added)
+            .ok_or_else(|| Error::Docx("part word/document.xml exceeds the size budget".into()))?;
+        if exceeds_part_byte_budget(projected_part_bytes) {
+            return Err(Error::Docx(
+                "part word/document.xml exceeds the size budget".into(),
+            ));
+        }
         // Each match without a reusable text carrier (e.g. an empty `<w:t/>`) allocates a
         // new node; preflight that against the node budget so the commit can't exceed it.
         // Count against the LIVE arena (which includes any detached nodes a prior edit
@@ -2128,27 +2145,51 @@ impl Document {
             .ok_or_else(|| Error::Docx("missing word/document.xml".into()))?;
         let probe = xmltree::XmlTree::parse(&raw)?;
         let probe_body = probe.wml_body_strict()?;
-        let matched: Vec<(xmltree::NodeId, String)> = probe
-            .wml_text_runs_under(probe_body)
-            .into_iter()
-            .filter_map(|id| {
-                let current = probe.text_of(id);
-                if current.contains(old) {
-                    Some((id, current.replace(old, new)))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if matched.is_empty() {
+        let new_xml_len = wml_encoded_run_text_bytes(new);
+        let mut projected_part_bytes = raw.len();
+        let mut matched_ids = Vec::new();
+        for id in probe.wml_text_runs_under(probe_body) {
+            let current = probe.text_of(id);
+            let occurrences = current.matches(old).count();
+            if occurrences == 0 {
+                continue;
+            }
+            let removed = occurrences.saturating_mul(old.len());
+            let added = occurrences.checked_mul(new_xml_len).ok_or_else(|| {
+                Error::Docx("part word/document.xml exceeds the size budget".into())
+            })?;
+            let run_projected = current
+                .len()
+                .saturating_sub(removed)
+                .checked_add(added)
+                .ok_or_else(|| {
+                    Error::Docx("part word/document.xml exceeds the size budget".into())
+                })?;
+            projected_part_bytes = projected_part_bytes
+                .saturating_sub(removed)
+                .checked_add(added)
+                .ok_or_else(|| {
+                    Error::Docx("part word/document.xml exceeds the size budget".into())
+                })?;
+            if exceeds_part_byte_budget(run_projected)
+                || exceeds_part_byte_budget(projected_part_bytes)
+            {
+                return Err(Error::Docx(
+                    "part word/document.xml exceeds the size budget".into(),
+                ));
+            }
+            matched_ids.push(id);
+        }
+        if matched_ids.is_empty() {
             return Ok(0);
         }
         let mut new_nodes = 0usize;
-        for (id, replacement) in &matched {
-            let delta = wml_single_text_run_replacement_new_nodes(&probe, &[*id], replacement)?;
+        for &id in &matched_ids {
+            let replacement = probe.text_of(id).replace(old, new);
+            let delta = wml_single_text_run_replacement_new_nodes(&probe, &[id], &replacement)?;
             new_nodes = new_nodes.saturating_add(delta);
-            if wml_replacement_needs_space_attr_preflight(replacement)
-                && !probe.can_set_attr(*id, b"xml:space")
+            if wml_replacement_needs_space_attr_preflight(&replacement)
+                && !probe.can_set_attr(id, b"xml:space")
             {
                 return Err(Error::Docx(
                     "replace_body_substring: edit would exceed an element's attribute budget"
@@ -2218,6 +2259,16 @@ impl Document {
         }
         if current == text {
             return Ok(false);
+        }
+        let projected_part_bytes = raw
+            .len()
+            .saturating_sub(current.len())
+            .checked_add(wml_encoded_run_text_bytes(text))
+            .ok_or_else(|| Error::Docx("part word/document.xml exceeds the size budget".into()))?;
+        if exceeds_part_byte_budget(projected_part_bytes) {
+            return Err(Error::Docx(
+                "part word/document.xml exceeds the size budget".into(),
+            ));
         }
         let new_nodes = wml_grouped_text_run_replacement_new_nodes(&probe, &probe_runs, text)?;
         let live_count = d
@@ -5643,6 +5694,29 @@ fn apply_revision_edit(
         RevisionEditMode::Accept => tree.accept_wml_revisions_under(root),
         RevisionEditMode::Reject => tree.reject_wml_revisions_under(root),
     }
+}
+
+#[cfg(feature = "docx")]
+fn exceeds_part_byte_budget(bytes: usize) -> bool {
+    u64::try_from(bytes).map_or(true, |n| n > DEFAULT_MAX_PART_BYTES)
+}
+
+#[cfg(feature = "docx")]
+fn wml_encoded_run_text_bytes(text: &str) -> usize {
+    let mut total = 0usize;
+    for ch in text.chars() {
+        let add = match ch {
+            '&' => 5,       // &amp;
+            '<' | '>' => 4, // &lt; / &gt;
+            '\t' => 8,      // <w:tab/>
+            '\n' => 7,      // <w:br/>
+            '\r' => 0,      // dropped by WML text encoder
+            c if (c as u32) < 0x20 || matches!(c, '\u{FFFE}' | '\u{FFFF}') => 0,
+            c => c.len_utf8(),
+        };
+        total = total.saturating_add(add);
+    }
+    total
 }
 
 #[cfg(feature = "docx")]

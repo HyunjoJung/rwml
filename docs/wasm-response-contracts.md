@@ -115,11 +115,13 @@ the async browser initializer.
 
 ### Synchronous execution and recovery
 
-- All four read calls are synchronous with no streaming or cancellation. In
-  browsers, run parsing on large files in a Web Worker to avoid blocking the UI
-  thread.
-- Parsing and export allocate additional memory beyond `maxInputBytes()`; the
-  32 MiB input check is not a total-memory or CPU-time limit.
+- All document calls (`extractText`, `toMarkdown`, `toHtml`, `reportJson`,
+  `toDocx`, `inspectEditableParagraphs`, and `editDocx`) are synchronous with
+  no streaming or cancellation. In browsers, run parsing, conversion, and
+  editing on large files in a Web Worker to avoid blocking the UI thread.
+- Parsing, conversion, editing, and export allocate additional memory beyond
+  `maxInputBytes()`; the 32 MiB input check is not a total-memory or CPU-time
+  limit.
 - Errors return cleanly without trapping the WebAssembly instance. After a
   thrown `RwmlError` (including hostile deep nesting or invalid container
   bytes), subsequent calls on the same initialized module continue to succeed.
@@ -129,8 +131,9 @@ the async browser initializer.
 
 ## Structured error contract (`RwmlErrorObject`)
 
-Every failure thrown by `extractText`, `toMarkdown`, `toHtml`, or `reportJson`
-is an `Error` instance matching:
+Every failure thrown by `extractText`, `toMarkdown`, `toHtml`, `reportJson`,
+`toDocx`, `inspectEditableParagraphs`, or `editDocx` is an `Error` instance
+matching:
 
 ```ts
 export interface RwmlErrorObject extends Error {
@@ -143,8 +146,8 @@ export interface RwmlErrorObject extends Error {
 
 | `kind` | `location` | `cause` | Meaning |
 |---|---|---|---|
-| `"input_type"` | `"input"` | `null` | Value passed to a read function is not a `Uint8Array`. |
-| `"input_too_large"` | `"input"` | `null` | Input length exceeds `maxInputBytes()` (32 MiB). |
+| `"input_type"` | `"input"` | `null` | Document bytes input is not a `Uint8Array`, or `operationsJson` passed to `editDocx` is not a `string`. |
+| `"input_too_large"` | `"input"` | `null` or detail string | Input length exceeds `maxInputBytes()` (32 MiB), or `operationsJson` exceeds `maxEditOperationsJsonBytes()` (1 MiB). |
 | `"not_ole2"` | `"container"` | `null` | Input is empty or has neither OLE2/CFB, ZIP, nor RTF (`{\rtf`) magic bytes. |
 | `"cfb"` | `"container"` | detail string | OLE2/CFB compound file could not be opened or read. |
 | `"missing_stream"` | `"container"` | stream name | Required legacy `.doc` stream (`WordDocument`, `0Table`, or `1Table`) is absent. |

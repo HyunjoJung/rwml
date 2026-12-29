@@ -217,6 +217,7 @@ fn wasm_edit_docx_fails_closed_on_read_only_and_invalid_operations() {
         count_err.to_string().contains("invalid edit operations:"),
         "{count_err}"
     );
+    assert!(count_err.is_limit_exceeded(), "{count_err}");
 
     // Over MAX_EDIT_OPERATIONS_JSON_BYTES (> 1 MiB)
     let huge = format!(
@@ -230,4 +231,78 @@ fn wasm_edit_docx_fails_closed_on_read_only_and_invalid_operations() {
             .contains("edit operations JSON exceeds"),
         "{size_err}"
     );
+    assert!(size_err.is_limit_exceeded(), "{size_err}");
+}
+
+#[test]
+fn wasm_edit_docx_parses_near_limit_json_strings_in_linear_time() {
+    let docx = rwml::write_docx(&DocBuilder::new().paragraph("placeholder").build());
+    // Near-1 MiB ASCII + Korean UTF-8 strings would take >17s with O(N^2) UTF-8 re-validation;
+    // linear parsing finishes in a few milliseconds even in debug builds.
+    let ascii_payload = "A".repeat(900_000);
+    let ascii_ops =
+        format!(r#"[{{"op":"set_paragraph_text","index":0,"text":"{ascii_payload}"}}]"#);
+    assert!(ascii_ops.len() <= rwml::wasm::MAX_EDIT_OPERATIONS_JSON_BYTES);
+    let started = std::time::Instant::now();
+    let edited = rwml::wasm::edit_docx(&docx, &ascii_ops).expect("near-1 MiB ASCII edit");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "near-1 MiB ASCII JSON parse took too long: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        rwml::wasm::extract_text(&edited.bytes).expect("extract edited"),
+        ascii_payload
+    );
+
+    // 300,000 Korean chars = 900,000 UTF-8 bytes (< 1 MiB)
+    let korean_payload = "한".repeat(300_000);
+    let korean_ops =
+        format!(r#"[{{"op":"set_paragraph_text","index":0,"text":"{korean_payload}"}}]"#);
+    assert!(korean_ops.len() <= rwml::wasm::MAX_EDIT_OPERATIONS_JSON_BYTES);
+    let started_ko = std::time::Instant::now();
+    let edited_ko = rwml::wasm::edit_docx(&docx, &korean_ops).expect("near-1 MiB Korean edit");
+    assert!(
+        started_ko.elapsed() < std::time::Duration::from_secs(5),
+        "near-1 MiB Korean JSON parse took too long: {:?}",
+        started_ko.elapsed()
+    );
+    assert_eq!(
+        rwml::wasm::extract_text(&edited_ko.bytes).expect("extract edited Korean"),
+        korean_payload
+    );
+}
+
+#[test]
+fn wasm_edit_docx_preflights_part_size_before_amplifying_replacements() {
+    // 50,000 'a' characters in one paragraph; replacing each 'a' with 500 KiB 'b'
+    // would amplify to 25 GiB if allocated before preflighting DEFAULT_MAX_PART_BYTES.
+    let seed_sub = "a".repeat(50_000);
+    let docx_sub = rwml::write_docx(&DocBuilder::new().paragraph(&seed_sub).build());
+    let big_new = "b".repeat(500_000);
+    let sub_ops = format!(r#"[{{"op":"replace_body_substring","old":"a","new":"{big_new}"}}]"#);
+    let sub_err = rwml::wasm::edit_docx(&docx_sub, &sub_ops).unwrap_err();
+    assert!(
+        sub_err
+            .to_string()
+            .contains("part word/document.xml exceeds the size budget"),
+        "{sub_err}"
+    );
+    assert!(sub_err.is_limit_exceeded(), "{sub_err}");
+
+    // Same preflight for exact-run replace_body_text across 200 matching runs -> 100 MiB > 64 MiB.
+    let mut builder = DocBuilder::new();
+    for _ in 0..200 {
+        builder = builder.paragraph("x");
+    }
+    let docx_exact = rwml::write_docx(&builder.build());
+    let exact_ops = format!(r#"[{{"op":"replace_body_text","old":"x","new":"{big_new}"}}]"#);
+    let exact_err = rwml::wasm::edit_docx(&docx_exact, &exact_ops).unwrap_err();
+    assert!(
+        exact_err
+            .to_string()
+            .contains("part word/document.xml exceeds the size budget"),
+        "{exact_err}"
+    );
+    assert!(exact_err.is_limit_exceeded(), "{exact_err}");
 }

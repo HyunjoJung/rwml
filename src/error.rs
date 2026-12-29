@@ -106,6 +106,8 @@ impl Error {
                     || message == "xml has too many nodes"
                     || message == "xml nesting too deep"
                     || message == "body range identity is too large"
+                    || message.starts_with("edit operations JSON exceeds ")
+                    || message.starts_with("invalid edit operations: operation count exceeds ")
                     || message.rsplit_once(": ").is_some_and(|(_, tail)| {
                         (tail.starts_with("XML entity/character references exceed limit (")
                             && tail.ends_with(')'))
@@ -197,6 +199,12 @@ mod tests {
             Error::Docx("document model: table nesting exceeds 64 levels".into()),
             Error::Docx("edit would exceed the node budget".into()),
             Error::Docx("replace_body_text: edit would exceed the node budget".into()),
+            Error::Docx("part word/document.xml exceeds the size budget".into()),
+            Error::Docx("edit operations JSON exceeds the configured 1048576-byte limit".into()),
+            Error::Docx(
+                "invalid edit operations: operation count exceeds the configured limit (1000)"
+                    .into(),
+            ),
             Error::Docx("part word/media/big.bin exceeds the size budget".into()),
             Error::PieceTable("extracted text exceeds limit (1000 bytes)".into()),
             Error::Rtf("extracted text exceeds limit (1000 bytes)".into()),

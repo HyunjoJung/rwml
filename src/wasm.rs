@@ -563,6 +563,7 @@ enum JsonValue {
     any(not(target_arch = "wasm32"), feature = "external-wasm-bindings")
 ))]
 struct JsonCursor<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -574,6 +575,7 @@ struct JsonCursor<'a> {
 impl<'a> JsonCursor<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
         }
@@ -682,12 +684,24 @@ impl<'a> JsonCursor<'a> {
                 }
                 continue;
             }
-            let tail = std::str::from_utf8(&self.bytes[self.pos..])
-                .map_err(|_| invalid_edit_ops("invalid UTF-8 in JSON string"))?;
-            let ch = tail
-                .chars()
-                .next()
-                .ok_or_else(|| invalid_edit_ops("unterminated JSON string"))?;
+            if b < 0x80 {
+                let start = self.pos;
+                while let Some(&c) = self.bytes.get(self.pos) {
+                    if c < 0x20 || c == b'"' || c == b'\\' || c >= 0x80 {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if let Some(chunk) = self.input.get(start..self.pos) {
+                    out.push_str(chunk);
+                }
+                continue;
+            }
+            let ch = self
+                .input
+                .get(self.pos..)
+                .and_then(|s| s.chars().next())
+                .ok_or_else(|| invalid_edit_ops("invalid UTF-8 in JSON string"))?;
             out.push(ch);
             self.pos += ch.len_utf8();
         }

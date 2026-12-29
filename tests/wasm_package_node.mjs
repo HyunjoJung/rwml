@@ -86,6 +86,16 @@ assert.throws(
   (error) => error instanceof Error && error.name === "RwmlError" && error.kind === "input_type" && error.location === "input",
   "editDocx rejects non-string operations JSON",
 );
+assert.throws(
+  () => rwml.editDocx(good, "a".repeat(rwml.maxEditOperationsJsonBytes() + 1)),
+  (error) => error instanceof Error && error.name === "RwmlError" && error.kind === "input_too_large" && error.location === "input",
+  "editDocx rejects oversized UTF-16 operations JSON before WASM copy",
+);
+assert.throws(
+  () => rwml.editDocx(good, "한".repeat(400_000)),
+  (error) => error instanceof Error && error.name === "RwmlError" && error.kind === "input_too_large" && error.location === "input",
+  "editDocx rejects oversized UTF-8 multi-byte operations JSON",
+);
 
 const deepRtf = new TextEncoder().encode(`{\\rtf1${"{".repeat(512)}x${"}".repeat(513)}`);
 for (const operation of [rwml.extractText, rwml.toMarkdown, rwml.toHtml, rwml.reportJson, rwml.toDocx, rwml.inspectEditableParagraphs]) {
