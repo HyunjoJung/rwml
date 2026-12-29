@@ -6,79 +6,157 @@ import {
   formatNumber,
   normalizeZoom,
   sanitizeDownloadName,
+  stepZoom,
   summarizeReport,
   validateFileInput,
 } from "./format.mjs";
 import { getStrings, normalizeLang } from "./i18n.mjs";
 
 const elements = {
-  brandSubtitle: document.getElementById("brand-subtitle"),
+  fileInput: document.getElementById("file-input"),
+  qatOpenBtn: document.getElementById("qat-open-btn"),
+  qatCopyBtn: document.getElementById("qat-copy-btn"),
+  qatDownloadBtn: document.getElementById("qat-download-btn"),
+  sidebarToggleBtn: document.getElementById("sidebar-toggle-btn"),
+  sidebarCloseBtn: document.getElementById("sidebar-close-btn"),
+  sidebarBackdrop: document.getElementById("sidebar-backdrop"),
+  outlineSidebar: document.getElementById("outline-sidebar"),
+  docName: document.getElementById("doc-name"),
+  formatBadge: document.getElementById("format-badge"),
+  privacyPill: document.getElementById("privacy-pill"),
   privacyPillText: document.getElementById("privacy-pill-text"),
   langButtons: Array.from(document.querySelectorAll("[data-lang]")),
-  openLocalTitle: document.getElementById("open-local-title"),
-  dropTitle: document.getElementById("drop-title"),
-  dropSubtitle: document.getElementById("drop-subtitle"),
-  dropzone: document.getElementById("dropzone"),
-  chooseFileBtn: document.getElementById("choose-file-btn"),
-  fileInput: document.getElementById("file-input"),
-  limitHint: document.getElementById("limit-hint"),
-  samplesTitle: document.getElementById("samples-title"),
-  samplesSubtitle: document.getElementById("samples-subtitle"),
-  sampleList: document.getElementById("sample-list"),
-  overviewTitle: document.getElementById("overview-title"),
-  outlineHeading: document.getElementById("outline-heading"),
-  metadataHeading: document.getElementById("metadata-heading"),
-  sidebarOutline: document.getElementById("sidebar-outline"),
-  sidebarMetadata: document.getElementById("sidebar-metadata"),
-  privacyTitle: document.getElementById("privacy-title"),
-  privacyCopy: document.getElementById("privacy-copy"),
-  docName: document.getElementById("doc-name"),
-  docMeta: document.getElementById("doc-meta"),
-  formatBadge: document.getElementById("format-badge"),
+
+  ribbonTabs: Array.from(document.querySelectorAll("[data-ribbon]")),
+  ribbonTabFile: document.getElementById("ribbon-tab-file"),
+  ribbonTabHome: document.getElementById("ribbon-tab-home"),
+  ribbonTabView: document.getElementById("ribbon-tab-view"),
+  ribbonTabDiagnosticsLabel: document.getElementById("ribbon-tab-diagnostics-label"),
+  ribbonWarningCount: document.getElementById("ribbon-warning-count"),
   warningPill: document.getElementById("warning-pill"),
-  statLabelParagraphs: document.getElementById("stat-label-paragraphs"),
-  statLabelTables: document.getElementById("stat-label-tables"),
-  statLabelChars: document.getElementById("stat-label-chars"),
-  statLabelImages: document.getElementById("stat-label-images"),
-  quickParagraphs: document.getElementById("quick-paragraphs"),
-  quickTables: document.getElementById("quick-tables"),
-  quickChars: document.getElementById("quick-chars"),
-  quickFigures: document.getElementById("quick-figures"),
+  ribbonStatusText: document.getElementById("ribbon-status-text"),
+  ribbonPanels: {
+    file: document.getElementById("ribbon-panel-file"),
+    home: document.getElementById("ribbon-panel-home"),
+    view: document.getElementById("ribbon-panel-view"),
+    diagnostics: document.getElementById("ribbon-panel-diagnostics"),
+  },
+
+  ribbonOpenBtn: document.getElementById("ribbon-open-btn"),
+  fileOpenBtn: document.getElementById("file-open-btn"),
+  samplesMenuBtn: document.getElementById("samples-menu-btn"),
+  samplesDropdown: document.getElementById("samples-dropdown"),
+  samplesMenuHeading: document.getElementById("samples-menu-heading"),
+  samplesDropdownList: document.getElementById("samples-dropdown-list"),
+  fileSampleButtons: document.getElementById("file-sample-buttons"),
+  limitHint: document.getElementById("limit-hint"),
+  localWorkerNote: document.getElementById("local-worker-note"),
+
+  viewButtons: Array.from(document.querySelectorAll("[data-view]")),
+  tabWarningCount: document.getElementById("tab-warning-count"),
+  ribbonOutlineBtn: document.getElementById("ribbon-outline-btn"),
+  ribbonPropertiesBtn: document.getElementById("ribbon-properties-btn"),
+  viewOutlineBtn: document.getElementById("view-outline-btn"),
+  viewRulerBtn: document.getElementById("view-ruler-btn"),
+  ribbonCopyBtn: document.getElementById("ribbon-copy-btn"),
+  downloadMenuBtn: document.getElementById("download-menu-btn"),
+  downloadDropdown: document.getElementById("download-dropdown"),
+  downloadHtmlBtn: document.getElementById("download-html-btn"),
+  downloadMdBtn: document.getElementById("download-md-btn"),
+  downloadTextBtn: document.getElementById("download-text-btn"),
+  downloadJsonBtn: document.getElementById("download-json-btn"),
+  diagJumpButtons: Array.from(document.querySelectorAll("[data-diag-target]")),
+  diagRibbonCopyBtn: document.getElementById("diag-ribbon-copy-btn"),
+  diagRibbonDownloadBtn: document.getElementById("diag-ribbon-download-btn"),
+
+  lblRibbonOpen: document.getElementById("lbl-ribbon-open"),
+  lblFileOpen: document.getElementById("lbl-file-open"),
+  lblRibbonSamples: document.getElementById("lbl-ribbon-samples"),
+  lblViewDocument: document.getElementById("lbl-view-document"),
+  lblViewMarkdown: document.getElementById("lbl-view-markdown"),
+  lblViewText: document.getElementById("lbl-view-text"),
+  lblViewDiagnostics: document.getElementById("lbl-view-diagnostics"),
+  lblRibbonOutline: document.getElementById("lbl-ribbon-outline"),
+  lblRibbonProperties: document.getElementById("lbl-ribbon-properties"),
+  lblRibbonCopy: document.getElementById("lbl-ribbon-copy"),
+  lblRibbonDownload: document.getElementById("lbl-ribbon-download"),
+  lblDlHtml: document.getElementById("lbl-dl-html"),
+  lblDlMd: document.getElementById("lbl-dl-md"),
+  lblDlText: document.getElementById("lbl-dl-text"),
+  lblDlJson: document.getElementById("lbl-dl-json"),
+  lblGroupFile: document.getElementById("lbl-group-file"),
+  lblGroupFileTab: document.getElementById("lbl-group-file-tab"),
+  lblGroupView: document.getElementById("lbl-group-view"),
+  lblGroupTools: document.getElementById("lbl-group-tools"),
+  lblGroupSamples: document.getElementById("lbl-group-samples"),
+  lblGroupLimits: document.getElementById("lbl-group-limits"),
+  lblGroupLinks: document.getElementById("lbl-group-links"),
+  lblGroupZoom: document.getElementById("lbl-group-zoom"),
+  lblGroupShow: document.getElementById("lbl-group-show"),
+  lblGroupLanguage: document.getElementById("lbl-group-language"),
+  lblGroupInspect: document.getElementById("lbl-group-inspect"),
+  lblGroupDiagExport: document.getElementById("lbl-group-diag-export"),
+  lblZoomFit: document.getElementById("lbl-zoom-fit"),
+  lblViewOutline: document.getElementById("lbl-view-outline"),
+  lblViewRuler: document.getElementById("lbl-view-ruler"),
+  lblDiagSummary: document.getElementById("lbl-diag-summary"),
+  lblDiagWarnings: document.getElementById("lbl-diag-warnings"),
+  lblDiagMetadata: document.getElementById("lbl-diag-metadata"),
+  lblDiagFeatures: document.getElementById("lbl-diag-features"),
+  lblDiagRaw: document.getElementById("lbl-diag-raw"),
+  lblDiagCopyJson: document.getElementById("lbl-diag-copy-json"),
+  lblDiagDlJson: document.getElementById("lbl-diag-dl-json"),
+
+  navTitle: document.getElementById("nav-title"),
+  navSubtabs: Array.from(document.querySelectorAll("[data-nav-tab]")),
+  navTabHeadings: document.getElementById("nav-tab-headings"),
+  navTabSamples: document.getElementById("nav-tab-samples"),
+  navPanels: {
+    headings: document.getElementById("nav-panel-headings"),
+    samples: document.getElementById("nav-panel-samples"),
+  },
+  outlineHeading: document.getElementById("outline-heading"),
+  summaryHeading: document.getElementById("summary-heading"),
+  samplesQuickHeading: document.getElementById("samples-quick-heading"),
+  sidebarOutline: document.getElementById("sidebar-outline"),
+  sidebarSummary: document.getElementById("sidebar-summary"),
+  sidebarMetadata: document.getElementById("sidebar-metadata"),
+  sampleList: document.getElementById("sample-list"),
+
   errorBanner: document.getElementById("error-banner"),
   errorTitle: document.getElementById("error-title"),
   errorCode: document.getElementById("error-code"),
   errorMessage: document.getElementById("error-message"),
   errorDetail: document.getElementById("error-detail"),
+  errorDismissBtn: document.getElementById("error-dismiss-btn"),
   contentLossBanner: document.getElementById("content-loss-banner"),
   incompleteTitle: document.getElementById("incomplete-title"),
   contentLossMessage: document.getElementById("content-loss-message"),
   jumpDiagnosticsBtn: document.getElementById("jump-diagnostics-btn"),
-  tabButtons: Array.from(document.querySelectorAll('[role="tab"]')),
-  tabPreview: document.getElementById("tab-preview"),
-  tabMarkdown: document.getElementById("tab-markdown"),
-  tabText: document.getElementById("tab-text"),
-  tabDiagnosticsLabel: document.getElementById("tab-diagnostics-label"),
-  tabWarningCount: document.getElementById("tab-warning-count"),
+
   panels: {
     preview: document.getElementById("panel-preview"),
     markdown: document.getElementById("panel-markdown"),
     text: document.getElementById("panel-text"),
     diagnostics: document.getElementById("panel-diagnostics"),
   },
-  previewToolbarNote: document.getElementById("preview-toolbar-note"),
-  zoomLabel: document.getElementById("zoom-label"),
-  zoomButtons: Array.from(document.querySelectorAll(".zoom-btn")),
-  zoomFitBtn: document.getElementById("zoom-fit-btn"),
+  docRuler: document.getElementById("doc-ruler"),
+  docRulerTrack: document.getElementById("doc-ruler-track"),
   previewFrame: document.getElementById("preview-frame"),
   previewNotice: document.getElementById("preview-notice"),
   markdownToolbarNote: document.getElementById("markdown-toolbar-note"),
   markdownNotice: document.getElementById("markdown-notice"),
   markdownOutput: document.getElementById("markdown-output"),
+  copyMdBtn: document.getElementById("copy-md-btn"),
+  panelDlMdBtn: document.getElementById("panel-dl-md-btn"),
   textToolbarNote: document.getElementById("text-toolbar-note"),
   textNotice: document.getElementById("text-notice"),
   textOutput: document.getElementById("text-output"),
-  jsonOutput: document.getElementById("json-output"),
+  copyTextBtn: document.getElementById("copy-text-btn"),
+  panelDlTextBtn: document.getElementById("panel-dl-text-btn"),
   diagSchemaNote: document.getElementById("diag-schema-note"),
+  copyJsonBtn: document.getElementById("copy-json-btn"),
+  panelDlJsonBtn: document.getElementById("panel-dl-json-btn"),
   diagSummaryTitle: document.getElementById("diag-summary-title"),
   diagWarningsTitle: document.getElementById("diag-warnings-title"),
   diagMetadataTitle: document.getElementById("diag-metadata-title"),
@@ -89,14 +167,25 @@ const elements = {
   diagWarnings: document.getElementById("diag-warnings"),
   diagMetadata: document.getElementById("diag-metadata"),
   diagFeatures: document.getElementById("diag-features"),
-  copyHtmlBtn: document.getElementById("copy-html-btn"),
-  downloadHtmlBtn: document.getElementById("download-html-btn"),
-  copyMdBtn: document.getElementById("copy-md-btn"),
-  downloadMdBtn: document.getElementById("download-md-btn"),
-  copyTextBtn: document.getElementById("copy-text-btn"),
-  downloadTextBtn: document.getElementById("download-text-btn"),
-  copyJsonBtn: document.getElementById("copy-json-btn"),
-  downloadJsonBtn: document.getElementById("download-json-btn"),
+  rawJsonDetails: document.getElementById("raw-json-details"),
+  jsonOutput: document.getElementById("json-output"),
+
+  dropOverlay: document.getElementById("drop-overlay"),
+  dropOverlayTitle: document.getElementById("drop-overlay-title"),
+  dropOverlaySubtitle: document.getElementById("drop-overlay-subtitle"),
+
+  statusSummary: document.getElementById("status-summary"),
+  statusWarningBtn: document.getElementById("status-warning-btn"),
+  statusViewPreview: document.getElementById("status-view-preview"),
+  statusViewMarkdown: document.getElementById("status-view-markdown"),
+  statusViewText: document.getElementById("status-view-text"),
+  statusViewDiagnostics: document.getElementById("status-view-diagnostics"),
+  zoomButtons: Array.from(document.querySelectorAll(".zoom-btn")),
+  zoomOutBtn: document.getElementById("zoom-out-btn"),
+  zoomSlider: document.getElementById("zoom-slider"),
+  zoomInBtn: document.getElementById("zoom-in-btn"),
+  zoomValueBtn: document.getElementById("zoom-value-btn"),
+  zoomFitStatusBtn: document.getElementById("zoom-fit-status-btn"),
 };
 
 const previewCssUrl = new URL("./src/preview.css", window.location.href).href;
@@ -106,7 +195,13 @@ let requestCounter = 0;
 let activeLoadToken = 0;
 let activeSampleId = null;
 let currentLang = "en";
+let currentRibbon = "home";
+let currentView = "preview";
+let currentNavTab = "headings";
 let currentZoom = "100";
+let sidebarOpen = window.innerWidth >= 1024;
+let rulerVisible = true;
+let dragDepth = 0;
 let loadedSamples = [];
 let limits = { maxInputBytes: 32 * 1024 * 1024, maxExportOutputBytes: 16 * 1024 * 1024 };
 let currentDoc = null;
@@ -160,14 +255,76 @@ function callWorker(type, payload = {}, transfer = []) {
   });
 }
 
-function setActiveTab(name) {
-  for (const button of elements.tabButtons) {
-    const selected = button.dataset.tab === name;
-    button.setAttribute("aria-selected", String(selected));
+function closeDropdowns() {
+  elements.samplesDropdown.hidden = true;
+  elements.samplesMenuBtn.setAttribute("aria-expanded", "false");
+  elements.downloadDropdown.hidden = true;
+  elements.downloadMenuBtn.setAttribute("aria-expanded", "false");
+}
+
+function toggleDropdown(menu, button) {
+  const willOpen = menu.hidden;
+  closeDropdowns();
+  if (willOpen) {
+    menu.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+  }
+}
+
+function setSidebarOpen(open) {
+  sidebarOpen = Boolean(open);
+  elements.outlineSidebar.classList.toggle("is-collapsed", !sidebarOpen);
+  elements.sidebarBackdrop.hidden = !(sidebarOpen && window.innerWidth < 1024);
+  elements.sidebarToggleBtn.setAttribute("aria-expanded", String(sidebarOpen));
+  elements.ribbonOutlineBtn.setAttribute("aria-pressed", String(sidebarOpen));
+  elements.viewOutlineBtn.setAttribute("aria-pressed", String(sidebarOpen));
+}
+
+function setNavTab(tab) {
+  currentNavTab = tab === "samples" ? "samples" : "headings";
+  for (const btn of elements.navSubtabs) {
+    btn.setAttribute("aria-selected", String(btn.dataset.navTab === currentNavTab));
+  }
+  for (const [name, panel] of Object.entries(elements.navPanels)) {
+    panel.hidden = name !== currentNavTab;
+  }
+}
+
+function setRulerVisible(visible) {
+  rulerVisible = Boolean(visible);
+  elements.docRuler.hidden = !rulerVisible;
+  elements.viewRulerBtn.setAttribute("aria-pressed", String(rulerVisible));
+}
+
+function setActiveRibbon(name) {
+  if (!elements.ribbonPanels[name]) return;
+  currentRibbon = name;
+  closeDropdowns();
+  for (const tab of elements.ribbonTabs) {
+    tab.setAttribute("aria-selected", String(tab.dataset.ribbon === name));
+  }
+  for (const [panelName, panel] of Object.entries(elements.ribbonPanels)) {
+    panel.hidden = panelName !== name;
+  }
+  if (name === "diagnostics") {
+    setActiveView("diagnostics", { syncRibbon: false });
+  }
+}
+
+function setActiveView(name, { syncRibbon = false } = {}) {
+  if (!elements.panels[name]) return;
+  currentView = name;
+  closeDropdowns();
+  for (const button of elements.viewButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.view === name));
   }
   for (const [panelName, panel] of Object.entries(elements.panels)) {
     panel.hidden = panelName !== name;
   }
+  if (syncRibbon && name === "diagnostics") {
+    setActiveRibbon("diagnostics");
+  }
+  updateActiveExportButtons();
 }
 
 function updatePreviewIframe() {
@@ -186,6 +343,14 @@ function setZoom(zoom) {
   for (const button of elements.zoomButtons) {
     button.setAttribute("aria-pressed", String(button.dataset.zoom === currentZoom));
   }
+  if (currentZoom === "fit") {
+    elements.zoomValueBtn.textContent = t().zoomFit;
+    elements.zoomSlider.value = "100";
+  } else {
+    elements.zoomValueBtn.textContent = `${currentZoom}%`;
+    elements.zoomSlider.value = currentZoom;
+  }
+  elements.docRulerTrack.className = `doc-ruler-track zoom-${currentZoom}`;
   updatePreviewIframe();
 }
 
@@ -198,45 +363,85 @@ function applyLanguage(lang) {
     button.setAttribute("aria-pressed", String(button.dataset.lang === currentLang));
   }
 
-  elements.brandSubtitle.textContent = s.brandSubtitle;
-  elements.privacyPillText.textContent = s.privacyPill;
-  elements.openLocalTitle.textContent = s.openLocalTitle;
-  elements.dropTitle.textContent = s.dropTitle;
-  elements.dropSubtitle.textContent = s.dropSubtitle;
-  elements.chooseFileBtn.textContent = s.chooseFile;
-  elements.samplesTitle.textContent = s.samplesTitle;
-  elements.samplesSubtitle.textContent = s.samplesSubtitle;
-  elements.overviewTitle.textContent = s.overviewTitle;
-  elements.outlineHeading.textContent = s.outlineHeading;
-  elements.metadataHeading.textContent = s.metadataHeading;
-  elements.privacyTitle.textContent = s.privacyTitle;
-  elements.privacyCopy.textContent = s.privacyCopy;
+  elements.privacyPillText.textContent = s.privacyShort;
+  elements.privacyPill.title = s.privacyTooltip;
+  elements.qatOpenBtn.title = s.qatOpenTitle;
+  elements.qatOpenBtn.setAttribute("aria-label", s.qatOpenTitle);
+  elements.qatCopyBtn.title = s.qatCopyTitle;
+  elements.qatCopyBtn.setAttribute("aria-label", s.qatCopyTitle);
+  elements.qatDownloadBtn.title = s.qatDownloadTitle;
+  elements.qatDownloadBtn.setAttribute("aria-label", s.qatDownloadTitle);
 
-  elements.statLabelParagraphs.textContent = s.statParagraphs;
-  elements.statLabelTables.textContent = s.statTables;
-  elements.statLabelChars.textContent = s.statChars;
-  elements.statLabelImages.textContent = s.statImages;
+  elements.ribbonTabFile.textContent = s.ribbonTabFile;
+  elements.ribbonTabHome.textContent = s.ribbonTabHome;
+  elements.ribbonTabView.textContent = s.ribbonTabView;
+  elements.ribbonTabDiagnosticsLabel.textContent = s.ribbonTabDiagnostics;
+
+  elements.lblRibbonOpen.textContent = s.btnOpen;
+  elements.lblFileOpen.textContent = s.btnOpen;
+  elements.lblRibbonSamples.textContent = s.btnSamples;
+  elements.lblViewDocument.textContent = s.btnDocument;
+  elements.lblViewMarkdown.textContent = s.btnMarkdown;
+  elements.lblViewText.textContent = s.btnPlainText;
+  elements.lblViewDiagnostics.textContent = s.btnDiagnostics;
+  elements.lblRibbonOutline.textContent = s.btnOutline;
+  elements.lblRibbonProperties.textContent = s.btnProperties;
+  elements.lblRibbonCopy.textContent = s.btnCopy;
+  elements.lblRibbonDownload.textContent = s.btnDownload;
+  elements.lblDlHtml.textContent = s.downloadHtmlItem;
+  elements.lblDlMd.textContent = s.downloadMdItem;
+  elements.lblDlText.textContent = s.downloadTextItem;
+  elements.lblDlJson.textContent = s.downloadJsonItem;
+  elements.samplesMenuHeading.textContent = s.samplesMenuHeading;
+
+  elements.lblGroupFile.textContent = s.groupFile;
+  elements.lblGroupFileTab.textContent = s.groupFile;
+  elements.lblGroupView.textContent = s.groupView;
+  elements.lblGroupTools.textContent = s.groupTools;
+  elements.lblGroupSamples.textContent = s.groupSamples;
+  elements.lblGroupLimits.textContent = s.groupLimits;
+  elements.lblGroupLinks.textContent = s.groupLinks;
+  elements.lblGroupZoom.textContent = s.groupZoom;
+  elements.lblGroupShow.textContent = s.groupShow;
+  elements.lblGroupLanguage.textContent = s.groupLanguage;
+  elements.lblGroupInspect.textContent = s.groupInspect;
+  elements.lblGroupDiagExport.textContent = s.groupExport;
+
+  elements.lblZoomFit.textContent = s.zoomFit;
+  elements.zoomFitStatusBtn.textContent = s.zoomFit;
+  if (currentZoom === "fit") {
+    elements.zoomValueBtn.textContent = s.zoomFit;
+  }
+  elements.lblViewOutline.textContent = s.btnOutline;
+  elements.lblViewRuler.textContent = s.btnRuler;
+  elements.localWorkerNote.textContent = s.localWorkerNote;
+
+  elements.lblDiagSummary.textContent = s.diagJumpSummary;
+  elements.lblDiagWarnings.textContent = s.diagJumpWarnings;
+  elements.lblDiagMetadata.textContent = s.diagJumpMetadata;
+  elements.lblDiagFeatures.textContent = s.diagJumpFeatures;
+  elements.lblDiagRaw.textContent = s.diagJumpRaw;
+  elements.lblDiagCopyJson.textContent = s.copyJson;
+  elements.lblDiagDlJson.textContent = s.downloadJson;
+
+  elements.navTitle.textContent = s.navTitle;
+  elements.navTabHeadings.textContent = s.navTabHeadings;
+  elements.navTabSamples.textContent = s.navTabSamples;
+  elements.outlineHeading.textContent = s.outlineHeading;
+  elements.summaryHeading.textContent = s.summaryHeading;
+  elements.samplesQuickHeading.textContent = s.samplesQuickHeading;
+
   elements.incompleteTitle.textContent = s.incompleteTitle;
   elements.jumpDiagnosticsBtn.textContent = s.viewDiagnostics;
 
-  elements.tabPreview.textContent = s.tabPreview;
-  elements.tabMarkdown.textContent = s.tabMarkdown;
-  elements.tabText.textContent = s.tabText;
-  elements.tabDiagnosticsLabel.textContent = s.tabDiagnostics;
-
-  elements.previewToolbarNote.textContent = s.previewNote;
-  elements.zoomLabel.textContent = s.zoomLabel;
-  elements.zoomFitBtn.textContent = s.zoomFit;
-  elements.copyHtmlBtn.textContent = s.copyHtml;
-  elements.downloadHtmlBtn.textContent = s.downloadHtml;
   elements.markdownToolbarNote.textContent = s.markdownNote;
   elements.copyMdBtn.textContent = s.copyMd;
-  elements.downloadMdBtn.textContent = s.downloadMd;
+  elements.panelDlMdBtn.textContent = s.downloadMd;
   elements.textToolbarNote.textContent = s.textNote;
   elements.copyTextBtn.textContent = s.copyText;
-  elements.downloadTextBtn.textContent = s.downloadText;
+  elements.panelDlTextBtn.textContent = s.downloadText;
   elements.copyJsonBtn.textContent = s.copyJson;
-  elements.downloadJsonBtn.textContent = s.downloadJson;
+  elements.panelDlJsonBtn.textContent = s.downloadJson;
 
   elements.diagSummaryTitle.textContent = s.diagSummaryTitle;
   elements.diagWarningsTitle.textContent = s.diagWarningsTitle;
@@ -244,13 +449,27 @@ function applyLanguage(lang) {
   elements.diagFeaturesTitle.textContent = s.diagFeaturesTitle;
   elements.diagRawJsonSummary.textContent = s.diagRawJsonSummary;
 
+  elements.dropOverlayTitle.textContent = s.dropOverlayTitle;
+  elements.dropOverlaySubtitle.textContent = s.dropOverlaySubtitle;
+
+  elements.statusViewPreview.title = s.btnDocument;
+  elements.statusViewPreview.setAttribute("aria-label", s.btnDocument);
+  elements.statusViewMarkdown.title = s.btnMarkdown;
+  elements.statusViewMarkdown.setAttribute("aria-label", s.btnMarkdown);
+  elements.statusViewText.title = s.btnPlainText;
+  elements.statusViewText.setAttribute("aria-label", s.btnPlainText);
+  elements.statusViewDiagnostics.title = s.btnDiagnostics;
+  elements.statusViewDiagnostics.setAttribute("aria-label", s.btnDiagnostics);
+
   updateLimitHint();
   if (loadedSamples.length > 0) {
-    renderSampleList(loadedSamples);
+    renderSampleLists(loadedSamples);
     updateActiveSampleUI();
   }
   if (currentDoc) {
     renderLoadedDocument(currentDoc);
+  } else {
+    elements.ribbonStatusText.textContent = s.readOnlyLocal;
   }
 }
 
@@ -277,20 +496,69 @@ function showError(error) {
   elements.errorBanner.hidden = false;
 }
 
-function setExportButtonsEnabled(enabled) {
-  const htmlOk = enabled && Boolean(currentDoc?.html && !currentDoc?.htmlError);
-  const mdOk = enabled && Boolean(currentDoc?.markdown && !currentDoc?.markdownError);
-  const textOk = enabled && Boolean(currentDoc?.text && !currentDoc?.textError);
-  const jsonOk = enabled && Boolean(currentDoc?.prettyJson);
+function activeViewPayload() {
+  if (!currentDoc) return null;
+  if (currentView === "markdown") {
+    return currentDoc.markdown && !currentDoc.markdownError
+      ? {
+          content: currentDoc.markdown,
+          ext: ".md",
+          mime: "text/markdown;charset=utf-8",
+        }
+      : null;
+  }
+  if (currentView === "text") {
+    return currentDoc.text && !currentDoc.textError
+      ? {
+          content: currentDoc.text,
+          ext: ".txt",
+          mime: "text/plain;charset=utf-8",
+        }
+      : null;
+  }
+  if (currentView === "diagnostics") {
+    return currentDoc.prettyJson
+      ? {
+          content: currentDoc.prettyJson,
+          ext: ".report.json",
+          mime: "application/json;charset=utf-8",
+        }
+      : null;
+  }
+  return currentDoc.html && !currentDoc.htmlError
+    ? {
+        content: currentDoc.html,
+        ext: ".html",
+        mime: "text/html;charset=utf-8",
+      }
+    : null;
+}
 
-  elements.copyHtmlBtn.disabled = !htmlOk;
+function updateActiveExportButtons() {
+  const htmlOk = Boolean(currentDoc?.html && !currentDoc?.htmlError);
+  const mdOk = Boolean(currentDoc?.markdown && !currentDoc?.markdownError);
+  const textOk = Boolean(currentDoc?.text && !currentDoc?.textError);
+  const jsonOk = Boolean(currentDoc?.prettyJson);
+  const anyOk = htmlOk || mdOk || textOk || jsonOk;
+  const activeOk = Boolean(activeViewPayload());
+
+  elements.ribbonCopyBtn.disabled = !activeOk;
+  elements.qatCopyBtn.disabled = !activeOk;
+  elements.qatDownloadBtn.disabled = !activeOk;
+  elements.downloadMenuBtn.disabled = !anyOk;
   elements.downloadHtmlBtn.disabled = !htmlOk;
-  elements.copyMdBtn.disabled = !mdOk;
   elements.downloadMdBtn.disabled = !mdOk;
-  elements.copyTextBtn.disabled = !textOk;
   elements.downloadTextBtn.disabled = !textOk;
-  elements.copyJsonBtn.disabled = !jsonOk;
   elements.downloadJsonBtn.disabled = !jsonOk;
+
+  elements.copyMdBtn.disabled = !mdOk;
+  elements.panelDlMdBtn.disabled = !mdOk;
+  elements.copyTextBtn.disabled = !textOk;
+  elements.panelDlTextBtn.disabled = !textOk;
+  elements.copyJsonBtn.disabled = !jsonOk;
+  elements.panelDlJsonBtn.disabled = !jsonOk;
+  elements.diagRibbonCopyBtn.disabled = !jsonOk;
+  elements.diagRibbonDownloadBtn.disabled = !jsonOk;
 }
 
 function renderNotice(node, error) {
@@ -313,6 +581,17 @@ function createBadge(text, variant = "neutral") {
   return span;
 }
 
+function createKvRow(label, value) {
+  const row = document.createElement("div");
+  row.className = "sidebar-meta-row";
+  const dt = document.createElement("dt");
+  dt.textContent = label;
+  const dd = document.createElement("dd");
+  dd.textContent = value;
+  row.append(dt, dd);
+  return row;
+}
+
 function renderSidebarOverview(summary, htmlFragment) {
   const s = t();
   const headings = extractHeadings(htmlFragment);
@@ -323,7 +602,7 @@ function renderSidebarOverview(summary, htmlFragment) {
     elements.sidebarOutline.replaceChildren(li);
   } else {
     elements.sidebarOutline.replaceChildren(
-      ...headings.slice(0, 14).map((item) => {
+      ...headings.slice(0, 20).map((item) => {
         const li = document.createElement("li");
         li.className = `outline-item outline-level-${item.level}`;
         li.textContent = item.text;
@@ -333,26 +612,25 @@ function renderSidebarOverview(summary, htmlFragment) {
     );
   }
 
+  elements.sidebarSummary.replaceChildren(
+    createKvRow(s.statFormat, summary.format),
+    createKvRow(s.statParagraphs, formatNumber(summary.stats.paragraphs)),
+    createKvRow(s.statTables, formatNumber(summary.stats.tables)),
+    createKvRow(s.statChars, formatNumber(summary.stats.textChars)),
+    createKvRow(s.statImages, formatNumber(summary.stats.figures)),
+    createKvRow(s.statWarnings, formatNumber(summary.warnings.length)),
+  );
+
   const keyMeta = summary.coreProperties.filter((entry) =>
     ["title", "creator", "subject", "last_modified_by", "modified", "created"].includes(entry.key),
   );
   if (keyMeta.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "empty-note";
-    empty.textContent = s.noKeyMetadata;
-    elements.sidebarMetadata.replaceChildren(empty);
+    elements.sidebarMetadata.hidden = true;
+    elements.sidebarMetadata.replaceChildren();
   } else {
+    elements.sidebarMetadata.hidden = false;
     elements.sidebarMetadata.replaceChildren(
-      ...keyMeta.map((entry) => {
-        const row = document.createElement("div");
-        row.className = "sidebar-meta-row";
-        const dt = document.createElement("dt");
-        dt.textContent = entry.key;
-        const dd = document.createElement("dd");
-        dd.textContent = entry.value;
-        row.append(dt, dd);
-        return row;
-      }),
+      ...keyMeta.map((entry) => createKvRow(entry.key, entry.value)),
     );
   }
 }
@@ -491,39 +769,49 @@ function renderDiagnostics(summary, prettyJson) {
 function renderLoadedDocument(docState) {
   const s = t();
   const summary = docState.summary;
-  const sourceLabel = docState.sampleTitle
-    ? s.sampleSource(docState.sampleTitle)
-    : s.localFileSource;
 
   elements.docName.textContent = docState.name;
-  elements.docMeta.textContent = s.parsedMeta(
-    sourceLabel,
+  elements.docName.title = docState.name;
+  elements.formatBadge.textContent = summary.format;
+  elements.formatBadge.hidden = false;
+
+  elements.ribbonStatusText.textContent = s.parsedRibbonMeta(
+    Boolean(docState.sampleTitle),
     formatBytes(docState.byteLength),
     docState.elapsedMs,
   );
-  elements.formatBadge.textContent = summary.format;
-  elements.formatBadge.className = "badge badge-format";
-  elements.formatBadge.hidden = false;
 
-  elements.quickParagraphs.textContent = formatNumber(summary.stats.paragraphs);
-  elements.quickTables.textContent = formatNumber(summary.stats.tables);
-  elements.quickChars.textContent = formatNumber(summary.stats.textChars);
-  elements.quickFigures.textContent = formatNumber(summary.stats.figures);
+  elements.statusSummary.textContent = s.statusSummary(
+    summary.format,
+    formatNumber(summary.stats.paragraphs),
+    formatNumber(summary.stats.tables),
+    formatNumber(summary.stats.textChars),
+  );
 
-  if (summary.warnings.length > 0) {
-    elements.warningPill.textContent = s.warningCount(summary.warnings.length);
-    elements.warningPill.className = summary.incompleteWarnings.length > 0
-      ? "badge badge-error badge-button"
-      : "badge badge-warn badge-button";
+  const hasWarnings = summary.warnings.length > 0;
+  const isDanger = summary.incompleteWarnings.length > 0;
+  if (hasWarnings) {
+    const label = s.warningCount(summary.warnings.length);
+    elements.warningPill.textContent = label;
+    elements.warningPill.classList.toggle("is-danger", isDanger);
     elements.warningPill.hidden = false;
+
+    elements.statusWarningBtn.textContent = label;
+    elements.statusWarningBtn.classList.toggle("is-danger", isDanger);
+    elements.statusWarningBtn.hidden = false;
+
     elements.tabWarningCount.textContent = String(summary.warnings.length);
     elements.tabWarningCount.hidden = false;
+    elements.ribbonWarningCount.textContent = String(summary.warnings.length);
+    elements.ribbonWarningCount.hidden = false;
   } else {
     elements.warningPill.hidden = true;
+    elements.statusWarningBtn.hidden = true;
     elements.tabWarningCount.hidden = true;
+    elements.ribbonWarningCount.hidden = true;
   }
 
-  if (summary.incompleteWarnings.length > 0) {
+  if (isDanger) {
     const kinds = summary.incompleteWarnings.map((w) => w.kind).join(", ");
     elements.contentLossMessage.textContent = s.incompleteMessage(
       summary.incompleteWarnings.length,
@@ -545,12 +833,12 @@ function renderLoadedDocument(docState) {
 
   renderSidebarOverview(summary, docState.htmlError ? "" : docState.html);
   renderDiagnostics(summary, docState.prettyJson);
-  setExportButtonsEnabled(true);
+  updateActiveExportButtons();
 }
 
 function updateActiveSampleUI() {
-  for (const button of elements.sampleList.querySelectorAll(".sample-item")) {
-    button.classList.toggle("is-active", button.dataset.sampleId === activeSampleId);
+  for (const el of document.querySelectorAll("[data-sample-id]")) {
+    el.classList.toggle("is-active", el.dataset.sampleId === activeSampleId);
   }
 }
 
@@ -560,7 +848,7 @@ async function openBytes(name, sampleTitle, arrayBuffer, sampleId = null) {
   updateActiveSampleUI();
   hideError();
   elements.docName.textContent = name;
-  elements.docMeta.textContent = t().parsingMeta(formatBytes(arrayBuffer.byteLength));
+  elements.statusSummary.textContent = t().statusParsing(formatBytes(arrayBuffer.byteLength));
 
   try {
     const response = await callWorker("parse", { buffer: arrayBuffer }, [arrayBuffer]);
@@ -583,8 +871,7 @@ async function openBytes(name, sampleTitle, arrayBuffer, sampleId = null) {
     renderLoadedDocument(currentDoc);
   } catch (error) {
     if (token !== activeLoadToken) return;
-    const sourceLabel = sampleTitle ? t().sampleSource(sampleTitle) : t().localFileSource;
-    elements.docMeta.textContent = t().parseFailedMeta(sourceLabel);
+    elements.statusSummary.textContent = t().statusFailed;
     showError(error);
   }
 }
@@ -600,6 +887,7 @@ async function openLocalFile(file) {
 }
 
 async function openSample(sample) {
+  closeDropdowns();
   try {
     hideError();
     const response = await fetch(`./samples/${encodeURIComponent(sample.file)}`, {
@@ -616,7 +904,18 @@ async function openSample(sample) {
   }
 }
 
-function renderSampleList(samples) {
+function sampleLabel(sample) {
+  return currentLang === "ko" && sample.titleKo ? sample.titleKo : sample.title;
+}
+
+function sampleDesc(sample) {
+  return currentLang === "ko" && sample.descriptionKo
+    ? sample.descriptionKo
+    : sample.description;
+}
+
+function renderSampleLists(samples) {
+  // 1. Navigation Pane Samples tab
   elements.sampleList.replaceChildren(
     ...samples.map((sample) => {
       const btn = document.createElement("button");
@@ -626,18 +925,49 @@ function renderSampleList(samples) {
 
       const top = document.createElement("div");
       top.className = "sample-item-top";
-      const title = document.createElement("span");
-      title.className = "sample-item-title";
-      title.textContent = currentLang === "ko" && sample.titleKo ? sample.titleKo : sample.title;
-      const badge = createBadge(sample.format, "format");
-      top.append(title, badge);
+      const label = document.createElement("span");
+      label.className = "sample-item-label";
+      label.textContent = sampleLabel(sample);
+      const tag = document.createElement("span");
+      tag.className = "format-mini-tag";
+      tag.textContent = sample.format;
+      top.append(label, tag);
 
       const desc = document.createElement("span");
       desc.className = "sample-item-desc";
-      desc.textContent =
-        currentLang === "ko" && sample.descriptionKo
-          ? sample.descriptionKo
-          : sample.description;
+      desc.textContent = sampleDesc(sample);
+
+      btn.append(top, desc);
+      btn.addEventListener("click", () => {
+        void openSample(sample);
+        if (window.innerWidth < 1024) setSidebarOpen(false);
+      });
+      return btn;
+    }),
+  );
+
+  // 2. Home Ribbon Samples dropdown
+  elements.samplesDropdownList.replaceChildren(
+    ...samples.map((sample) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.role = "menuitem";
+      btn.className = "dropdown-item";
+      btn.dataset.sampleId = sample.id;
+
+      const top = document.createElement("div");
+      top.className = "dropdown-sample-top";
+      const title = document.createElement("span");
+      title.className = "dropdown-sample-title";
+      title.textContent = sampleLabel(sample);
+      const tag = document.createElement("span");
+      tag.className = "format-mini-tag";
+      tag.textContent = sample.format;
+      top.append(title, tag);
+
+      const desc = document.createElement("span");
+      desc.className = "dropdown-sample-desc";
+      desc.textContent = sampleDesc(sample);
 
       btn.append(top, desc);
       btn.addEventListener("click", () => {
@@ -646,19 +976,41 @@ function renderSampleList(samples) {
       return btn;
     }),
   );
+
+  // 3. File Ribbon quick sample pills
+  elements.fileSampleButtons.replaceChildren(
+    ...samples.map((sample) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ribbon-sample-pill";
+      btn.dataset.sampleId = sample.id;
+
+      const tag = document.createElement("span");
+      tag.className = "format-mini-tag";
+      tag.textContent = sample.format;
+      const text = document.createElement("span");
+      text.textContent = sample.file;
+      btn.append(tag, text);
+      btn.title = `${sampleLabel(sample)} — ${sampleDesc(sample)}`;
+      btn.addEventListener("click", () => {
+        void openSample(sample);
+      });
+      return btn;
+    }),
+  );
 }
 
-async function copyWithFeedback(button, text) {
-  const original = button.textContent;
+async function copyWithFeedback(labelNode, text) {
+  const original = labelNode.textContent;
   try {
     await navigator.clipboard.writeText(text);
-    button.textContent = t().copied;
+    labelNode.textContent = t().copied;
   } catch {
-    button.textContent = t().copyUnavailable;
+    labelNode.textContent = t().copyUnavailable;
   }
   window.setTimeout(() => {
-    button.textContent = original;
-  }, 1500);
+    labelNode.textContent = original;
+  }, 1400);
 }
 
 function downloadText(filename, content, mimeType) {
@@ -673,49 +1025,149 @@ function downloadText(filename, content, mimeType) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function triggerDownloadHtml() {
+  if (currentDoc?.html && !currentDoc.htmlError) {
+    downloadText(
+      sanitizeDownloadName(currentDoc.name, ".html"),
+      currentDoc.html,
+      "text/html;charset=utf-8",
+    );
+  }
+}
+
+function triggerDownloadMd() {
+  if (currentDoc?.markdown && !currentDoc.markdownError) {
+    downloadText(
+      sanitizeDownloadName(currentDoc.name, ".md"),
+      currentDoc.markdown,
+      "text/markdown;charset=utf-8",
+    );
+  }
+}
+
+function triggerDownloadText() {
+  if (currentDoc?.text && !currentDoc.textError) {
+    downloadText(
+      sanitizeDownloadName(currentDoc.name, ".txt"),
+      currentDoc.text,
+      "text/plain;charset=utf-8",
+    );
+  }
+}
+
+function triggerDownloadJson() {
+  if (currentDoc?.prettyJson) {
+    downloadText(
+      sanitizeDownloadName(currentDoc.name, ".report.json"),
+      currentDoc.prettyJson,
+      "application/json;charset=utf-8",
+    );
+  }
+}
+
+function jumpToDiagnostics(sectionId = null) {
+  setActiveView("diagnostics");
+  if (sectionId) {
+    const target = document.getElementById(sectionId);
+    if (sectionId === "diag-section-raw") {
+      elements.rawJsonDetails.open = true;
+    }
+    target?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+function hasFileDrag(event) {
+  const types = event.dataTransfer?.types;
+  if (!types) return false;
+  return Array.from(types).includes("Files");
+}
+
 function bindEvents() {
+  // Language toggle
   for (const button of elements.langButtons) {
     button.addEventListener("click", () => applyLanguage(button.dataset.lang));
   }
 
-  for (const button of elements.zoomButtons) {
-    button.addEventListener("click", () => setZoom(button.dataset.zoom));
-  }
-
-  for (const button of elements.tabButtons) {
-    button.addEventListener("click", () => setActiveTab(button.dataset.tab));
-    button.addEventListener("keydown", (event) => {
-      const index = elements.tabButtons.indexOf(button);
+  // Ribbon tabs
+  for (const tab of elements.ribbonTabs) {
+    tab.addEventListener("click", () => setActiveRibbon(tab.dataset.ribbon));
+    tab.addEventListener("keydown", (event) => {
+      const idx = elements.ribbonTabs.indexOf(tab);
       if (event.key === "ArrowRight") {
         event.preventDefault();
-        const next = elements.tabButtons[(index + 1) % elements.tabButtons.length];
+        const next = elements.ribbonTabs[(idx + 1) % elements.ribbonTabs.length];
         next.focus();
-        setActiveTab(next.dataset.tab);
+        setActiveRibbon(next.dataset.ribbon);
       } else if (event.key === "ArrowLeft") {
         event.preventDefault();
-        const prev = elements.tabButtons[
-          (index - 1 + elements.tabButtons.length) % elements.tabButtons.length
+        const prev = elements.ribbonTabs[
+          (idx - 1 + elements.ribbonTabs.length) % elements.ribbonTabs.length
         ];
         prev.focus();
-        setActiveTab(prev.dataset.tab);
+        setActiveRibbon(prev.dataset.ribbon);
       }
     });
   }
 
-  elements.jumpDiagnosticsBtn.addEventListener("click", () => setActiveTab("diagnostics"));
-  elements.warningPill.addEventListener("click", () => setActiveTab("diagnostics"));
+  // Navigation pane sub-tabs (Headings | Samples)
+  for (const tab of elements.navSubtabs) {
+    tab.addEventListener("click", () => setNavTab(tab.dataset.navTab));
+  }
 
-  elements.chooseFileBtn.addEventListener("click", (event) => {
+  // Document view switchers (Home Ribbon + Status bar)
+  for (const button of elements.viewButtons) {
+    button.addEventListener("click", () => setActiveView(button.dataset.view));
+  }
+
+  // Sidebar toggles
+  const toggleSidebar = () => setSidebarOpen(!sidebarOpen);
+  elements.sidebarToggleBtn.addEventListener("click", toggleSidebar);
+  elements.ribbonOutlineBtn.addEventListener("click", toggleSidebar);
+  elements.viewOutlineBtn.addEventListener("click", toggleSidebar);
+  elements.sidebarCloseBtn.addEventListener("click", () => setSidebarOpen(false));
+  elements.sidebarBackdrop.addEventListener("click", () => setSidebarOpen(false));
+
+  // Ruler toggle
+  elements.viewRulerBtn.addEventListener("click", () => setRulerVisible(!rulerVisible));
+
+  // Properties / Diagnostics shortcuts
+  elements.ribbonPropertiesBtn.addEventListener("click", () => jumpToDiagnostics("diag-section-metadata"));
+  elements.warningPill.addEventListener("click", () => jumpToDiagnostics("diag-section-warnings"));
+  elements.statusWarningBtn.addEventListener("click", () => jumpToDiagnostics("diag-section-warnings"));
+  elements.jumpDiagnosticsBtn.addEventListener("click", () => jumpToDiagnostics("diag-section-warnings"));
+
+  for (const btn of elements.diagJumpButtons) {
+    btn.addEventListener("click", () => jumpToDiagnostics(btn.dataset.diagTarget));
+  }
+
+  // Dropdown menus
+  elements.samplesMenuBtn.addEventListener("click", (event) => {
     event.stopPropagation();
-    elements.fileInput.click();
+    toggleDropdown(elements.samplesDropdown, elements.samplesMenuBtn);
   });
-  elements.dropzone.addEventListener("click", () => elements.fileInput.click());
-  elements.dropzone.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      elements.fileInput.click();
+  elements.downloadMenuBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    toggleDropdown(elements.downloadDropdown, elements.downloadMenuBtn);
+  });
+  document.addEventListener("click", (event) => {
+    if (!event.target.closest(".ribbon-dropdown-wrap")) {
+      closeDropdowns();
     }
   });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      closeDropdowns();
+    }
+  });
+
+  // File picker triggers
+  const openFilePicker = () => {
+    closeDropdowns();
+    elements.fileInput.click();
+  };
+  elements.qatOpenBtn.addEventListener("click", openFilePicker);
+  elements.ribbonOpenBtn.addEventListener("click", openFilePicker);
+  elements.fileOpenBtn.addEventListener("click", openFilePicker);
   elements.fileInput.addEventListener("change", () => {
     const file = elements.fileInput.files?.[0];
     if (file) {
@@ -724,78 +1176,117 @@ function bindEvents() {
     elements.fileInput.value = "";
   });
 
-  elements.dropzone.addEventListener("dragover", (event) => {
-    event.preventDefault();
-    elements.dropzone.classList.add("is-dragover");
+  // Error banner dismiss
+  elements.errorDismissBtn.addEventListener("click", hideError);
+
+  // Zoom controls (View ribbon presets + Status bar slider/buttons)
+  for (const button of elements.zoomButtons) {
+    button.addEventListener("click", () => setZoom(button.dataset.zoom));
+  }
+  elements.zoomSlider.addEventListener("input", () => setZoom(elements.zoomSlider.value));
+  elements.zoomOutBtn.addEventListener("click", () => setZoom(stepZoom(currentZoom, -10)));
+  elements.zoomInBtn.addEventListener("click", () => setZoom(stepZoom(currentZoom, 10)));
+  elements.zoomValueBtn.addEventListener("click", () => setZoom("100"));
+
+  // Copy & Download actions
+  const copyActiveView = () => {
+    const payload = activeViewPayload();
+    if (payload) void copyWithFeedback(elements.lblRibbonCopy, payload.content);
+  };
+  elements.ribbonCopyBtn.addEventListener("click", copyActiveView);
+  elements.qatCopyBtn.addEventListener("click", () => {
+    const payload = activeViewPayload();
+    if (payload) void copyWithFeedback(elements.lblRibbonCopy, payload.content);
   });
-  elements.dropzone.addEventListener("dragleave", () => {
-    elements.dropzone.classList.remove("is-dragover");
+  elements.qatDownloadBtn.addEventListener("click", () => {
+    const payload = activeViewPayload();
+    if (payload && currentDoc) {
+      downloadText(sanitizeDownloadName(currentDoc.name, payload.ext), payload.content, payload.mime);
+    }
   });
-  elements.dropzone.addEventListener("drop", (event) => {
+
+  elements.downloadHtmlBtn.addEventListener("click", () => {
+    closeDropdowns();
+    triggerDownloadHtml();
+  });
+  elements.downloadMdBtn.addEventListener("click", () => {
+    closeDropdowns();
+    triggerDownloadMd();
+  });
+  elements.downloadTextBtn.addEventListener("click", () => {
+    closeDropdowns();
+    triggerDownloadText();
+  });
+  elements.downloadJsonBtn.addEventListener("click", () => {
+    closeDropdowns();
+    triggerDownloadJson();
+  });
+
+  elements.copyMdBtn.addEventListener("click", () => {
+    if (currentDoc?.markdown) void copyWithFeedback(elements.copyMdBtn, currentDoc.markdown);
+  });
+  elements.panelDlMdBtn.addEventListener("click", triggerDownloadMd);
+
+  elements.copyTextBtn.addEventListener("click", () => {
+    if (currentDoc?.text) void copyWithFeedback(elements.copyTextBtn, currentDoc.text);
+  });
+  elements.panelDlTextBtn.addEventListener("click", triggerDownloadText);
+
+  elements.copyJsonBtn.addEventListener("click", () => {
+    if (currentDoc?.prettyJson) void copyWithFeedback(elements.copyJsonBtn, currentDoc.prettyJson);
+  });
+  elements.panelDlJsonBtn.addEventListener("click", triggerDownloadJson);
+  elements.diagRibbonCopyBtn.addEventListener("click", () => {
+    if (currentDoc?.prettyJson) {
+      void copyWithFeedback(elements.lblDiagCopyJson, currentDoc.prettyJson);
+    }
+  });
+  elements.diagRibbonDownloadBtn.addEventListener("click", triggerDownloadJson);
+
+  // Full-window Drag & Drop overlay
+  window.addEventListener("dragenter", (event) => {
+    if (!hasFileDrag(event)) return;
     event.preventDefault();
-    elements.dropzone.classList.remove("is-dragover");
+    dragDepth += 1;
+    elements.dropOverlay.hidden = false;
+  });
+  window.addEventListener("dragover", (event) => {
+    if (!hasFileDrag(event)) return;
+    event.preventDefault();
+  });
+  window.addEventListener("dragleave", (event) => {
+    if (!hasFileDrag(event)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      elements.dropOverlay.hidden = true;
+    }
+  });
+  window.addEventListener("drop", (event) => {
+    event.preventDefault();
+    dragDepth = 0;
+    elements.dropOverlay.hidden = true;
     const file = event.dataTransfer?.files?.[0];
     if (file) {
       void openLocalFile(file);
     }
   });
 
-  elements.copyHtmlBtn.addEventListener("click", () => {
-    if (currentDoc?.html) void copyWithFeedback(elements.copyHtmlBtn, currentDoc.html);
-  });
-  elements.downloadHtmlBtn.addEventListener("click", () => {
-    if (currentDoc?.html) {
-      downloadText(
-        sanitizeDownloadName(currentDoc.name, ".html"),
-        currentDoc.html,
-        "text/html;charset=utf-8",
-      );
-    }
-  });
-
-  elements.copyMdBtn.addEventListener("click", () => {
-    if (currentDoc?.markdown) void copyWithFeedback(elements.copyMdBtn, currentDoc.markdown);
-  });
-  elements.downloadMdBtn.addEventListener("click", () => {
-    if (currentDoc?.markdown) {
-      downloadText(
-        sanitizeDownloadName(currentDoc.name, ".md"),
-        currentDoc.markdown,
-        "text/markdown;charset=utf-8",
-      );
-    }
-  });
-
-  elements.copyTextBtn.addEventListener("click", () => {
-    if (currentDoc?.text) void copyWithFeedback(elements.copyTextBtn, currentDoc.text);
-  });
-  elements.downloadTextBtn.addEventListener("click", () => {
-    if (currentDoc?.text) {
-      downloadText(
-        sanitizeDownloadName(currentDoc.name, ".txt"),
-        currentDoc.text,
-        "text/plain;charset=utf-8",
-      );
-    }
-  });
-
-  elements.copyJsonBtn.addEventListener("click", () => {
-    if (currentDoc?.prettyJson) void copyWithFeedback(elements.copyJsonBtn, currentDoc.prettyJson);
-  });
-  elements.downloadJsonBtn.addEventListener("click", () => {
-    if (currentDoc?.prettyJson) {
-      downloadText(
-        sanitizeDownloadName(currentDoc.name, ".report.json"),
-        currentDoc.prettyJson,
-        "application/json;charset=utf-8",
-      );
-    }
+  // Sync backdrop on viewport resize
+  window.addEventListener("resize", () => {
+    elements.sidebarBackdrop.hidden = !(sidebarOpen && window.innerWidth < 1024);
   });
 }
 
 async function bootstrap() {
   bindEvents();
+  setSidebarOpen(window.innerWidth >= 1024);
+  setNavTab("headings");
+  setRulerVisible(true);
+  setActiveRibbon("home");
+  setActiveView("preview");
+  setZoom("100");
   applyLanguage("en");
+
   try {
     await callWorker("init");
     const response = await fetch("./samples/manifest.json", { cache: "no-cache" });
@@ -804,16 +1295,16 @@ async function bootstrap() {
     }
     const manifest = await response.json();
     loadedSamples = Array.isArray(manifest.samples) ? manifest.samples : [];
-    renderSampleList(loadedSamples);
+    renderSampleLists(loadedSamples);
     if (loadedSamples.length > 0) {
       await openSample(loadedSamples[0]);
     } else {
       elements.docName.textContent = t().choosePrompt;
-      elements.docMeta.textContent = t().choosePromptMeta;
+      elements.statusSummary.textContent = t().choosePromptMeta;
     }
   } catch (error) {
     elements.docName.textContent = t().initFailed;
-    elements.docMeta.textContent = t().initFailedMeta;
+    elements.statusSummary.textContent = t().initFailedMeta;
     showError(error);
   }
 }

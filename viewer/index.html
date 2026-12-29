@@ -17,327 +17,896 @@
     <title>rwml — Local Word Document Viewer</title>
   </head>
   <body>
-    <div class="app-shell">
-      <header class="topbar">
-        <div class="brand-group">
+    <div id="app-shell" class="app-shell">
+      <input
+        id="file-input"
+        class="sr-only"
+        type="file"
+        accept=".doc,.docx,.rtf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/rtf,text/rtf"
+      />
+
+      <!-- Row 1: Classic Microsoft Word Blue Titlebar + Quick Access Toolbar -->
+      <header class="titlebar">
+        <div class="titlebar-left">
           <a
-            class="brand"
+            class="titlebar-brand"
             href="https://github.com/HyunjoJung/rwml"
             target="_blank"
             rel="noopener noreferrer"
+            title="rwml on GitHub"
           >
-            <span class="brand-mark" aria-hidden="true">rw</span>
-            <span class="brand-text">
-              <strong>rwml</strong>
-              <span id="brand-subtitle">Word Document Viewer</span>
-            </span>
+            <span class="brand-badge" aria-hidden="true">W</span>
           </a>
+
+          <!-- Quick Access Toolbar (Word style: Open, Copy, Download + Navigation toggle) -->
+          <div class="qat" role="toolbar" aria-label="Quick Access Toolbar">
+            <button
+              id="qat-open-btn"
+              class="titlebar-icon-btn"
+              type="button"
+              aria-label="Open local Word file"
+              title="Open local Word file"
+            >
+              <svg class="icon-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+              </svg>
+            </button>
+            <button
+              id="qat-copy-btn"
+              class="titlebar-icon-btn"
+              type="button"
+              aria-label="Copy active view"
+              title="Copy active view"
+              disabled
+            >
+              <svg class="icon-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+            </button>
+            <button
+              id="qat-download-btn"
+              class="titlebar-icon-btn"
+              type="button"
+              aria-label="Download active view"
+              title="Download active view"
+              disabled
+            >
+              <svg class="icon-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+            </button>
+            <span class="qat-sep" aria-hidden="true"></span>
+            <button
+              id="sidebar-toggle-btn"
+              class="titlebar-icon-btn"
+              type="button"
+              aria-label="Toggle navigation pane"
+              aria-expanded="true"
+              aria-controls="outline-sidebar"
+              title="Toggle navigation pane"
+            >
+              <svg class="icon-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="16" rx="2" />
+                <line x1="9" y1="4" x2="9" y2="20" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="titlebar-doc">
+            <span id="doc-name" class="titlebar-filename" title="Current document">Loading sample…</span>
+            <span class="titlebar-app-suffix">— rwml</span>
+            <span id="format-badge" class="titlebar-format-badge" hidden>—</span>
+          </div>
         </div>
-        <div class="privacy-pill" role="status">
-          <span class="privacy-dot" aria-hidden="true"></span>
-          <span id="privacy-pill-text">100% local WebAssembly (rwml-wasm) — files never leave your browser</span>
-        </div>
-        <div class="topbar-right">
-          <div class="segmented" role="group" aria-label="Language">
+
+        <div class="titlebar-right">
+          <div id="privacy-pill" class="titlebar-privacy" role="status" title="100% local WebAssembly (rwml-wasm) — files never leave your browser">
+            <svg class="icon-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <path d="m9 12 2 2 4-4" />
+            </svg>
+            <span id="privacy-pill-text">On this device</span>
+          </div>
+
+          <div class="titlebar-lang" role="group" aria-label="Language">
             <button
               id="lang-en-btn"
-              class="segmented-btn"
+              class="titlebar-lang-btn"
               type="button"
               data-lang="en"
               aria-pressed="true"
             >EN</button>
             <button
               id="lang-ko-btn"
-              class="segmented-btn"
+              class="titlebar-lang-btn"
               type="button"
               data-lang="ko"
               aria-pressed="false"
-            >한국어</button>
+            >한</button>
           </div>
-          <nav class="topbar-links" aria-label="Project links">
-            <a
-              href="https://github.com/HyunjoJung/rwml"
-              target="_blank"
-              rel="noopener noreferrer"
-            >GitHub</a>
-            <a
-              href="https://docs.rs/rwml"
-              target="_blank"
-              rel="noopener noreferrer"
-            >docs.rs</a>
-          </nav>
+
+          <a
+            class="titlebar-icon-btn"
+            href="https://github.com/HyunjoJung/rwml"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="Open rwml on GitHub"
+            title="GitHub — HyunjoJung/rwml"
+          >
+            <svg class="icon-15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22" />
+            </svg>
+          </a>
         </div>
       </header>
 
-      <div class="workspace">
-        <aside class="sidebar" aria-label="Document source and overview">
-          <section class="card">
-            <h2 id="open-local-title" class="section-title">Open Local File</h2>
-            <div
-              id="dropzone"
-              class="dropzone"
-              tabindex="0"
-              role="button"
-              aria-label="Drop a Word file here or choose a file"
-            >
-              <p id="drop-title" class="dropzone-title">Drop a Word file here</p>
-              <p id="drop-subtitle" class="dropzone-subtitle">Supports .docx, .doc, and upcoming .rtf</p>
-              <button id="choose-file-btn" class="btn btn-primary" type="button">
-                Choose File
+      <!-- Row 2: Word Ribbon Tab Bar (28px, File tab in classic Word Blue) -->
+      <div class="ribbon-tabs-bar">
+        <div class="ribbon-tabs" role="tablist" aria-label="Ribbon sections">
+          <button
+            id="ribbon-tab-file"
+            class="ribbon-tab ribbon-tab-file"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="ribbon-panel-file"
+            data-ribbon="file"
+          >File</button>
+          <button
+            id="ribbon-tab-home"
+            class="ribbon-tab"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            aria-controls="ribbon-panel-home"
+            data-ribbon="home"
+          >Home</button>
+          <button
+            id="ribbon-tab-view"
+            class="ribbon-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="ribbon-panel-view"
+            data-ribbon="view"
+          >View</button>
+          <button
+            id="ribbon-tab-diagnostics"
+            class="ribbon-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="ribbon-panel-diagnostics"
+            data-ribbon="diagnostics"
+          >
+            <span id="ribbon-tab-diagnostics-label">Diagnostics</span>
+            <span id="ribbon-warning-count" class="ribbon-tab-badge" hidden>0</span>
+          </button>
+        </div>
+
+        <div class="ribbon-tabs-status">
+          <button id="warning-pill" class="warning-chip" type="button" hidden>0 warnings</button>
+          <span id="ribbon-status-text" class="ribbon-status-text">Read-only · local file</span>
+        </div>
+      </div>
+
+      <!-- Row 3: Dense Office Ribbon Toolbar (62px, rhwp / Word Desktop density) -->
+      <section class="ribbon-bar" aria-label="Document toolbar">
+        <!-- Home Ribbon -->
+        <div id="ribbon-panel-home" class="ribbon-panel" role="tabpanel" aria-labelledby="ribbon-tab-home">
+          <div class="ribbon-groups">
+            <!-- File Group -->
+            <div class="ribbon-group">
+              <div class="ribbon-group-controls">
+                <button id="ribbon-open-btn" class="ribbon-btn" type="button">
+                  <svg class="ribbon-icon icon-blue" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                  </svg>
+                  <span id="lbl-ribbon-open" class="ribbon-btn-label">Open</span>
+                </button>
+
+                <div class="ribbon-dropdown-wrap">
+                  <button
+                    id="samples-menu-btn"
+                    class="ribbon-btn"
+                    type="button"
+                    aria-haspopup="menu"
+                    aria-expanded="false"
+                    aria-controls="samples-dropdown"
+                  >
+                    <svg class="ribbon-icon icon-blue" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                      <polyline points="14 2 14 8 20 8" />
+                      <line x1="8" y1="13" x2="16" y2="13" />
+                      <line x1="8" y1="17" x2="13" y2="17" />
+                    </svg>
+                    <span class="ribbon-btn-label-caret">
+                      <span id="lbl-ribbon-samples">Samples</span>
+                      <svg class="caret-icon" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="3 4.5 6 7.5 9 4.5" />
+                      </svg>
+                    </span>
+                  </button>
+
+                  <div id="samples-dropdown" class="dropdown-menu samples-dropdown" role="menu" hidden>
+                    <div id="samples-menu-heading" class="dropdown-header">MIT public corpus</div>
+                    <div id="samples-dropdown-list" class="dropdown-list"></div>
+                  </div>
+                </div>
+              </div>
+              <span id="lbl-group-file" class="ribbon-group-caption">File</span>
+            </div>
+
+            <!-- Views Group -->
+            <div class="ribbon-group">
+              <div class="ribbon-group-controls" role="group" aria-label="Document view modes">
+                <button
+                  id="tab-preview"
+                  class="ribbon-btn view-switch-btn"
+                  type="button"
+                  data-view="preview"
+                  aria-pressed="true"
+                >
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                    <polyline points="14 2 14 8 20 8" />
+                    <line x1="8" y1="12" x2="16" y2="12" />
+                    <line x1="8" y1="16" x2="16" y2="16" />
+                  </svg>
+                  <span id="lbl-view-document" class="ribbon-btn-label">Print Layout</span>
+                </button>
+
+                <button
+                  id="tab-markdown"
+                  class="ribbon-btn view-switch-btn"
+                  type="button"
+                  data-view="markdown"
+                  aria-pressed="false"
+                >
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="5" width="18" height="14" rx="2" />
+                    <path d="M7 15V9l2.5 3L12 9v6" />
+                    <path d="M16 9v6" />
+                    <path d="m14.5 13.5 1.5 1.5 1.5-1.5" />
+                  </svg>
+                  <span id="lbl-view-markdown" class="ribbon-btn-label">Markdown</span>
+                </button>
+
+                <button
+                  id="tab-text"
+                  class="ribbon-btn view-switch-btn"
+                  type="button"
+                  data-view="text"
+                  aria-pressed="false"
+                >
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="4" y1="6" x2="20" y2="6" />
+                    <line x1="4" y1="10" x2="16" y2="10" />
+                    <line x1="4" y1="14" x2="20" y2="14" />
+                    <line x1="4" y1="18" x2="13" y2="18" />
+                  </svg>
+                  <span id="lbl-view-text" class="ribbon-btn-label">Plain Text</span>
+                </button>
+
+                <button
+                  id="tab-diagnostics"
+                  class="ribbon-btn view-switch-btn"
+                  type="button"
+                  data-view="diagnostics"
+                  aria-pressed="false"
+                >
+                  <span class="ribbon-icon-wrap">
+                    <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+                    </svg>
+                    <span id="tab-warning-count" class="icon-count-badge" hidden>0</span>
+                  </span>
+                  <span id="lbl-view-diagnostics" class="ribbon-btn-label">Diagnostics</span>
+                </button>
+              </div>
+              <span id="lbl-group-view" class="ribbon-group-caption">Views</span>
+            </div>
+
+            <!-- Tools Group -->
+            <div class="ribbon-group">
+              <div class="ribbon-group-controls">
+                <button
+                  id="ribbon-outline-btn"
+                  class="ribbon-btn"
+                  type="button"
+                  aria-pressed="true"
+                >
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="8" y1="6" x2="21" y2="6" />
+                    <line x1="8" y1="12" x2="21" y2="12" />
+                    <line x1="8" y1="18" x2="21" y2="18" />
+                    <line x1="3" y1="6" x2="3.01" y2="6" />
+                    <line x1="3" y1="12" x2="3.01" y2="12" />
+                    <line x1="3" y1="18" x2="3.01" y2="18" />
+                  </svg>
+                  <span id="lbl-ribbon-outline" class="ribbon-btn-label">Navigation</span>
+                </button>
+
+                <button id="ribbon-properties-btn" class="ribbon-btn" type="button">
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9" />
+                    <line x1="12" y1="16" x2="12" y2="12" />
+                    <line x1="12" y1="8" x2="12.01" y2="8" />
+                  </svg>
+                  <span id="lbl-ribbon-properties" class="ribbon-btn-label">Properties</span>
+                </button>
+              </div>
+              <span id="lbl-group-tools" class="ribbon-group-caption">Tools</span>
+            </div>
+          </div>
+
+          <!-- Right-aligned Export Actions -->
+          <div class="ribbon-right-actions">
+            <button id="ribbon-copy-btn" class="ribbon-pill-btn" type="button" disabled>
+              <svg class="icon-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+              <span id="lbl-ribbon-copy">Copy</span>
+            </button>
+
+            <div class="ribbon-dropdown-wrap">
+              <button
+                id="download-menu-btn"
+                class="ribbon-pill-btn"
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded="false"
+                aria-controls="download-dropdown"
+                disabled
+              >
+                <svg class="icon-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+                <span id="lbl-ribbon-download">Download</span>
+                <svg class="caret-icon" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="3 4.5 6 7.5 9 4.5" />
+                </svg>
               </button>
-              <p id="limit-hint" class="dropzone-hint">Max input: 32.00 MiB · Export budget: 16.00 MiB</p>
-              <input
-                id="file-input"
-                class="sr-only"
-                type="file"
-                accept=".doc,.docx,.rtf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/rtf,text/rtf"
-              />
-            </div>
-          </section>
 
-          <section class="card">
-            <div class="section-header">
-              <h2 id="samples-title" class="section-title">Sample Documents</h2>
-              <span id="samples-subtitle" class="muted-label">MIT public corpus</span>
+              <div id="download-dropdown" class="dropdown-menu dropdown-menu-right" role="menu" hidden>
+                <button id="download-html-btn" class="dropdown-item" type="button" role="menuitem" disabled>
+                  <span id="lbl-dl-html">HTML document (.html)</span>
+                </button>
+                <button id="download-md-btn" class="dropdown-item" type="button" role="menuitem" disabled>
+                  <span id="lbl-dl-md">Markdown (.md)</span>
+                </button>
+                <button id="download-text-btn" class="dropdown-item" type="button" role="menuitem" disabled>
+                  <span id="lbl-dl-text">Plain text (.txt)</span>
+                </button>
+                <button id="download-json-btn" class="dropdown-item" type="button" role="menuitem" disabled>
+                  <span id="lbl-dl-json">Report JSON (.json)</span>
+                </button>
+              </div>
             </div>
-            <div id="sample-list" class="sample-list" role="list"></div>
-          </section>
+          </div>
+        </div>
 
-          <section class="card">
-            <h2 id="overview-title" class="section-title">Document Overview</h2>
-            <div class="overview-group">
-              <h3 id="outline-heading" class="overview-subhead">Outline</h3>
-              <ul id="sidebar-outline" class="outline-list"></ul>
+        <!-- File Ribbon -->
+        <div id="ribbon-panel-file" class="ribbon-panel" role="tabpanel" aria-labelledby="ribbon-tab-file" hidden>
+          <div class="ribbon-groups">
+            <div class="ribbon-group">
+              <div class="ribbon-group-controls">
+                <button id="file-open-btn" class="ribbon-btn" type="button">
+                  <svg class="ribbon-icon icon-blue" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                  </svg>
+                  <span id="lbl-file-open" class="ribbon-btn-label">Open</span>
+                </button>
+              </div>
+              <span id="lbl-group-file-tab" class="ribbon-group-caption">File</span>
             </div>
-            <div class="overview-group">
-              <h3 id="metadata-heading" class="overview-subhead">Key Metadata</h3>
-              <dl id="sidebar-metadata" class="sidebar-meta-list"></dl>
-            </div>
-          </section>
 
-          <section class="card privacy-card">
-            <h2 id="privacy-title" class="section-title">Privacy &amp; Security</h2>
-            <p id="privacy-copy" class="privacy-copy">
-              Files are never uploaded to any server. Parsing, Markdown/HTML export,
-              and diagnostics run inside a local Web Worker using rwml-wasm, and HTML
-              previews are isolated inside a script-disabled sandboxed &lt;iframe sandbox=""&gt;.
-            </p>
-          </section>
+            <div class="ribbon-group">
+              <div id="file-sample-buttons" class="ribbon-group-controls"></div>
+              <span id="lbl-group-samples" class="ribbon-group-caption">MIT Samples</span>
+            </div>
+
+            <div class="ribbon-group">
+              <div class="ribbon-info-block">
+                <span id="limit-hint" class="ribbon-info-primary">Input ≤ 32.00 MiB · Export ≤ 16.00 MiB</span>
+                <span id="local-worker-note" class="ribbon-info-secondary">100% local Web Worker · sandboxed iframe</span>
+              </div>
+              <span id="lbl-group-limits" class="ribbon-group-caption">Local Runtime</span>
+            </div>
+
+            <div class="ribbon-group">
+              <div class="ribbon-group-controls">
+                <a
+                  class="ribbon-btn ribbon-link-btn"
+                  href="https://github.com/HyunjoJung/rwml"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22" />
+                  </svg>
+                  <span class="ribbon-btn-label">GitHub</span>
+                </a>
+                <a
+                  class="ribbon-btn ribbon-link-btn"
+                  href="https://docs.rs/rwml"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+                    <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+                  </svg>
+                  <span class="ribbon-btn-label">docs.rs</span>
+                </a>
+              </div>
+              <span id="lbl-group-links" class="ribbon-group-caption">Project</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- View Ribbon -->
+        <div id="ribbon-panel-view" class="ribbon-panel" role="tabpanel" aria-labelledby="ribbon-tab-view" hidden>
+          <div class="ribbon-groups">
+            <div class="ribbon-group">
+              <div class="ribbon-group-controls" role="group" aria-label="Zoom presets">
+                <button class="ribbon-btn zoom-btn" type="button" data-zoom="75" aria-pressed="false">
+                  <span class="ribbon-metric">75%</span>
+                  <span class="ribbon-btn-label">Compact</span>
+                </button>
+                <button class="ribbon-btn zoom-btn" type="button" data-zoom="100" aria-pressed="true">
+                  <span class="ribbon-metric">100%</span>
+                  <span class="ribbon-btn-label">Actual</span>
+                </button>
+                <button class="ribbon-btn zoom-btn" type="button" data-zoom="125" aria-pressed="false">
+                  <span class="ribbon-metric">125%</span>
+                  <span class="ribbon-btn-label">Large</span>
+                </button>
+                <button id="zoom-fit-btn" class="ribbon-btn zoom-btn" type="button" data-zoom="fit" aria-pressed="false">
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="15 3 21 3 21 9" />
+                    <polyline points="9 21 3 21 3 15" />
+                    <line x1="21" y1="3" x2="14" y2="10" />
+                    <line x1="3" y1="21" x2="10" y2="14" />
+                  </svg>
+                  <span id="lbl-zoom-fit" class="ribbon-btn-label">Fit</span>
+                </button>
+              </div>
+              <span id="lbl-group-zoom" class="ribbon-group-caption">Zoom</span>
+            </div>
+
+            <div class="ribbon-group">
+              <div class="ribbon-group-controls">
+                <button id="view-outline-btn" class="ribbon-btn" type="button" aria-pressed="true">
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="4" width="18" height="16" rx="2" />
+                    <line x1="9" y1="4" x2="9" y2="20" />
+                  </svg>
+                  <span id="lbl-view-outline" class="ribbon-btn-label">Navigation</span>
+                </button>
+                <button id="view-ruler-btn" class="ribbon-btn" type="button" aria-pressed="true">
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2" y="7" width="20" height="10" rx="1.5" />
+                    <line x1="6" y1="7" x2="6" y2="11" />
+                    <line x1="10" y1="7" x2="10" y2="13" />
+                    <line x1="14" y1="7" x2="14" y2="11" />
+                    <line x1="18" y1="7" x2="18" y2="13" />
+                  </svg>
+                  <span id="lbl-view-ruler" class="ribbon-btn-label">Ruler</span>
+                </button>
+              </div>
+              <span id="lbl-group-show" class="ribbon-group-caption">Show</span>
+            </div>
+
+            <div class="ribbon-group">
+              <div class="ribbon-group-controls">
+                <button class="ribbon-btn" type="button" data-lang="en" aria-pressed="true">
+                  <span class="ribbon-metric">EN</span>
+                  <span class="ribbon-btn-label">English</span>
+                </button>
+                <button class="ribbon-btn" type="button" data-lang="ko" aria-pressed="false">
+                  <span class="ribbon-metric">한</span>
+                  <span class="ribbon-btn-label">한국어</span>
+                </button>
+              </div>
+              <span id="lbl-group-language" class="ribbon-group-caption">Language</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Diagnostics Ribbon -->
+        <div id="ribbon-panel-diagnostics" class="ribbon-panel" role="tabpanel" aria-labelledby="ribbon-tab-diagnostics" hidden>
+          <div class="ribbon-groups">
+            <div class="ribbon-group">
+              <div class="ribbon-group-controls">
+                <button class="ribbon-btn diag-jump-btn" type="button" data-diag-target="diag-section-summary">
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="18" y1="20" x2="18" y2="10" />
+                    <line x1="12" y1="20" x2="12" y2="4" />
+                    <line x1="6" y1="20" x2="6" y2="14" />
+                  </svg>
+                  <span id="lbl-diag-summary" class="ribbon-btn-label">Summary</span>
+                </button>
+                <button class="ribbon-btn diag-jump-btn" type="button" data-diag-target="diag-section-warnings">
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+                    <line x1="12" y1="9" x2="12" y2="13" />
+                    <line x1="12" y1="17" x2="12.01" y2="17" />
+                  </svg>
+                  <span id="lbl-diag-warnings" class="ribbon-btn-label">Warnings</span>
+                </button>
+                <button class="ribbon-btn diag-jump-btn" type="button" data-diag-target="diag-section-metadata">
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                    <polyline points="14 2 14 8 20 8" />
+                    <line x1="9" y1="13" x2="15" y2="13" />
+                  </svg>
+                  <span id="lbl-diag-metadata" class="ribbon-btn-label">Metadata</span>
+                </button>
+                <button class="ribbon-btn diag-jump-btn" type="button" data-diag-target="diag-section-features">
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="12 2 2 7 12 12 22 7 12 2" />
+                    <polyline points="2 17 12 22 22 17" />
+                    <polyline points="2 12 12 17 22 12" />
+                  </svg>
+                  <span id="lbl-diag-features" class="ribbon-btn-label">Features</span>
+                </button>
+                <button class="ribbon-btn diag-jump-btn" type="button" data-diag-target="diag-section-raw">
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="16 18 22 12 16 6" />
+                    <polyline points="8 6 2 12 8 18" />
+                  </svg>
+                  <span id="lbl-diag-raw" class="ribbon-btn-label">Raw JSON</span>
+                </button>
+              </div>
+              <span id="lbl-group-inspect" class="ribbon-group-caption">Inspect</span>
+            </div>
+
+            <div class="ribbon-group">
+              <div class="ribbon-group-controls">
+                <button id="diag-ribbon-copy-btn" class="ribbon-btn" type="button" disabled>
+                  <svg class="ribbon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2" />
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  </svg>
+                  <span id="lbl-diag-copy-json" class="ribbon-btn-label">Copy JSON</span>
+                </button>
+                <button id="diag-ribbon-download-btn" class="ribbon-btn" type="button" disabled>
+                  <svg class="ribbon-icon icon-blue" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="7 10 12 15 17 10" />
+                    <line x1="12" y1="15" x2="12" y2="3" />
+                  </svg>
+                  <span id="lbl-diag-dl-json" class="ribbon-btn-label">Download .json</span>
+                </button>
+              </div>
+              <span id="lbl-group-diag-export" class="ribbon-group-caption">Export</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Row 4: Main Workspace (Word Navigation Pane + Central Print Layout Desk) -->
+      <div class="workspace">
+        <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+        <aside id="outline-sidebar" class="sidebar" aria-label="Navigation pane">
+          <div class="sidebar-header">
+            <span id="nav-title" class="sidebar-title">Navigation</span>
+            <button
+              id="sidebar-close-btn"
+              class="icon-close-btn"
+              type="button"
+              aria-label="Close navigation pane"
+            >
+              <svg class="icon-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
+
+          <!-- Word-style Navigation sub-tabs: Headings | Samples -->
+          <div class="nav-subtabs" role="tablist" aria-label="Navigation pane sections">
+            <button
+              id="nav-tab-headings"
+              class="nav-subtab"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              aria-controls="nav-panel-headings"
+              data-nav-tab="headings"
+            >Headings</button>
+            <button
+              id="nav-tab-samples"
+              class="nav-subtab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="nav-panel-samples"
+              data-nav-tab="samples"
+            >Samples</button>
+          </div>
+
+          <div class="sidebar-scroll">
+            <div id="nav-panel-headings" class="nav-panel" role="tabpanel" aria-labelledby="nav-tab-headings">
+              <section class="sidebar-section">
+                <h2 id="outline-heading" class="sidebar-section-title">Document Outline</h2>
+                <ul id="sidebar-outline" class="outline-list"></ul>
+              </section>
+
+              <section class="sidebar-section">
+                <h2 id="summary-heading" class="sidebar-section-title">Document Info</h2>
+                <dl id="sidebar-summary" class="sidebar-kv"></dl>
+                <dl id="sidebar-metadata" class="sidebar-kv sidebar-meta-extra"></dl>
+              </section>
+            </div>
+
+            <div id="nav-panel-samples" class="nav-panel" role="tabpanel" aria-labelledby="nav-tab-samples" hidden>
+              <section class="sidebar-section">
+                <h2 id="samples-quick-heading" class="sidebar-section-title">MIT Public Corpus</h2>
+                <div id="sample-list" class="quick-sample-list" role="list"></div>
+              </section>
+            </div>
+          </div>
         </aside>
 
-        <main class="main-pane">
-          <section class="doc-header card" aria-live="polite">
-            <div class="doc-identity">
-              <div class="doc-title-row">
-                <h1 id="doc-name" class="doc-name">Loading sample document…</h1>
-                <span id="format-badge" class="badge badge-neutral" hidden>—</span>
-                <button id="warning-pill" class="badge badge-warn badge-button" type="button" hidden>0 warnings</button>
+        <main class="desk" aria-live="polite">
+          <!-- Inline error & incomplete extraction banners -->
+          <section id="error-banner" class="desk-alert desk-alert-error" role="alert" hidden>
+            <div class="desk-alert-main">
+              <div class="desk-alert-head">
+                <strong id="error-title">Unable to open document</strong>
+                <span id="error-code" class="badge badge-error" hidden></span>
               </div>
-              <p id="doc-meta" class="doc-meta">Initializing rwml WebAssembly runtime…</p>
+              <p id="error-message" class="desk-alert-body"></p>
+              <p id="error-detail" class="desk-alert-detail" hidden></p>
             </div>
-            <div class="doc-stats-inline" id="quick-stats" aria-label="Quick document statistics">
-              <div class="mini-stat">
-                <span id="stat-label-paragraphs">Paragraphs</span>
-                <strong id="quick-paragraphs">—</strong>
-              </div>
-              <div class="mini-stat">
-                <span id="stat-label-tables">Tables</span>
-                <strong id="quick-tables">—</strong>
-              </div>
-              <div class="mini-stat">
-                <span id="stat-label-chars">Characters</span>
-                <strong id="quick-chars">—</strong>
-              </div>
-              <div class="mini-stat">
-                <span id="stat-label-images">Images</span>
-                <strong id="quick-figures">—</strong>
-              </div>
-            </div>
+            <button id="error-dismiss-btn" class="icon-close-btn" type="button" aria-label="Dismiss error">
+              <svg class="icon-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
           </section>
 
-          <section id="error-banner" class="alert alert-error" role="alert" hidden>
-            <div class="alert-header">
-              <strong id="error-title">Unable to open document</strong>
-              <span id="error-code" class="badge badge-error" hidden></span>
+          <section id="content-loss-banner" class="desk-alert desk-alert-warn" role="status" hidden>
+            <div class="desk-alert-main">
+              <div class="desk-alert-head">
+                <strong id="incomplete-title">Incomplete extraction warning</strong>
+              </div>
+              <p id="content-loss-message" class="desk-alert-body"></p>
             </div>
-            <p id="error-message" class="alert-body"></p>
-            <p id="error-detail" class="alert-detail" hidden></p>
+            <button id="jump-diagnostics-btn" class="btn btn-sm" type="button">View Diagnostics</button>
           </section>
 
-          <section id="content-loss-banner" class="alert alert-warn" role="status" hidden>
-            <div class="alert-header">
-              <strong id="incomplete-title">Incomplete extraction warning</strong>
-              <button id="jump-diagnostics-btn" class="btn btn-sm" type="button">
-                View Diagnostics
-              </button>
-            </div>
-            <p id="content-loss-message" class="alert-body"></p>
-          </section>
-
-          <section class="viewer-card card">
-            <div class="tab-bar" role="tablist" aria-label="Document output views">
-              <button
-                id="tab-preview"
-                class="tab-btn"
-                type="button"
-                role="tab"
-                aria-selected="true"
-                aria-controls="panel-preview"
-                data-tab="preview"
-              >Preview (HTML)</button>
-              <button
-                id="tab-markdown"
-                class="tab-btn"
-                type="button"
-                role="tab"
-                aria-selected="false"
-                aria-controls="panel-markdown"
-                data-tab="markdown"
-              >Markdown</button>
-              <button
-                id="tab-text"
-                class="tab-btn"
-                type="button"
-                role="tab"
-                aria-selected="false"
-                aria-controls="panel-text"
-                data-tab="text"
-              >Plain text</button>
-              <button
-                id="tab-diagnostics"
-                class="tab-btn"
-                type="button"
-                role="tab"
-                aria-selected="false"
-                aria-controls="panel-diagnostics"
-                data-tab="diagnostics"
-              >
-                <span id="tab-diagnostics-label">Diagnostics</span>
-                <span id="tab-warning-count" class="tab-count" hidden>0</span>
-              </button>
-            </div>
-
-            <div
-              id="panel-preview"
-              class="tab-panel"
-              role="tabpanel"
-              aria-labelledby="tab-preview"
-            >
-              <div class="panel-toolbar">
-                <span id="preview-toolbar-note" class="toolbar-note">
-                  Sandboxed paper preview from toHtml(bytes) (scripts blocked, inline data: images enabled).
+          <!-- Print Layout (HTML A4 Canvas) View -->
+          <section id="panel-preview" class="view-panel">
+            <div id="doc-ruler" class="doc-ruler" aria-hidden="true">
+              <div id="doc-ruler-track" class="doc-ruler-track zoom-100">
+                <span class="ruler-margin ruler-margin-left">
+                  <span class="ruler-indent-left"></span>
                 </span>
-                <div class="toolbar-actions">
-                  <div class="zoom-group" role="group" aria-label="Preview zoom">
-                    <span id="zoom-label" class="zoom-label">Zoom</span>
-                    <div class="segmented">
-                      <button class="segmented-btn zoom-btn" type="button" data-zoom="75" aria-pressed="false">75%</button>
-                      <button class="segmented-btn zoom-btn" type="button" data-zoom="100" aria-pressed="true">100%</button>
-                      <button class="segmented-btn zoom-btn" type="button" data-zoom="125" aria-pressed="false">125%</button>
-                      <button id="zoom-fit-btn" class="segmented-btn zoom-btn" type="button" data-zoom="fit" aria-pressed="false">Fit</button>
-                    </div>
-                  </div>
-                  <button id="copy-html-btn" class="btn btn-sm" type="button" disabled>Copy HTML</button>
-                  <button id="download-html-btn" class="btn btn-sm" type="button" disabled>Download .html</button>
+                <div class="ruler-scale">
+                  <span>1</span>
+                  <span>2</span>
+                  <span>3</span>
+                  <span>4</span>
+                  <span>5</span>
+                  <span>6</span>
                 </div>
-              </div>
-              <div id="preview-notice" class="panel-notice" hidden></div>
-              <div class="preview-stage">
-                <iframe
-                  id="preview-frame"
-                  class="preview-frame"
-                  sandbox=""
-                  referrerpolicy="no-referrer"
-                  title="Sandboxed HTML document preview"
-                ></iframe>
-              </div>
-            </div>
-
-            <div
-              id="panel-markdown"
-              class="tab-panel"
-              role="tabpanel"
-              aria-labelledby="tab-markdown"
-              hidden
-            >
-              <div class="panel-toolbar">
-                <span id="markdown-toolbar-note" class="toolbar-note">Semantic Markdown from toMarkdown(bytes)</span>
-                <div class="toolbar-actions">
-                  <button id="copy-md-btn" class="btn btn-sm" type="button" disabled>Copy Markdown</button>
-                  <button id="download-md-btn" class="btn btn-sm" type="button" disabled>Download .md</button>
-                </div>
-              </div>
-              <div id="markdown-notice" class="panel-notice" hidden></div>
-              <pre id="markdown-output" class="code-view"></pre>
-            </div>
-
-            <div
-              id="panel-text"
-              class="tab-panel"
-              role="tabpanel"
-              aria-labelledby="tab-text"
-              hidden
-            >
-              <div class="panel-toolbar">
-                <span id="text-toolbar-note" class="toolbar-note">Normalized plain text from extractText(bytes)</span>
-                <div class="toolbar-actions">
-                  <button id="copy-text-btn" class="btn btn-sm" type="button" disabled>Copy text</button>
-                  <button id="download-text-btn" class="btn btn-sm" type="button" disabled>Download .txt</button>
-                </div>
-              </div>
-              <div id="text-notice" class="panel-notice" hidden></div>
-              <pre id="text-output" class="code-view"></pre>
-            </div>
-
-            <div
-              id="panel-diagnostics"
-              class="tab-panel"
-              role="tabpanel"
-              aria-labelledby="tab-diagnostics"
-              hidden
-            >
-              <div class="panel-toolbar">
-                <span id="diag-schema-note" class="toolbar-note">
-                  Structured diagnostics from reportJson(bytes) (schema_version: 1)
+                <span class="ruler-margin ruler-margin-right">
+                  <span class="ruler-indent-right"></span>
                 </span>
-                <div class="toolbar-actions">
-                  <button id="copy-json-btn" class="btn btn-sm" type="button" disabled>Copy JSON</button>
-                  <button id="download-json-btn" class="btn btn-sm" type="button" disabled>Download .json</button>
-                </div>
               </div>
-              <div class="diagnostics-body">
-                <section class="diag-section">
+            </div>
+            <div id="preview-notice" class="panel-notice" hidden></div>
+            <div class="preview-stage">
+              <iframe
+                id="preview-frame"
+                class="preview-frame"
+                sandbox=""
+                referrerpolicy="no-referrer"
+                title="Sandboxed HTML document preview"
+              ></iframe>
+            </div>
+          </section>
+
+          <!-- Markdown View -->
+          <section id="panel-markdown" class="view-panel" hidden>
+            <div class="subview-bar">
+              <span id="markdown-toolbar-note" class="subview-note">Semantic Markdown from toMarkdown(bytes)</span>
+              <div class="subview-actions">
+                <button id="copy-md-btn" class="btn btn-sm" type="button" disabled>Copy Markdown</button>
+                <button id="panel-dl-md-btn" class="btn btn-sm" type="button" disabled>Download .md</button>
+              </div>
+            </div>
+            <div id="markdown-notice" class="panel-notice" hidden></div>
+            <div class="code-sheet-stage">
+              <pre id="markdown-output" class="code-sheet"></pre>
+            </div>
+          </section>
+
+          <!-- Plain Text View -->
+          <section id="panel-text" class="view-panel" hidden>
+            <div class="subview-bar">
+              <span id="text-toolbar-note" class="subview-note">Normalized plain text from extractText(bytes)</span>
+              <div class="subview-actions">
+                <button id="copy-text-btn" class="btn btn-sm" type="button" disabled>Copy text</button>
+                <button id="panel-dl-text-btn" class="btn btn-sm" type="button" disabled>Download .txt</button>
+              </div>
+            </div>
+            <div id="text-notice" class="panel-notice" hidden></div>
+            <div class="code-sheet-stage">
+              <pre id="text-output" class="code-sheet"></pre>
+            </div>
+          </section>
+
+          <!-- Diagnostics View -->
+          <section id="panel-diagnostics" class="view-panel" hidden>
+            <div class="subview-bar">
+              <span id="diag-schema-note" class="subview-note">
+                Structured diagnostics from reportJson(bytes) (schema_version: 1)
+              </span>
+              <div class="subview-actions">
+                <button id="copy-json-btn" class="btn btn-sm" type="button" disabled>Copy JSON</button>
+                <button id="panel-dl-json-btn" class="btn btn-sm" type="button" disabled>Download .json</button>
+              </div>
+            </div>
+            <div id="diagnostics-scroll" class="diagnostics-stage">
+              <div class="diagnostics-sheet">
+                <section id="diag-section-summary" class="diag-section">
                   <h3 id="diag-summary-title">Summary &amp; Counts</h3>
                   <div id="diag-badges" class="badge-row"></div>
                   <div id="diag-stats" class="stat-grid"></div>
                 </section>
 
-                <section class="diag-section">
+                <section id="diag-section-warnings" class="diag-section">
                   <h3 id="diag-warnings-title">Warnings</h3>
                   <div id="diag-warnings" class="warning-list"></div>
                 </section>
 
-                <section class="diag-section">
+                <section id="diag-section-metadata" class="diag-section">
                   <h3 id="diag-metadata-title">Metadata (core_properties)</h3>
                   <div id="diag-metadata" class="meta-table-wrap"></div>
                 </section>
 
-                <section class="diag-section">
+                <section id="diag-section-features" class="diag-section">
                   <h3 id="diag-features-title">Observed Features</h3>
                   <div id="diag-features" class="feature-list"></div>
                 </section>
 
-                <section class="diag-section">
+                <section id="diag-section-raw" class="diag-section">
                   <details id="raw-json-details" class="raw-json-details">
                     <summary id="diag-raw-json-summary">Raw reportJson output</summary>
-                    <pre id="json-output" class="code-view code-view-compact"></pre>
+                    <pre id="json-output" class="json-code-view"></pre>
                   </details>
                 </section>
               </div>
             </div>
           </section>
         </main>
+
+        <!-- Full-window Drag & Drop Overlay (only visible during file drag) -->
+        <div id="drop-overlay" class="drop-overlay" hidden>
+          <div class="drop-overlay-card">
+            <svg class="drop-overlay-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+            <strong id="drop-overlay-title">Drop a Word file to open locally</strong>
+            <span id="drop-overlay-subtitle">Supports .docx, .doc, and upcoming .rtf — processed 100% on this device</span>
+          </div>
+        </div>
       </div>
+
+      <!-- Row 5: Slim Microsoft Word Status Bar (25px) -->
+      <footer class="statusbar">
+        <div class="statusbar-left">
+          <span id="status-summary" class="status-summary">Initializing rwml-wasm…</span>
+          <button id="status-warning-btn" class="status-warning-badge" type="button" hidden>0 warnings</button>
+        </div>
+
+        <div class="statusbar-right">
+          <div class="status-views" role="group" aria-label="View mode icons">
+            <button
+              id="status-view-preview"
+              class="status-view-icon-btn"
+              type="button"
+              data-view="preview"
+              aria-pressed="true"
+              aria-label="Print Layout"
+              title="Print Layout"
+            >
+              <svg class="icon-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+                <line x1="8" y1="13" x2="16" y2="13" />
+                <line x1="8" y1="17" x2="14" y2="17" />
+              </svg>
+            </button>
+            <button
+              id="status-view-markdown"
+              class="status-view-icon-btn"
+              type="button"
+              data-view="markdown"
+              aria-pressed="false"
+              aria-label="Markdown"
+              title="Markdown"
+            >
+              <svg class="icon-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="5" width="18" height="14" rx="2" />
+                <path d="M7 15V9l2.5 3L12 9v6" />
+                <path d="M16 9v6" />
+              </svg>
+            </button>
+            <button
+              id="status-view-text"
+              class="status-view-icon-btn"
+              type="button"
+              data-view="text"
+              aria-pressed="false"
+              aria-label="Plain Text"
+              title="Plain Text"
+            >
+              <svg class="icon-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="4" y1="6" x2="20" y2="6" />
+                <line x1="4" y1="11" x2="16" y2="11" />
+                <line x1="4" y1="16" x2="20" y2="16" />
+              </svg>
+            </button>
+            <button
+              id="status-view-diagnostics"
+              class="status-view-icon-btn"
+              type="button"
+              data-view="diagnostics"
+              aria-pressed="false"
+              aria-label="Diagnostics"
+              title="Diagnostics"
+            >
+              <svg class="icon-13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+              </svg>
+            </button>
+          </div>
+
+          <span class="status-sep" aria-hidden="true"></span>
+
+          <div class="status-zoom" role="group" aria-label="Zoom controls">
+            <button id="zoom-out-btn" class="status-zoom-step" type="button" aria-label="Zoom out" title="Zoom out">−</button>
+            <span class="zoom-slider-wrap">
+              <input
+                id="zoom-slider"
+                class="zoom-slider"
+                type="range"
+                min="60"
+                max="150"
+                step="5"
+                value="100"
+                aria-label="Zoom percentage"
+              />
+            </span>
+            <button id="zoom-in-btn" class="status-zoom-step" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+            <button id="zoom-value-btn" class="status-zoom-value" type="button" title="Reset zoom to 100%">100%</button>
+            <button id="zoom-fit-status-btn" class="status-zoom-fit zoom-btn" type="button" data-zoom="fit" aria-pressed="false">Fit</button>
+          </div>
+
+          <span class="status-sep" aria-hidden="true"></span>
+
+          <nav class="status-legal" aria-label="License and notices">
+            <a href="./LICENSE.txt" target="_blank" rel="noopener noreferrer">MIT</a>
+            <span aria-hidden="true">·</span>
+            <a href="./THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener noreferrer">Notices</a>
+          </nav>
+        </div>
+      </footer>
     </div>
 
     <script type="module" src="./src/main.mjs"></script>

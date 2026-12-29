@@ -10,6 +10,7 @@ import {
   formatError,
   normalizeZoom,
   sanitizeDownloadName,
+  stepZoom,
   summarizeReport,
   validateFileInput,
 } from "../src/format.mjs";
@@ -129,7 +130,7 @@ test("extractHeadings extracts clean headings without HTML tags", () => {
   ]);
 });
 
-test("buildPreviewSrcdoc rewrites rwml alignment inline styles and applies zoom class", () => {
+test("buildPreviewSrcdoc rewrites rwml alignment inline styles and applies stepped zoom classes", () => {
   const doc = buildPreviewSrcdoc(
     '<h1 style="text-align:center">Title</h1><p style="text-align:right">Date</p>',
     "http://127.0.0.1:4173/rwml/src/preview.css",
@@ -140,7 +141,13 @@ test("buildPreviewSrcdoc rewrites rwml alignment inline styles and applies zoom 
   assert.ok(doc.includes('<p class="align-right">Date</p>'));
   assert.equal(doc.includes('style="'), false);
   assert.equal(normalizeZoom("fit"), "fit");
+  assert.equal(normalizeZoom("60"), "60");
+  assert.equal(normalizeZoom("148"), "150");
   assert.equal(normalizeZoom("999"), "100");
+  assert.equal(stepZoom("100", 10), "110");
+  assert.equal(stepZoom("60", -10), "60");
+  assert.equal(stepZoom("150", 10), "150");
+  assert.equal(stepZoom("fit", -10), "90");
 });
 
 test("sanitizeDownloadName strips path and original extension", () => {
@@ -148,9 +155,11 @@ test("sanitizeDownloadName strips path and original extension", () => {
   assert.equal(sanitizeDownloadName("legacy.doc", "txt"), "legacy.txt");
 });
 
-test("i18n supports EN and KO strings", () => {
+test("i18n supports EN and KO office shell strings", () => {
   assert.equal(normalizeLang("ko"), "ko");
   assert.equal(normalizeLang("fr"), "en");
-  assert.match(getStrings("ko").privacyPill, /WebAssembly/);
-  assert.match(getStrings("en").privacyPill, /WebAssembly/);
+  assert.equal(getStrings("en").privacyShort, "On this device");
+  assert.equal(getStrings("ko").privacyShort, "이 기기에서 처리");
+  assert.match(getStrings("en").privacyTooltip, /WebAssembly/);
+  assert.match(getStrings("ko").privacyTooltip, /WebAssembly/);
 });

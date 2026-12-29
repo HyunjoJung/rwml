@@ -62,7 +62,7 @@ async function run() {
   let browser;
   try {
     browser = await chromium.launch(launchOptions);
-    const context = await browser.newContext();
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const page = await context.newPage();
 
     const consoleErrors = [];
@@ -125,6 +125,13 @@ async function run() {
       "HTTP-served WASM hash under /rwml/ must match viewer/dist WASM hash",
     );
 
+    // Verify full-viewport desktop office shell: document canvas is immediately prominent
+    const frameBox = await page.locator("#preview-frame").boundingBox();
+    assert.ok(frameBox && frameBox.height >= 550 && frameBox.width >= 900,
+      `Expected prominent document canvas in 1280x800 viewport, got ${JSON.stringify(frameBox)}`);
+    assert.equal(await page.isVisible("#doc-ruler"), true, "Word ruler should be visible by default");
+    assert.equal(await page.isVisible("#drop-overlay"), false, "Drop overlay must be hidden at rest");
+
     // Check sandboxed preview iframe and inline data: image
     const previewSandbox = await page.getAttribute("#preview-frame", "sandbox");
     const previewSrcdoc = (await page.getAttribute("#preview-frame", "srcdoc")) || "";
@@ -133,25 +140,41 @@ async function run() {
     assert.ok(previewSrcdoc.includes('class="zoom-100"'), "Default zoom should be 100%");
     assert.equal(previewSrcdoc.includes('style="'), false, "Preview srcdoc must not contain inline style attributes");
 
-    // Verify zoom controls (75%, 125%, Fit)
+    // Verify View ribbon zoom presets (125%, Fit), status bar zoom buttons, and ruler toggle
+    await page.click("#ribbon-tab-view");
     await page.click('.zoom-btn[data-zoom="125"]');
     const srcdoc125 = await page.getAttribute("#preview-frame", "srcdoc");
     assert.ok(srcdoc125.includes('class="zoom-125"'));
-    await page.click('.zoom-btn[data-zoom="fit"]');
+    assert.equal(await page.textContent("#zoom-value-btn"), "125%");
+
+    await page.click("#zoom-fit-btn");
     const srcdocFit = await page.getAttribute("#preview-frame", "srcdoc");
     assert.ok(srcdocFit.includes('class="zoom-fit"'));
 
-    // Verify Markdown tab
+    await page.click("#zoom-value-btn");
+    assert.equal(await page.textContent("#zoom-value-btn"), "100%");
+
+    await page.click("#zoom-in-btn");
+    assert.equal(await page.textContent("#zoom-value-btn"), "110%");
+    await page.click("#zoom-out-btn");
+    assert.equal(await page.textContent("#zoom-value-btn"), "100%");
+
+    await page.click("#view-ruler-btn");
+    assert.equal(await page.isVisible("#doc-ruler"), false, "Ruler toggle should hide ruler");
+    await page.click("#view-ruler-btn");
+    assert.equal(await page.isVisible("#doc-ruler"), true, "Ruler toggle should restore ruler");
+
+    // Return to Home ribbon and verify all 4 document views
+    await page.click("#ribbon-tab-home");
+
     await page.click("#tab-markdown");
     const mdText = await page.textContent("#markdown-output");
     assert.ok(mdText.includes("INSERTED"), "Markdown output should contain sample text");
 
-    // Verify Plain text tab
     await page.click("#tab-text");
     const plainText = await page.textContent("#text-output");
     assert.ok(plainText.includes("INSERTED"), "Plain text output should contain sample text");
 
-    // Verify Diagnostics tab
     await page.click("#tab-diagnostics");
     const diagJsonText = await page.textContent("#json-output");
     const diagReport = JSON.parse(diagJsonText);
@@ -160,12 +183,15 @@ async function run() {
 
     // Verify KO/EN UI language toggle
     await page.click("#lang-ko-btn");
-    assert.equal(await page.textContent("#open-local-title"), "로컬 파일 열기");
+    assert.equal(await page.textContent("#privacy-pill-text"), "이 기기에서 처리");
+    assert.equal(await page.textContent("#nav-title"), "탐색");
     await page.click("#lang-en-btn");
-    assert.equal(await page.textContent("#open-local-title"), "Open Local File");
+    assert.equal(await page.textContent("#privacy-pill-text"), "On this device");
+    assert.equal(await page.textContent("#nav-title"), "Navigation");
 
-    // 2. Switch to legacy .doc sample
-    await page.click('.sample-item[data-sample-id="nested-tables-doc"]');
+    // 2. Switch to legacy .doc sample via Home Ribbon Samples dropdown
+    await page.click("#samples-menu-btn");
+    await page.click('#samples-dropdown-list [data-sample-id="nested-tables-doc"]');
     await waitUntil(
       async () =>
         (await page.textContent("#doc-name")) === "nested_tables.doc" &&
@@ -175,8 +201,9 @@ async function run() {
     const docDiagText = await page.textContent("#diag-warnings");
     assert.ok(docDiagText.includes("PackageReadOnly"), "Legacy .doc should report PackageReadOnly warning");
 
-    // 3. Switch to warnings showcase sample
-    await page.click('.sample-item[data-sample-id="unsupported-objects"]');
+    // 3. Switch to warnings showcase sample via Navigation Pane Samples sub-tab
+    await page.click("#nav-tab-samples");
+    await page.click('#sample-list [data-sample-id="unsupported-objects"]');
     await waitUntil(
       async () => (await page.textContent("#doc-name")) === "unsupported_objects.docx",
       "unsupported_objects.docx sample loaded",
@@ -209,7 +236,7 @@ async function run() {
     assert.ok(errorCode.includes("not_ole2"), `Expected not_ole2 error code, got ${errorCode}`);
 
     // Recover by clicking first sample again
-    await page.click('.sample-item[data-sample-id="kitchen-sink"]');
+    await page.click('#sample-list [data-sample-id="kitchen-sink"]');
     await waitUntil(
       async () =>
         (await page.textContent("#doc-name")) === "kitchen_sink.docx" &&
