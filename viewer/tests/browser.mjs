@@ -32,6 +32,29 @@ async function waitUntil(check, description, timeoutMs = 15000) {
   throw new Error(`Timed out waiting for: ${description}`);
 }
 
+async function getPreviewInnerFrame(page) {
+  let found = null;
+  await waitUntil(async () => {
+    for (const frame of page.frames()) {
+      if (frame === page.mainFrame()) continue;
+      try {
+        const hasPage = await frame.evaluate(() => {
+          const el = document.querySelector(".doc-page");
+          return Boolean(el && (el.textContent || "").trim().length > 0);
+        });
+        if (hasPage) {
+          found = frame;
+          return true;
+        }
+      } catch {
+        // Frame may still be navigating.
+      }
+    }
+    return false;
+  }, "sandboxed preview iframe document rendered");
+  return found;
+}
+
 async function run() {
   const distWasmPath = join(distDir, "runtime", "rwml-wasm", "rwml_wasm_bg.wasm");
   const distWasmBytes = await readFile(distWasmPath);
@@ -62,14 +85,41 @@ async function run() {
   let browser;
   try {
     browser = await chromium.launch(launchOptions);
-    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-    const page = await context.newPage();
 
     const consoleErrors = [];
     const pageErrors = [];
     const cspViolations = [];
     const externalRequests = [];
     let servedWasmHash = null;
+
+    function attachGuards(page) {
+      page.on("console", (msg) => {
+        if (msg.type() === "error") {
+          consoleErrors.push(msg.text());
+        }
+      });
+      page.on("pageerror", (error) => {
+        pageErrors.push(error.message);
+      });
+      page.on("request", (request) => {
+        const url = request.url();
+        if (
+          !url.startsWith(subpathServer.origin) &&
+          !url.startsWith(rootServer.origin) &&
+          !url.startsWith("data:") &&
+          !url.startsWith("blob:") &&
+          url !== "about:srcdoc"
+        ) {
+          externalRequests.push(url);
+        }
+      });
+    }
+
+    // =========================================================================
+    // Part A: Desktop 1280x800 E2E
+    // =========================================================================
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
 
     await page.addInitScript(() => {
       window.__cspViolations = [];
@@ -81,27 +131,7 @@ async function run() {
         });
       });
     });
-
-    page.on("console", (msg) => {
-      if (msg.type() === "error") {
-        consoleErrors.push(msg.text());
-      }
-    });
-    page.on("pageerror", (error) => {
-      pageErrors.push(error.message);
-    });
-    page.on("request", (request) => {
-      const url = request.url();
-      if (
-        !url.startsWith(subpathServer.origin) &&
-        !url.startsWith(rootServer.origin) &&
-        !url.startsWith("data:") &&
-        !url.startsWith("blob:") &&
-        url !== "about:srcdoc"
-      ) {
-        externalRequests.push(url);
-      }
-    });
+    attachGuards(page);
     page.on("response", async (response) => {
       if (response.url().endsWith("/runtime/rwml-wasm/rwml_wasm_bg.wasm")) {
         assert.equal(response.status(), 200);
@@ -125,19 +155,42 @@ async function run() {
       "HTTP-served WASM hash under /rwml/ must match viewer/dist WASM hash",
     );
 
-    // Verify full-viewport desktop office shell: document canvas is immediately prominent
+    // Verify rhwp-style desktop shell: horizontal + vertical rulers, prominent canvas, zero overflow
+    const desktopScrollW = await page.evaluate(() => document.documentElement.scrollWidth);
+    assert.ok(desktopScrollW <= 1280, `Desktop scrollWidth ${desktopScrollW} exceeds 1280`);
+
     const frameBox = await page.locator("#preview-frame").boundingBox();
-    assert.ok(frameBox && frameBox.height >= 550 && frameBox.width >= 900,
-      `Expected prominent document canvas in 1280x800 viewport, got ${JSON.stringify(frameBox)}`);
-    assert.equal(await page.isVisible("#doc-ruler"), true, "Word ruler should be visible by default");
+    assert.ok(
+      frameBox && frameBox.height >= 550 && frameBox.width >= 900,
+      `Expected prominent document canvas in 1280x800 viewport, got ${JSON.stringify(frameBox)}`,
+    );
+    assert.equal(await page.isVisible("#doc-ruler"), true, "Horizontal ruler should be visible on desktop");
+    assert.equal(await page.isVisible("#doc-ruler-vertical"), true, "Vertical ruler should be visible on desktop");
     assert.equal(await page.isVisible("#drop-overlay"), false, "Drop overlay must be hidden at rest");
+
+    // Verify ribbon collapse toggle (^ / v)
+    assert.equal(await page.isVisible("#ribbon-bar"), true, "Ribbon should start expanded");
+    await page.click("#ribbon-collapse-btn");
+    assert.equal(await page.isVisible("#ribbon-bar"), false, "Ribbon collapse button should hide toolbar");
+    assert.equal(await page.getAttribute("#ribbon-collapse-btn", "aria-expanded"), "false");
+    await page.click("#ribbon-collapse-btn");
+    assert.equal(await page.isVisible("#ribbon-bar"), true, "Ribbon collapse button should restore toolbar");
+    assert.equal(await page.getAttribute("#ribbon-collapse-btn", "aria-expanded"), "true");
+
+    // Verify MIT & Notices links live in File tab, not statusbar
+    const statusLegalCount = await page.locator(".statusbar a").count();
+    assert.equal(statusLegalCount, 0, "Status bar must remain clean without MIT/Notices links");
+    await page.click("#ribbon-tab-file");
+    assert.equal(await page.isVisible('#ribbon-panel-file a[href="./LICENSE.txt"]'), true);
+    assert.equal(await page.isVisible('#ribbon-panel-file a[href="./THIRD_PARTY_NOTICES.txt"]'), true);
+    await page.click("#ribbon-tab-home");
 
     // Check sandboxed preview iframe and inline data: image
     const previewSandbox = await page.getAttribute("#preview-frame", "sandbox");
     const previewSrcdoc = (await page.getAttribute("#preview-frame", "srcdoc")) || "";
     assert.equal(previewSandbox, "");
     assert.ok(previewSrcdoc.includes("data:image/png;base64,"), "Preview should include inline PNG data URI");
-    assert.ok(previewSrcdoc.includes('class="zoom-100"'), "Default zoom should be 100%");
+    assert.ok(previewSrcdoc.includes('class="zoom-100"'), "Default desktop zoom should be 100%");
     assert.equal(previewSrcdoc.includes('style="'), false, "Preview srcdoc must not contain inline style attributes");
 
     // Verify View ribbon zoom presets (125%, Fit), status bar zoom buttons, and ruler toggle
@@ -160,9 +213,11 @@ async function run() {
     assert.equal(await page.textContent("#zoom-value-btn"), "100%");
 
     await page.click("#view-ruler-btn");
-    assert.equal(await page.isVisible("#doc-ruler"), false, "Ruler toggle should hide ruler");
+    assert.equal(await page.isVisible("#doc-ruler"), false, "Ruler toggle should hide horizontal ruler");
+    assert.equal(await page.isVisible("#doc-ruler-vertical"), false, "Ruler toggle should hide vertical ruler");
     await page.click("#view-ruler-btn");
-    assert.equal(await page.isVisible("#doc-ruler"), true, "Ruler toggle should restore ruler");
+    assert.equal(await page.isVisible("#doc-ruler"), true, "Ruler toggle should restore horizontal ruler");
+    assert.equal(await page.isVisible("#doc-ruler-vertical"), true, "Ruler toggle should restore vertical ruler");
 
     // Return to Home ribbon and verify all 4 document views
     await page.click("#ribbon-tab-home");
@@ -183,10 +238,10 @@ async function run() {
 
     // Verify KO/EN UI language toggle
     await page.click("#lang-ko-btn");
-    assert.equal(await page.textContent("#privacy-pill-text"), "이 기기에서 처리");
+    assert.equal(await page.textContent("#ribbon-tab-home"), "홈");
     assert.equal(await page.textContent("#nav-title"), "탐색");
     await page.click("#lang-en-btn");
-    assert.equal(await page.textContent("#privacy-pill-text"), "On this device");
+    assert.equal(await page.textContent("#ribbon-tab-home"), "Home");
     assert.equal(await page.textContent("#nav-title"), "Navigation");
 
     // 2. Switch to legacy .doc sample via Home Ribbon Samples dropdown
@@ -255,6 +310,139 @@ async function run() {
       "default sample loaded under root /",
     );
     cspViolations.push(...(await page.evaluate(() => window.__cspViolations || [])));
+    await context.close();
+
+    // =========================================================================
+    // Part B: Mobile 390x844 E2E (Zero horizontal overflow, visible canvas, rhwp UX)
+    // =========================================================================
+    const mobileContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const mobilePage = await mobileContext.newPage();
+    await mobilePage.addInitScript(() => {
+      window.__cspViolations = [];
+      document.addEventListener("securitypolicyviolation", (event) => {
+        window.__cspViolations.push({
+          violatedDirective: event.violatedDirective,
+          blockedURI: event.blockedURI,
+          sourceFile: event.sourceFile,
+        });
+      });
+    });
+    attachGuards(mobilePage);
+
+    await mobilePage.goto(subpathServer.url, { waitUntil: "networkidle" });
+    await waitUntil(
+      async () => (await mobilePage.textContent("#doc-name")) === "kitchen_sink.docx",
+      "mobile default sample kitchen_sink.docx loaded",
+    );
+
+    // 1. Zero horizontal overflow on 390px viewport
+    const mobileOverflow = await mobilePage.evaluate(() => ({
+      docScrollWidth: document.documentElement.scrollWidth,
+      bodyScrollWidth: document.body.scrollWidth,
+      ribbonScrollWidth: document.getElementById("ribbon-bar").scrollWidth,
+      ribbonClientWidth: document.getElementById("ribbon-bar").clientWidth,
+    }));
+    assert.ok(
+      mobileOverflow.docScrollWidth <= 390,
+      `Mobile document scrollWidth must be <= 390, got ${JSON.stringify(mobileOverflow)}`,
+    );
+    assert.ok(
+      mobileOverflow.ribbonScrollWidth <= mobileOverflow.ribbonClientWidth,
+      `Mobile ribbon must not overflow horizontally: ${JSON.stringify(mobileOverflow)}`,
+    );
+
+    // 2. Default mobile zoom is Fit, rulers hidden by default to maximize reading area
+    const mobileSrcdoc = (await mobilePage.getAttribute("#preview-frame", "srcdoc")) || "";
+    assert.ok(mobileSrcdoc.includes('class="zoom-fit"'), "Mobile default zoom must be fit");
+    assert.equal(await mobilePage.isVisible("#doc-ruler"), false, "Horizontal ruler should be hidden by default on mobile");
+    assert.equal(await mobilePage.isVisible("#doc-ruler-vertical"), false, "Vertical ruler should be hidden by default on mobile");
+
+    // 3. Preview iframe is visibly rendered inside the 390x844 viewport with real document content
+    const mobileFrameBox = await mobilePage.locator("#preview-frame").boundingBox();
+    assert.ok(
+      mobileFrameBox &&
+        mobileFrameBox.width >= 320 &&
+        mobileFrameBox.x >= 0 &&
+        mobileFrameBox.x + mobileFrameBox.width <= 390 &&
+        mobileFrameBox.y < 320 &&
+        mobileFrameBox.height >= 250,
+      `Mobile preview iframe must be visibly rendered in 390x844 viewport, got ${JSON.stringify(mobileFrameBox)}`,
+    );
+
+    const mobileInnerFrame = await getPreviewInnerFrame(mobilePage);
+    const mobileInnerMetrics = await mobileInnerFrame.evaluate(() => {
+      const sheet = document.querySelector(".doc-page");
+      const rect = sheet ? sheet.getBoundingClientRect() : null;
+      return {
+        text: document.body.innerText || "",
+        sheetRect: rect ? rect.toJSON() : null,
+        sheetBg: sheet ? getComputedStyle(sheet).backgroundColor : null,
+      };
+    });
+    assert.ok(
+      mobileInnerMetrics.text.includes("INSERTED"),
+      `Mobile preview iframe must render real document text (INSERTED), got ${JSON.stringify(mobileInnerMetrics)}`,
+    );
+    assert.ok(
+      mobileInnerMetrics.sheetRect &&
+        mobileInnerMetrics.sheetRect.width >= 320 &&
+        mobileInnerMetrics.sheetRect.x >= 0 &&
+        mobileInnerMetrics.sheetRect.x + mobileInnerMetrics.sheetRect.width <= 390 &&
+        mobileInnerMetrics.sheetRect.height >= 250,
+      `Mobile document paper sheet must fit inside 390px viewport, got ${JSON.stringify(mobileInnerMetrics.sheetRect)}`,
+    );
+    assert.equal(
+      mobileInnerMetrics.sheetBg,
+      "rgb(255, 255, 255)",
+      "Mobile document paper sheet must render white background",
+    );
+
+    // 4. Every visible statusbar element fits inside <= 390px (no clipping)
+    const statusbarBounds = await mobilePage.evaluate(() => {
+      const bar = document.querySelector(".statusbar");
+      const items = Array.from(bar.querySelectorAll("*")).filter((el) => {
+        const style = getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
+      });
+      return {
+        barRight: bar.getBoundingClientRect().right,
+        maxChildRight: Math.max(...items.map((el) => el.getBoundingClientRect().right)),
+        overflowing: items
+          .filter((el) => el.getBoundingClientRect().right > 390.5)
+          .map((el) => ({ id: el.id, className: el.className, right: el.getBoundingClientRect().right })),
+      };
+    });
+    assert.ok(
+      statusbarBounds.barRight <= 390.5 && statusbarBounds.maxChildRight <= 390.5,
+      `Mobile statusbar elements must all fit within 390px: ${JSON.stringify(statusbarBounds)}`,
+    );
+
+    // 5. Ribbon collapse (^) works on mobile and expands preview height
+    const frameHeightExpanded = mobileFrameBox.height;
+    await mobilePage.click("#ribbon-collapse-btn");
+    assert.equal(await mobilePage.isVisible("#ribbon-bar"), false, "Mobile ribbon should collapse via ^");
+    const frameBoxCollapsed = await mobilePage.locator("#preview-frame").boundingBox();
+    assert.ok(
+      frameBoxCollapsed && frameBoxCollapsed.height > frameHeightExpanded + 30,
+      `Collapsing mobile ribbon should grow document canvas height (${frameHeightExpanded} -> ${frameBoxCollapsed?.height})`,
+    );
+    await mobilePage.click("#ribbon-collapse-btn");
+    assert.equal(await mobilePage.isVisible("#ribbon-bar"), true, "Mobile ribbon should expand back");
+
+    // 6. » overflow menu opens cleanly within 390px
+    await mobilePage.click("#ribbon-overflow-btn");
+    assert.equal(await mobilePage.isVisible("#ribbon-overflow-menu"), true, "Overflow menu should open");
+    const overflowMenuBox = await mobilePage.locator("#ribbon-overflow-menu").boundingBox();
+    assert.ok(
+      overflowMenuBox && overflowMenuBox.x >= 0 && overflowMenuBox.x + overflowMenuBox.width <= 390.5,
+      `Overflow menu must fit inside 390px viewport, got ${JSON.stringify(overflowMenuBox)}`,
+    );
+    await mobilePage.keyboard.press("Escape");
+    assert.equal(await mobilePage.isVisible("#ribbon-overflow-menu"), false, "Escape should close overflow menu");
+
+    cspViolations.push(...(await mobilePage.evaluate(() => window.__cspViolations || [])));
+    await mobileContext.close();
 
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${JSON.stringify(consoleErrors)}`);
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${JSON.stringify(pageErrors)}`);
@@ -266,6 +454,7 @@ async function run() {
         browser: browser.version(),
         subpathTested: "/rwml/",
         rootTested: "/",
+        mobileTested: "390x844",
         wasmSha256: servedWasmHash,
         consoleErrors: 0,
         pageErrors: 0,

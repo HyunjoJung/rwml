@@ -2,70 +2,75 @@
   color-scheme: light;
 }
 
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
 html,
 body {
   margin: 0;
   padding: 0;
   min-height: 100%;
-  background: #e3e5e8;
+  background: #dcdcdc;
   color: #1f1f1f;
   font-family: "Malgun Gothic", "Segoe UI", "Calibri", ui-sans-serif, system-ui,
     -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
-  line-height: 1.56;
+  line-height: 1.58;
   scrollbar-width: thin;
 }
 
 .canvas-desk {
   min-height: 100vh;
   padding: 18px 24px 44px;
-  box-sizing: border-box;
 }
 
-/* Authentic Microsoft Word Print Layout A4 Paper Sheet */
+/* Crisp White A4 Paper Sheet on rhwp-style Neutral Gray Desk (#dcdcdc) */
 .doc-page {
   width: 100%;
-  max-width: 816px;
+  max-width: 794px;
   min-height: 1056px;
   margin: 0 auto;
-  padding: 64px 76px;
-  box-sizing: border-box;
+  padding: 64px 74px;
   background: #ffffff;
-  border: 1px solid #c6c6c6;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+  border: 1px solid #c4c4c4;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.13);
   font-size: 14.5px;
   word-wrap: break-word;
   overflow-wrap: anywhere;
 }
 
 /* Stepped zoom presets (60%–150% + fit) without inline styles for strict CSP */
-body.zoom-60 .doc-page { max-width: 490px; min-height: 634px; padding: 38px 46px; font-size: 9.2px; }
-body.zoom-65 .doc-page { max-width: 530px; min-height: 686px; padding: 42px 49px; font-size: 9.8px; }
-body.zoom-70 .doc-page { max-width: 571px; min-height: 739px; padding: 45px 53px; font-size: 10.4px; }
-body.zoom-75 .doc-page { max-width: 612px; min-height: 792px; padding: 48px 57px; font-size: 11px; }
-body.zoom-80 .doc-page { max-width: 653px; min-height: 845px; padding: 51px 61px; font-size: 11.7px; }
-body.zoom-85 .doc-page { max-width: 694px; min-height: 898px; padding: 54px 65px; font-size: 12.4px; }
-body.zoom-90 .doc-page { max-width: 734px; min-height: 950px; padding: 58px 68px; font-size: 13.1px; }
-body.zoom-95 .doc-page { max-width: 775px; min-height: 1003px; padding: 61px 72px; font-size: 13.8px; }
-body.zoom-100 .doc-page { max-width: 816px; min-height: 1056px; padding: 64px 76px; font-size: 14.5px; }
-body.zoom-105 .doc-page { max-width: 857px; min-height: 1109px; padding: 67px 80px; font-size: 15.2px; }
-body.zoom-110 .doc-page { max-width: 898px; min-height: 1162px; padding: 70px 84px; font-size: 16px; }
-body.zoom-115 .doc-page { max-width: 938px; min-height: 1214px; padding: 74px 87px; font-size: 16.7px; }
-body.zoom-120 .doc-page { max-width: 979px; min-height: 1267px; padding: 77px 91px; font-size: 17.4px; }
-body.zoom-125 .doc-page { max-width: 1020px; min-height: 1320px; padding: 80px 95px; font-size: 18.1px; }
-body.zoom-130 .doc-page { max-width: 1061px; min-height: 1373px; padding: 83px 99px; font-size: 18.9px; }
-body.zoom-135 .doc-page { max-width: 1102px; min-height: 1426px; padding: 86px 103px; font-size: 19.6px; }
-body.zoom-140 .doc-page { max-width: 1142px; min-height: 1478px; padding: 90px 106px; font-size: 20.3px; }
-body.zoom-145 .doc-page { max-width: 1183px; min-height: 1531px; padding: 93px 110px; font-size: 21px; }
-body.zoom-150 .doc-page { max-width: 1224px; min-height: 1584px; padding: 96px 114px; font-size: 21.8px; }
+body.zoom-60 .doc-page { max-width: 476px; min-height: 634px; padding: 38px 44px; font-size: 9.2px; }
+body.zoom-65 .doc-page { max-width: 516px; min-height: 686px; padding: 42px 48px; font-size: 9.8px; }
+body.zoom-70 .doc-page { max-width: 556px; min-height: 739px; padding: 45px 52px; font-size: 10.4px; }
+body.zoom-75 .doc-page { max-width: 596px; min-height: 792px; padding: 48px 56px; font-size: 11px; }
+body.zoom-80 .doc-page { max-width: 635px; min-height: 845px; padding: 51px 59px; font-size: 11.7px; }
+body.zoom-85 .doc-page { max-width: 675px; min-height: 898px; padding: 54px 63px; font-size: 12.4px; }
+body.zoom-90 .doc-page { max-width: 715px; min-height: 950px; padding: 58px 67px; font-size: 13.1px; }
+body.zoom-95 .doc-page { max-width: 754px; min-height: 1003px; padding: 61px 70px; font-size: 13.8px; }
+body.zoom-100 .doc-page { max-width: 794px; min-height: 1056px; padding: 64px 74px; font-size: 14.5px; }
+body.zoom-105 .doc-page { max-width: 834px; min-height: 1109px; padding: 67px 78px; font-size: 15.2px; }
+body.zoom-110 .doc-page { max-width: 873px; min-height: 1162px; padding: 70px 81px; font-size: 16px; }
+body.zoom-115 .doc-page { max-width: 913px; min-height: 1214px; padding: 74px 85px; font-size: 16.7px; }
+body.zoom-120 .doc-page { max-width: 953px; min-height: 1267px; padding: 77px 89px; font-size: 17.4px; }
+body.zoom-125 .doc-page { max-width: 993px; min-height: 1320px; padding: 80px 93px; font-size: 18.1px; }
+body.zoom-130 .doc-page { max-width: 1032px; min-height: 1373px; padding: 83px 96px; font-size: 18.9px; }
+body.zoom-135 .doc-page { max-width: 1072px; min-height: 1426px; padding: 86px 100px; font-size: 19.6px; }
+body.zoom-140 .doc-page { max-width: 1112px; min-height: 1478px; padding: 90px 104px; font-size: 20.3px; }
+body.zoom-145 .doc-page { max-width: 1151px; min-height: 1531px; padding: 93px 107px; font-size: 21px; }
+body.zoom-150 .doc-page { max-width: 1191px; min-height: 1584px; padding: 96px 111px; font-size: 21.8px; }
 
 body.zoom-fit .canvas-desk {
-  padding: 14px 16px 32px;
+  padding: 12px 10px 28px;
 }
 
 body.zoom-fit .doc-page {
+  width: 100%;
   max-width: 100%;
-  min-height: 760px;
-  padding: 40px 52px;
+  min-height: calc(100vh - 36px);
+  padding: 36px 44px;
   font-size: 14.5px;
 }
 
@@ -137,7 +142,7 @@ li {
 }
 
 a {
-  color: #0563c1;
+  color: #185abd;
   text-decoration: underline;
 }
 
@@ -150,6 +155,7 @@ img {
 
 table {
   width: 100%;
+  max-width: 100%;
   border-collapse: collapse;
   margin: 0.9em 0;
   font-size: 0.93em;
@@ -161,10 +167,11 @@ td {
   padding: 6px 9px;
   vertical-align: top;
   text-align: left;
+  word-break: break-word;
 }
 
 th {
-  background: #edf2fa;
+  background: #f0f4fa;
   color: #1f3864;
   font-weight: 600;
 }
@@ -216,15 +223,63 @@ figure.chart::before {
   font-style: italic;
 }
 
-@media (max-width: 640px) {
-  .canvas-desk {
-    padding: 10px 8px 24px;
+/* Mobile & narrow viewports: crisp viewport-fitted paper sheet with 8–10px side margins */
+@media (max-width: 768px) {
+  .canvas-desk,
+  body.zoom-fit .canvas-desk {
+    padding: 10px 9px 24px;
   }
 
   .doc-page,
-  body[class*="zoom-"] .doc-page {
+  body.zoom-fit .doc-page {
+    width: 100%;
     max-width: 100%;
     padding: 22px 18px;
-    min-height: 400px;
+    min-height: calc(100vh - 24px);
+    font-size: 14px;
+    line-height: 1.55;
+  }
+
+  body.zoom-60 .doc-page,
+  body.zoom-65 .doc-page,
+  body.zoom-70 .doc-page,
+  body.zoom-75 .doc-page {
+    max-width: 100%;
+    padding: 16px 14px;
+    min-height: calc(100vh - 24px);
+    font-size: 11.5px;
+  }
+
+  body.zoom-80 .doc-page,
+  body.zoom-85 .doc-page,
+  body.zoom-90 .doc-page,
+  body.zoom-95 .doc-page,
+  body.zoom-100 .doc-page {
+    max-width: 100%;
+    padding: 22px 18px;
+    min-height: calc(100vh - 24px);
+    font-size: 14px;
+  }
+
+  body.zoom-105 .doc-page,
+  body.zoom-110 .doc-page,
+  body.zoom-115 .doc-page,
+  body.zoom-120 .doc-page,
+  body.zoom-125 .doc-page,
+  body.zoom-130 .doc-page,
+  body.zoom-135 .doc-page,
+  body.zoom-140 .doc-page,
+  body.zoom-145 .doc-page,
+  body.zoom-150 .doc-page {
+    max-width: 100%;
+    padding: 24px 20px;
+    min-height: calc(100vh - 24px);
+    font-size: 16px;
+  }
+
+  th,
+  td {
+    padding: 5px 7px;
+    font-size: 0.92em;
   }
 }
