@@ -35,7 +35,7 @@ const SAMPLES = [
   {
     id: "korean-sample-rtf",
     file: "korean_sample.rtf",
-    source: "corpus/public/synthetic/korean_sample.rtf",
+    source: "viewer/samples/korean_sample.rtf",
     format: "RTF",
     title: "Korean Rich Text Sample (RTF)",
     titleKo: "한글 RTF 샘플 문서 (RTF)",

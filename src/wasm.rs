@@ -5,9 +5,14 @@
 //! return strings or bounded `.docx` packages convenient for JavaScript demos,
 //! `rwml-wasm`, and browser tests.
 
+#[cfg(all(
+    feature = "docx",
+    any(not(target_arch = "wasm32"), feature = "external-wasm-bindings")
+))]
+use crate::CoreProperty;
 use crate::Document;
 #[cfg(feature = "docx")]
-use crate::{CoreProperty, Error};
+use crate::Error;
 #[cfg(any(not(target_arch = "wasm32"), feature = "external-wasm-bindings"))]
 use crate::{DocumentReport, Result};
 

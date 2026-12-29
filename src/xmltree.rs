@@ -2258,6 +2258,7 @@ impl XmlTree {
     /// direct `<w:p>` child of `body`. Rejects out-of-range indices, paragraphs
     /// containing fields or inline content controls, and paragraphs with no
     /// direct visible text runs.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "external-wasm-bindings"))]
     pub(crate) fn wml_direct_body_paragraph_text_runs_under(
         &self,
         body: NodeId,

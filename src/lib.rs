@@ -2108,7 +2108,10 @@ impl Document {
         Ok(changed)
     }
 
-    #[cfg(feature = "docx")]
+    #[cfg(all(
+        feature = "docx",
+        any(not(target_arch = "wasm32"), feature = "external-wasm-bindings")
+    ))]
     pub(crate) fn replace_body_substring(&mut self, old: &str, new: &str) -> Result<usize> {
         let d = self.docx_tree_editable()?;
         if old.is_empty() {
@@ -2191,7 +2194,10 @@ impl Document {
         Ok(tree.wml_editable_direct_body_paragraphs_under(body))
     }
 
-    #[cfg(feature = "docx")]
+    #[cfg(all(
+        feature = "docx",
+        any(not(target_arch = "wasm32"), feature = "external-wasm-bindings")
+    ))]
     pub(crate) fn set_body_paragraph_text(
         &mut self,
         paragraph_index: usize,
