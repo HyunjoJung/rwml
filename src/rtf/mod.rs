@@ -21,7 +21,9 @@ use crate::symbols::SymbolFont;
 use crate::text;
 use crate::CoreProperties;
 
-use self::encoding::{color_to_highlight_name, FontDef, RtfEncoding, MAX_TABLE_ENTRIES};
+use self::encoding::{
+    color_to_highlight_name, FontDef, RtfEncoding, StreamDecoder, MAX_TABLE_ENTRIES,
+};
 use self::lexer::{Lexer, Token};
 
 /// Maximum `{ ... }` group nesting depth (mirrors DOCX `XML_MAX_DEPTH = 512`).
@@ -43,6 +45,15 @@ const MAX_UC_SKIP: u8 = 16;
 /// Flush threshold for contiguous `pending_bytes` so huge unformatted streams
 /// charge [`TextBudget`] incrementally without unbounded buffering.
 const PENDING_BYTES_FLUSH_THRESHOLD: usize = 4_096;
+
+/// Auxiliary raw-budget charge per emitted structural block/cell/row.
+///
+/// Charged only against `TextBudget`'s raw ceiling (not visible text bytes) so
+/// hostile streams of empty `\par`, `\<LF>`, `\page`, or empty `\cell\row`
+/// abort early with bounded heap usage while keeping normal documents well
+/// within budget (allows >2,100 empty blocks even at a 1 KiB text limit and
+/// >33 million under the 256 MiB default).
+const STRUCTURAL_BLOCK_RAW_BYTES: usize = 32;
 
 /// Maximum bytes retained for a single font family name in `\fonttbl`.
 const MAX_FONT_NAME_BYTES: usize = 512;
@@ -225,6 +236,8 @@ struct Parser {
     core_properties: CoreProperties,
 
     pending_bytes: Vec<u8>,
+    stream_decoder: Option<StreamDecoder>,
+    decode_scratch: String,
     pending_high_surrogate: Option<u16>,
 
     // Paragraph state (paragraph-scoped, reset by `\pard`).
@@ -265,6 +278,8 @@ impl Parser {
             info_buf: String::new(),
             core_properties: CoreProperties::default(),
             pending_bytes: Vec::new(),
+            stream_decoder: None,
+            decode_scratch: String::new(),
             pending_high_surrogate: None,
             para_props: ParaProps::default(),
             raw_sl: None,
@@ -506,6 +521,10 @@ impl Parser {
             }
         }
 
+        if dest == Destination::Body {
+            self.saw_shppict = false;
+        }
+
         match sym {
             b'\r' | b'\n' => {
                 self.flush_pending_bytes()?;
@@ -566,9 +585,13 @@ impl Parser {
 
         // Handle `\*` ignorable destinations first.
         if ignorable {
-            if dest == Destination::Body && word == b"shppict" {
-                self.omitted_pictures = self.omitted_pictures.saturating_add(1);
-                self.saw_shppict = true;
+            if dest == Destination::Body {
+                if word == b"shppict" {
+                    self.omitted_pictures = self.omitted_pictures.saturating_add(1);
+                    self.saw_shppict = true;
+                } else {
+                    self.saw_shppict = false;
+                }
             }
             if let Some(top) = self.stack.last_mut() {
                 top.dest = Destination::Skip;
@@ -629,10 +652,20 @@ impl Parser {
                 }
             }
             Destination::Body => match word {
-                b"fonttbl" => Some(Destination::FontTable),
-                b"colortbl" => Some(Destination::ColorTable),
-                b"info" => Some(Destination::Info),
+                b"fonttbl" => {
+                    self.saw_shppict = false;
+                    Some(Destination::FontTable)
+                }
+                b"colortbl" => {
+                    self.saw_shppict = false;
+                    Some(Destination::ColorTable)
+                }
+                b"info" => {
+                    self.saw_shppict = false;
+                    Some(Destination::Info)
+                }
                 b"pict" => {
+                    self.saw_shppict = false;
                     self.omitted_pictures = self.omitted_pictures.saturating_add(1);
                     Some(Destination::Skip)
                 }
@@ -649,7 +682,10 @@ impl Parser {
                     self.saw_shppict = true;
                     Some(Destination::Skip)
                 }
-                _ if is_skip_destination(word) => Some(Destination::Skip),
+                _ if is_skip_destination(word) => {
+                    self.saw_shppict = false;
+                    Some(Destination::Skip)
+                }
                 _ => None,
             },
             Destination::ColorTable | Destination::InfoField(_) | Destination::Skip => None,
@@ -805,6 +841,7 @@ impl Parser {
     }
 
     fn handle_body_word(&mut self, word: &[u8], param: Option<i32>) -> Result<()> {
+        self.saw_shppict = false;
         // Any control word in Body ends a pending DBCS byte run so encoding/style
         // switches never merge bytes across boundaries.
         self.flush_pending_bytes()?;
@@ -868,6 +905,9 @@ impl Parser {
                     if !self.current_runs.is_empty() || self.para_touched {
                         self.finish_paragraph()?;
                     }
+                    if !self.budget.charge_raw_bytes(STRUCTURAL_BLOCK_RAW_BYTES) {
+                        return self.budget.ensure_within_rtf_limit();
+                    }
                     self.blocks.push(Block::PageBreak);
                 }
             }
@@ -877,7 +917,9 @@ impl Parser {
 
             // Character run properties.
             b"plain" => {
-                let default_font_id = self.default_font_id;
+                let default_font_id = self
+                    .default_font_id
+                    .or_else(|| self.font_table.contains_key(&0).then_some(0));
                 let default_font_name = default_font_id
                     .and_then(|id| self.font_table.get(&id))
                     .map(|f| f.name.clone())
@@ -1099,6 +1141,9 @@ impl Parser {
             Destination::Body | Destination::InfoField(_) => {}
         }
 
+        if dest == Destination::Body {
+            self.saw_shppict = false;
+        }
         if let Some(top) = self.stack.last_mut() {
             top.group_just_started = false;
             top.ignorable_pending = false;
@@ -1108,7 +1153,9 @@ impl Parser {
         }
         self.flush_dangling_surrogate()?;
         self.pending_bytes.push(byte);
-        self.maybe_flush_pending_bytes()?;
+        if self.pending_bytes.len() >= PENDING_BYTES_FLUSH_THRESHOLD {
+            self.flush_pending_bytes_streaming(false)?;
+        }
         Ok(())
     }
 
@@ -1139,6 +1186,9 @@ impl Parser {
             Destination::Body | Destination::InfoField(_) => {}
         }
 
+        if dest == Destination::Body {
+            self.saw_shppict = false;
+        }
         if let Some(top) = self.stack.last_mut() {
             top.group_just_started = false;
             top.ignorable_pending = false;
@@ -1155,8 +1205,16 @@ impl Parser {
         }
 
         self.flush_dangling_surrogate()?;
-        self.pending_bytes.extend_from_slice(rest);
-        self.maybe_flush_pending_bytes()?;
+        let mut remaining = rest;
+        while !remaining.is_empty() {
+            let space = PENDING_BYTES_FLUSH_THRESHOLD.saturating_sub(self.pending_bytes.len());
+            let take = remaining.len().min(space.max(1));
+            self.pending_bytes.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.pending_bytes.len() >= PENDING_BYTES_FLUSH_THRESHOLD {
+                self.flush_pending_bytes_streaming(false)?;
+            }
+        }
         Ok(())
     }
 
@@ -1170,41 +1228,41 @@ impl Parser {
         false
     }
 
-    fn maybe_flush_pending_bytes(&mut self) -> Result<()> {
-        if self.pending_bytes.len() < PENDING_BYTES_FLUSH_THRESHOLD {
+    fn clear_ansi_skip(&mut self) {
+        if let Some(top) = self.stack.last_mut() {
+            top.ansi_skip = 0;
+        }
+    }
+
+    fn flush_pending_bytes_streaming(&mut self, last: bool) -> Result<()> {
+        if self.pending_bytes.is_empty() && (!last || self.stream_decoder.is_none()) {
             return Ok(());
         }
         let (enc, symbol) = self.active_encoding_and_symbol();
-        if symbol.is_some() || !enc.is_multibyte() {
-            return self.flush_pending_bytes();
+        if let Some(existing) = self.stream_decoder.as_ref() {
+            if !existing.matches(enc, symbol) {
+                self.stream_decoder = None;
+            }
         }
-        // For multibyte encodings, flush up to the last ASCII byte (< 0x80) so we
-        // never split a DBCS/UTF-8 character across chunks, while bounding memory.
-        if let Some(split_idx) = self.pending_bytes.iter().rposition(|&b| b < 0x80) {
-            let flush_end = split_idx + 1;
-            let decoded = enc.decode_bytes(&self.pending_bytes[..flush_end], None);
-            self.pending_bytes.drain(..flush_end);
-            return self.emit_decoded_str(&decoded);
+        let mut decoder = self
+            .stream_decoder
+            .take()
+            .unwrap_or_else(|| StreamDecoder::new(enc, symbol));
+        let mut scratch = std::mem::take(&mut self.decode_scratch);
+        scratch.clear();
+        decoder.decode_chunk(&self.pending_bytes, last, &mut scratch);
+        self.pending_bytes.clear();
+        if !last {
+            self.stream_decoder = Some(decoder);
         }
-        // Pure non-ASCII run without spaces: guard memory if it already exceeds
-        // the raw text ceiling before flushing.
-        if self.pending_bytes.len() > crate::limits::raw_text_ceiling(self.budget.max_bytes()) {
-            return Err(Error::Rtf(format!(
-                "extracted text exceeds limit ({} bytes)",
-                self.budget.max_bytes()
-            )));
-        }
-        Ok(())
+        let emit_result = self.emit_decoded_str(&scratch);
+        scratch.clear();
+        self.decode_scratch = scratch;
+        emit_result
     }
 
     fn flush_pending_bytes(&mut self) -> Result<()> {
-        if self.pending_bytes.is_empty() {
-            return Ok(());
-        }
-        let bytes = std::mem::take(&mut self.pending_bytes);
-        let (enc, symbol) = self.active_encoding_and_symbol();
-        let decoded = enc.decode_bytes(&bytes, symbol);
-        self.emit_decoded_str(&decoded)
+        self.flush_pending_bytes_streaming(true)
     }
 
     fn emit_unicode_escape(&mut self, n: i32) -> Result<()> {
@@ -1331,6 +1389,10 @@ impl Parser {
     }
 
     fn finish_paragraph(&mut self) -> Result<()> {
+        self.clear_ansi_skip();
+        if !self.budget.charge_raw_bytes(STRUCTURAL_BLOCK_RAW_BYTES) {
+            return self.budget.ensure_within_rtf_limit();
+        }
         let runs = std::mem::take(&mut self.current_runs);
         self.para_touched = false;
         let paragraph = Paragraph {
@@ -1347,6 +1409,20 @@ impl Parser {
     }
 
     fn finish_cell(&mut self) -> Result<()> {
+        self.clear_ansi_skip();
+        // Orphan `\cell` outside any table context must not wrap plain text into a 1x1 table.
+        if !self.in_table
+            && self.current_cell_blocks.is_empty()
+            && self.current_row_cells.is_empty()
+        {
+            if !self.current_runs.is_empty() || self.para_touched {
+                self.finish_paragraph()?;
+            }
+            return Ok(());
+        }
+        if !self.budget.charge_raw_bytes(STRUCTURAL_BLOCK_RAW_BYTES) {
+            return self.budget.ensure_within_rtf_limit();
+        }
         if !self.current_runs.is_empty() || self.para_touched {
             let runs = std::mem::take(&mut self.current_runs);
             self.para_touched = false;
@@ -1375,12 +1451,26 @@ impl Parser {
     }
 
     fn finish_row(&mut self) -> Result<()> {
+        self.clear_ansi_skip();
+        // Orphan `\row` outside any table context must not wrap plain text into a 1x1 table.
+        if !self.in_table
+            && self.current_cell_blocks.is_empty()
+            && self.current_row_cells.is_empty()
+        {
+            if !self.current_runs.is_empty() || self.para_touched {
+                self.finish_paragraph()?;
+            }
+            return Ok(());
+        }
         if !self.current_runs.is_empty() || !self.current_cell_blocks.is_empty() {
             self.finish_cell()?;
         }
         let mut cells = std::mem::take(&mut self.current_row_cells);
         if cells.is_empty() {
             return Ok(());
+        }
+        if !self.budget.charge_raw_bytes(STRUCTURAL_BLOCK_RAW_BYTES) {
+            return self.budget.ensure_within_rtf_limit();
         }
 
         let col_widths = compute_col_widths(&self.row_def.cells);

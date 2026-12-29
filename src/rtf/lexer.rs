@@ -156,14 +156,9 @@ impl<'a> Lexer<'a> {
 
     fn lex_optional_param(&mut self) -> Option<i32> {
         let negative = match self.bytes.get(self.pos) {
-            Some(&b'-') => {
-                // Only consume '-' when followed by at least one ASCII digit.
-                if self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit) {
-                    self.pos += 1;
-                    true
-                } else {
-                    return None;
-                }
+            Some(&b'-') if self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit) => {
+                self.pos += 1;
+                true
             }
             Some(b) if b.is_ascii_digit() => false,
             _ => return None,

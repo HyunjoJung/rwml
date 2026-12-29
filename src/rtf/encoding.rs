@@ -1,9 +1,9 @@
 //! Codepage, character-set, font-table, and color-table decoding for RTF.
 
 use encoding_rs::{
-    Encoding, BIG5, EUC_KR, GBK, MACINTOSH, SHIFT_JIS, UTF_8, WINDOWS_1250, WINDOWS_1251,
-    WINDOWS_1252, WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256, WINDOWS_1257,
-    WINDOWS_1258, WINDOWS_874,
+    CoderResult, Decoder, Encoding, BIG5, EUC_KR, GBK, MACINTOSH, SHIFT_JIS, UTF_8, WINDOWS_1250,
+    WINDOWS_1251, WINDOWS_1252, WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256,
+    WINDOWS_1257, WINDOWS_1258, WINDOWS_874,
 };
 
 use crate::model::Color;
@@ -82,38 +82,88 @@ impl RtfEncoding {
         }
     }
 
-    /// Return `true` when this encoding uses variable-length multi-byte sequences
-    /// (DBCS or UTF-8) that must not be split arbitrarily mid-character.
-    pub(crate) fn is_multibyte(self) -> bool {
-        matches!(
-            self,
-            Self::Rs(enc)
-                if std::ptr::eq(enc, EUC_KR)
-                    || std::ptr::eq(enc, SHIFT_JIS)
-                    || std::ptr::eq(enc, GBK)
-                    || std::ptr::eq(enc, BIG5)
-                    || std::ptr::eq(enc, UTF_8)
-        )
-    }
-
     /// Decode a complete byte slice into UTF-8 text.
     pub(crate) fn decode_bytes(self, bytes: &[u8], symbol_font: Option<SymbolFont>) -> String {
         if bytes.is_empty() {
             return String::new();
         }
-        if let Some(sf) = symbol_font {
-            return bytes
-                .iter()
-                .map(|&b| {
-                    let ch = char::from(b);
-                    sf.to_unicode(ch).unwrap_or(ch)
-                })
-                .collect();
+        let mut out = String::new();
+        let mut decoder = StreamDecoder::new(self, symbol_font);
+        decoder.decode_chunk(bytes, true, &mut out);
+        out
+    }
+}
+
+/// Stateful streaming decoder for contiguous RTF text and `\'xx` byte runs.
+///
+/// Backed by [`encoding_rs::Decoder`] for standard/DBCS/UTF-8 encodings so
+/// chunking at arbitrary byte boundaries preserves multi-byte characters
+/// (including 4-byte GB18030 sequences) in strict O(N) time and O(1) memory.
+#[derive(Debug)]
+pub(crate) struct StreamDecoder {
+    encoding: RtfEncoding,
+    symbol_font: Option<SymbolFont>,
+    rs_decoder: Option<Decoder>,
+}
+
+impl StreamDecoder {
+    /// Create a new streaming decoder for `encoding` and optional `symbol_font`.
+    pub(crate) fn new(encoding: RtfEncoding, symbol_font: Option<SymbolFont>) -> Self {
+        let rs_decoder = if symbol_font.is_none() {
+            match encoding {
+                RtfEncoding::Rs(enc) => Some(enc.new_decoder_without_bom_handling()),
+                RtfEncoding::Cp437 | RtfEncoding::Cp850 => None,
+            }
+        } else {
+            None
+        };
+        Self {
+            encoding,
+            symbol_font,
+            rs_decoder,
         }
-        match self {
-            Self::Rs(enc) => enc.decode_without_bom_handling(bytes).0.into_owned(),
-            Self::Cp437 => decode_single_byte_table(bytes, &CP437_HIGH),
-            Self::Cp850 => decode_single_byte_table(bytes, &CP850_HIGH),
+    }
+
+    /// Return `true` when this decoder was created for the exact `(encoding, symbol_font)`.
+    pub(crate) fn matches(&self, encoding: RtfEncoding, symbol_font: Option<SymbolFont>) -> bool {
+        self.encoding == encoding && self.symbol_font == symbol_font
+    }
+
+    /// Decode `input` into `out` (appending), flushing any buffered trailing bytes
+    /// when `last` is `true`.
+    pub(crate) fn decode_chunk(&mut self, input: &[u8], last: bool, out: &mut String) {
+        if let Some(sf) = self.symbol_font {
+            out.reserve(input.len());
+            for &b in input {
+                let ch = char::from(b);
+                out.push(sf.to_unicode(ch).unwrap_or(ch));
+            }
+            return;
+        }
+        if let Some(decoder) = self.rs_decoder.as_mut() {
+            let mut offset = 0usize;
+            loop {
+                let slice = &input[offset..];
+                let needed = decoder
+                    .max_utf8_buffer_length(slice.len())
+                    .unwrap_or_else(|| slice.len().saturating_mul(4))
+                    .max(64);
+                out.reserve(needed);
+                let (result, read, _had_errors) = decoder.decode_to_string(slice, out, last);
+                offset = offset.saturating_add(read);
+                match result {
+                    CoderResult::InputEmpty => break,
+                    CoderResult::OutputFull => {
+                        out.reserve(needed.max(64));
+                    }
+                }
+            }
+            return;
+        }
+        match self.encoding {
+            RtfEncoding::Cp437 => append_single_byte_table(input, &CP437_HIGH, out),
+            RtfEncoding::Cp850 => append_single_byte_table(input, &CP850_HIGH, out),
+            RtfEncoding::Rs(_) => {}
         }
     }
 }
@@ -281,8 +331,8 @@ pub(crate) fn color_to_highlight_name(color: Color) -> &'static str {
     best_name
 }
 
-fn decode_single_byte_table(bytes: &[u8], high: &[char; 128]) -> String {
-    let mut out = String::with_capacity(bytes.len());
+fn append_single_byte_table(bytes: &[u8], high: &[char; 128], out: &mut String) {
+    out.reserve(bytes.len());
     for &b in bytes {
         if b < 0x80 {
             out.push(char::from(b));
@@ -290,7 +340,6 @@ fn decode_single_byte_table(bytes: &[u8], high: &[char; 128]) -> String {
             out.push(high[usize::from(b - 0x80)]);
         }
     }
-    out
 }
 
 #[rustfmt::skip]

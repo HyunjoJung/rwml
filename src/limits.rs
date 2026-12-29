@@ -641,6 +641,25 @@ impl TextBudget {
         }
     }
 
+    /// Charge auxiliary structural/whitespace raw bytes against `raw_ceiling`
+    /// without counting against visible non-whitespace text (`used_non_ws`).
+    ///
+    /// Prevents repeated empty paragraphs, page breaks, or empty table cells
+    /// from bypassing `max_text_bytes` and allocating unbounded block trees.
+    pub(crate) fn charge_raw_bytes(&self, bytes: usize) -> bool {
+        if self.exceeded.get() {
+            return false;
+        }
+        let next_raw = self.used_raw.get().saturating_add(bytes);
+        self.used_raw.set(next_raw);
+        if next_raw > self.raw_ceiling {
+            self.exceeded.set(true);
+            false
+        } else {
+            true
+        }
+    }
+
     #[cfg(feature = "docx")]
     pub(crate) fn is_exceeded(&self) -> bool {
         self.exceeded.get()

@@ -378,6 +378,154 @@ fn security_boundaries_reject_hostile_nesting_tables_and_text_budgets() {
     assert!(cells_err.is_limit_exceeded(), "got {cells_err}");
 }
 
+#[test]
+fn b1_repeated_structural_controls_cannot_bypass_max_text_bytes() {
+    let opts = OpenOptions::new().with_max_text_bytes(1_024);
+
+    let cases: [(&str, Vec<u8>); 5] = [
+        ("repeat_par_200k", {
+            let mut v = b"{\\rtf1\\ansi ".to_vec();
+            v.extend_from_slice(&b"\\par ".repeat(200_000));
+            v.push(b'}');
+            v
+        }),
+        ("repeat_backslash_lf_200k", {
+            let mut v = b"{\\rtf1\\ansi ".to_vec();
+            v.extend_from_slice(&b"\\\n".repeat(200_000));
+            v.push(b'}');
+            v
+        }),
+        ("repeat_page_200k", {
+            let mut v = b"{\\rtf1\\ansi ".to_vec();
+            v.extend_from_slice(&b"\\page ".repeat(200_000));
+            v.push(b'}');
+            v
+        }),
+        ("empty_1col_table_rows_200k", {
+            let mut v = b"{\\rtf1\\ansi\\trowd\\cellx2000 ".to_vec();
+            v.extend_from_slice(&b"\\pard\\intbl \\cell\\row".repeat(200_000));
+            v.push(b'}');
+            v
+        }),
+        ("empty_table_cells_200x1000", {
+            let mut v = b"{\\rtf1\\ansi\\trowd\\cellx2000 ".to_vec();
+            let mut row = b"\\pard\\intbl ".to_vec();
+            row.extend_from_slice(&b"\\cell".repeat(1_000));
+            row.extend_from_slice(b"\\row");
+            for _ in 0..200 {
+                v.extend_from_slice(&row);
+            }
+            v.push(b'}');
+            v
+        }),
+    ];
+
+    for (name, input) in cases {
+        let err = opts
+            .open(&input)
+            .expect_err(&format!("{name} must be rejected under 1 KiB text budget"));
+        assert!(matches!(err, Error::Rtf(_)), "{name}: got {err:?}");
+        assert!(err.is_limit_exceeded(), "{name}: got {err}");
+    }
+}
+
+#[test]
+fn b2_streaming_multibyte_cp949_linear_and_gb18030_4kib_boundary_intact() {
+    // 40,000 CP949 pairs (\'b0\'a1 = '가'): linear O(N) decode and early budget rejection.
+    let mut cp949_stream = b"{\\rtf1\\ansi\\ansicpg949 ".to_vec();
+    cp949_stream.extend_from_slice(&b"\\'b0\\'a1".repeat(40_000));
+    cp949_stream.push(b'}');
+
+    let doc = OpenOptions::new()
+        .with_max_text_bytes(2 << 20)
+        .open(&cp949_stream)
+        .expect("40k CP949 pairs should decode cleanly");
+    assert_eq!(doc.text().chars().count(), 40_000);
+    assert!(doc.text().chars().all(|c| c == '가'));
+
+    let err = OpenOptions::new()
+        .with_max_text_bytes(1_024)
+        .open(&cp949_stream)
+        .expect_err("40k CP949 pairs must be rejected under 1 KiB text budget");
+    assert!(matches!(err, Error::Rtf(_)), "got {err:?}");
+    assert!(err.is_limit_exceeded(), "got {err}");
+
+    // GB18030 (\ansicpg936) 4-byte supplementary characters straddling the 4 KiB chunk boundary:
+    // 4,094 'A' bytes + first 2 bytes in chunk 1, last 2 bytes in chunk 2.
+    for (hex_seq, expected_ch) in [
+        (&b"\\'94\\'39\\'fc\\'38"[..], '\u{1F602}'),
+        (&b"\\'94\\'39\\'fc\\'36"[..], '\u{1F600}'),
+    ] {
+        let mut gb = b"{\\rtf1\\ansi\\ansicpg936 ".to_vec();
+        gb.extend(std::iter::repeat_n(b'A', 4_094));
+        gb.extend_from_slice(hex_seq);
+        gb.push(b'}');
+        let gb_doc = Document::open(&gb).expect("open GB18030 4-byte boundary RTF");
+        let expected = format!("{}{expected_ch}", "A".repeat(4_094));
+        assert_eq!(gb_doc.text(), expected);
+    }
+}
+
+#[test]
+fn b3_single_large_plain_text_and_info_tokens_abort_early() {
+    let opts = OpenOptions::new().with_max_text_bytes(1_024);
+
+    let mut body_4mib = b"{\\rtf1\\ansi ".to_vec();
+    body_4mib.extend(std::iter::repeat_n(b'A', 4 << 20));
+    body_4mib.push(b'}');
+    let body_err = opts
+        .open(&body_4mib)
+        .expect_err("4 MiB body text must abort under 1 KiB limit");
+    assert!(matches!(body_err, Error::Rtf(_)), "got {body_err:?}");
+    assert!(body_err.is_limit_exceeded(), "got {body_err}");
+
+    let mut info_4mib = b"{\\rtf1\\ansi{\\info{\\title ".to_vec();
+    info_4mib.extend(std::iter::repeat_n(b'A', 4 << 20));
+    info_4mib.extend_from_slice(b"}}}");
+    let info_err = opts
+        .open(&info_4mib)
+        .expect_err("4 MiB info title must abort under 1 KiB limit");
+    assert!(matches!(info_err, Error::Rtf(_)), "got {info_err:?}");
+    assert!(info_err.is_limit_exceeded(), "got {info_err}");
+}
+
+#[test]
+fn n1_n3_n4_orphan_table_controls_ansi_skip_reset_and_shppict_scope() {
+    // N1: Orphan \cell / \row outside \intbl must not create 1x1 tables.
+    let orphan_cell = Document::open(br"{\rtf1\ansi\pard Hello\cell After}").unwrap();
+    assert_eq!(orphan_cell.model().meta.stats.tables, 0);
+    assert_eq!(orphan_cell.text(), "Hello\nAfter");
+
+    let orphan_row = Document::open(br"{\rtf1\ansi\pard Hello\cell World\cell\row}").unwrap();
+    assert_eq!(orphan_row.model().meta.stats.tables, 0);
+    assert_eq!(orphan_row.text(), "Hello\nWorld");
+
+    // N3: Unconsumed ansi_skip must reset at paragraph boundary.
+    let short_fallback = Document::open(br"{\rtf1\ansi\uc2\u44032?\par Hello}").unwrap();
+    assert_eq!(short_fallback.text(), "가\nHello");
+
+    // N4: Non-adjacent \nonshppict after \shppict counts separately, while adjacent deduplicates.
+    let separated = Document::open(
+        br"{\rtf1\ansi{\*\shppict{\pict\pngblip 8950}} Between {\nonshppict{\pict\wmetafile8 0100}}}",
+    )
+    .unwrap();
+    assert_eq!(separated.text(), "Between");
+    assert_eq!(
+        separated.content_warnings(),
+        vec![ContentWarning::OmittedPictures { count: 2 }]
+    );
+
+    let adjacent = Document::open(
+        br"{\rtf1\ansi{\*\shppict{\pict\pngblip 8950}}{\nonshppict{\pict\wmetafile8 0100}} Ok}",
+    )
+    .unwrap();
+    assert_eq!(adjacent.text(), "Ok");
+    assert_eq!(
+        adjacent.content_warnings(),
+        vec![ContentWarning::OmittedPictures { count: 1 }]
+    );
+}
+
 #[cfg(feature = "docx")]
 #[test]
 fn cli_handles_rtf_and_disguised_doc_in_extract_diagnose_and_corpus_report() {
