@@ -19,6 +19,7 @@ mod story;
 pub(crate) use legacy::attach_authored_notes_to_paragraph;
 #[cfg(test)]
 pub(crate) use legacy::legacy_doc_block_text;
+#[cfg(feature = "docx")]
 pub(crate) use legacy::legacy_project_promoted_running_surfaces;
 use legacy::*;
 #[cfg(all(test, feature = "docx"))]
@@ -4048,5 +4049,14 @@ impl Default for Document {
     /// Equivalent to [`Document::new`] — a blank `.docx`-backed document.
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl std::fmt::Debug for Document {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Document")
+            .field("char_count", &self.char_count())
+            .field("is_complex", &self.is_complex())
+            .finish_non_exhaustive()
     }
 }

@@ -100,7 +100,9 @@ pub use builder::{
 pub(crate) use document::attach_authored_notes_to_paragraph;
 #[cfg(feature = "docx")]
 pub use document::EditSession;
-pub use document::{BodyBlockInfo, BodyBlockKind, CoreProperties, CoreProperty, Document};
+#[cfg(feature = "docx")]
+pub use document::{BodyBlockInfo, BodyBlockKind};
+pub use document::{CoreProperties, CoreProperty, Document};
 pub use error::{Error, Result};
 pub use limits::{
     DocumentLimits, OpenOptions, DEFAULT_MAX_ARCHIVE_ENTRIES, DEFAULT_MAX_DECOMPRESSED_BYTES,
