@@ -2,6 +2,7 @@
 
 use super::*;
 
+/// Read a `<w:tbl>` and resolve merges into a [`Table`].
 pub(super) fn read_table_block(
     r: &mut Xml<'_>,
     ctx: &Ctx<'_>,

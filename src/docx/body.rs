@@ -4829,7 +4829,5 @@ enum VMerge {
     Continue,
 }
 
-/// Read a `<w:tbl>` and resolve merges into a [`Table`].
-
 #[cfg(test)]
 mod tests;
