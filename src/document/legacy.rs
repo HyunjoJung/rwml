@@ -1,0 +1,954 @@
+//! Legacy `.doc` comment/note/text-box/header-footer extraction from
+//! [`DocState`] and from the assembled model.
+
+use super::*;
+
+#[cfg(feature = "docx")]
+pub(super) fn note_kind_text(notes: &[Note], kind: NoteKind) -> String {
+    let mut raw = String::new();
+    for note in notes.iter().filter(|note| note.kind == kind) {
+        raw.push_str(&note.text);
+        raw.push('\n');
+    }
+    text::finalize(&raw)
+}
+
+#[cfg(feature = "docx")]
+pub(super) fn text_box_records_text(text_boxes: &[TextBox]) -> String {
+    let mut raw = String::new();
+    for text_box in text_boxes {
+        raw.push_str(&text_box.text);
+        raw.push('\n');
+    }
+    text::finalize(&raw)
+}
+
+pub(super) fn legacy_doc_comments_from_state(state: &DocState) -> Vec<Comment> {
+    let model = doc_model_from_doc_state(state);
+    legacy_doc_comments_from_model_with_metadata(
+        &model,
+        &state.annotation_metadata,
+        &state.annotation_owners,
+    )
+}
+
+pub(super) fn legacy_doc_comments_from_model_with_metadata(
+    model: &DocModel,
+    metadata: &[annotation::LegacyDocCommentMetadata],
+    owners: &[String],
+) -> Vec<Comment> {
+    let mut comments = legacy_doc_comments_from_model_regions(model);
+    if comments.len() < metadata.len() {
+        comments = legacy_doc_comments_from_annotation_blocks(model, metadata.len());
+    }
+    for (comment, meta) in comments.iter_mut().zip(metadata) {
+        comment.initials = meta
+            .initials
+            .clone()
+            .filter(|initials| !initials.is_empty());
+        comment.author = meta
+            .owner_index
+            .and_then(|index| owners.get(index))
+            .filter(|owner| !owner.is_empty())
+            .cloned();
+    }
+    comments
+}
+
+pub(super) fn legacy_doc_comments_from_model_regions(model: &DocModel) -> Vec<Comment> {
+    let mut comments = Vec::new();
+    for region in model.source_regions(SourceRegionKind::Annotation) {
+        let text = model.source_region_text(region);
+        if text.is_empty() {
+            continue;
+        }
+        let index = comments.len();
+        comments.push(Comment {
+            id: format!("legacy-doc-annotation-{index}"),
+            anchor: Some(legacy_doc_region_anchor(
+                "legacy-doc-annotation",
+                index,
+                region,
+                &text,
+            )),
+            text,
+            ..Comment::default()
+        });
+    }
+    comments
+}
+
+pub(super) fn legacy_doc_comments_from_annotation_blocks(
+    model: &DocModel,
+    target_count: usize,
+) -> Vec<Comment> {
+    let mut comments = Vec::new();
+    for region in model.source_regions(SourceRegionKind::Annotation) {
+        for block in model.source_region_blocks(region) {
+            let text = legacy_doc_block_text(block);
+            if text.is_empty() {
+                continue;
+            }
+            let index = comments.len();
+            comments.push(Comment {
+                id: format!("legacy-doc-annotation-{index}"),
+                anchor: Some(legacy_doc_region_anchor(
+                    "legacy-doc-annotation",
+                    index,
+                    region,
+                    &text,
+                )),
+                text,
+                ..Comment::default()
+            });
+            if comments.len() == target_count {
+                return comments;
+            }
+        }
+    }
+    comments
+}
+
+pub(crate) fn legacy_doc_block_text(block: &Block) -> String {
+    match block {
+        Block::Paragraph(paragraph) => paragraph.text(),
+        Block::Table(table) => table
+            .rows
+            .iter()
+            .flat_map(|row| row.cells.iter())
+            .map(|cell| cell.text())
+            .collect::<Vec<_>>()
+            .join(""),
+        Block::PageBreak => "\n".to_string(),
+        Block::Image(_) | Block::Chart(_) | Block::SectionBreak(_) => String::new(),
+    }
+}
+
+pub(super) fn legacy_doc_notes_from_model(model: &DocModel) -> Vec<Note> {
+    let mut notes = Vec::new();
+    push_legacy_doc_notes(
+        model,
+        SourceRegionKind::Footnote,
+        NoteKind::Footnote,
+        "legacy-doc-footnote",
+        &mut notes,
+    );
+    push_legacy_doc_notes(
+        model,
+        SourceRegionKind::Endnote,
+        NoteKind::Endnote,
+        "legacy-doc-endnote",
+        &mut notes,
+    );
+    notes
+}
+
+pub(super) fn legacy_doc_notes_from_state(state: &DocState) -> Vec<Note> {
+    let model = doc_model_from_doc_state(state);
+    let footnote_ref_cps = legacy_doc_note_reference_cps_from_state(state, FIB_FCLCB_PLCFFND_REF);
+    let endnote_ref_cps = legacy_doc_note_reference_cps_from_state(state, FIB_FCLCB_PLCFEND_REF);
+    if footnote_ref_cps.is_empty() && endnote_ref_cps.is_empty() {
+        let mut notes = legacy_doc_notes_from_model(&model);
+        attach_legacy_doc_footnote_marker_anchors(&mut notes, state);
+        attach_legacy_doc_endnote_marker_anchors(&mut notes, state);
+        return notes;
+    }
+    let mut notes = Vec::new();
+    let footnote_exact = push_legacy_doc_notes_with_reference_anchors(
+        &model,
+        SourceRegionKind::Footnote,
+        NoteKind::Footnote,
+        "legacy-doc-footnote",
+        &footnote_ref_cps,
+        state,
+        &mut notes,
+    );
+    let endnote_exact = push_legacy_doc_notes_with_reference_anchors(
+        &model,
+        SourceRegionKind::Endnote,
+        NoteKind::Endnote,
+        "legacy-doc-endnote",
+        &endnote_ref_cps,
+        state,
+        &mut notes,
+    );
+    if !footnote_exact {
+        attach_legacy_doc_footnote_marker_anchors(&mut notes, state);
+    }
+    if !endnote_exact {
+        attach_legacy_doc_endnote_marker_anchors(&mut notes, state);
+    }
+    notes
+}
+
+#[cfg(feature = "docx")]
+pub(crate) fn legacy_project_promoted_running_surfaces(
+    assembled: &mut assemble::LegacyBuildOutput,
+) -> bool {
+    if assembled.promoted_running_block_ranges.is_empty() {
+        return true;
+    }
+
+    let block_count = assembled.model.blocks.len();
+    let aligned = assembled.pagination_hints.len() == block_count
+        && assembled.line_spacing_hints.len() == block_count
+        && assembled.tab_stops.len() == block_count
+        && assembled.note_reference_anchors.len() == block_count
+        && assembled.column_break_offsets.len() == block_count
+        && assembled.table_cell_column_break_offsets.len() == block_count
+        && assembled.section_column_gap_pt.len() == block_count
+        && assembled.section_column_layouts.len() == block_count
+        && assembled.section_column_separators.len() == block_count
+        && assembled.section_column_rtl.len() == block_count
+        && assembled.table_row_pagination.len() == block_count
+        && assembled.table_cell_pagination.len() == block_count
+        && assembled.table_cell_line_spacing.len() == block_count
+        && assembled.table_cell_tab_stops.len() == block_count;
+    #[cfg(feature = "render")]
+    let aligned = aligned
+        && assembled.render_tab_stops.len() == block_count
+        && assembled.render_table_cell_tab_stops.len() == block_count;
+    if !aligned {
+        return false;
+    }
+
+    let mut ranges = assembled.promoted_running_block_ranges.clone();
+    ranges.sort_unstable();
+    if ranges
+        .iter()
+        .any(|&(start, end)| start >= end || end > block_count)
+        || ranges.windows(2).any(|pair| pair[0].1 > pair[1].0)
+    {
+        return false;
+    }
+    if ranges.iter().any(|&(start, end)| {
+        !assembled.model.regions.iter().any(|region| {
+            region.kind == SourceRegionKind::HeaderFooter
+                && region.block_start == start
+                && region.block_end == end
+        })
+    }) {
+        return false;
+    }
+    let regions = &assembled.model.regions;
+    if regions
+        .iter()
+        .any(|region| region.block_start > region.block_end || region.block_end > block_count)
+        || regions.windows(2).any(|pair| {
+            pair[0].block_end > pair[1].block_start
+                || pair[0].text_start.saturating_add(pair[0].text_len) > pair[1].text_start
+        })
+    {
+        return false;
+    }
+
+    let mut removed = vec![false; block_count];
+    for &(start, end) in &ranges {
+        let Some(slots) = removed.get_mut(start..end) else {
+            return false;
+        };
+        if slots.iter().any(|slot| *slot) {
+            return false;
+        }
+        slots.fill(true);
+    }
+    for region in &assembled.model.regions {
+        let intersects = removed[region.block_start..region.block_end]
+            .iter()
+            .any(|slot| *slot);
+        let selected = region.kind == SourceRegionKind::HeaderFooter
+            && ranges
+                .binary_search(&(region.block_start, region.block_end))
+                .is_ok();
+        if intersects != selected {
+            return false;
+        }
+    }
+
+    let mut removed_prefix = vec![0usize; block_count.saturating_add(1)];
+    for (index, slot) in removed.iter().enumerate() {
+        removed_prefix[index + 1] = removed_prefix[index] + usize::from(*slot);
+    }
+    let mut text_start = 0usize;
+    let mut remapped_regions = Vec::with_capacity(assembled.model.regions.len());
+    for region in &assembled.model.regions {
+        if region.kind == SourceRegionKind::HeaderFooter
+            && ranges
+                .binary_search(&(region.block_start, region.block_end))
+                .is_ok()
+        {
+            continue;
+        }
+        let mut region = region.clone();
+        region.block_start -= removed_prefix[region.block_start];
+        region.block_end -= removed_prefix[region.block_end];
+        region.text_start = text_start;
+        text_start = text_start.saturating_add(region.text_len);
+        remapped_regions.push(region);
+    }
+
+    retain_legacy_conversion_slots(&mut assembled.model.blocks, &removed);
+    retain_legacy_conversion_slots(&mut assembled.pagination_hints, &removed);
+    retain_legacy_conversion_slots(&mut assembled.line_spacing_hints, &removed);
+    retain_legacy_conversion_slots(&mut assembled.tab_stops, &removed);
+    #[cfg(feature = "render")]
+    retain_legacy_conversion_slots(&mut assembled.render_tab_stops, &removed);
+    retain_legacy_conversion_slots(&mut assembled.note_reference_anchors, &removed);
+    retain_legacy_conversion_slots(&mut assembled.column_break_offsets, &removed);
+    retain_legacy_conversion_slots(&mut assembled.table_cell_column_break_offsets, &removed);
+    retain_legacy_conversion_slots(&mut assembled.section_column_gap_pt, &removed);
+    retain_legacy_conversion_slots(&mut assembled.section_column_layouts, &removed);
+    retain_legacy_conversion_slots(&mut assembled.section_column_separators, &removed);
+    retain_legacy_conversion_slots(&mut assembled.section_column_rtl, &removed);
+    retain_legacy_conversion_slots(&mut assembled.table_row_pagination, &removed);
+    retain_legacy_conversion_slots(&mut assembled.table_cell_pagination, &removed);
+    retain_legacy_conversion_slots(&mut assembled.table_cell_line_spacing, &removed);
+    retain_legacy_conversion_slots(&mut assembled.table_cell_tab_stops, &removed);
+    #[cfg(feature = "render")]
+    retain_legacy_conversion_slots(&mut assembled.render_table_cell_tab_stops, &removed);
+    assembled.model.regions = remapped_regions;
+    assembled.model.meta.stats = assemble::compute_stats(&assembled.model.blocks);
+    assembled.promoted_running_block_ranges.clear();
+    true
+}
+
+#[cfg(feature = "docx")]
+pub(super) fn retain_legacy_conversion_slots<T>(values: &mut Vec<T>, removed: &[bool]) {
+    let mut slots = removed.iter();
+    values.retain(|_| slots.next().is_some_and(|removed| !removed));
+}
+
+#[cfg(feature = "docx")]
+pub(super) fn legacy_promote_exact_notes_for_fresh_conversion(
+    state: &DocState,
+    assembled: &mut assemble::LegacyBuildOutput,
+) -> bool {
+    let Some((model, body_block_end)) = legacy_model_with_exact_promoted_notes(state, assembled)
+    else {
+        return false;
+    };
+
+    assembled.model = model;
+    assembled.pagination_hints.truncate(body_block_end);
+    assembled.line_spacing_hints.truncate(body_block_end);
+    assembled.tab_stops.truncate(body_block_end);
+    #[cfg(feature = "render")]
+    assembled.render_tab_stops.truncate(body_block_end);
+    assembled.note_reference_anchors.truncate(body_block_end);
+    assembled.column_break_offsets.truncate(body_block_end);
+    assembled
+        .table_cell_column_break_offsets
+        .truncate(body_block_end);
+    assembled.section_column_gap_pt.truncate(body_block_end);
+    assembled.section_column_layouts.truncate(body_block_end);
+    assembled.section_column_separators.truncate(body_block_end);
+    assembled.section_column_rtl.truncate(body_block_end);
+    assembled.table_row_pagination.truncate(body_block_end);
+    assembled.table_cell_pagination.truncate(body_block_end);
+    assembled.table_cell_line_spacing.truncate(body_block_end);
+    assembled.table_cell_tab_stops.truncate(body_block_end);
+    #[cfg(feature = "render")]
+    assembled
+        .render_table_cell_tab_stops
+        .truncate(body_block_end);
+    true
+}
+
+#[cfg(feature = "docx")]
+pub(super) fn legacy_model_with_exact_promoted_notes(
+    state: &DocState,
+    assembled: &assemble::LegacyBuildOutput,
+) -> Option<(DocModel, usize)> {
+    if [SourceRegionKind::Annotation, SourceRegionKind::TextBox]
+        .into_iter()
+        .any(|kind| legacy_region_kind_has_text(&assembled.model, kind))
+    {
+        return None;
+    }
+
+    let footnote_refs = legacy_doc_note_reference_cps_from_state(state, FIB_FCLCB_PLCFFND_REF);
+    let endnote_refs = legacy_doc_note_reference_cps_from_state(state, FIB_FCLCB_PLCFEND_REF);
+    if footnote_refs.is_empty() && endnote_refs.is_empty() {
+        return None;
+    }
+
+    let mut expected = legacy_exact_note_family(
+        &assembled.model,
+        SourceRegionKind::Footnote,
+        NoteKind::Footnote,
+        "legacy-doc-footnote",
+        &footnote_refs,
+    )?;
+    expected.extend(legacy_exact_note_family(
+        &assembled.model,
+        SourceRegionKind::Endnote,
+        NoteKind::Endnote,
+        "legacy-doc-endnote",
+        &endnote_refs,
+    )?);
+    if expected.is_empty() {
+        return None;
+    }
+    expected.sort_by_key(|(source_cp, _)| *source_cp);
+    if expected.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+        return None;
+    }
+
+    let body_block_end = assembled
+        .model
+        .source_regions(SourceRegionKind::Main)
+        .map(|region| region.block_end)
+        .max()?
+        .min(assembled.model.blocks.len());
+    if body_block_end == 0 || assembled.note_reference_anchors.len() != assembled.model.blocks.len()
+    {
+        return None;
+    }
+
+    let mut captured = assembled
+        .note_reference_anchors
+        .iter()
+        .enumerate()
+        .flat_map(|(block_index, anchors)| {
+            anchors
+                .iter()
+                .map(move |anchor| (anchor.source_cp, block_index, anchor.text_offset))
+        })
+        .collect::<Vec<_>>();
+    captured.sort_by_key(|(source_cp, _, _)| *source_cp);
+    if captured.len() != expected.len() || captured.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+        return None;
+    }
+
+    let mut notes_by_block = (0..body_block_end)
+        .map(|_| Vec::<(usize, AuthoredNote)>::new())
+        .collect::<Vec<_>>();
+    for ((expected_cp, note), (captured_cp, block_index, text_offset)) in
+        expected.into_iter().zip(captured)
+    {
+        if expected_cp != captured_cp || block_index >= body_block_end {
+            return None;
+        }
+        notes_by_block[block_index].push((text_offset, note));
+    }
+
+    let mut model = assembled.model.clone();
+    for (block_index, notes) in notes_by_block.into_iter().enumerate() {
+        if notes.is_empty() {
+            continue;
+        }
+        let Some(Block::Paragraph(paragraph)) = model.blocks.get_mut(block_index) else {
+            return None;
+        };
+        if !attach_authored_notes_to_paragraph(paragraph, notes) {
+            return None;
+        }
+    }
+
+    model.blocks.truncate(body_block_end);
+    model.regions.retain(|region| {
+        region.kind == SourceRegionKind::Main && region.block_end <= body_block_end
+    });
+    model.meta.stats = assemble::compute_stats(&model.blocks);
+    Some((model, body_block_end))
+}
+
+#[cfg(feature = "docx")]
+pub(super) fn legacy_exact_note_family(
+    model: &DocModel,
+    region_kind: SourceRegionKind,
+    note_kind: NoteKind,
+    id_prefix: &str,
+    reference_cps: &[usize],
+) -> Option<Vec<(usize, AuthoredNote)>> {
+    let has_note_text = legacy_region_kind_has_text(model, region_kind);
+    if reference_cps.is_empty() {
+        return (!has_note_text).then(Vec::new);
+    }
+    if !has_note_text {
+        return None;
+    }
+    let records = legacy_doc_note_records_for_reference_count(
+        model,
+        region_kind,
+        note_kind,
+        id_prefix,
+        reference_cps.len(),
+    )?;
+    if records.len() != reference_cps.len() {
+        return None;
+    }
+    reference_cps
+        .iter()
+        .copied()
+        .zip(records)
+        .map(|(source_cp, note)| {
+            (!note.text.is_empty()).then_some((
+                source_cp,
+                AuthoredNote {
+                    kind: note.kind,
+                    text: note.text,
+                },
+            ))
+        })
+        .collect()
+}
+
+#[cfg(feature = "docx")]
+pub(super) fn legacy_region_kind_has_text(model: &DocModel, kind: SourceRegionKind) -> bool {
+    model
+        .source_regions(kind)
+        .any(|region| !model.source_region_text(region).is_empty())
+}
+
+#[cfg(feature = "docx")]
+pub(crate) fn attach_authored_notes_to_paragraph(
+    paragraph: &mut Paragraph,
+    mut notes: Vec<(usize, AuthoredNote)>,
+) -> bool {
+    notes.sort_by_key(|(offset, _)| *offset);
+    if notes.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+        return false;
+    }
+    let text_chars = paragraph
+        .runs
+        .iter()
+        .map(|run| run.text.chars().count())
+        .sum::<usize>();
+    if notes.last().is_some_and(|(offset, _)| *offset > text_chars) {
+        return false;
+    }
+
+    for (offset, note) in notes.into_iter().rev() {
+        if !attach_authored_note_at_text_offset(paragraph, offset, note) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(feature = "docx")]
+pub(super) fn attach_authored_note_at_text_offset(
+    paragraph: &mut Paragraph,
+    offset: usize,
+    note: AuthoredNote,
+) -> bool {
+    let mut char_start = 0usize;
+    let mut target = None;
+    for (run_index, run) in paragraph.runs.iter().enumerate() {
+        let run_chars = run.text.chars().count();
+        let char_end = char_start.saturating_add(run_chars);
+        if run_chars > 0 && offset > char_start && offset <= char_end {
+            target = Some((run_index, offset - char_start, run_chars));
+            break;
+        }
+        if offset == 0 && run_chars > 0 {
+            target = Some((run_index, 0, run_chars));
+            break;
+        }
+        char_start = char_end;
+    }
+    let Some((run_index, local_offset, run_chars)) = target else {
+        return false;
+    };
+    let run = &paragraph.runs[run_index];
+    if run.image.is_some()
+        || !matches!(run.field, FieldRole::None)
+        || run.comment.is_some()
+        || run.revision.is_some()
+        || run.content_control.is_some()
+        || run.bookmark.is_some()
+        || (local_offset == run_chars && run.note.is_some())
+    {
+        return false;
+    }
+
+    let split_byte = if local_offset == run_chars {
+        run.text.len()
+    } else {
+        let Some((byte, _)) = run.text.char_indices().nth(local_offset) else {
+            return false;
+        };
+        byte
+    };
+    let mut before = run.clone();
+    let mut after = run.clone();
+    before.text = run.text[..split_byte].to_string();
+    before.note = Some(note);
+    after.text = run.text[split_byte..].to_string();
+    let mut replacement = vec![before];
+    if !after.text.is_empty() {
+        replacement.push(after);
+    }
+    paragraph.runs.splice(run_index..=run_index, replacement);
+    true
+}
+
+pub(super) fn legacy_doc_text_boxes_from_model(model: &DocModel) -> Vec<TextBox> {
+    model
+        .source_regions(SourceRegionKind::TextBox)
+        .enumerate()
+        .filter_map(|(index, region)| {
+            let text = model.source_region_text(region);
+            (!text.is_empty()).then(|| TextBox {
+                id: format!("legacy-doc-text-box-{index}"),
+                anchor: Some(legacy_doc_region_anchor(
+                    "legacy-doc-text-box",
+                    index,
+                    region,
+                    &text,
+                )),
+                text,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn legacy_doc_text_boxes_from_state(state: &DocState) -> Vec<TextBox> {
+    let model = doc_model_from_doc_state(state);
+    let shape_anchor_cps = legacy_doc_shape_anchor_cps_from_state(state);
+    if !shape_anchor_cps.is_empty() {
+        let anchors = legacy_doc_body_cp_anchors(state, &shape_anchor_cps);
+        if anchors.len() == shape_anchor_cps.len() {
+            if let Some(mut text_boxes) =
+                legacy_doc_text_boxes_for_anchor_count(&model, anchors.len())
+            {
+                for (text_box, anchor) in text_boxes.iter_mut().zip(anchors) {
+                    text_box.anchor = Some(TextAnchor {
+                        id: format!("{}@body-cp{}", text_box.id, anchor.source_cp),
+                        text: anchor.text,
+                    });
+                }
+                return text_boxes;
+            }
+        }
+    }
+    legacy_doc_text_boxes_from_model(&model)
+}
+
+pub(super) fn legacy_doc_text_boxes_for_anchor_count(
+    model: &DocModel,
+    anchor_count: usize,
+) -> Option<Vec<TextBox>> {
+    if anchor_count == 0 {
+        return None;
+    }
+    if anchor_count == 1 {
+        let text_boxes = legacy_doc_text_boxes_from_model(model);
+        return (text_boxes.len() == 1).then_some(text_boxes);
+    }
+
+    let mut text_boxes = Vec::new();
+    for region in model.source_regions(SourceRegionKind::TextBox) {
+        for block in model.source_region_blocks(region) {
+            let text = legacy_doc_block_text(block);
+            if text.is_empty() {
+                continue;
+            }
+            let index = text_boxes.len();
+            text_boxes.push(TextBox {
+                id: format!("legacy-doc-text-box-{index}"),
+                anchor: Some(legacy_doc_region_anchor(
+                    "legacy-doc-text-box",
+                    index,
+                    region,
+                    &text,
+                )),
+                text,
+            });
+        }
+    }
+    (text_boxes.len() == anchor_count).then_some(text_boxes)
+}
+
+pub(super) fn legacy_doc_header_footers_from_model(model: &DocModel) -> Vec<HeaderFooter> {
+    let mut records = Vec::new();
+    for region in model.source_regions(SourceRegionKind::HeaderFooter) {
+        let text = model.source_region_text(region);
+        if text.is_empty() {
+            continue;
+        }
+        records.push(HeaderFooter {
+            id: format!("legacy-doc-header-footer-{}", records.len()),
+            kind: legacy_doc_header_footer_kind(region.source_story_index),
+            section: legacy_doc_header_footer_section(region.source_story_index),
+            text,
+        });
+    }
+    records
+}
+
+pub(super) fn legacy_doc_header_footer_section(story_index: Option<usize>) -> Option<usize> {
+    story_index?.checked_sub(6).map(|index| index / 6)
+}
+
+pub(super) fn legacy_doc_header_footer_kind(story_index: Option<usize>) -> HeaderFooterKind {
+    let Some(story_index) = story_index else {
+        return HeaderFooterKind::Unknown;
+    };
+    let Some(position) = story_index.checked_sub(6).map(|index| index % 6) else {
+        return HeaderFooterKind::Unknown;
+    };
+    match position {
+        0 => HeaderFooterKind::EvenPageHeader,
+        1 => HeaderFooterKind::OddPageHeader,
+        2 => HeaderFooterKind::EvenPageFooter,
+        3 => HeaderFooterKind::OddPageFooter,
+        4 => HeaderFooterKind::FirstPageHeader,
+        _ => HeaderFooterKind::FirstPageFooter,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LegacyDocBodyCpAnchor {
+    pub(super) source_cp: usize,
+    pub(super) text: String,
+}
+
+pub(super) const FIB_FCLCB_PLCFFND_REF: usize = 2;
+pub(super) const FIB_FCLCB_PLCSPA_MOM: usize = 40;
+pub(super) const FIB_FCLCB_PLCFEND_REF: usize = 46;
+
+pub(super) fn legacy_doc_note_reference_cps_from_state(
+    state: &DocState,
+    fclcb_index: usize,
+) -> Vec<usize> {
+    let Some((fc, lcb)) = fib::fc_lcb_pair(&state.word, fclcb_index) else {
+        return Vec::new();
+    };
+    annotation::legacy_doc_note_reference_cps(&state.table, fc, lcb, state.fib.ccp_text)
+}
+
+pub(super) fn legacy_doc_shape_anchor_cps_from_state(state: &DocState) -> Vec<usize> {
+    let Some((fc, lcb)) = fib::fc_lcb_pair(&state.word, FIB_FCLCB_PLCSPA_MOM) else {
+        return Vec::new();
+    };
+    annotation::legacy_doc_shape_anchor_cps(&state.table, fc, lcb, state.fib.ccp_text)
+}
+
+pub(super) fn push_legacy_doc_notes_with_reference_anchors(
+    model: &DocModel,
+    region_kind: SourceRegionKind,
+    note_kind: NoteKind,
+    id_prefix: &str,
+    reference_cps: &[usize],
+    state: &DocState,
+    out: &mut Vec<Note>,
+) -> bool {
+    if !reference_cps.is_empty() {
+        let anchors = legacy_doc_body_cp_anchors(state, reference_cps);
+        if anchors.len() == reference_cps.len() {
+            if let Some(mut notes) = legacy_doc_note_records_for_reference_count(
+                model,
+                region_kind,
+                note_kind,
+                id_prefix,
+                anchors.len(),
+            ) {
+                for (note, anchor) in notes.iter_mut().zip(anchors) {
+                    note.anchor = Some(TextAnchor {
+                        id: format!("{}@body-cp{}", note.id, anchor.source_cp),
+                        text: anchor.text,
+                    });
+                }
+                out.extend(notes);
+                return true;
+            }
+        }
+    }
+    push_legacy_doc_notes(model, region_kind, note_kind, id_prefix, out);
+    false
+}
+
+pub(super) fn legacy_doc_note_records_for_reference_count(
+    model: &DocModel,
+    region_kind: SourceRegionKind,
+    note_kind: NoteKind,
+    id_prefix: &str,
+    reference_count: usize,
+) -> Option<Vec<Note>> {
+    if reference_count == 0 {
+        return None;
+    }
+    if reference_count == 1 {
+        let mut notes = Vec::new();
+        push_legacy_doc_notes(model, region_kind, note_kind, id_prefix, &mut notes);
+        return (notes.len() == 1).then_some(notes);
+    }
+
+    let mut notes = Vec::new();
+    for region in model.source_regions(region_kind) {
+        for block in model.source_region_blocks(region) {
+            let text = legacy_doc_block_text(block);
+            if text.is_empty() {
+                continue;
+            }
+            let index = notes.len();
+            notes.push(Note {
+                id: format!("{id_prefix}-{index}"),
+                kind: note_kind,
+                anchor: Some(legacy_doc_region_anchor(id_prefix, index, region, &text)),
+                text,
+            });
+        }
+    }
+    (notes.len() == reference_count).then_some(notes)
+}
+
+pub(super) fn legacy_doc_body_cp_anchors(
+    state: &DocState,
+    source_cps: &[usize],
+) -> Vec<LegacyDocBodyCpAnchor> {
+    if source_cps.is_empty() {
+        return Vec::new();
+    }
+    let decoded = legacy_doc_decoded_text(state);
+    let main_len = (state.fib.ccp_text as usize).min(decoded.units().len());
+    let mut anchors = Vec::with_capacity(source_cps.len());
+    for &source_cp in source_cps {
+        if source_cp >= main_len {
+            return Vec::new();
+        }
+        let Some(text) = legacy_doc_body_cp_anchor_text(&decoded, main_len, source_cp) else {
+            return Vec::new();
+        };
+        anchors.push(LegacyDocBodyCpAnchor { source_cp, text });
+    }
+    anchors
+}
+
+pub(super) fn attach_legacy_doc_footnote_marker_anchors(notes: &mut [Note], state: &DocState) {
+    if notes.iter().any(|note| note.kind == NoteKind::Endnote) {
+        return;
+    }
+    let mut footnotes: Vec<_> = notes
+        .iter_mut()
+        .filter(|note| note.kind == NoteKind::Footnote)
+        .collect();
+    attach_legacy_doc_body_marker_anchors_to_notes(&mut footnotes, state, 0x0002);
+}
+
+pub(super) fn attach_legacy_doc_endnote_marker_anchors(notes: &mut [Note], state: &DocState) {
+    if notes.iter().any(|note| note.kind == NoteKind::Footnote) {
+        return;
+    }
+    let mut endnotes: Vec<_> = notes
+        .iter_mut()
+        .filter(|note| note.kind == NoteKind::Endnote)
+        .collect();
+    attach_legacy_doc_body_marker_anchors_to_notes(&mut endnotes, state, 0x0002);
+}
+
+pub(super) fn attach_legacy_doc_body_marker_anchors_to_notes(
+    notes: &mut [&mut Note],
+    state: &DocState,
+    marker: u16,
+) {
+    if notes.is_empty() {
+        return;
+    }
+    let anchors = legacy_doc_body_marker_anchors(state, marker);
+    if anchors.len() != notes.len() {
+        return;
+    }
+    for (note, anchor) in notes.iter_mut().zip(anchors) {
+        note.anchor = Some(TextAnchor {
+            id: format!("{}@body-cp{}", note.id, anchor.source_cp),
+            text: anchor.text,
+        });
+    }
+}
+
+pub(super) fn legacy_doc_body_marker_anchors(
+    state: &DocState,
+    marker: u16,
+) -> Vec<LegacyDocBodyCpAnchor> {
+    let decoded = legacy_doc_decoded_text(state);
+    let main_len = (state.fib.ccp_text as usize).min(decoded.units().len());
+    decoded.units()[..main_len]
+        .iter()
+        .enumerate()
+        .filter_map(|(source_cp, unit)| {
+            if *unit != marker {
+                return None;
+            }
+            legacy_doc_body_cp_anchor_text(&decoded, main_len, source_cp)
+                .map(|text| LegacyDocBodyCpAnchor { source_cp, text })
+        })
+        .collect()
+}
+
+pub(super) fn legacy_doc_decoded_text(state: &DocState) -> assemble::LegacyText {
+    assemble::decode_with_symbols(
+        &state.word,
+        &state.pieces,
+        state.enc,
+        &assemble::LegacySymbols {
+            chpx: &state.chpx,
+            prm1_patches: &state.prm1_patches,
+            fonts: &state.fonts,
+        },
+    )
+}
+
+pub(super) fn legacy_doc_body_cp_anchor_text(
+    decoded: &assemble::LegacyText,
+    main_len: usize,
+    source_cp: usize,
+) -> Option<String> {
+    let units = decoded.units().get(..main_len)?;
+    if source_cp >= units.len() {
+        return None;
+    }
+    let start = (0..source_cp)
+        .rev()
+        .find(|index| legacy_doc_body_marker_context_boundary(units[*index]))
+        .map_or(0, |index| index + 1);
+    let end = (source_cp + 1..units.len())
+        .find(|index| legacy_doc_body_marker_context_boundary(units[*index]))
+        .unwrap_or(units.len());
+    let text = text::finalize(&decoded.text(start, end));
+    (!text.is_empty()).then_some(text)
+}
+
+pub(super) fn legacy_doc_body_marker_context_boundary(unit: u16) -> bool {
+    matches!(unit, 0x0007 | 0x000D)
+}
+
+pub(super) fn push_legacy_doc_notes(
+    model: &DocModel,
+    region_kind: SourceRegionKind,
+    note_kind: NoteKind,
+    id_prefix: &str,
+    out: &mut Vec<Note>,
+) {
+    let mut index = 0usize;
+    for region in model.source_regions(region_kind) {
+        let text = model.source_region_text(region);
+        if text.is_empty() {
+            continue;
+        }
+        out.push(Note {
+            id: format!("{id_prefix}-{index}"),
+            kind: note_kind,
+            anchor: Some(legacy_doc_region_anchor(id_prefix, index, region, &text)),
+            text,
+        });
+        index += 1;
+    }
+}
+
+pub(super) fn legacy_doc_region_anchor(
+    id_prefix: &str,
+    index: usize,
+    region: &SourceRegion,
+    text: &str,
+) -> TextAnchor {
+    TextAnchor {
+        id: format!(
+            "{id_prefix}-{index}@cp{}+{}",
+            region.source_start_cp, region.source_len_cp
+        ),
+        text: text.to_string(),
+    }
+}

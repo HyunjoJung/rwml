@@ -1,4 +1,8 @@
 use super::*;
+use crate::document::{
+    legacy_build_output_from_doc_state, legacy_doc_block_text,
+    legacy_project_promoted_running_surfaces, Backend, CT_DOCUMENT_MAIN,
+};
 #[cfg(feature = "docx")]
 use std::io::Read;
 use std::io::{Cursor, Write};
@@ -13838,7 +13842,7 @@ fn add_image_png_rejects_non_png() {
         let mut c = (data.len() as u32).to_be_bytes().to_vec();
         c.extend_from_slice(typ);
         c.extend_from_slice(data);
-        let crc = super::crc32(&[&typ[..], data].concat());
+        let crc = crate::document::crc32(&[&typ[..], data].concat());
         c.extend_from_slice(&crc.to_be_bytes());
         c
     }
