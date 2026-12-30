@@ -1,8 +1,7 @@
 use super::*;
-use crate::document::{
-    legacy_build_output_from_doc_state, legacy_doc_block_text,
-    legacy_project_promoted_running_surfaces, Backend, CT_DOCUMENT_MAIN,
-};
+use crate::document::{legacy_build_output_from_doc_state, legacy_doc_block_text, Backend};
+#[cfg(feature = "docx")]
+use crate::document::{legacy_project_promoted_running_surfaces, CT_DOCUMENT_MAIN};
 #[cfg(feature = "docx")]
 use std::io::Read;
 use std::io::{Cursor, Write};
