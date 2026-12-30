@@ -17,12 +17,16 @@ mod story;
 
 #[cfg(feature = "docx")]
 pub(crate) use legacy::attach_authored_notes_to_paragraph;
+#[cfg(test)]
+pub(crate) use legacy::legacy_doc_block_text;
+pub(crate) use legacy::legacy_project_promoted_running_surfaces;
 use legacy::*;
-pub(crate) use legacy::{legacy_doc_block_text, legacy_project_promoted_running_surfaces};
+#[cfg(all(test, feature = "docx"))]
+pub(crate) use story::crc32;
+#[cfg(feature = "docx")]
+pub(crate) use story::CT_DOCUMENT_MAIN;
 #[cfg(feature = "docx")]
 use story::*;
-#[cfg(feature = "docx")]
-pub(crate) use story::{crc32, CT_DOCUMENT_MAIN};
 
 /// A parsed Word document — either legacy `.doc` (OLE2/[MS-DOC]) or modern
 /// `.docx` (OOXML). [`Document::open`] format-detects from the magic bytes and
@@ -316,7 +320,7 @@ pub(crate) struct DocState {
     word: Vec<u8>,
     table: Vec<u8>,
     pieces: Vec<clx::Piece>,
-    papx: papx::PapxTable,
+    pub(crate) papx: papx::PapxTable,
     chpx: chpx::ChpxTable,
     prm1_patches: Vec<Option<chpx::PcdPrm1Patch>>,
     stylesheet: stsh::StyleSheet,
@@ -3427,7 +3431,7 @@ impl Document {
     }
 
     #[cfg(all(test, feature = "docx", feature = "render"))]
-    fn docx_render_blocks(&self) -> Option<(Vec<Block>, Vec<Block>)> {
+    pub(crate) fn docx_render_blocks(&self) -> Option<(Vec<Block>, Vec<Block>)> {
         match &self.backend {
             Backend::Docx(document) => Some(document.render_blocks()),
             Backend::Doc(_) | Backend::Rtf(_) => None,
@@ -3675,7 +3679,7 @@ impl Document {
     }
 
     #[cfg(feature = "render")]
-    fn with_render_model_and_hints<R>(
+    pub(crate) fn with_render_model_and_hints<R>(
         &self,
         render_document: impl FnOnce(&DocModel, render::SourceRenderHints<'_>) -> R,
     ) -> R {

@@ -144,13 +144,13 @@ pub(super) fn draw_running_surface_items(
 }
 
 pub(super) trait RunningSurfaceSetup {
-    pub(super) fn header(&self) -> &[Block];
-    pub(super) fn first_header(&self) -> &[Block];
-    pub(super) fn even_header(&self) -> &[Block];
-    pub(super) fn footer(&self) -> &[Block];
-    pub(super) fn first_footer(&self) -> &[Block];
-    pub(super) fn even_footer(&self) -> &[Block];
-    pub(super) fn title_page(&self) -> bool;
+    fn header(&self) -> &[Block];
+    fn first_header(&self) -> &[Block];
+    fn even_header(&self) -> &[Block];
+    fn footer(&self) -> &[Block];
+    fn first_footer(&self) -> &[Block];
+    fn even_footer(&self) -> &[Block];
+    fn title_page(&self) -> bool;
 }
 
 #[derive(Clone, Copy)]
