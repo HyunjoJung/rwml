@@ -17,7 +17,7 @@ mod story;
 
 #[cfg(feature = "docx")]
 pub(crate) use legacy::attach_authored_notes_to_paragraph;
-#[cfg(test)]
+#[cfg(all(test, feature = "docx"))]
 pub(crate) use legacy::legacy_doc_block_text;
 #[cfg(feature = "docx")]
 pub(crate) use legacy::legacy_project_promoted_running_surfaces;
