@@ -436,7 +436,7 @@ fn parse_fields_in_slice(
                     skip_subtree(&mut r);
                     continue;
                 }
-                if matches!(name, b"del" | b"moveFrom" | b"pPrChange" | b"rPr" | b"pPr") {
+                if matches!(name, b"del" | b"moveFrom" | b"pPrChange" | b"rPr") {
                     skip_subtree(&mut r);
                     continue;
                 }

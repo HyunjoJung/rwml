@@ -1960,14 +1960,7 @@ pub(crate) fn scan_all_note_ref_positions_with_preflight(
                     depth += 1;
                     if matches!(
                         name,
-                        b"del"
-                            | b"moveFrom"
-                            | b"rPr"
-                            | b"pPr"
-                            | b"tcPr"
-                            | b"tblPr"
-                            | b"trPr"
-                            | b"tblGrid"
+                        b"del" | b"moveFrom" | b"rPr" | b"tcPr" | b"tblPr" | b"trPr" | b"tblGrid"
                     ) || current_block_refs.matches_and_record(name, &e, &current_block_text)
                     {
                         skip_subtree(&mut r);

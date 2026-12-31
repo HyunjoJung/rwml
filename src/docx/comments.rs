@@ -274,7 +274,7 @@ pub(crate) fn parse_anchors(
                     push_anchor_text(&active, &mut anchors, &text);
                 }
             }
-            Ok(Event::Start(e)) if matches!(local(e.name().as_ref()), b"rPr" | b"pPr") => {
+            Ok(Event::Start(e)) if local(e.name().as_ref()) == b"rPr" => {
                 skip_subtree(&mut r);
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"instrText" => {

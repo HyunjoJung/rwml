@@ -588,6 +588,9 @@ pub(crate) fn preflight_wml(
                 match name {
                     b"AlternateContent" => {
                         alt_content_depth += 1;
+                        if !del_fld_tracker.is_empty() {
+                            del_fld_tracker.saturate_all(&mut features.field_kinds);
+                        }
                         if bm_skip_depth.is_none() {
                             bm_alt_stack.push(PreflightBookmarkAlt {
                                 branch_depth: depth,
@@ -852,7 +855,9 @@ pub(crate) fn preflight_wml(
                         if bm_skip_depth.is_none() {
                             fld_tracker.on_fld_simple(&e, &mut features, false);
                             if collect_sect_pr {
-                                if let Some((_, _, _, _, _, _, has_field)) =
+                                if ppr_depth > 0 {
+                                    field_spans_valid = false;
+                                } else if let Some((_, _, _, _, _, _, has_field)) =
                                     active_body_block.as_mut()
                                 {
                                     *has_field = true;
@@ -877,19 +882,10 @@ pub(crate) fn preflight_wml(
                             if del_instr_text_depth.is_none() && !del_fld_tracker.is_empty() {
                                 del_instr_text_depth = Some(depth);
                             }
-                        } else if !fld_tracker.is_empty() {
+                        } else if !fld_tracker.is_empty() || !del_fld_tracker.is_empty() {
                             fld_tracker.saturate_all(&mut features.field_kinds);
+                            del_fld_tracker.clear();
                         }
-                    }
-                    b"delInstrText"
-                        if bm_skip_depth.is_some()
-                            && bm_skip_is_del
-                            && alt_content_depth == 0
-                            && fld_tracker.is_empty()
-                            && del_instr_text_depth.is_none()
-                            && !del_fld_tracker.is_empty() =>
-                    {
-                        del_instr_text_depth = Some(depth);
                     }
                     b"commentRangeStart" | b"commentRangeEnd" | b"commentReference" => {
                         features.has_comment_range = true;
@@ -1038,7 +1034,9 @@ pub(crate) fn preflight_wml(
                         if bm_skip_depth.is_none() {
                             fld_tracker.on_fld_simple(&e, &mut features, false);
                             if collect_sect_pr {
-                                if let Some((_, _, _, _, _, _, has_field)) =
+                                if ppr_depth > 0 {
+                                    field_spans_valid = false;
+                                } else if let Some((_, _, _, _, _, _, has_field)) =
                                     active_body_block.as_mut()
                                 {
                                     *has_field = true;
@@ -1883,5 +1881,46 @@ mod tests {
         </w:p></w:body></w:document>"#;
         let pf_del_alt = preflight_wml("word/document.xml", del_alt, false).unwrap();
         assert_eq!(pf_del_alt.features.field_kinds, FieldKindFlags::ALL);
+
+        // 5. `<w:delInstrText>HYPERLINK</w:delInstrText>` before `<w:instrText>REF</w:instrText>`
+        // inside `<w:del>` must not mask the `<w:instrText>REF` read by `revisions::parse` (B3).
+        let del_disguised_ref = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>
+            <w:del w:id="1">
+                <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+                <w:r><w:delInstrText> HYPERLINK "https://example.com" </w:delInstrText></w:r>
+                <w:r><w:instrText> REF BigBm </w:instrText></w:r>
+                <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+                <w:r><w:delText>stale</w:delText></w:r>
+                <w:r><w:fldChar w:fldCharType="end"/></w:r>
+            </w:del>
+        </w:p></w:body></w:document>"#;
+        let pf_disguised = preflight_wml("word/document.xml", del_disguised_ref, false).unwrap();
+        assert!(pf_disguised.features.field_kinds.may_need_ref_targets);
+        assert!(pf_disguised.features.field_kinds.may_need_ref_pos_num);
+        assert!(pf_disguised.features.field_kinds.may_need_note_ref);
+
+        // 6. `<w:del>` with `<w:fldChar begin/>` followed by `<mc:AlternateContent><mc:Choice><w:instrText>REF`
+        // must saturate ALL (B4).
+        let del_open_then_alt = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p>
+            <w:del w:id="1">
+                <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+                <mc:AlternateContent><mc:Choice Requires="w14">
+                    <w:r><w:instrText> REF BmSecret </w:instrText></w:r>
+                </mc:Choice></mc:AlternateContent>
+                <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+                <w:r><w:delText>stale</w:delText></w:r>
+                <w:r><w:fldChar w:fldCharType="end"/></w:r>
+            </w:del>
+        </w:p></w:body></w:document>"#;
+        let pf_open_alt = preflight_wml("word/document.xml", del_open_then_alt, false).unwrap();
+        assert_eq!(pf_open_alt.features.field_kinds, FieldKindFlags::ALL);
+
+        // 7. `<w:fldSimple>` inside `<w:pPr>` must also disable fast-path field_blocks (B1).
+        let fld_simple_in_ppr = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+            <w:p><w:pPr><w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple></w:pPr><w:r><w:t>x</w:t></w:r></w:p>
+        </w:body></w:document>"#;
+        let pf_simple_ppr = preflight_wml("word/document.xml", fld_simple_in_ppr, true).unwrap();
+        assert!(!pf_simple_ppr.field_spans_valid);
     }
 }

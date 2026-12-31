@@ -3362,7 +3362,7 @@ fn read_floating_shapes_with_preflight(
                         skip_subtree(&mut r);
                         continue;
                     }
-                    if is_old_revision_content(name) || matches!(name, b"rPr" | b"pPr") {
+                    if is_old_revision_content(name) {
                         skip_subtree(&mut r);
                         continue;
                     }

@@ -309,7 +309,7 @@ struct DeferredZipPart {
     max_total_limit: u64,
     decompressed_total: Arc<AtomicU64>,
     had_load_error: Arc<AtomicBool>,
-    loaded: OnceLock<DeferredLoaded>,
+    loaded: Arc<OnceLock<DeferredLoaded>>,
 }
 
 impl DeferredZipPart {
@@ -352,6 +352,12 @@ impl DeferredZipPart {
                     self.max_total_limit
                 )));
             }
+            if len != self.uncompressed_size {
+                self.had_load_error.store(true, Ordering::Relaxed);
+                return DeferredLoaded::Err(DeferredLoadError::Read(
+                    "declared uncompressed size mismatch".into(),
+                ));
+            }
             let mut crc = flate2::Crc::new();
             crc.update(raw_slice);
             if crc.sum() != self.expected_crc32 {
@@ -389,6 +395,12 @@ impl DeferredZipPart {
         if let Err(err) = read_result {
             self.had_load_error.store(true, Ordering::Relaxed);
             return DeferredLoaded::Err(DeferredLoadError::Read(err.to_string()));
+        }
+        if inflated_len != self.uncompressed_size {
+            self.had_load_error.store(true, Ordering::Relaxed);
+            return DeferredLoaded::Err(DeferredLoadError::Read(
+                "declared uncompressed size mismatch".into(),
+            ));
         }
         let mut crc = flate2::Crc::new();
         crc.update(&buf);
@@ -816,7 +828,7 @@ impl Package {
                                         max_total_limit,
                                         decompressed_total: Arc::clone(&decompressed_total),
                                         had_load_error: Arc::clone(&had_load_error),
-                                        loaded: OnceLock::new(),
+                                        loaded: Arc::new(OnceLock::new()),
                                     }),
                                 ));
                                 handled = true;
@@ -4462,6 +4474,52 @@ mod tests {
             pkg.load_part("word/document.xml"),
             PartLoad::LimitError(_)
         ));
+    }
+
+    #[test]
+    fn deferred_forged_uncompressed_size_mismatch_rejects_save() {
+        // 100 KB real payload with a valid CRC32 for the 100 KB bytes, but both local
+        // and central-directory `uncompressed_size` headers forged down to 100 B (under
+        // the default 64 MiB budget). `load_part` must detect the size mismatch as a
+        // `ReadError` and `to_zip()` must reject saving the corrupt package.
+        let payload = vec![b'M'; 100 * 1024];
+        let mut raw = Vec::new();
+        {
+            let mut zw = ZipWriter::new(std::io::Cursor::new(&mut raw));
+            let deflated =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("[Content_Types].xml", deflated).unwrap();
+            zw.write_all(br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#).unwrap();
+            zw.start_file("word/media/forged100k.bin", deflated)
+                .unwrap();
+            zw.write_all(&payload).unwrap();
+            zw.finish().unwrap();
+        }
+        let name = b"word/media/forged100k.bin";
+        let forged: u32 = 100;
+        let mut search = 0usize;
+        while let Some(rel) = raw[search..].windows(name.len()).position(|w| w == name) {
+            let pos = search + rel;
+            if pos >= 30 && &raw[pos - 30..pos - 26] == b"PK\x03\x04" {
+                raw[pos - 8..pos - 4].copy_from_slice(&forged.to_le_bytes());
+            } else if pos >= 46 && &raw[pos - 46..pos - 42] == b"PK\x01\x02" {
+                raw[pos - 22..pos - 18].copy_from_slice(&forged.to_le_bytes());
+            }
+            search = pos + name.len();
+        }
+        let limits = DocumentLimits::for_default_open();
+        let pkg = Package::from_zip_with_limits(&raw, &limits).unwrap();
+        assert!(
+            matches!(
+                pkg.load_part("word/media/forged100k.bin"),
+                PartLoad::ReadError(_)
+            ),
+            "size-mismatched deferred deflated entry must fail with ReadError"
+        );
+        assert!(
+            pkg.to_zip().is_err(),
+            "save() must refuse package with size-mismatched deferred entry"
+        );
     }
 
     // Note: a duplicate-part-name `.docx` (invalid OPC, e.g. the corpus'
