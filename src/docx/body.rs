@@ -24,10 +24,13 @@ use super::styles::{
     apply_paragraph_layout_child, ParagraphLayoutProps, RunProps, Styles, TableCellStyleRegions,
     TableRowStyleRegions, TableStyleCellProps,
 };
-use super::xml_text::{inline_marker_text, read_i64_text, read_text, skip_subtree, WmlPreflight};
+use super::xml_text::{
+    inline_marker_text, read_i64_text, read_text, read_text_into, skip_subtree, WmlPreflight,
+};
 use super::{
-    attr_f32, attr_i32, attr_i64, attr_local, attr_local_trimmed, attr_u16, attr_u32, attr_u8,
-    field_char_type, is_column_break_type, is_page_break_type, local, toggle_on,
+    attr_eq_ascii, attr_f32, attr_i32, attr_i64, attr_local, attr_local_cow, attr_local_trimmed,
+    attr_toggle, attr_u16, attr_u32, attr_u8, field_char_type, is_column_break_type,
+    is_page_break_type, local, toggle_on,
 };
 use crate::annotation::{
     barcode_field_syntax, direct_ref_field_syntax, legacy_form_field_syntax, merge_field_syntax,
@@ -2255,7 +2258,7 @@ fn read_note_anchor_simple_field_current_result(r: &mut Xml<'_>) -> String {
                 let qname = e.name();
                 let name = local(qname.as_ref());
                 if name == b"t" {
-                    result.push_str(&read_text(r));
+                    read_text_into(r, &mut result);
                 } else if name == b"sym" {
                     append_run_symbol(&mut result, &e);
                     skip_subtree(r);
@@ -4472,7 +4475,7 @@ fn read_ppr_alternate_content_branch(
 fn read_ppr_item(pp: &mut PPr, e: &BytesStart<'_>, num_id: &mut Option<String>, ilvl: &mut u8) {
     match local(e.name().as_ref()) {
         b"pStyle" => {
-            pp.style_id = attr_local(e, b"val").map(|value| value.trim().to_owned());
+            pp.style_id = attr_local_cow(e, b"val").map(|value| value.trim().to_owned());
         }
         b"ilvl" => {
             if let Some(v) = attr_u8(e, b"val") {
@@ -4482,19 +4485,52 @@ fn read_ppr_item(pp: &mut PPr, e: &BytesStart<'_>, num_id: &mut Option<String>, 
         b"numId" => *num_id = attr_local_trimmed(e, b"val"),
         b"jc" => pp.jc = attr_local_trimmed(e, b"val"),
         b"outlineLvl" => pp.outline = attr_u8(e, b"val"),
-        b"bidi" => pp.bidi = Some(toggle_on(attr_local(e, b"val"))),
-        b"keepNext" => pp.keep_next = Some(toggle_on(attr_local(e, b"val"))),
-        b"keepLines" => pp.keep_lines = Some(toggle_on(attr_local(e, b"val"))),
-        b"widowControl" => pp.widow_control = Some(toggle_on(attr_local(e, b"val"))),
+        b"bidi" => pp.bidi = Some(attr_toggle(e, b"val")),
+        b"keepNext" => pp.keep_next = Some(attr_toggle(e, b"val")),
+        b"keepLines" => pp.keep_lines = Some(attr_toggle(e, b"val")),
+        b"widowControl" => pp.widow_control = Some(attr_toggle(e, b"val")),
         b"pageBreakBefore" | b"spacing" | b"shd" => {
             apply_paragraph_layout_child(&mut pp.layout, e);
         }
         b"ind" => {
-            pp.indent.left_pt = attr_local(e, b"left").and_then(|v| twips_to_pt(&v));
-            pp.indent.right_pt = attr_local(e, b"right").and_then(|v| twips_to_pt(&v));
-            pp.indent_start_pt = attr_local(e, b"start").and_then(|v| twips_to_pt(&v));
-            pp.indent_end_pt = attr_local(e, b"end").and_then(|v| twips_to_pt(&v));
-            apply_paragraph_layout_child(&mut pp.layout, e);
+            let mut left = None;
+            let mut right = None;
+            let mut start = None;
+            let mut end = None;
+            let mut hanging_chars = None;
+            let mut hanging = None;
+            let mut first_line_chars = None;
+            let mut first_line = None;
+            for attr in e.attributes().with_checks(false).flatten() {
+                let key = local(attr.key.as_ref());
+                let Ok(val) = attr
+                    .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+                else {
+                    continue;
+                };
+                match key {
+                    b"left" if left.is_none() => left = Some(val),
+                    b"right" if right.is_none() => right = Some(val),
+                    b"start" if start.is_none() => start = Some(val),
+                    b"end" if end.is_none() => end = Some(val),
+                    b"hangingChars" if hanging_chars.is_none() => hanging_chars = Some(val),
+                    b"hanging" if hanging.is_none() => hanging = Some(val),
+                    b"firstLineChars" if first_line_chars.is_none() => first_line_chars = Some(val),
+                    b"firstLine" if first_line.is_none() => first_line = Some(val),
+                    _ => {}
+                }
+            }
+            pp.indent.left_pt = left.as_deref().and_then(twips_to_pt);
+            pp.indent.right_pt = right.as_deref().and_then(twips_to_pt);
+            pp.indent_start_pt = start.as_deref().and_then(twips_to_pt);
+            pp.indent_end_pt = end.as_deref().and_then(twips_to_pt);
+            super::styles::apply_paragraph_first_line_indent_values(
+                &mut pp.layout,
+                hanging_chars.as_deref(),
+                hanging.as_deref(),
+                first_line_chars.as_deref(),
+                first_line.as_deref(),
+            );
         }
         b"tab" if pp.tab_stops.len() < MAX_TAB_STOPS => {
             if let Some(tab) = super::styles::tab_stop(e) {
@@ -4752,7 +4788,7 @@ fn read_run(
                     if in_result {
                         text_is_field_result = true;
                     }
-                    text.push_str(&read_text(r));
+                    read_text_into(r, &mut text);
                 }
                 b"sym" => {
                     if append_run_symbol(&mut text, &e) {
@@ -5087,7 +5123,7 @@ fn append_run_alternate_content_branch(
                     if in_result {
                         *text_is_field_result = true;
                     }
-                    text.push_str(&read_text(r));
+                    read_text_into(r, text);
                 }
                 b"sym" => {
                     if append_run_symbol(text, &e) {
@@ -6621,7 +6657,7 @@ fn finalize_paragraph(
         tab_stops,
         section: _,
     } = pp;
-    let inherited = ctx.styles.paragraph_props(style_id.as_deref());
+    let inherited = ctx.styles.paragraph_props_ref(style_id.as_deref());
     let mut resolved_layout = inherited.layout;
     resolved_layout.overlay(direct_layout);
     let resolved_tab_stops =
@@ -6636,7 +6672,7 @@ fn finalize_paragraph(
     // `w:numPr` wins when it has one.
     let num = num.or_else(|| inherited.num.clone());
     let bidi = bidi.or(inherited.bidi).unwrap_or(false);
-    let jc = jc.or(inherited.jc);
+    let jc = jc.as_deref().or(inherited.jc.as_deref());
     let direct_logical_left = if bidi { indent_end_pt } else { indent_start_pt };
     let direct_logical_right = if bidi { indent_start_pt } else { indent_end_pt };
     let inherited_logical_left = if bidi {
@@ -6671,7 +6707,7 @@ fn finalize_paragraph(
         .and_then(|s| ctx.styles.name(s))
         .map(str::to_string);
     let style_id = style_id.filter(|style_id| !style_id.is_empty());
-    let align = match jc.as_deref() {
+    let align = match jc {
         Some("center") => Align::Center,
         Some("left") => Align::Left,
         Some("right") => Align::Right,
@@ -7434,15 +7470,14 @@ fn apply_tblpr_child(props: &mut TableProps, e: &BytesStart<'_>) {
         }
         b"bidiVisual" => {
             props.bidi_visual_declared = true;
-            props.bidi_visual = toggle_on(attr_local(e, b"val"));
+            props.bidi_visual = attr_toggle(e, b"val");
         }
-        b"tblW" if attr_local_trimmed(e, b"type").is_some_and(|value| value == "pct") => {
+        b"tblW" if attr_eq_ascii(e, b"type", "pct") => {
             props.width_pct = attr_f32(e, b"w").map(|percentage| percentage / 5000.0);
         }
         b"tblLayout" => {
             props.fixed_layout_declared = true;
-            props.fixed_layout =
-                attr_local_trimmed(e, b"type").is_some_and(|value| value == "fixed");
+            props.fixed_layout = attr_eq_ascii(e, b"type", "fixed");
         }
         b"tblInd" if type_defaults_to_dxa(e) => {
             props.indent_twips = attr_i32(e, b"w");
@@ -7772,7 +7807,46 @@ impl TableBorderProps {
         let Some(side) = table_border_side(e) else {
             return;
         };
-        if let Some(next) = attr_local(e, b"color").and_then(|v| parse_rgb_hex_color(&v)) {
+        let mut color_seen_attr = false;
+        let mut sz_seen_attr = false;
+        let mut val_seen_attr = false;
+        let mut color = None;
+        let mut sz = None;
+        let mut style = None;
+        for attr in e.attributes().with_checks(false).flatten() {
+            let key = local(attr.key.as_ref());
+            match key {
+                b"color" if !color_seen_attr => {
+                    color_seen_attr = true;
+                    if let Ok(v) = attr.decoded_and_normalized_value(
+                        quick_xml::XmlVersion::Implicit1_0,
+                        e.decoder(),
+                    ) {
+                        color = parse_rgb_hex_color(&v);
+                    }
+                }
+                b"sz" if !sz_seen_attr => {
+                    sz_seen_attr = true;
+                    if let Ok(v) = attr.decoded_and_normalized_value(
+                        quick_xml::XmlVersion::Implicit1_0,
+                        e.decoder(),
+                    ) {
+                        sz = v.trim().parse::<u16>().ok().filter(|v| *v > 0);
+                    }
+                }
+                b"val" if !val_seen_attr => {
+                    val_seen_attr = true;
+                    if let Ok(v) = attr.decoded_and_normalized_value(
+                        quick_xml::XmlVersion::Implicit1_0,
+                        e.decoder(),
+                    ) {
+                        style = TableBorderStyle::from_wml_value(&v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(next) = color {
             self.colors.set(side, next);
             self.color_seen = true;
             match self.color {
@@ -7781,7 +7855,7 @@ impl TableBorderProps {
                 _ => {}
             }
         }
-        if let Some(next) = attr_u16(e, b"sz").filter(|v| *v > 0) {
+        if let Some(next) = sz {
             self.sizes.set(side, next);
             self.size_seen = true;
             match self.size {
@@ -7790,8 +7864,7 @@ impl TableBorderProps {
                 _ => {}
             }
         }
-        if let Some(next) = attr_local(e, b"val").and_then(|v| TableBorderStyle::from_wml_value(&v))
-        {
+        if let Some(next) = style {
             self.styles.set(side, next);
             self.style_seen = true;
             match self.style {
@@ -8643,22 +8716,46 @@ fn apply_tcpr_child(t: &mut TcPr, e: &BytesStart<'_>) {
             }
         }
         b"vMerge" => {
-            t.vm = match attr_local_trimmed(e, b"val").as_deref() {
+            t.vm = match attr_local_cow(e, b"val").as_deref().map(str::trim) {
                 Some("restart") => VMerge::Restart,
                 _ => VMerge::Continue, // present with "continue"/no val
             };
         }
         b"shd" => {
             t.shading_declared = true;
-            let suppresses_fill = attr_local_trimmed(e, b"val").as_deref() == Some("nil")
-                || attr_local_trimmed(e, b"fill").as_deref() == Some("auto");
+            let mut val = None;
+            let mut fill = None;
+            for attr in e.attributes().with_checks(false).flatten() {
+                let key = local(attr.key.as_ref());
+                match key {
+                    b"val" if val.is_none() => {
+                        val = attr
+                            .decoded_and_normalized_value(
+                                quick_xml::XmlVersion::Implicit1_0,
+                                e.decoder(),
+                            )
+                            .ok();
+                    }
+                    b"fill" if fill.is_none() => {
+                        fill = attr
+                            .decoded_and_normalized_value(
+                                quick_xml::XmlVersion::Implicit1_0,
+                                e.decoder(),
+                            )
+                            .ok();
+                    }
+                    _ => {}
+                }
+            }
+            let suppresses_fill = val.as_deref().map(str::trim) == Some("nil")
+                || fill.as_deref().map(str::trim) == Some("auto");
             t.shading = (!suppresses_fill)
-                .then(|| attr_local(e, b"fill").and_then(|v| parse_rgb_hex_color(&v)))
+                .then(|| fill.as_deref().and_then(parse_rgb_hex_color))
                 .flatten();
         }
         b"vAlign" => {
             t.valign_declared = true;
-            t.valign = match attr_local_trimmed(e, b"val").as_deref() {
+            t.valign = match attr_local_cow(e, b"val").as_deref().map(str::trim) {
                 Some("center") => VCell::Center,
                 Some("bottom") => VCell::Bottom,
                 _ => VCell::Top,
@@ -8669,8 +8766,33 @@ fn apply_tcpr_child(t: &mut TcPr, e: &BytesStart<'_>) {
         // percentages but remain outside the model's percentage-only field.
         b"tcW" => {
             t.width_pct_declared = true;
-            t.width_pct = if attr_local_trimmed(e, b"type").as_deref() == Some("pct") {
-                attr_f32(e, b"w")
+            let mut ty = None;
+            let mut w = None;
+            for attr in e.attributes().with_checks(false).flatten() {
+                let key = local(attr.key.as_ref());
+                match key {
+                    b"type" if ty.is_none() => {
+                        ty = attr
+                            .decoded_and_normalized_value(
+                                quick_xml::XmlVersion::Implicit1_0,
+                                e.decoder(),
+                            )
+                            .ok();
+                    }
+                    b"w" if w.is_none() => {
+                        w = attr
+                            .decoded_and_normalized_value(
+                                quick_xml::XmlVersion::Implicit1_0,
+                                e.decoder(),
+                            )
+                            .ok();
+                    }
+                    _ => {}
+                }
+            }
+            t.width_pct = if ty.as_deref().map(str::trim) == Some("pct") {
+                w.as_deref()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
                     .filter(|value| value.is_finite() && (0.0..=5000.0).contains(value))
                     .map(|value| value / 5000.0)
             } else {
@@ -8773,8 +8895,26 @@ fn read_cell_margins_alternate_content_branch(
 }
 
 fn cell_margin_value(e: &BytesStart<'_>) -> Option<u32> {
-    match attr_local(e, b"type").as_deref().map(str::trim) {
-        None | Some("dxa") => attr_u32(e, b"w"),
+    let mut ty = None;
+    let mut w = None;
+    for attr in e.attributes().with_checks(false).flatten() {
+        let key = local(attr.key.as_ref());
+        match key {
+            b"type" if ty.is_none() => {
+                ty = attr
+                    .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+                    .ok();
+            }
+            b"w" if w.is_none() => {
+                w = attr
+                    .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+                    .ok();
+            }
+            _ => {}
+        }
+    }
+    match ty.as_deref().map(str::trim) {
+        None | Some("dxa") => w.as_deref()?.trim().parse().ok(),
         Some("nil") => Some(0),
         Some(_) => None,
     }

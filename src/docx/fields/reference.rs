@@ -1637,7 +1637,7 @@ pub(crate) fn check_ref_expansion_budget(
                     }
                     b"fldChar" => {
                         if let Some(kind) = field_char_type(&e) {
-                            match kind.as_str() {
+                            match kind.as_ref() {
                                 "begin" => field_stack.push((true, String::new())),
                                 "separate" => {
                                     if let Some((in_instr, _)) = field_stack.last_mut() {
@@ -1677,7 +1677,7 @@ pub(crate) fn check_ref_expansion_budget(
                     }
                     b"fldChar" => {
                         if let Some(kind) = field_char_type(&e) {
-                            match kind.as_str() {
+                            match kind.as_ref() {
                                 "begin" => field_stack.push((true, String::new())),
                                 "separate" => {
                                     if let Some((in_instr, _)) = field_stack.last_mut() {

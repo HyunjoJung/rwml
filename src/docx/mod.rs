@@ -518,34 +518,71 @@ pub(super) fn open_with_limits_inner(
     decomp: &mut DecompressionBudget,
     text_budget: &crate::limits::TextBudget,
 ) -> Result<DocxState> {
-    // Bound the entry count BEFORE `ZipArchive::new` (which eagerly collects the whole
-    // central directory) — same authoritative limit the package layer enforces, so a
-    // hostile archive can't amplify on the read path either.
-    crate::opc::check_zip_entry_budget_with_limit(bytes, limits.max_archive_entries)?;
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|e| Error::Docx(format!("not a valid .docx (zip) container: {e}")))?;
-    if zip.len() > limits.max_archive_entries {
-        return Err(Error::Docx(format!(
-            "package has too many entries ({} > {})",
-            zip.len(),
-            limits.max_archive_entries
-        )));
+    if altchunk_depth == 0 {
+        // Top-level open: decompress the ZIP exactly once into the retained OPC
+        // `Package` and borrow parts zero-copy during model extraction, avoiding a
+        // redundant second ZIP open and full re-decompression.
+        let package = crate::opc::Package::from_zip_with_limits(bytes, limits)?;
+        decomp.charge(package.decompressed_bytes());
+        let mut source = DocxSource::Package(&package);
+        let mut state = open_from_source(
+            &mut source,
+            bytes.len(),
+            limits,
+            altchunk_depth,
+            decomp,
+            text_budget,
+        )?;
+        drop(source);
+        state.package = package;
+        Ok(state)
+    } else {
+        // Nested `<w:altChunk>` `.docx` opens discard their `Package` after extracting
+        // blocks/warnings, so stream only referenced parts directly from the ZIP under
+        // the parent's shared `DecompressionBudget` and `TextBudget`.
+        crate::opc::check_zip_entry_budget_with_limit(bytes, limits.max_archive_entries)?;
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+            .map_err(|e| Error::Docx(format!("not a valid .docx (zip) container: {e}")))?;
+        if zip.len() > limits.max_archive_entries {
+            return Err(Error::Docx(format!(
+                "package has too many entries ({} > {})",
+                zip.len(),
+                limits.max_archive_entries
+            )));
+        }
+        crate::opc::validate_zip_compression(&mut zip)?;
+        let mut source = DocxSource::Zip(zip);
+        open_from_source(
+            &mut source,
+            bytes.len(),
+            limits,
+            altchunk_depth,
+            decomp,
+            text_budget,
+        )
     }
-    crate::opc::validate_zip_compression(&mut zip)?;
+}
 
+fn open_from_source(
+    source: &mut DocxSource<'_>,
+    source_size_bytes: usize,
+    limits: &DocumentLimits,
+    altchunk_depth: u8,
+    decomp: &mut DecompressionBudget,
+    text_budget: &crate::limits::TextBudget,
+) -> Result<DocxState> {
     let mut content_parts = ContentParts::new(decomp, limits.max_xml_general_refs);
 
     // Resolve the main document part per ECMA-376 OPC: prefer `_rels/.rels`
     // `officeDocument` (Transitional or Strict) and fall back to `word/document.xml`.
     let main_document_path =
-        resolve_main_document_path(&mut zip, content_parts.decomp, limits.max_xml_general_refs)?;
+        resolve_main_document_path(source, content_parts.decomp, limits.max_xml_general_refs)?;
 
     // Supplementary parts are best-effort when absent or malformed, while explicit
     // caller resource limits (`max_decompressed_bytes`, `max_xml_general_refs`)
     // always propagate as errors rather than silently dropping content.
     let main_rels_path = part_rels_path(&main_document_path);
-    let main_rels_xml = part_with_budget_ci(
-        &mut zip,
+    let main_rels_xml = source.part_str_ci(
         &main_rels_path,
         content_parts.decomp,
         limits.max_xml_general_refs,
@@ -615,29 +652,30 @@ pub(super) fn open_with_limits_inner(
         ],
         "word/endnotes.xml",
     );
-    let styles = wml_part_with_budget(
-        &mut zip,
+    let styles = match source.part_str_ci(
         &styles_path,
         content_parts.decomp,
         limits.max_xml_general_refs,
-    )?
-    .map(|s| styles::parse(&s))
-    .unwrap_or_default();
-    let numbering = wml_part_with_budget(
-        &mut zip,
-        &numbering_path,
-        content_parts.decomp,
-        limits.max_xml_general_refs,
-    )?
-    .map(|s| numbering::parse(&s))
-    .unwrap_or_default();
+    )? {
+        Some(s) => styles::parse_with_depth_limit(&s)
+            .map_err(|reason| Error::Docx(format!("{styles_path}: {reason}")))?,
+        None => styles::Styles::default(),
+    };
+    let numbering = source
+        .wml_part_str(
+            &numbering_path,
+            content_parts.decomp,
+            limits.max_xml_general_refs,
+        )?
+        .map(|s| numbering::parse(&s))
+        .unwrap_or_default();
     let mut store =
         pictures::PictureStore::new(limits.max_total_media_bytes, limits.skip_image_bytes);
-    let media = store.read(&mut zip, &main_document_path, &rels, content_parts.decomp);
+    let media = store.read(source, &main_document_path, &rels, content_parts.decomp);
     content_parts.decomp.ensure_within_limit()?;
 
     // The body is the one required part.
-    let (doc_xml, mut doc_preflight) = content_parts.main(&mut zip, &main_document_path)?;
+    let (doc_xml, mut doc_preflight) = content_parts.main(source, &main_document_path)?;
     let sect_pr_bundle = body::parse_sect_pr_bundle(&doc_xml, &doc_preflight);
     let main_chart_rids = if doc_preflight.features.has_chart {
         chart::scan_chart_rids(&doc_xml)
@@ -650,25 +688,20 @@ pub(super) fn open_with_limits_inner(
         rels: &rels,
         max_xml_general_refs: limits.max_xml_general_refs,
     };
-    let charts = store.read_charts(
-        &mut zip,
-        main_chart_source,
-        content_parts.decomp,
-        text_budget,
-    )?;
+    let charts = store.read_charts(source, main_chart_source, content_parts.decomp, text_budget)?;
     let alt_chunks = if doc_preflight.features.has_alt_chunk
         && !altchunk::scan_altchunk_rids(&doc_xml).is_empty()
     {
-        let ctypes = part_with_budget_ci(
-            &mut zip,
-            "[Content_Types].xml",
-            content_parts.decomp,
-            limits.max_xml_general_refs,
-        )?
-        .map(|s| altchunk::PackageContentTypes::parse(&s))
-        .unwrap_or_default();
+        let ctypes = source
+            .part_str_ci(
+                "[Content_Types].xml",
+                content_parts.decomp,
+                limits.max_xml_general_refs,
+            )?
+            .map(|s| altchunk::PackageContentTypes::parse(&s))
+            .unwrap_or_default();
         altchunk::read_alt_chunks(
-            &mut zip,
+            source,
             &doc_xml,
             &altchunk::AltChunkReadContext {
                 source_part: &main_document_path,
@@ -686,44 +719,43 @@ pub(super) fn open_with_limits_inner(
         HashMap::new()
     };
     let mut chart_text_raw = store.read_story_chart_text(
-        &mut zip,
+        source,
         main_chart_source,
         content_parts.decomp,
         text_budget,
         &mut content_parts.warnings,
     )?;
-    let core_properties = part_with_budget(
-        &mut zip,
-        "docProps/core.xml",
-        content_parts.decomp,
-        limits.max_xml_general_refs,
-    )?
-    .map(|s| parse_core_properties(&s))
-    .unwrap_or_default();
-    let custom_properties = part_with_budget(
-        &mut zip,
-        "docProps/custom.xml",
-        content_parts.decomp,
-        limits.max_xml_general_refs,
-    )?
-    .map(|s| parse_custom_properties(&s))
-    .unwrap_or_default();
+    let core_properties = source
+        .part_str(
+            "docProps/core.xml",
+            content_parts.decomp,
+            limits.max_xml_general_refs,
+        )?
+        .map(|s| parse_core_properties(&s))
+        .unwrap_or_default();
+    let custom_properties = source
+        .part_str(
+            "docProps/custom.xml",
+            content_parts.decomp,
+            limits.max_xml_general_refs,
+        )?
+        .map(|s| parse_custom_properties(&s))
+        .unwrap_or_default();
     let custom_property_fields = custom_properties
         .iter()
         .map(|(key, value)| (document_property_key(key), value.clone()))
         .collect::<HashMap<_, _>>();
     let custom_xml_items =
-        read_custom_xml_items(&mut zip, content_parts.decomp, limits.max_xml_general_refs)?;
-    let extended_properties = part_with_budget(
-        &mut zip,
-        "docProps/app.xml",
-        content_parts.decomp,
-        limits.max_xml_general_refs,
-    )?
-    .map(|s| parse_extended_properties(&s))
-    .unwrap_or_default();
-    let settings_xml = wml_part_with_budget(
-        &mut zip,
+        read_custom_xml_items(source, content_parts.decomp, limits.max_xml_general_refs)?;
+    let extended_properties = source
+        .part_str(
+            "docProps/app.xml",
+            content_parts.decomp,
+            limits.max_xml_general_refs,
+        )?
+        .map(|s| parse_extended_properties(&s))
+        .unwrap_or_default();
+    let settings_xml = source.wml_part_str(
         &settings_path,
         content_parts.decomp,
         limits.max_xml_general_refs,
@@ -754,7 +786,7 @@ pub(super) fn open_with_limits_inner(
         custom: &custom_property_fields,
         variables: &document_variables,
         extended: &extended_properties,
-        file_size_bytes: Some(bytes.len()),
+        file_size_bytes: Some(source_size_bytes),
     };
     let field_properties = fields::FieldDocumentProperties {
         core: document_properties.core,
@@ -817,7 +849,7 @@ pub(super) fn open_with_limits_inner(
         custom_properties: &custom_property_fields,
         document_variables: &document_variables,
         extended_properties: &extended_properties,
-        file_size_bytes: Some(bytes.len()),
+        file_size_bytes: Some(source_size_bytes),
         preserve_note_local_fields: false,
         ref_field_cursor: Default::default(),
         page_field_cursor: Default::default(),
@@ -903,7 +935,7 @@ pub(super) fn open_with_limits_inner(
         endnotes_path: &endnotes_path,
     };
     let mut note_part = read_notes(
-        &mut zip,
+        source,
         &mut content_parts,
         NoteKind::Footnote,
         &mut store,
@@ -915,7 +947,7 @@ pub(super) fn open_with_limits_inner(
     content_parts.decomp.ensure_within_limit()?;
     text_budget.ensure_within_limit()?;
     let mut endnote_part = read_notes(
-        &mut zip,
+        source,
         &mut content_parts,
         NoteKind::Endnote,
         &mut store,
@@ -1088,7 +1120,7 @@ pub(super) fn open_with_limits_inner(
         fields: header_footer_fields,
         chart_text: header_footer_chart_text,
     } = read_headers_footers(
-        &mut zip,
+        source,
         &mut content_parts,
         &mut store,
         &mut copies,
@@ -1123,10 +1155,9 @@ pub(super) fn open_with_limits_inner(
     let running_raw = running_surfaces_text(&running);
     let final_header_footer = apply_section_header_footers(&mut blocks, running.blocks);
     content_parts.record_copies(&copies, &placer);
-    let comments_part = content_parts.optional(&mut zip, &comments_path)?;
+    let comments_part = content_parts.optional(source, &comments_path)?;
     content_parts.decomp.ensure_within_limit()?;
-    let comments_ext_xml = wml_part_with_budget(
-        &mut zip,
+    let comments_ext_xml = source.wml_part_str(
         &comments_ext_path,
         content_parts.decomp,
         limits.max_xml_general_refs,
@@ -1317,7 +1348,7 @@ pub(super) fn open_with_limits_inner(
                 custom_properties: &custom_property_fields,
                 document_variables: &document_variables,
                 extended_properties: &extended_properties,
-                file_size_bytes: Some(bytes.len()),
+                file_size_bytes: Some(source_size_bytes),
             },
         )
     } else {
@@ -1464,14 +1495,6 @@ pub(super) fn open_with_limits_inner(
             limits.max_text_bytes
         )));
     }
-    // Retain the whole package verbatim for package-preserving editing/save on top-level
-    // opens. Nested `<w:altChunk>` `.docx` opens only supply blocks/warnings to the parent
-    // and never expose their own `Package`, so skip the redundant second ZIP pass.
-    let package = if altchunk_depth == 0 {
-        crate::opc::Package::from_zip_with_limits(bytes, limits)?
-    } else {
-        crate::opc::Package::empty()
-    };
     let final_section_columns = sect_pr_bundle.final_section_columns;
     Ok(DocxState {
         model,
@@ -1484,10 +1507,10 @@ pub(super) fn open_with_limits_inner(
         text,
         main_text,
         header_footer_text: text::finalize(&running_raw),
-        package,
+        package: crate::opc::Package::empty(),
         main_document_path,
         limits: limits.clone(),
-        source_size_bytes: bytes.len(),
+        source_size_bytes,
         part_warnings: content_parts.warnings,
         comments,
         note_records: note_part.records,
@@ -2139,7 +2162,7 @@ impl StoryFieldContexts {
 
 /// Read the header and footer parts referenced by the body's sectPr(s), each one once.
 fn read_headers_footers(
-    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    source: &mut DocxSource<'_>,
     content_parts: &mut ContentParts<'_>,
     store: &mut pictures::PictureStore,
     copies: &mut HeaderFooterCopies,
@@ -2170,7 +2193,7 @@ fn read_headers_footers(
                     Some(part) => part.clone(),
                     None => {
                         let part =
-                            read_header_footer_part(zip, content_parts, store, &path, part_env)?
+                            read_header_footer_part(source, content_parts, store, &path, part_env)?
                                 .map(Rc::new);
                         if let Some(part) = &part {
                             extend_missing_comment_anchors(
@@ -2337,7 +2360,7 @@ fn has_default_header_footer_ref(refs: &[body::HeaderFooterRef]) -> bool {
 /// Read one header/footer part with its own `_rels`/media, so links and images inside
 /// the part resolve correctly.
 fn read_header_footer_part(
-    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    source: &mut DocxSource<'_>,
     content_parts: &mut ContentParts<'_>,
     store: &mut pictures::PictureStore,
     path: &str,
@@ -2355,20 +2378,20 @@ fn read_header_footer_part(
         footnotes_path: _,
         endnotes_path: _,
     } = env;
-    let Some((xml, mut part_preflight)) = content_parts.referenced(zip, path)? else {
+    let Some((xml, mut part_preflight)) = content_parts.referenced(source, path)? else {
         return Ok(None);
     };
     #[cfg(test)]
     crate::util::work::add(crate::util::work::Work::HeaderFooterParts, 1);
-    let part_rels = part_with_budget_ci(
-        zip,
-        &part_rels_path(path),
-        content_parts.decomp,
-        max_xml_general_refs,
-    )?
-    .map(|s| parse_rels(&s))
-    .unwrap_or_default();
-    let part_media = store.read(zip, path, &part_rels, content_parts.decomp);
+    let part_rels = source
+        .part_str_ci(
+            &part_rels_path(path),
+            content_parts.decomp,
+            max_xml_general_refs,
+        )?
+        .map(|s| parse_rels(&s))
+        .unwrap_or_default();
+    let part_media = store.read(source, path, &part_rels, content_parts.decomp);
     content_parts.decomp.ensure_within_limit()?;
     let part_chart_rids = if part_preflight.features.has_chart {
         chart::scan_chart_rids(&xml)
@@ -2382,9 +2405,9 @@ fn read_header_footer_part(
         max_xml_general_refs,
     };
     let part_charts =
-        store.read_charts(zip, part_chart_source, content_parts.decomp, text_budget)?;
+        store.read_charts(source, part_chart_source, content_parts.decomp, text_budget)?;
     let part_chart_text = store.read_story_chart_text(
-        zip,
+        source,
         part_chart_source,
         content_parts.decomp,
         text_budget,
@@ -2659,7 +2682,7 @@ struct NoteSourceEntry {
 /// Read a footnotes/endnotes part (if present) into its real notes' blocks, with
 /// the part's own rels/media so links and images inside notes resolve.
 fn read_notes(
-    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    source: &mut DocxSource<'_>,
     content_parts: &mut ContentParts<'_>,
     kind: NoteKind,
     store: &mut pictures::PictureStore,
@@ -2683,18 +2706,18 @@ fn read_notes(
         NoteKind::Footnote => (footnotes_path, b"footnote"),
         NoteKind::Endnote => (endnotes_path, b"endnote"),
     };
-    let Some((xml, mut part_preflight)) = content_parts.optional(zip, name)? else {
+    let Some((xml, mut part_preflight)) = content_parts.optional(source, name)? else {
         return Ok(NotePartRead::default());
     };
-    let part_rels = part_with_budget_ci(
-        zip,
-        &part_rels_path(name),
-        content_parts.decomp,
-        max_xml_general_refs,
-    )?
-    .map(|s| parse_rels(&s))
-    .unwrap_or_default();
-    let part_media = store.read(zip, name, &part_rels, content_parts.decomp);
+    let part_rels = source
+        .part_str_ci(
+            &part_rels_path(name),
+            content_parts.decomp,
+            max_xml_general_refs,
+        )?
+        .map(|s| parse_rels(&s))
+        .unwrap_or_default();
+    let part_media = store.read(source, name, &part_rels, content_parts.decomp);
     content_parts.decomp.ensure_within_limit()?;
     let part_chart_rids = if part_preflight.features.has_chart {
         chart::scan_chart_rids(&xml)
@@ -2708,9 +2731,9 @@ fn read_notes(
         max_xml_general_refs,
     };
     let part_charts =
-        store.read_charts(zip, part_chart_source, content_parts.decomp, text_budget)?;
+        store.read_charts(source, part_chart_source, content_parts.decomp, text_budget)?;
     let part_chart_text = store.read_story_chart_text(
-        zip,
+        source,
         part_chart_source,
         content_parts.decomp,
         text_budget,
@@ -5205,35 +5228,35 @@ pub(crate) fn parse_rgb_hex_color(value: &str) -> Option<Color> {
 }
 
 pub(crate) fn attr_i64(e: &BytesStart<'_>, key: &[u8]) -> Option<i64> {
-    attr_local(e, key)?.trim().parse().ok()
+    attr_local_cow(e, key)?.trim().parse().ok()
 }
 
 pub(crate) fn attr_i32(e: &BytesStart<'_>, key: &[u8]) -> Option<i32> {
-    attr_local(e, key)?.trim().parse().ok()
+    attr_local_cow(e, key)?.trim().parse().ok()
 }
 
 pub(crate) fn attr_u8(e: &BytesStart<'_>, key: &[u8]) -> Option<u8> {
-    attr_local(e, key)?.trim().parse().ok()
+    attr_local_cow(e, key)?.trim().parse().ok()
 }
 
 pub(crate) fn attr_u16(e: &BytesStart<'_>, key: &[u8]) -> Option<u16> {
-    attr_local(e, key)?.trim().parse().ok()
+    attr_local_cow(e, key)?.trim().parse().ok()
 }
 
 pub(crate) fn attr_f32(e: &BytesStart<'_>, key: &[u8]) -> Option<f32> {
-    attr_local(e, key)?.trim().parse().ok()
+    attr_local_cow(e, key)?.trim().parse().ok()
 }
 
 pub(crate) fn attr_u32(e: &BytesStart<'_>, key: &[u8]) -> Option<u32> {
-    attr_local(e, key)?.trim().parse().ok()
+    attr_local_cow(e, key)?.trim().parse().ok()
 }
 
 pub(crate) fn attr_usize(e: &BytesStart<'_>, key: &[u8]) -> Option<usize> {
-    attr_local(e, key)?.trim().parse().ok()
+    attr_local_cow(e, key)?.trim().parse().ok()
 }
 
 fn attr_bool(e: &BytesStart<'_>, key: &[u8]) -> Option<bool> {
-    attr_local(e, key).map(|value| toggle_on(Some(value)))
+    attr_local_cow(e, key).map(|value| toggle_on_str(Some(&value)))
 }
 
 fn parse_core_properties(xml: &str) -> CoreProperties {
@@ -5325,34 +5348,30 @@ fn parse_custom_properties(xml: &str) -> BTreeMap<String, String> {
 }
 
 fn read_custom_xml_items(
-    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    source: &mut DocxSource<'_>,
     decomp: &mut DecompressionBudget,
     max_xml_general_refs: usize,
 ) -> Result<Vec<CustomXmlItem>> {
-    let mut names = Vec::new();
-    for index in 0..zip.len() {
-        if let Some(Ok(name)) = zip.name_for_index(index) {
-            if let Some(number) = custom_xml_item_number(&name) {
-                names.push((number, name.into_owned()));
-            }
-        }
-    }
+    let mut names = source.custom_xml_item_names();
     names.sort_by_key(|(number, _)| *number);
     let mut items = Vec::new();
     for (number, name) in names {
         decomp.ensure_within_limit()?;
-        let Some(xml) = part_with_budget(zip, &name, decomp, max_xml_general_refs)? else {
+        let Some(xml) = source.part_str(&name, decomp, max_xml_general_refs)? else {
             continue;
         };
-        let store_item_id = part_with_budget(
-            zip,
-            &format!("customXml/itemProps{number}.xml"),
-            decomp,
-            max_xml_general_refs,
-        )?
-        .and_then(|props| custom_xml_item_id(&props))
-        .unwrap_or_default();
-        items.push(CustomXmlItem { store_item_id, xml });
+        let store_item_id = source
+            .part_str(
+                &format!("customXml/itemProps{number}.xml"),
+                decomp,
+                max_xml_general_refs,
+            )?
+            .and_then(|props| custom_xml_item_id(&props))
+            .unwrap_or_default();
+        items.push(CustomXmlItem {
+            store_item_id,
+            xml: xml.into_owned(),
+        });
     }
     Ok(items)
 }
@@ -5610,9 +5629,224 @@ fn canonical_zip_name_ci(
     }
 }
 
+/// Part data source for `.docx` reading: zero-copy borrows from the already-loaded
+/// OPC [`crate::opc::Package`] on top-level opens, or streaming reads from a raw
+/// [`zip::ZipArchive`] on nested `<w:altChunk>` `.docx` opens.
+pub(super) enum DocxSource<'a> {
+    Package(&'a crate::opc::Package),
+    Zip(zip::ZipArchive<std::io::Cursor<&'a [u8]>>),
+}
+
+impl<'a> DocxSource<'a> {
+    pub(super) fn has_entry_ci(&self, name: &str) -> bool {
+        match self {
+            Self::Package(pkg) => pkg.has_entry_ci(name),
+            Self::Zip(zip) => entry_index_ci(zip, name).is_some(),
+        }
+    }
+
+    fn has_entry_or_error_ci(&self, name: &str) -> bool {
+        match self {
+            Self::Package(pkg) => pkg.has_entry_or_error_ci(name),
+            Self::Zip(zip) => entry_index_ci(zip, name).is_some(),
+        }
+    }
+
+    fn canonical_name_ci(&self, name: &str) -> Option<String> {
+        match self {
+            Self::Package(pkg) => pkg.canonical_part_name(name),
+            Self::Zip(zip) => canonical_zip_name_ci(zip, name),
+        }
+    }
+
+    pub(super) fn part_str_ci(
+        &mut self,
+        name: &str,
+        budget: &mut DecompressionBudget,
+        max_xml_general_refs: usize,
+    ) -> Result<Option<std::borrow::Cow<'a, str>>> {
+        match self {
+            Self::Package(pkg) => {
+                let Some(bytes) = pkg.part_bytes_ref_ci(name) else {
+                    return Ok(None);
+                };
+                let Ok(s) = std::str::from_utf8(bytes) else {
+                    return Ok(None);
+                };
+                check_xml_general_refs(s.as_bytes(), max_xml_general_refs)
+                    .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
+                Ok(Some(std::borrow::Cow::Borrowed(s)))
+            }
+            Self::Zip(zip) => part_with_budget_ci(zip, name, budget, max_xml_general_refs)
+                .map(|opt| opt.map(std::borrow::Cow::Owned)),
+        }
+    }
+
+    fn part_str(
+        &mut self,
+        name: &str,
+        budget: &mut DecompressionBudget,
+        max_xml_general_refs: usize,
+    ) -> Result<Option<std::borrow::Cow<'a, str>>> {
+        match self {
+            Self::Package(pkg) => {
+                let Some(bytes) = pkg.part_bytes_ref(name) else {
+                    return Ok(None);
+                };
+                let Ok(s) = std::str::from_utf8(bytes) else {
+                    return Ok(None);
+                };
+                check_xml_general_refs(s.as_bytes(), max_xml_general_refs)
+                    .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
+                Ok(Some(std::borrow::Cow::Borrowed(s)))
+            }
+            Self::Zip(zip) => part_with_budget(zip, name, budget, max_xml_general_refs)
+                .map(|opt| opt.map(std::borrow::Cow::Owned)),
+        }
+    }
+
+    fn wml_part_str(
+        &mut self,
+        name: &str,
+        budget: &mut DecompressionBudget,
+        max_xml_general_refs: usize,
+    ) -> Result<Option<std::borrow::Cow<'a, str>>> {
+        let xml = self.part_str_ci(name, budget, max_xml_general_refs)?;
+        if let Some(xml) = &xml {
+            check_xml_depth(xml).map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
+        }
+        Ok(xml)
+    }
+
+    fn content_part_str(
+        &mut self,
+        name: &str,
+        budget: &mut DecompressionBudget,
+    ) -> std::result::Result<std::borrow::Cow<'a, str>, String> {
+        match self {
+            Self::Package(pkg) => {
+                if let Some(bytes) = pkg.part_bytes_ref_ci(name) {
+                    match std::str::from_utf8(bytes) {
+                        Ok(s) => Ok(std::borrow::Cow::Borrowed(s)),
+                        Err(utf8) => {
+                            let valid = utf8.valid_up_to();
+                            if utf8.error_len().is_some() {
+                                return Err(format!("invalid UTF-8 at byte {valid}"));
+                            }
+                            std::str::from_utf8(&bytes[..valid])
+                                .map(std::borrow::Cow::Borrowed)
+                                .map_err(|error| error.to_string())
+                        }
+                    }
+                } else if let Some(reason) = pkg.read_error_ci(name) {
+                    Err(reason.to_owned())
+                } else {
+                    Err("the part is missing from the file".to_string())
+                }
+            }
+            Self::Zip(zip) => {
+                let index = entry_index_ci(zip, name)
+                    .ok_or_else(|| "the part is missing from the file".to_string())?;
+                content_part_with_budget(zip, index, budget).map(std::borrow::Cow::Owned)
+            }
+        }
+    }
+
+    pub(super) fn part_bytes_ci(
+        &mut self,
+        name: &str,
+        budget: &mut DecompressionBudget,
+    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        match self {
+            Self::Package(pkg) => pkg.part_bytes_ref_ci(name).map(std::borrow::Cow::Borrowed),
+            Self::Zip(zip) => {
+                part_bytes_with_budget(zip, name, budget).map(std::borrow::Cow::Owned)
+            }
+        }
+    }
+
+    pub(super) fn part_header_bytes_ci(
+        &mut self,
+        name: &str,
+        max_len: u64,
+        budget: &mut DecompressionBudget,
+    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        match self {
+            Self::Package(pkg) => {
+                let bytes = pkg.part_bytes_ref_ci(name)?;
+                let cap = usize::try_from(max_len).unwrap_or(bytes.len());
+                Some(std::borrow::Cow::Borrowed(&bytes[..bytes.len().min(cap)]))
+            }
+            Self::Zip(zip) => {
+                let file = zip.by_index(entry_index_ci(zip, name)?).ok()?;
+                let cap = max_len.min(budget.remaining().saturating_add(1));
+                let mut start = Vec::with_capacity(crate::opc::safe_zip_capacity_hint(
+                    file.size(),
+                    file.compressed_size(),
+                    cap,
+                ));
+                let read_res = file.take(cap).read_to_end(&mut start);
+                if !budget.charge(start.len() as u64) {
+                    return None;
+                }
+                read_res.ok()?;
+                Some(std::borrow::Cow::Owned(start))
+            }
+        }
+    }
+
+    pub(super) fn part_bytes_exact_ci(
+        &mut self,
+        name: &str,
+        budget: &mut DecompressionBudget,
+    ) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
+        match self {
+            Self::Package(pkg) => {
+                if let Some(bytes) = pkg.part_bytes_ref_ci(name) {
+                    Ok(Some(std::borrow::Cow::Borrowed(bytes)))
+                } else if let Some(reason) = pkg.read_error_ci(name) {
+                    Err(Error::Docx(format!("cannot read {name}: {reason}")))
+                } else {
+                    Ok(None)
+                }
+            }
+            Self::Zip(zip) => {
+                let Some(index) = entry_index_ci(zip, name) else {
+                    return Ok(None);
+                };
+                part_bytes_bounded_exact(zip, index, name, budget)
+                    .map(|bytes| Some(std::borrow::Cow::Owned(bytes)))
+            }
+        }
+    }
+
+    fn custom_xml_item_names(&self) -> Vec<(usize, String)> {
+        let mut names = Vec::new();
+        match self {
+            Self::Package(pkg) => {
+                for name in pkg.part_names() {
+                    if let Some(number) = custom_xml_item_number(name) {
+                        names.push((number, name.to_owned()));
+                    }
+                }
+            }
+            Self::Zip(zip) => {
+                for index in 0..zip.len() {
+                    if let Some(Ok(name)) = zip.name_for_index(index) {
+                        if let Some(number) = custom_xml_item_number(&name) {
+                            names.push((number, name.into_owned()));
+                        }
+                    }
+                }
+            }
+        }
+        names
+    }
+}
+
 /// Read raw bytes of a ZIP entry strictly enforcing `budget` and propagating
 /// per-part or cumulative decompression limit errors explicitly.
-pub(super) fn part_bytes_bounded_exact(
+fn part_bytes_bounded_exact(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     index: usize,
     name: &str,
@@ -5631,8 +5865,13 @@ pub(super) fn part_bytes_bounded_exact(
     if !budget.check_declared_total(f.size()) {
         budget.ensure_within_limit()?;
     }
-    let mut v = Vec::new();
-    let read_res = f.take(budget.take_limit()).read_to_end(&mut v);
+    let take_limit = budget.take_limit();
+    let mut v = Vec::with_capacity(crate::opc::safe_zip_capacity_hint(
+        f.size(),
+        f.compressed_size(),
+        take_limit,
+    ));
+    let read_res = f.take(take_limit).read_to_end(&mut v);
     if !budget.charge(v.len() as u64) {
         budget.ensure_within_limit()?;
     }
@@ -5659,8 +5898,13 @@ fn part_raw_with_budget_ci(
     if !budget.check_declared_total(f.size()) {
         return None;
     }
-    let mut bytes = Vec::new();
-    let read_res = f.take(budget.take_limit()).read_to_end(&mut bytes);
+    let take_limit = budget.take_limit();
+    let mut bytes = Vec::with_capacity(crate::opc::safe_zip_capacity_hint(
+        f.size(),
+        f.compressed_size(),
+        take_limit,
+    ));
+    let read_res = f.take(take_limit).read_to_end(&mut bytes);
     if !budget.charge(bytes.len() as u64) {
         return None;
     }
@@ -5671,7 +5915,7 @@ fn part_raw_with_budget_ci(
     String::from_utf8(bytes).ok()
 }
 
-pub(super) fn part_with_budget_ci(
+fn part_with_budget_ci(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     name: &str,
     budget: &mut DecompressionBudget,
@@ -5687,13 +5931,11 @@ pub(super) fn part_with_budget_ci(
 }
 
 fn resolve_main_document_path(
-    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    source: &mut DocxSource<'_>,
     budget: &mut DecompressionBudget,
     max_xml_general_refs: usize,
 ) -> Result<String> {
-    if let Some(root_rels_xml) =
-        part_with_budget_ci(zip, "_rels/.rels", budget, max_xml_general_refs)?
-    {
+    if let Some(root_rels_xml) = source.part_str_ci("_rels/.rels", budget, max_xml_general_refs)? {
         for (_, rel_type, target, external) in parse_typed_rels(&root_rels_xml) {
             if external {
                 continue;
@@ -5702,15 +5944,14 @@ fn resolve_main_document_path(
                 || rel_type == crate::opc::REL_OFFICE_DOCUMENT_STRICT
             {
                 if let Some(resolved) = crate::opc::resolve_rel_target_checked("", &target) {
-                    return Ok(canonical_zip_name_ci(zip, &resolved).unwrap_or(resolved));
+                    return Ok(source.canonical_name_ci(&resolved).unwrap_or(resolved));
                 }
             }
         }
     }
-    Ok(
-        canonical_zip_name_ci(zip, crate::opc::DEFAULT_MAIN_DOCUMENT_PATH)
-            .unwrap_or_else(|| crate::opc::DEFAULT_MAIN_DOCUMENT_PATH.to_string()),
-    )
+    Ok(source
+        .canonical_name_ci(crate::opc::DEFAULT_MAIN_DOCUMENT_PATH)
+        .unwrap_or_else(|| crate::opc::DEFAULT_MAIN_DOCUMENT_PATH.to_string()))
 }
 
 fn resolve_related_part(
@@ -5745,8 +5986,13 @@ fn part_raw_with_budget(
     if !budget.check_declared_total(f.size()) {
         return None;
     }
-    let mut bytes = Vec::new();
-    let read_res = f.take(budget.take_limit()).read_to_end(&mut bytes);
+    let take_limit = budget.take_limit();
+    let mut bytes = Vec::with_capacity(crate::opc::safe_zip_capacity_hint(
+        f.size(),
+        f.compressed_size(),
+        take_limit,
+    ));
+    let read_res = f.take(take_limit).read_to_end(&mut bytes);
     // Always charge actual decompressed bytes even if a later CRC/I/O check fails.
     if !budget.charge(bytes.len() as u64) {
         return None;
@@ -5795,8 +6041,13 @@ fn content_part_with_budget(
     if !budget.check_declared_total(file.size()) {
         return Err("decompressed package bytes exceed limit".to_string());
     }
-    let mut bytes = Vec::new();
-    let read_res = file.take(budget.take_limit()).read_to_end(&mut bytes);
+    let take_limit = budget.take_limit();
+    let mut bytes = Vec::with_capacity(crate::opc::safe_zip_capacity_hint(
+        file.size(),
+        file.compressed_size(),
+        take_limit,
+    ));
+    let read_res = file.take(take_limit).read_to_end(&mut bytes);
     // Always charge actual decompressed bytes even if a later CRC/I/O check fails.
     if !budget.charge(bytes.len() as u64) {
         return Err("decompressed package bytes exceed limit".to_string());
@@ -5842,14 +6093,16 @@ impl<'a> ContentParts<'a> {
     }
 
     /// The one required part: without it there is no document to return.
-    fn main(
+    fn main<'s>(
         &mut self,
-        zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+        source: &mut DocxSource<'s>,
         name: &str,
-    ) -> Result<(String, WmlPreflight)> {
-        let index =
-            entry_index_ci(zip, name).ok_or_else(|| Error::Docx(format!("missing {name}")))?;
-        let xml = content_part_with_budget(zip, index, self.decomp)
+    ) -> Result<(std::borrow::Cow<'s, str>, WmlPreflight)> {
+        if !source.has_entry_or_error_ci(name) {
+            return Err(Error::Docx(format!("missing {name}")));
+        }
+        let xml = source
+            .content_part_str(name, self.decomp)
             .map_err(|reason| Error::Docx(format!("cannot read {name}: {reason}")))?;
         self.decomp.ensure_within_limit()?;
         check_xml_general_refs(xml.as_bytes(), self.max_xml_general_refs)
@@ -5861,29 +6114,27 @@ impl<'a> ContentParts<'a> {
     }
 
     /// A part found by its conventional name; its absence is normal.
-    fn optional(
+    fn optional<'s>(
         &mut self,
-        zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+        source: &mut DocxSource<'s>,
         name: &str,
-    ) -> Result<Option<(String, WmlPreflight)>> {
-        if entry_index_ci(zip, name).is_none() {
+    ) -> Result<Option<(std::borrow::Cow<'s, str>, WmlPreflight)>> {
+        if !source.has_entry_or_error_ci(name) {
             return Ok(None);
         }
-        self.referenced(zip, name)
+        self.referenced(source, name)
     }
 
     /// A part the document points to; its absence is reported. So is element nesting
     /// the recursive readers cannot follow: the part is left out, and the body, which
     /// does not depend on it, is still read. Caller-configured decompression and XML
     /// general-reference budgets always propagate as explicit errors.
-    fn referenced(
+    fn referenced<'s>(
         &mut self,
-        zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+        source: &mut DocxSource<'s>,
         name: &str,
-    ) -> Result<Option<(String, WmlPreflight)>> {
-        let raw = entry_index_ci(zip, name)
-            .ok_or_else(|| "the part is missing from the file".to_string())
-            .and_then(|index| content_part_with_budget(zip, index, self.decomp));
+    ) -> Result<Option<(std::borrow::Cow<'s, str>, WmlPreflight)>> {
+        let raw = source.content_part_str(name, self.decomp);
         self.decomp.ensure_within_limit()?;
         let mut read = match raw {
             Ok(xml) => {
@@ -6001,24 +6252,6 @@ fn error_offset(reader: &Reader<&[u8]>) -> usize {
     usize::try_from(reader.error_position()).unwrap_or(usize::MAX)
 }
 
-/// Read a WordprocessingML part, rejecting element nesting and entity reference
-/// work that exceed limits. An absent part is still `None`.
-fn wml_part_with_budget(
-    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
-    name: &str,
-    budget: &mut DecompressionBudget,
-    max_xml_general_refs: usize,
-) -> Result<Option<String>> {
-    let xml = part_raw_with_budget_ci(zip, name, budget);
-    budget.ensure_within_limit()?;
-    if let Some(xml) = &xml {
-        check_xml_general_refs(xml.as_bytes(), max_xml_general_refs)
-            .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
-        check_xml_depth(xml).map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
-    }
-    Ok(xml)
-}
-
 /// Read a ZIP entry to raw bytes (for media), bounded by `budget`.
 fn part_bytes_with_budget(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
@@ -6032,8 +6265,13 @@ fn part_bytes_with_budget(
     if !budget.check_declared_total(f.size()) {
         return None;
     }
-    let mut v = Vec::new();
-    let read_res = f.take(budget.take_limit()).read_to_end(&mut v);
+    let take_limit = budget.take_limit();
+    let mut v = Vec::with_capacity(crate::opc::safe_zip_capacity_hint(
+        f.size(),
+        f.compressed_size(),
+        take_limit,
+    ));
+    let read_res = f.take(take_limit).read_to_end(&mut v);
     // Always charge actual decompressed bytes even if a later CRC/I/O check fails.
     if !budget.charge(v.len() as u64) {
         return None;
@@ -6608,48 +6846,77 @@ pub(crate) fn local(name: &[u8]) -> &[u8] {
     }
 }
 
-/// First attribute value whose local name equals `key` (unescaped, owned).
-pub(crate) fn attr_local(e: &BytesStart<'_>, key: &[u8]) -> Option<String> {
-    e.attributes().flatten().find_map(|a| {
+/// First attribute value whose local name equals `key` (unescaped, zero-alloc when
+/// unescaped). Uses `with_checks(false)` to avoid allocating a duplicate-key check
+/// `Vec` on every attribute lookup; first-match semantics match `find_map`.
+pub(crate) fn attr_local_cow<'a>(
+    e: &'a BytesStart<'_>,
+    key: &[u8],
+) -> Option<std::borrow::Cow<'a, str>> {
+    e.attributes().with_checks(false).flatten().find_map(|a| {
         if local(a.key.as_ref()) == key {
             a.decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
                 .ok()
-                .map(|v| v.into_owned())
         } else {
             None
         }
     })
 }
 
+/// First attribute value whose local name equals `key` (unescaped, owned).
+pub(crate) fn attr_local(e: &BytesStart<'_>, key: &[u8]) -> Option<String> {
+    attr_local_cow(e, key).map(std::borrow::Cow::into_owned)
+}
+
 pub(crate) fn attr_local_trimmed_preserve_empty(e: &BytesStart<'_>, key: &[u8]) -> Option<String> {
-    attr_local(e, key).map(|value| value.trim().to_owned())
+    attr_local_cow(e, key).map(|value| value.trim().to_owned())
 }
 
 pub(crate) fn attr_local_trimmed(e: &BytesStart<'_>, key: &[u8]) -> Option<String> {
-    attr_local(e, key)
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+    attr_local_cow(e, key).and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+pub(crate) fn attr_eq_ascii(e: &BytesStart<'_>, key: &[u8], expected: &str) -> bool {
+    attr_local_cow(e, key).is_some_and(|value| value.trim() == expected)
+}
+
+pub(crate) fn attr_toggle(e: &BytesStart<'_>, key: &[u8]) -> bool {
+    toggle_on_str(attr_local_cow(e, key).as_deref())
 }
 
 pub(crate) fn is_page_break_type(e: &BytesStart<'_>) -> bool {
-    attr_local_trimmed(e, b"type").is_some_and(|value| value == "page")
+    attr_eq_ascii(e, b"type", "page")
 }
 
 pub(crate) fn is_column_break_type(e: &BytesStart<'_>) -> bool {
-    attr_local_trimmed(e, b"type").is_some_and(|value| value == "column")
+    attr_eq_ascii(e, b"type", "column")
 }
 
-pub(crate) fn field_char_type(e: &BytesStart<'_>) -> Option<String> {
-    attr_local_trimmed(e, b"fldCharType")
+pub(crate) fn field_char_type(e: &BytesStart<'_>) -> Option<std::borrow::Cow<'static, str>> {
+    match attr_local_cow(e, b"fldCharType")?.trim() {
+        "begin" => Some(std::borrow::Cow::Borrowed("begin")),
+        "separate" => Some(std::borrow::Cow::Borrowed("separate")),
+        "end" => Some(std::borrow::Cow::Borrowed("end")),
+        _ => None,
+    }
+}
+
+/// Resolve an OOXML on/off toggle from a borrowed attribute value: an absent `w:val`
+/// means *on*; `false`/`0`/`off` mean *off*; anything else is *on*.
+pub(crate) fn toggle_on_str(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        None => true,
+        Some(v) => v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"),
+    }
 }
 
 /// Resolve an OOXML on/off toggle: a present element with no `w:val` means *on*;
 /// `false`/`0`/`off` mean *off*; anything else is *on*.
 pub(crate) fn toggle_on(val: Option<String>) -> bool {
-    match val.as_deref().map(str::trim) {
-        None => true,
-        Some(v) => v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"),
-    }
+    toggle_on_str(val.as_deref())
 }
 
 #[cfg(test)]
@@ -7118,5 +7385,151 @@ mod tests {
 </w:document>"#;
         let state = open(&minimal_docx_with_document_xml(doc_xml)).unwrap();
         assert_eq!(state.model.setup.page, crate::model::PageSetup::default());
+    }
+
+    #[test]
+    fn duplicate_xml_attributes_follow_first_wins_consistently() {
+        use super::local;
+        use quick_xml::events::Event;
+        use quick_xml::Reader;
+        let xml = r#"<w:root xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:elem w:val="first" w:val="second" w:num="12" w:num="99" w:flag="0" w:flag="1"/>
+            <w:rFonts w:eastAsia="" w:eastAsia="SecondFont" w:ascii="FirstAscii" w:ascii="SecondAscii"/>
+            <w:ind w:left="bad" w:left="720" w:right="240" w:right="960"/>
+        </w:root>"#;
+        let mut r = Reader::from_str(xml);
+        let mut checked = 0usize;
+        loop {
+            match r.read_event() {
+                Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
+                    b"elem" => {
+                        assert_eq!(super::attr_local_cow(&e, b"val").as_deref(), Some("first"));
+                        assert_eq!(super::attr_local(&e, b"val").as_deref(), Some("first"));
+                        assert_eq!(super::attr_u16(&e, b"num"), Some(12));
+                        assert!(!super::attr_toggle(&e, b"flag"));
+                        checked += 1;
+                    }
+                    b"rFonts" => {
+                        let mut props = super::styles::RunProps::default();
+                        super::styles::apply_run_props_child(&mut props, &e);
+                        let mut cp = crate::model::CharProps::default();
+                        props.apply_to(&mut cp);
+                        // First `eastAsia=""` is empty -> falls back to first `ascii="FirstAscii"`.
+                        assert_eq!(cp.font.as_deref(), Some("FirstAscii"));
+                        checked += 1;
+                    }
+                    b"ind" => {
+                        let mut layout = super::styles::ParagraphLayoutProps::default();
+                        super::styles::apply_paragraph_layout_child(&mut layout, &e);
+                        assert_eq!(super::attr_local_cow(&e, b"left").as_deref(), Some("bad"));
+                        assert_eq!(super::attr_local_cow(&e, b"right").as_deref(), Some("240"));
+                        checked += 1;
+                    }
+                    _ => {}
+                },
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(checked, 3);
+    }
+
+    #[test]
+    fn single_pass_package_preserves_noop_save_and_honors_skip_image_bytes() {
+        use std::io::Write;
+        // Minimal 1x1 PNG + padded media payload.
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE,
+        ];
+        png.resize(32 * 1024, 0u8);
+        let extra_part = b"<custom>preserve-exact-bytes</custom>";
+
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opt = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("[Content_Types].xml", opt).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#,
+            )
+            .unwrap();
+            zw.start_file("_rels/.rels", opt).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+            zw.start_file("word/_rels/document.xml.rels", opt).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
+</Relationships>"#,
+            )
+            .unwrap();
+            zw.start_file("word/document.xml", opt).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+    xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:body>
+    <w:p>
+      <w:r><w:t>WithImage</w:t></w:r>
+      <w:r><w:drawing><pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></w:drawing></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#,
+            )
+            .unwrap();
+            zw.start_file("word/media/image1.png", opt).unwrap();
+            zw.write_all(&png).unwrap();
+            zw.start_file("word/extra/custom.xml", opt).unwrap();
+            zw.write_all(extra_part).unwrap();
+            zw.finish().unwrap();
+        }
+        let docx_bytes = cursor.into_inner();
+
+        // 1. Default open retains every part byte-exact on no-op save().
+        let doc = crate::Document::open(&docx_bytes).unwrap();
+        assert_eq!(doc.text(), "WithImage");
+        let saved = doc.save().unwrap();
+        let pkg_before = crate::opc::Package::from_zip(&docx_bytes).unwrap();
+        let pkg_after = crate::opc::Package::from_zip(&saved).unwrap();
+        for part in [
+            "[Content_Types].xml",
+            "_rels/.rels",
+            "word/_rels/document.xml.rels",
+            "word/document.xml",
+            "word/media/image1.png",
+            "word/extra/custom.xml",
+        ] {
+            assert_eq!(pkg_before.part(part), pkg_after.part(part), "part {part}");
+        }
+
+        // 2. skip_image_bytes(true) under tight max_decompressed_bytes skips media
+        // decompression, preserves the image placeholder, and refuses save().
+        let tight = crate::OpenOptions::new()
+            .with_max_decompressed_bytes(8 * 1024)
+            .with_skip_image_bytes(true)
+            .open(&docx_bytes)
+            .expect("skip_image_bytes must succeed under tight decompression budget");
+        assert_eq!(tight.text(), "WithImage");
+        let save_err = tight
+            .save()
+            .expect_err("save must fail when image bytes were skipped");
+        assert!(save_err.to_string().contains("skip_image_bytes"));
     }
 }

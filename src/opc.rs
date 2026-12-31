@@ -334,6 +334,15 @@ pub(crate) struct Package {
     /// then forces `[Content_Types].xml` regeneration so the injected default is serialized
     /// (otherwise the new `.rels` would be untyped). No effect on read or no-op save.
     ct_rels_injected: bool,
+    /// Lowercased part name → decompression/open error message for central-directory
+    /// entries that failed to read during `from_zip_with_limits` (within byte budgets).
+    /// Preserved so the `.docx` reader emits the exact same error/`UnreadablePart`
+    /// diagnostic without opening the ZIP a second time.
+    read_errors: HashMap<String, String>,
+    /// Lowercased part names intentionally skipped because `skip_image_bytes` was set.
+    skipped_parts_ci: HashSet<String>,
+    /// Total decompressed bytes read across all entries in `from_zip_with_limits`.
+    decompressed_bytes: u64,
 }
 
 impl Package {
@@ -351,6 +360,9 @@ impl Package {
             skipped_media: false,
             meta_lossy: false,
             ct_rels_injected: false,
+            read_errors: HashMap::new(),
+            skipped_parts_ci: HashSet::new(),
+            decompressed_bytes: 0,
         }
     }
 
@@ -407,6 +419,9 @@ impl Package {
         // can never silently drop the part.
         let mut complete = true;
         let mut skipped_media = false;
+        let mut read_errors: HashMap<String, String> = HashMap::new();
+        let mut skipped_parts_ci: HashSet<String> = HashSet::new();
+        let mut failed_preloaded: HashSet<usize> = HashSet::new();
 
         // When `skip_image_bytes` is enabled, pre-read only `[Content_Types].xml` and
         // `*.rels` so image parts at arbitrary OPC paths (identified by relationship
@@ -424,35 +439,57 @@ impl Package {
                 if !is_meta {
                     continue;
                 }
-                let mut f = match zip.by_index(i) {
-                    Ok(f) => f,
-                    Err(_) => {
-                        complete = false;
-                        continue;
+                let mut open_err: Option<String> = None;
+                let preload_entry = match zip.by_index(i) {
+                    Ok(mut f) => {
+                        let name = match f.name() {
+                            Ok(name) => name.into_owned(),
+                            Err(_) => {
+                                complete = false;
+                                failed_preloaded.insert(i);
+                                continue;
+                            }
+                        };
+                        if name.len() > MAX_NAME_LEN {
+                            return Err(Error::Docx("part name too long".into()));
+                        }
+                        if !f.is_file() {
+                            continue;
+                        }
+                        match read_zip_entry_bounded(
+                            &mut f,
+                            &name,
+                            max_part_limit,
+                            max_total_limit,
+                            &mut total,
+                        )? {
+                            Ok(buf) => Some((name, buf)),
+                            Err(reason) => {
+                                complete = false;
+                                failed_preloaded.insert(i);
+                                read_errors
+                                    .entry(name.to_ascii_lowercase())
+                                    .or_insert(reason);
+                                None
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        open_err = Some(err.to_string());
+                        None
                     }
                 };
-                let name = match f.name() {
-                    Ok(name) => name.into_owned(),
-                    Err(_) => {
-                        complete = false;
-                        continue;
+                if let Some(reason) = open_err {
+                    complete = false;
+                    failed_preloaded.insert(i);
+                    if let Some(Ok(raw_name)) = zip.name_for_index(i) {
+                        read_errors
+                            .entry(raw_name.to_ascii_lowercase())
+                            .or_insert(reason);
                     }
-                };
-                if name.len() > MAX_NAME_LEN {
-                    return Err(Error::Docx("part name too long".into()));
-                }
-                if !f.is_file() {
                     continue;
                 }
-                let Some(buf) = read_zip_entry_bounded(
-                    &mut f,
-                    &name,
-                    max_part_limit,
-                    max_total_limit,
-                    &mut total,
-                )?
-                else {
-                    complete = false;
+                let Some((name, buf)) = preload_entry else {
                     continue;
                 };
                 if name == CONTENT_TYPES {
@@ -494,6 +531,9 @@ impl Package {
         };
 
         for i in 0..zip.len() {
+            if failed_preloaded.contains(&i) {
+                continue;
+            }
             let (name, buf) = if let Some((name, buf)) = preloaded.remove(&i) {
                 (name, buf)
             } else {
@@ -502,54 +542,75 @@ impl Package {
                         if should_skip_image(&raw_name) {
                             skipped_media = true;
                             complete = false;
+                            skipped_parts_ci.insert(raw_name.to_ascii_lowercase());
                             continue;
                         }
                     }
                 }
-                let mut f = match zip.by_index(i) {
-                    Ok(f) => f,
-                    Err(_) => {
-                        complete = false;
-                        continue;
+                let mut open_err: Option<String> = None;
+                let entry_read = match zip.by_index(i) {
+                    Ok(mut f) => {
+                        // zip 9 decodes entry names lazily and can fail; an unreadable name
+                        // means the part cannot be retained, so the package is not complete.
+                        let name = match f.name() {
+                            Ok(name) => name.into_owned(),
+                            Err(_) => {
+                                complete = false;
+                                continue;
+                            }
+                        };
+                        if name.len() > MAX_NAME_LEN {
+                            return Err(Error::Docx("part name too long".into()));
+                        }
+                        // Preserve directory entries (names only; they carry no content) so the
+                        // round-trip keeps them. Deduped via the seen-set, not an O(n^2) scan.
+                        if name.ends_with('/') {
+                            if seen.insert(name.clone()) {
+                                order.push(name);
+                            }
+                            continue;
+                        }
+                        if !f.is_file() {
+                            continue;
+                        }
+                        if should_skip_image(&name) {
+                            skipped_media = true;
+                            complete = false;
+                            skipped_parts_ci.insert(name.to_ascii_lowercase());
+                            continue;
+                        }
+                        match read_zip_entry_bounded(
+                            &mut f,
+                            &name,
+                            max_part_limit,
+                            max_total_limit,
+                            &mut total,
+                        )? {
+                            Ok(buf) => Some((name, buf)),
+                            Err(reason) => {
+                                complete = false; // unreadable entry: skip (lenient read; save() refuses)
+                                read_errors
+                                    .entry(name.to_ascii_lowercase())
+                                    .or_insert(reason);
+                                None
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        open_err = Some(err.to_string());
+                        None
                     }
                 };
-                // zip 9 decodes entry names lazily and can fail; an unreadable name
-                // means the part cannot be retained, so the package is not complete.
-                let name = match f.name() {
-                    Ok(name) => name.into_owned(),
-                    Err(_) => {
-                        complete = false;
-                        continue;
-                    }
-                };
-                if name.len() > MAX_NAME_LEN {
-                    return Err(Error::Docx("part name too long".into()));
-                }
-                // Preserve directory entries (names only; they carry no content) so the
-                // round-trip keeps them. Deduped via the seen-set, not an O(n^2) scan.
-                if name.ends_with('/') {
-                    if seen.insert(name.clone()) {
-                        order.push(name);
-                    }
-                    continue;
-                }
-                if !f.is_file() {
-                    continue;
-                }
-                if should_skip_image(&name) {
-                    skipped_media = true;
+                if let Some(reason) = open_err {
                     complete = false;
+                    if let Some(Ok(raw_name)) = zip.name_for_index(i) {
+                        read_errors
+                            .entry(raw_name.to_ascii_lowercase())
+                            .or_insert(reason);
+                    }
                     continue;
                 }
-                let Some(buf) = read_zip_entry_bounded(
-                    &mut f,
-                    &name,
-                    max_part_limit,
-                    max_total_limit,
-                    &mut total,
-                )?
-                else {
-                    complete = false; // unreadable entry: skip (lenient read; save() refuses)
+                let Some((name, buf)) = entry_read else {
                     continue;
                 };
                 (name, buf)
@@ -639,6 +700,9 @@ impl Package {
             skipped_media,
             meta_lossy,
             ct_rels_injected,
+            read_errors,
+            skipped_parts_ci,
+            decompressed_bytes: total,
         })
     }
 
@@ -797,21 +861,80 @@ impl Package {
         self.parts.get(name).map(|p| p.bytes().into_owned())
     }
 
+    /// Zero-copy borrow of a still-`Raw` part's bytes (exact name match).
+    pub(crate) fn part_bytes_ref(&self, name: &str) -> Option<&[u8]> {
+        match self.parts.get(name) {
+            Some(Part::Raw(b)) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Zero-copy borrow of a still-`Raw` part's bytes (exact match first, then
+    /// ASCII case-insensitive match).
+    pub(crate) fn part_bytes_ref_ci(&self, name: &str) -> Option<&[u8]> {
+        if let Some(bytes) = self.part_bytes_ref(name) {
+            return Some(bytes);
+        }
+        self.parts
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .and_then(|(_, p)| match p {
+                Part::Raw(b) => Some(b.as_slice()),
+                Part::Xml(_) => None,
+            })
+    }
+
+    /// Read/decompression failure reason recorded for `name` during `from_zip_with_limits`,
+    /// if the entry existed in the central directory but could not be read cleanly.
+    pub(crate) fn read_error_ci(&self, name: &str) -> Option<&str> {
+        if self.read_errors.is_empty() {
+            return None;
+        }
+        self.read_errors
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    /// Whether an entry exists in the package (either retained or skipped via
+    /// `skip_image_bytes`), matched ASCII case-insensitively.
+    pub(crate) fn has_entry_ci(&self, name: &str) -> bool {
+        self.has_part(name)
+            || (!self.skipped_parts_ci.is_empty()
+                && self.skipped_parts_ci.contains(&name.to_ascii_lowercase()))
+    }
+
+    /// Whether an entry existed in the central directory (retained, skipped via
+    /// `skip_image_bytes`, or failed to read).
+    pub(crate) fn has_entry_or_error_ci(&self, name: &str) -> bool {
+        self.has_entry_ci(name) || self.read_error_ci(name).is_some()
+    }
+
+    /// Total decompressed bytes read across the package during `from_zip_with_limits`.
+    pub(crate) fn decompressed_bytes(&self) -> u64 {
+        self.decompressed_bytes
+    }
+
     /// Whether a part exists (no allocation, unlike [`Package::part`]).
     pub(crate) fn has_part(&self, name: &str) -> bool {
-        self.parts.keys().any(|p| p.eq_ignore_ascii_case(name))
+        self.parts.contains_key(name) || self.parts.keys().any(|p| p.eq_ignore_ascii_case(name))
+    }
+
+    /// Return the canonical stored part name matching `name` (exact match first,
+    /// then ASCII case-insensitive match) without allocating when called via borrow.
+    pub(crate) fn canonical_part_name_ref(&self, name: &str) -> Option<&str> {
+        if let Some((k, _)) = self.parts.get_key_value(name) {
+            return Some(k.as_str());
+        }
+        self.parts
+            .keys()
+            .find(|p| p.eq_ignore_ascii_case(name))
+            .map(String::as_str)
     }
 
     /// Return the canonical stored part name matching `name` (exact match first,
     /// then ASCII case-insensitive match).
     pub(crate) fn canonical_part_name(&self, name: &str) -> Option<String> {
-        if self.parts.contains_key(name) {
-            return Some(name.to_string());
-        }
-        self.parts
-            .keys()
-            .find(|p| p.eq_ignore_ascii_case(name))
-            .cloned()
+        self.canonical_part_name_ref(name).map(str::to_owned)
     }
 
     /// Resolve the package's main WordprocessingML document part per ECMA-376 OPC:
@@ -1490,16 +1613,40 @@ fn find_attr<'a>(attrs: &'a [(Vec<u8>, String)], key: &[u8]) -> Option<&'a str> 
         .map(|(_, v)| v.as_str())
 }
 
+/// Safe pre-allocation hint for reading a ZIP entry into a `Vec<u8>`.
+///
+/// Bounds the reservation by `compressed_size * 64` (with a 4 KiB floor, capped at
+/// `read_cap` and 16 MiB) so a hostile ZIP with a tiny compressed payload and an
+/// inflated `file.size()` header cannot force a multi-megabyte allocation up front,
+/// while normal high-ratio XML (typically 10–35×) avoids `Vec` reallocations.
+pub(crate) fn safe_zip_capacity_hint(
+    declared_size: u64,
+    compressed_size: u64,
+    read_cap: u64,
+) -> usize {
+    const MAX_PREALLOC: u64 = 16 << 20;
+    const MIN_COMPRESSED_BOUND: u64 = 4 << 10;
+    let compressed_bound = compressed_size.saturating_mul(64).max(MIN_COMPRESSED_BOUND);
+    let hint = declared_size
+        .min(read_cap)
+        .min(compressed_bound)
+        .min(MAX_PREALLOC);
+    usize::try_from(hint).unwrap_or(MAX_PREALLOC as usize)
+}
+
 fn read_zip_entry_bounded(
     file: &mut zip::read::ZipFile<'_, std::io::Cursor<&[u8]>>,
     name: &str,
     max_part_limit: u64,
     max_total_limit: u64,
     total: &mut u64,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<std::result::Result<Vec<u8>, String>> {
     // Fast reject on the ZIP-declared size before decompressing.
     if file.size() > max_part_limit {
-        return Err(Error::Docx(format!("part {name} exceeds the size budget")));
+        return Err(Error::Docx(format!(
+            "cannot read {name}: too large: {} bytes uncompressed, limit {max_part_limit}",
+            file.size()
+        )));
     }
     if total.saturating_add(file.size()) > max_total_limit {
         return Err(Error::Docx(format!(
@@ -1509,22 +1656,29 @@ fn read_zip_entry_bounded(
     let read_cap = max_part_limit
         .min(max_total_limit.saturating_sub(*total))
         .saturating_add(1);
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(safe_zip_capacity_hint(
+        file.size(),
+        file.compressed_size(),
+        read_cap,
+    ));
     let read_result = file.take(read_cap).read_to_end(&mut buf);
     // Always charge actual decompressed bytes, even when a later CRC/I/O check fails.
     *total = total.saturating_add(buf.len() as u64);
     if buf.len() as u64 > max_part_limit {
-        return Err(Error::Docx(format!("part {name} exceeds the size budget")));
+        return Err(Error::Docx(format!(
+            "cannot read {name}: too large: {} bytes uncompressed, limit {max_part_limit}",
+            buf.len()
+        )));
     }
     if *total > max_total_limit {
         return Err(Error::Docx(format!(
             "decompressed package bytes exceed limit ({max_total_limit} bytes)"
         )));
     }
-    if read_result.is_err() {
-        return Ok(None);
+    match read_result {
+        Ok(_) => Ok(Ok(buf)),
+        Err(err) => Ok(Err(err.to_string())),
     }
-    Ok(Some(buf))
 }
 
 fn is_media_part_path(name: &str) -> bool {
@@ -3758,6 +3912,64 @@ mod tests {
                 ("word/_rels/document.xml.rels", rels.as_bytes()),
             ],
         );
+    }
+
+    #[test]
+    fn safe_zip_capacity_hint_defends_against_forged_uncompressed_size_headers() {
+        // Forged 100 MiB declared size on a 100-byte compressed entry stays bounded to 6,400 B.
+        assert_eq!(safe_zip_capacity_hint(100 << 20, 100, 64 << 20), 6_400);
+        // Zero compressed size uses the 4 KiB floor.
+        assert_eq!(safe_zip_capacity_hint(60 << 20, 0, 64 << 20), 4_096);
+        // Legitimate high-ratio XML (e.g. 464 KB compressed -> 12.6 MB uncompressed) preallocates exact size.
+        assert_eq!(
+            safe_zip_capacity_hint(12_600_000, 464_000, 64 << 20),
+            12_600_000
+        );
+        // Read cap and 16 MiB ceiling are both respected.
+        assert_eq!(
+            safe_zip_capacity_hint(32 << 20, 1 << 20, 64 << 20),
+            16 << 20
+        );
+        assert_eq!(safe_zip_capacity_hint(1 << 20, 512 << 10, 8_192), 8_192);
+
+        // Construct a real deflated ZIP with a tiny payload (~100 B compressed) whose
+        // local & central-directory uncompressed-size fields are forged to 60 MiB
+        // (under the 64 MiB per-part limit) and verify `from_zip_with_limits` completes
+        // cleanly without pre-allocating 16-60 MiB.
+        let mut raw = Vec::new();
+        {
+            let mut zw = ZipWriter::new(std::io::Cursor::new(&mut raw));
+            let opt =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("word/document.xml", opt).unwrap();
+            zw.write_all(
+                b"<w:document><w:body><w:p><w:r><w:t>tiny</w:t></w:r></w:p></w:body></w:document>",
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let forged_size: u32 = 60 << 20;
+        let local_off = raw
+            .windows(4)
+            .position(|w| w == b"PK\x03\x04")
+            .expect("local header");
+        let central_off = raw
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory header");
+        raw[local_off + 22..local_off + 26].copy_from_slice(&forged_size.to_le_bytes());
+        raw[central_off + 24..central_off + 28].copy_from_slice(&forged_size.to_le_bytes());
+
+        let limits = DocumentLimits::for_default_open();
+        let pkg = Package::from_zip_with_limits(&raw, &limits).unwrap();
+        assert!(pkg.decompressed_bytes() < 1024);
+        if let Some(Part::Raw(buf)) = pkg.parts.get("word/document.xml") {
+            assert!(
+                buf.capacity() <= 8_192,
+                "forged 60 MiB header must not trigger large Vec pre-allocation (cap={})",
+                buf.capacity()
+            );
+        }
     }
 
     // Note: a duplicate-part-name `.docx` (invalid OPC, e.g. the corpus'

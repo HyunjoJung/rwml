@@ -8,17 +8,13 @@
 //! [`ContentWarning::UnreadablePart`] instead of failing silently.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Cursor;
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use super::pictures::PictureStore;
 use super::xml_text::{skip_alternate_content_branch, skip_subtree, AlternateContentBranchState};
-use super::{
-    attr_local_trimmed, entry_index_ci, local, open_with_limits_inner, part_bytes_bounded_exact,
-    Rels,
-};
+use super::{attr_local_trimmed, local, open_with_limits_inner, DocxSource, Rels};
 use crate::error::{Error, Result};
 use crate::limits::{DecompressionBudget, DocumentLimits, TextBudget};
 use crate::model::{
@@ -214,7 +210,7 @@ pub(crate) struct AltChunkReadContext<'a> {
 
 /// Resolve all `<w:altChunk>` parts referenced by `story_xml` under shared caller budgets.
 pub(crate) fn read_alt_chunks(
-    zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    source: &mut DocxSource<'_>,
     story_xml: &str,
     ctx: &AltChunkReadContext<'_>,
     decomp: &mut DecompressionBudget,
@@ -309,16 +305,16 @@ pub(crate) fn read_alt_chunks(
             resolved.insert(rid, existing.clone());
             continue;
         }
-        let Some(index) = entry_index_ci(zip, &target_path) else {
-            warn_once(
-                warnings,
-                target_path,
-                "altChunk part is missing from the package".to_string(),
-            );
-            continue;
-        };
-        let bytes = match part_bytes_bounded_exact(zip, index, &target_path, decomp) {
-            Ok(bytes) => bytes,
+        let bytes = match source.part_bytes_exact_ci(&target_path, decomp) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                warn_once(
+                    warnings,
+                    target_path,
+                    "altChunk part is missing from the package".to_string(),
+                );
+                continue;
+            }
             Err(err) => {
                 if err.is_limit_exceeded() {
                     return Err(err);

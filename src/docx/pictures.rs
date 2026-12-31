@@ -7,12 +7,8 @@
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
-use std::io::{Cursor, Read};
 
-use super::{
-    chart, entry_index_ci, is_authored_chart_part, mime_for, normalize_part_from,
-    part_bytes_with_budget, part_with_budget_ci, Rels,
-};
+use super::{chart, is_authored_chart_part, mime_for, normalize_part_from, DocxSource, Rels};
 use crate::limits::{DecompressionBudget, TextBudget};
 use crate::model::{for_each_large_mut, Block, Chart, Image, LargeContent};
 use crate::report::ContentWarning;
@@ -81,7 +77,7 @@ impl PictureStore {
     /// bounded single-DIB wrapper; vector metafiles stay placeholders.
     pub(super) fn read(
         &mut self,
-        zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
+        source: &mut DocxSource<'_>,
         source_part: &str,
         rels: &Rels,
         budget: &mut DecompressionBudget,
@@ -103,7 +99,7 @@ impl PictureStore {
                 break;
             }
             if !self.by_path.contains_key(&path) {
-                let image = self.load(zip, &path, budget);
+                let image = self.load(source, &path, budget);
                 self.by_path.insert(path.clone(), image);
             }
             if let Some(image) = &self.by_path[&path] {
@@ -115,12 +111,14 @@ impl PictureStore {
 
     fn load(
         &mut self,
-        zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
+        source: &mut DocxSource<'_>,
         path: &str,
         budget: &mut DecompressionBudget,
     ) -> Option<Image> {
         if self.skip_image_bytes {
-            entry_index_ci(zip, path)?;
+            if !source.has_entry_ci(path) {
+                return None;
+            }
             let mime = mime_for(path).map(str::to_string).or_else(|| {
                 crate::metafile::format_for_part(path).map(|(kind, _)| match kind {
                     crate::metafile::MetafileKind::Emf => "image/x-emf".to_string(),
@@ -135,19 +133,19 @@ impl PictureStore {
         }
         let full = self.total >= self.max_total_media;
         let (image, bytes) = if let Some(mime) = mime_for(path) {
-            let bytes = if full {
-                let mut start = Vec::new();
-                let file = zip.by_index(entry_index_ci(zip, path)?).ok()?;
-                let cap = PICTURE_HEADER_LEN.min(budget.remaining().saturating_add(1));
-                let read_res = file.take(cap).read_to_end(&mut start);
-                if !budget.charge(start.len() as u64) {
-                    return None;
-                }
-                read_res.ok()?;
-                start
-            } else {
-                part_bytes_with_budget(zip, path, budget)?
-            };
+            if full {
+                let start = source.part_header_bytes_ci(path, PICTURE_HEADER_LEN, budget)?;
+                let (width_px, height_px) = crate::image::dims(&start, mime).unzip();
+                let image = Image {
+                    mime: Some(mime.to_string()),
+                    width_px,
+                    height_px,
+                    ..Image::default()
+                };
+                self.total = u64::MAX;
+                return Some(self.keep(image, None));
+            }
+            let bytes = source.part_bytes_ci(path, budget)?;
             let (width_px, height_px) = crate::image::dims(&bytes, mime).unzip();
             let image = Image {
                 mime: Some(mime.to_string()),
@@ -155,12 +153,20 @@ impl PictureStore {
                 height_px,
                 ..Image::default()
             };
-            (image, bytes)
+            let total = self.total.saturating_add(bytes.len() as u64);
+            if total > self.max_total_media {
+                self.total = u64::MAX;
+                return Some(self.keep(image, None));
+            }
+            self.total = total;
+            return Some(self.keep(image, Some(bytes.into_owned())));
         } else {
             if full && self.checked >= self.max_total_media {
-                return entry_index_ci(zip, path).map(|_| self.keep(Image::default(), None));
+                return source
+                    .has_entry_ci(path)
+                    .then(|| self.keep(Image::default(), None));
             }
-            let bytes = part_bytes_with_budget(zip, path, budget)?;
+            let bytes = source.part_bytes_ci(path, budget)?;
             if full {
                 self.checked = self.checked.saturating_add(bytes.len() as u64);
             }
@@ -243,7 +249,7 @@ impl PictureStore {
     /// with a key in place of the title, the categories and the series.
     pub(super) fn read_charts(
         &mut self,
-        zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
+        source: &mut DocxSource<'_>,
         story: StoryChartSource<'_>,
         budget: &mut DecompressionBudget,
         text_budget: &TextBudget,
@@ -278,7 +284,7 @@ impl PictureStore {
             let key = match self.charts_by_path.get(&path) {
                 Some(key) => *key,
                 None => {
-                    let xml = part_with_budget_ci(zip, &path, budget, max_xml_general_refs)?;
+                    let xml = source.part_str_ci(&path, budget, max_xml_general_refs)?;
                     let path_key = path.to_ascii_lowercase();
                     if referenced_paths.contains(&path_key) {
                         if let Some(xml_ref) = xml.as_deref() {
@@ -318,7 +324,7 @@ impl PictureStore {
     /// paths under caller budgets.
     pub(super) fn read_story_chart_text(
         &mut self,
-        zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
+        source: &mut DocxSource<'_>,
         story: StoryChartSource<'_>,
         budget: &mut DecompressionBudget,
         text_budget: &TextBudget,
@@ -364,7 +370,8 @@ impl PictureStore {
                 cached.clone()
             } else {
                 budget.ensure_within_limit()?;
-                let extracted = part_with_budget_ci(zip, &path, budget, max_xml_general_refs)?
+                let extracted = source
+                    .part_str_ci(&path, budget, max_xml_general_refs)?
                     .map(|xml| chart::extract_text(&xml, text_budget))
                     .unwrap_or_default();
                 text_budget.ensure_within_limit()?;
