@@ -135,12 +135,21 @@ use fib::Fib;
 /// A damaged document may yield only part of its text. Open it with
 /// [`Document::open`] and check [`Document::content_warnings`] to find out.
 ///
+/// For `.docx` inputs, this entry point uses a lightweight streaming path that
+/// skips parsing formatting-only auxiliary parts not used for plain-text output
+/// (such as `word/styles.xml`). Structural or XML nesting-depth validation on
+/// those skipped formatting-only parts may therefore be omitted, while archive
+/// entry counts, decompression budgets, XML entity-reference limits, text
+/// budgets, and body XML nesting limits are enforced equivalently to
+/// [`Document::open`].
+///
 /// # Errors
 ///
 /// Returns [`Error::NotOle2`] if the bytes are neither a legacy `.doc` nor a
 /// `.docx` container, [`Error::NoText`] if the document opens cleanly without
 /// indexable text, or a format/limit [`Error`] for encrypted, malformed, or
-/// over-budget input.
+/// over-budget input (except structural/nesting errors confined to skipped
+/// formatting-only `.docx` auxiliary parts).
 ///
 /// # Examples
 ///

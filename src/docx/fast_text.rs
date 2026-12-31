@@ -26,15 +26,14 @@ use quick_xml::Reader;
 use super::fields::computed_run_symbol_char;
 use super::xml_text::{push_resolved_reference, MAX_WML_XML_DEPTH};
 use super::{
-    attr_local_cow, attr_local_trimmed, attr_u16, field_char_type, is_page_break_type, local,
-    normalize_part_from, normalized_header_footer_type, parse_rels, parse_typed_rels,
+    attr_local_cow, attr_local_trimmed, attr_toggle, attr_u16, field_char_type, is_page_break_type,
+    local, normalize_part_from, normalized_header_footer_type, parse_rels, parse_typed_rels,
     part_rels_path, resolve_related_part,
 };
 use crate::annotation::{normalized_field_instruction, FieldKind};
 use crate::error::{Error, Result};
 use crate::limits::{
-    check_xml_general_refs, DecompressionBudget, DocumentLimits, TextBudget,
-    DEFAULT_MAX_REPEATED_HEADER_FOOTER_BYTES, DEFAULT_MAX_XML_GENERAL_REFS,
+    check_xml_general_refs, count_non_ws_bytes, DecompressionBudget, DocumentLimits, TextBudget,
 };
 use crate::opc;
 use crate::text;
@@ -104,7 +103,78 @@ pub(crate) fn try_extract_text_fast(
         &mut read_indices,
     )?;
 
-    // Read main part relationships (if present).
+    // Required main document part — read and pre-scan BEFORE reading
+    // `word/_rels/document.xml.rels` so fallback documents avoid wasted `.rels`
+    // decompression and relationship parsing.
+    let Some(main_entry) = index.find_ci(&main_document_path) else {
+        return Err(Error::Docx(format!("missing {main_document_path}")));
+    };
+    read_indices.insert(main_entry.index);
+    let doc_xml = read_content_part_bounded(&mut zip, main_entry.index, &mut decomp)
+        .map_err(|reason| Error::Docx(format!("cannot read {main_document_path}: {reason}")))?;
+    decomp.ensure_within_limit()?;
+    check_xml_general_refs(doc_xml.as_bytes(), limits.max_xml_general_refs)
+        .map_err(|reason| Error::Docx(format!("{main_document_path}: {reason}")))?;
+
+    // Fast pure-Rust opening-tag pre-scan: detect constructs that unconditionally
+    // require full model/field/revision evaluation (avoiding wasted streaming on
+    // fallback documents), and check whether `<w:vanish>` appears at all so
+    // `<w:rPr>` can use the fastest skip path when absent.
+    let doc_scan = scan_doc_xml_tags(doc_xml.as_bytes());
+    if doc_scan.has_fallback_trigger {
+        return Ok(FastExtractOutcome::Fallback);
+    }
+
+    let text_budget = TextBudget::new(limits.max_text_bytes);
+    let mut raw = String::with_capacity((doc_xml.len() / 8).min(1 << 20));
+    let mut streamer = StoryStreamer::new(&text_budget);
+
+    // 1. Main body.
+    match streamer.stream_document(&doc_xml, doc_scan.has_vanish, &mut raw) {
+        Ok(()) => {}
+        Err(StreamStop::Fallback) => return Ok(FastExtractOutcome::Fallback),
+        Err(StreamStop::DepthLimit) => {
+            return Err(Error::Docx(format!(
+                "{main_document_path}: XML nesting exceeds {MAX_WML_XML_DEPTH} elements"
+            )));
+        }
+        Err(StreamStop::TextBudgetExceeded) => {
+            let main_rels_path = part_rels_path(&main_document_path);
+            let main_rels_xml = read_optional_xml_part(
+                &mut zip,
+                &index,
+                &main_rels_path,
+                &mut decomp,
+                limits.max_xml_general_refs,
+                &mut read_indices,
+            )?;
+            let typed_main_rels = main_rels_xml
+                .as_deref()
+                .map(parse_typed_rels)
+                .unwrap_or_default();
+            let styles_path = resolve_related_part(
+                &main_document_path,
+                &typed_main_rels,
+                &[
+                    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
+                    "http://purl.oclc.org/ooxml/officeDocument/relationships/styles",
+                ],
+                "word/styles.xml",
+            );
+            return handle_text_budget_exceeded(
+                &mut zip,
+                &index,
+                &styles_path,
+                &mut decomp,
+                &text_budget,
+                &streamer,
+                limits.max_text_bytes,
+            );
+        }
+    }
+    text_budget.ensure_within_limit()?;
+
+    // Read main part relationships only after the main body passed streaming.
     let main_rels_path = part_rels_path(&main_document_path);
     let main_rels_xml = read_optional_xml_part(
         &mut zip,
@@ -114,7 +184,6 @@ pub(crate) fn try_extract_text_fast(
         limits.max_xml_general_refs,
         &mut read_indices,
     )?;
-    let rels = main_rels_xml.as_deref().map(parse_rels).unwrap_or_default();
     let typed_main_rels = main_rels_xml
         .as_deref()
         .map(parse_typed_rels)
@@ -146,39 +215,15 @@ pub(crate) fn try_extract_text_fast(
         ],
         "word/comments.xml",
     );
-
-    // Required main document part.
-    let Some(main_entry) = index.find_ci(&main_document_path) else {
-        return Err(Error::Docx(format!("missing {main_document_path}")));
-    };
-    read_indices.insert(main_entry.index);
-    let doc_xml = read_content_part_bounded(&mut zip, main_entry.index, &mut decomp)
-        .map_err(|reason| Error::Docx(format!("cannot read {main_document_path}: {reason}")))?;
-    decomp.ensure_within_limit()?;
-    check_xml_general_refs(doc_xml.as_bytes(), limits.max_xml_general_refs)
-        .map_err(|reason| Error::Docx(format!("{main_document_path}: {reason}")))?;
-
-    let text_budget = TextBudget::new(limits.max_text_bytes);
-    let mut raw = String::with_capacity((doc_xml.len() / 8).min(1 << 20));
-    let mut streamer = StoryStreamer::new(&text_budget);
-
-    // 1. Main body.
-    match streamer.stream_document(&doc_xml, &mut raw) {
-        Ok(()) => {}
-        Err(StreamStop::Fallback) => return Ok(FastExtractOutcome::Fallback),
-        Err(StreamStop::DepthLimit) => {
-            return Err(Error::Docx(format!(
-                "{main_document_path}: XML nesting exceeds {MAX_WML_XML_DEPTH} elements"
-            )));
-        }
-        Err(StreamStop::TextBudgetExceeded) => {
-            return Err(Error::Docx(format!(
-                "extracted text exceeds limit ({} bytes)",
-                limits.max_text_bytes
-            )));
-        }
-    }
-    text_budget.ensure_within_limit()?;
+    let styles_path = resolve_related_part(
+        &main_document_path,
+        &typed_main_rels,
+        &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/styles",
+        ],
+        "word/styles.xml",
+    );
 
     let section_break_count = streamer.section_break_count;
     let hf_ref_sections = std::mem::take(&mut streamer.hf_ref_sections);
@@ -206,10 +251,15 @@ pub(crate) fn try_extract_text_fast(
                     raw.truncate(note_start);
                 }
                 Err(StreamStop::TextBudgetExceeded) => {
-                    return Err(Error::Docx(format!(
-                        "extracted text exceeds limit ({} bytes)",
-                        limits.max_text_bytes
-                    )));
+                    return handle_text_budget_exceeded(
+                        &mut zip,
+                        &index,
+                        &styles_path,
+                        &mut decomp,
+                        &text_budget,
+                        &streamer,
+                        limits.max_text_bytes,
+                    );
                 }
             }
             text_budget.ensure_within_limit()?;
@@ -218,10 +268,8 @@ pub(crate) fn try_extract_text_fast(
 
     // 3. Referenced headers and footers in section order.
     if !hf_ref_sections.is_empty() {
-        let tight_hf_repeat =
-            limits.max_repeated_header_footer_bytes < DEFAULT_MAX_REPEATED_HEADER_FOOTER_BYTES;
+        let rels = main_rels_xml.as_deref().map(parse_rels).unwrap_or_default();
         let mut hf_cache: HashMap<String, Option<FastHfPart>> = HashMap::new();
-        let mut ref_counts: HashMap<String, usize> = HashMap::new();
         let mut sections_surfaces: Vec<[Vec<String>; 6]> =
             Vec::with_capacity(hf_ref_sections.len());
         let mut inherited_surfaces: [Vec<String>; 2] = Default::default();
@@ -241,13 +289,6 @@ pub(crate) fn try_extract_text_fast(
                     if !seen.insert((path.clone(), type_name)) {
                         continue;
                     }
-                    if tight_hf_repeat {
-                        let count = ref_counts.entry(path.clone()).or_insert(0);
-                        *count += 1;
-                        if *count > 1 {
-                            return Ok(FastExtractOutcome::Fallback);
-                        }
-                    }
                     if !hf_cache.contains_key(&path) {
                         let parsed = match read_referenced_xml_part(
                             &mut zip,
@@ -258,21 +299,32 @@ pub(crate) fn try_extract_text_fast(
                             &mut read_indices,
                         )? {
                             Some(xml) => {
+                                let xml_len = xml.len();
                                 let mut part_raw = String::new();
                                 match streamer.stream_hdrftr(&xml, &mut part_raw) {
-                                    Ok(emitted_any_block) => Some(FastHfPart {
-                                        raw: part_raw,
-                                        has_blocks: emitted_any_block,
-                                    }),
+                                    Ok(emitted_any_block) => {
+                                        let non_ws_len = count_non_ws_bytes(&part_raw);
+                                        Some(FastHfPart {
+                                            raw: part_raw,
+                                            xml_len,
+                                            non_ws_len,
+                                            has_blocks: emitted_any_block,
+                                        })
+                                    }
                                     Err(StreamStop::Fallback) => {
                                         return Ok(FastExtractOutcome::Fallback);
                                     }
                                     Err(StreamStop::DepthLimit) => None,
                                     Err(StreamStop::TextBudgetExceeded) => {
-                                        return Err(Error::Docx(format!(
-                                            "extracted text exceeds limit ({} bytes)",
-                                            limits.max_text_bytes
-                                        )));
+                                        return handle_text_budget_exceeded(
+                                            &mut zip,
+                                            &index,
+                                            &styles_path,
+                                            &mut decomp,
+                                            &text_budget,
+                                            &streamer,
+                                            limits.max_text_bytes,
+                                        );
                                     }
                                 }
                             }
@@ -314,8 +366,15 @@ pub(crate) fn try_extract_text_fast(
         }
 
         // Emit running surfaces aligned to model sections, mirroring
-        // `ModelRunningSurfaces::new` + `running_surfaces_text`.
+        // `ModelRunningSurfaces::new` + `running_surfaces_text` while enforcing
+        // BOTH `max_repeated_header_footer_bytes` (including its 128 MiB default)
+        // and incremental `TextBudget` before allocating repeated output.
         let mut previous: Vec<String> = Vec::new();
+        let mut copied_once: HashSet<&str> = HashSet::new();
+        let mut emitted_once: HashSet<&str> = HashSet::new();
+        let mut hf_repeat_est_bytes: usize = 0;
+        let mut emitted_non_ws: usize = count_non_ws_bytes(&raw);
+
         for model_section in 0..=section_break_count {
             let idx = if model_section == section_break_count {
                 sections_surfaces.len().saturating_sub(1)
@@ -326,12 +385,45 @@ pub(crate) fn try_extract_text_fast(
                 continue;
             };
             for parts in surfaces {
+                // `ModelRunningSurfaces::new` copies every section's parts before
+                // consecutive-surface deduplication; conservatively bound
+                // `HeaderFooterCopies` across all limits (including default).
+                for path in parts {
+                    if let Some(Some(part)) = hf_cache.get(path) {
+                        if !copied_once.insert(path.as_str()) {
+                            let est_copy_size = part
+                                .xml_len
+                                .saturating_mul(128)
+                                .max(part.raw.len().saturating_mul(4))
+                                .saturating_add(path.len())
+                                .saturating_add(4096);
+                            hf_repeat_est_bytes = hf_repeat_est_bytes.saturating_add(est_copy_size);
+                            if hf_repeat_est_bytes > limits.max_repeated_header_footer_bytes {
+                                return Ok(FastExtractOutcome::Fallback);
+                            }
+                        }
+                    }
+                }
                 if !parts.is_empty() && parts.as_slice() == previous.as_slice() {
                     continue;
                 }
                 let start = raw.len();
                 for path in parts {
                     if let Some(Some(part)) = hf_cache.get(path) {
+                        emitted_non_ws = emitted_non_ws.saturating_add(part.non_ws_len);
+                        if emitted_non_ws > limits.max_text_bytes {
+                            return Err(Error::Docx(format!(
+                                "extracted text exceeds limit ({} bytes)",
+                                limits.max_text_bytes
+                            )));
+                        }
+                        if !emitted_once.insert(path.as_str()) && !text_budget.charge_str(&part.raw)
+                        {
+                            // `emitted_non_ws <= limits.max_text_bytes`, so overflow came from
+                            // repeated whitespace hitting `raw_ceiling`; fall back before
+                            // allocating unbounded repeated whitespace.
+                            return Ok(FastExtractOutcome::Fallback);
+                        }
                         raw.push_str(&part.raw);
                     }
                 }
@@ -352,9 +444,9 @@ pub(crate) fn try_extract_text_fast(
     }
 
     // Comments are not included in `doc.text()`, but their text length counts
-    // toward `limits.max_text_bytes`. Because `comments_text_bytes <= xml_bytes`,
-    // only fall back when `comments.xml` is large enough to potentially push the
-    // combined total over `max_text_bytes`.
+    // toward `limits.max_text_bytes` and fields inside `comments.xml` (such as
+    // `<w:fldSimple w:instr="REF BIG"/>`) can amplify comment text beyond the
+    // XML byte length. Inspect `comments.xml` whenever it is present.
     if let Some(comments_entry) = index.find_ci(&comments_path) {
         let max_possible = finalized
             .len()
@@ -362,15 +454,45 @@ pub(crate) fn try_extract_text_fast(
         if max_possible > limits.max_text_bytes {
             return Ok(FastExtractOutcome::Fallback);
         }
+        let Some(comments_xml) = read_referenced_xml_part(
+            &mut zip,
+            &index,
+            &comments_path,
+            &mut decomp,
+            limits.max_xml_general_refs,
+            &mut read_indices,
+        )?
+        else {
+            return Ok(FastExtractOutcome::Fallback);
+        };
+        let Some(upper_bound) =
+            comments_xml_text_upper_bound(&comments_xml, index.xml_declared_bytes)
+        else {
+            return Ok(FastExtractOutcome::Fallback);
+        };
+        if finalized.len().saturating_add(upper_bound) > limits.max_text_bytes
+            || !text_budget.charge_raw_bytes(upper_bound)
+        {
+            return Ok(FastExtractOutcome::Fallback);
+        }
     }
 
-    // When the caller explicitly lowered `max_xml_general_refs`, verify that no
-    // unread XML/rels entry is large enough to possibly exceed the lowered limit.
-    if limits.max_xml_general_refs < DEFAULT_MAX_XML_GENERAL_REFS {
-        for &entry_idx in &index.large_xml_indices {
-            if !read_indices.contains(&entry_idx) {
-                return Ok(FastExtractOutcome::Fallback);
-            }
+    // Verify `max_xml_general_refs` for ALL unread XML/rels parts whose declared
+    // size exceeds the limit (including under the default 1,048,576 limit).
+    // Stream through a small stack buffer so clean large auxiliary XML parts
+    // (e.g. a 2.5 MB `word/styles.xml`) stay on the fast path with zero extra
+    // heap allocation, while over-limit parts fall back for exact error handling.
+    for &entry_idx in &index.large_xml_indices {
+        if read_indices.contains(&entry_idx) {
+            continue;
+        }
+        if !unread_xml_within_ref_limit(
+            &mut zip,
+            entry_idx,
+            &mut decomp,
+            limits.max_xml_general_refs,
+        )? {
+            return Ok(FastExtractOutcome::Fallback);
         }
     }
 
@@ -386,6 +508,7 @@ struct ZipEntryMeta {
 struct ZipIndex {
     entries: Vec<ZipEntryMeta>,
     large_xml_indices: Vec<usize>,
+    xml_declared_bytes: usize,
 }
 
 impl ZipIndex {
@@ -405,20 +528,6 @@ fn is_xml_or_rels_name(name: &str) -> bool {
     lower_tail.eq_ignore_ascii_case("xml") || lower_tail.eq_ignore_ascii_case("rels")
 }
 
-fn is_obvious_media_name(name: &str) -> bool {
-    if name
-        .get(..11)
-        .is_some_and(|p| p.eq_ignore_ascii_case("word/media/"))
-    {
-        return true;
-    }
-    let ext = name.rsplit('.').next().unwrap_or("");
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "tif" | "tiff" | "webp" | "emf" | "wmf" | "svg"
-    )
-}
-
 /// Build an index of central-directory entries while validating part-name length,
 /// per-part declared size, and cumulative declared size without decompressing
 /// any entry. Returns `Ok(None)` when `skip_image_bytes` requires exact
@@ -432,8 +541,8 @@ fn build_zip_index(
     let mut seen: HashSet<String> = HashSet::with_capacity(len);
     let mut large_xml_indices = Vec::new();
     let mut total_declared: u64 = 0;
-    let mut non_media_declared: u64 = 0;
-    let check_lowered_refs = limits.max_xml_general_refs < DEFAULT_MAX_XML_GENERAL_REFS;
+    let mut xml_declared: u64 = 0;
+    let mut saw_non_xml = false;
 
     for i in 0..len {
         let Ok(raw) = zip.by_index_raw(i) else {
@@ -455,6 +564,10 @@ fn build_zip_index(
         }
 
         let is_xml = is_xml_or_rels_name(&name);
+        total_declared = total_declared.saturating_add(declared_size);
+        if is_xml {
+            xml_declared = xml_declared.saturating_add(declared_size);
+        }
         if !limits.skip_image_bytes {
             if declared_size > limits.max_part_bytes {
                 return Err(Error::Docx(format!(
@@ -462,7 +575,6 @@ fn build_zip_index(
                     limits.max_part_bytes
                 )));
             }
-            total_declared = total_declared.saturating_add(declared_size);
             if total_declared > limits.max_decompressed_bytes {
                 return Err(Error::Docx(format!(
                     "decompressed package bytes exceed limit ({} bytes)",
@@ -476,21 +588,26 @@ fn build_zip_index(
                     limits.max_part_bytes
                 )));
             }
-            non_media_declared = non_media_declared.saturating_add(declared_size);
-            if non_media_declared > limits.max_decompressed_bytes {
+            if xml_declared > limits.max_decompressed_bytes {
                 return Err(Error::Docx(format!(
                     "decompressed package bytes exceed limit ({} bytes)",
                     limits.max_decompressed_bytes
                 )));
             }
-        } else if !is_obvious_media_name(&name)
-            && (declared_size > limits.max_part_bytes
-                || non_media_declared.saturating_add(declared_size) > limits.max_decompressed_bytes)
-        {
-            return Ok(None);
+        } else {
+            saw_non_xml = true;
+            // Under `skip_image_bytes = true`, non-XML entries may be skipped
+            // by `opc::Package::from_zip_with_limits` only after verifying
+            // `[Content_Types].xml` and non-image relationship protections.
+            // Fall back whenever any non-XML entry could exceed either limit.
+            if declared_size > limits.max_part_bytes
+                || total_declared > limits.max_decompressed_bytes
+            {
+                return Ok(None);
+            }
         }
 
-        if check_lowered_refs && is_xml && declared_size > limits.max_xml_general_refs as u64 {
+        if is_xml && declared_size > limits.max_xml_general_refs as u64 {
             large_xml_indices.push(i);
         }
 
@@ -501,10 +618,366 @@ fn build_zip_index(
         });
     }
 
+    if limits.skip_image_bytes && saw_non_xml && total_declared > limits.max_decompressed_bytes {
+        return Ok(None);
+    }
+
     Ok(Some(ZipIndex {
         entries,
         large_xml_indices,
+        xml_declared_bytes: usize::try_from(xml_declared).unwrap_or(usize::MAX),
     }))
+}
+
+/// Stream-check an unread XML/rels ZIP entry against `max_xml_general_refs`
+/// using a fixed stack buffer (zero heap allocation). Returns `Ok(true)` if
+/// the entry is strictly within limits, `Ok(false)` if it exceeds the reference
+/// limit or cannot be read cleanly (triggering conservative fallback), or `Err`
+/// if decompression exceeds `decomp` limits.
+fn unread_xml_within_ref_limit(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    index: usize,
+    decomp: &mut DecompressionBudget,
+    max_xml_general_refs: usize,
+) -> Result<bool> {
+    let Ok(mut file) = zip.by_index(index) else {
+        return Ok(false);
+    };
+    let declared = file.size();
+    if declared > decomp.max_part() {
+        return Ok(false);
+    }
+    if !decomp.check_declared_total(declared) {
+        decomp.ensure_within_limit()?;
+        return Ok(false);
+    }
+    let mut remaining = max_xml_general_refs;
+    let mut read_total: u64 = 0;
+    let max_part = decomp.max_part();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => return Ok(true),
+            Ok(n) => n,
+            Err(_) => return Ok(false),
+        };
+        read_total = read_total.saturating_add(n as u64);
+        if !decomp.charge(n as u64) {
+            decomp.ensure_within_limit()?;
+            return Ok(false);
+        }
+        if read_total > max_part {
+            return Ok(false);
+        }
+        for &byte in &buf[..n] {
+            if byte == b'&' {
+                if remaining == 0 {
+                    return Ok(false);
+                }
+                remaining -= 1;
+            }
+        }
+    }
+}
+
+/// When `StreamStop::TextBudgetExceeded` is triggered only by the auxiliary
+/// whitespace `raw_ceiling` (while visible non-whitespace text is still below
+/// `max_text_bytes`), check whether `styles.xml` defines `<w:vanish>` so
+/// style-inherited hidden whitespace falls back to `open_with_limits` for exact
+/// `body.rs` parity.
+fn handle_text_budget_exceeded(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    index: &ZipIndex,
+    styles_path: &str,
+    decomp: &mut DecompressionBudget,
+    text_budget: &TextBudget,
+    streamer: &StoryStreamer<'_>,
+    max_text_bytes: usize,
+) -> Result<FastExtractOutcome> {
+    if streamer.hidden_non_ws <= text_budget.remaining_bytes() && text_budget.remaining_bytes() > 0
+    {
+        if let Some(styles_entry) = index.find_ci(styles_path) {
+            if entry_contains_ascii_bytes(zip, styles_entry.index, decomp, b"vanish") {
+                return Ok(FastExtractOutcome::Fallback);
+            }
+        }
+    }
+    Err(Error::Docx(format!(
+        "extracted text exceeds limit ({max_text_bytes} bytes)"
+    )))
+}
+
+fn entry_contains_ascii_bytes(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    index: usize,
+    decomp: &mut DecompressionBudget,
+    needle: &[u8],
+) -> bool {
+    let Ok(mut file) = zip.by_index(index) else {
+        return true;
+    };
+    let declared = file.size();
+    if declared > decomp.max_part() || !decomp.check_declared_total(declared) {
+        return true;
+    }
+    let overlap = needle.len().saturating_sub(1);
+    let mut buf = [0u8; 8192];
+    let mut carry = 0usize;
+    loop {
+        let n = match file.read(&mut buf[carry..]) {
+            Ok(0) => return false,
+            Ok(n) => n,
+            Err(_) => return true,
+        };
+        if !decomp.charge(n as u64) {
+            return true;
+        }
+        let valid = carry + n;
+        if buf[..valid].windows(needle.len()).any(|w| w == needle) {
+            return true;
+        }
+        if overlap > 0 {
+            let keep = valid.min(overlap);
+            buf.copy_within(valid - keep..valid, 0);
+            carry = keep;
+        }
+    }
+}
+
+struct DocTagScan {
+    has_fallback_trigger: bool,
+    has_vanish: bool,
+}
+
+/// Fast pure-Rust opening-tag pre-scan over `document.xml` bytes to detect
+/// constructs that unconditionally trigger conservative fallback (`fldChar`,
+/// `fldSimple`, `fldData`, `altChunk`, `moveFrom`, `chart`, `del`) and whether
+/// `<w:vanish>` is present anywhere in the part.
+fn scan_doc_xml_tags(xml: &[u8]) -> DocTagScan {
+    let len = xml.len();
+    let mut i = 0usize;
+    let mut has_vanish = false;
+    while let Some(rel) = xml[i..].iter().position(|&b| b == b'<') {
+        let start = i + rel + 1;
+        if start >= len {
+            break;
+        }
+        let first = xml[start];
+        if first == b'/' || first == b'?' || first == b'!' {
+            i = start + 1;
+            continue;
+        }
+        let mut local_start = start;
+        let scan_end = (start + 16).min(len);
+        let mut j = start;
+        while j < scan_end {
+            match xml[j] {
+                b':' => {
+                    local_start = j + 1;
+                    break;
+                }
+                b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/' => break,
+                _ => j += 1,
+            }
+        }
+        if local_start < len {
+            let tail = &xml[local_start..];
+            match tail[0] {
+                b'f' if has_xml_tag_prefix(tail, b"fldChar")
+                    || has_xml_tag_prefix(tail, b"fldSimple")
+                    || has_xml_tag_prefix(tail, b"fldData") =>
+                {
+                    return DocTagScan {
+                        has_fallback_trigger: true,
+                        has_vanish,
+                    };
+                }
+                b'a' if has_xml_tag_prefix(tail, b"altChunk") => {
+                    return DocTagScan {
+                        has_fallback_trigger: true,
+                        has_vanish,
+                    };
+                }
+                b'm' if has_xml_tag_prefix(tail, b"moveFrom") => {
+                    return DocTagScan {
+                        has_fallback_trigger: true,
+                        has_vanish,
+                    };
+                }
+                b'c' if has_xml_tag_prefix(tail, b"chart") => {
+                    return DocTagScan {
+                        has_fallback_trigger: true,
+                        has_vanish,
+                    };
+                }
+                b'd' if has_xml_tag_prefix(tail, b"del") => {
+                    return DocTagScan {
+                        has_fallback_trigger: true,
+                        has_vanish,
+                    };
+                }
+                b'v' if !has_vanish && has_xml_tag_prefix(tail, b"vanish") => {
+                    has_vanish = true;
+                }
+                _ => {}
+            }
+        }
+        i = local_start.saturating_add(1);
+    }
+    DocTagScan {
+        has_fallback_trigger: false,
+        has_vanish,
+    }
+}
+
+/// Conservative upper bound on the plain-text byte length that `comments::parse`
+/// can produce from `comments_xml` when the main document has no fields.
+///
+/// Returns `None` (triggering conservative fallback) if `comments_xml` contains
+/// nested fields, local `bookmarkStart` definitions, `SET`/`ASK` instructions,
+/// or malformed XML. Otherwise each flat field can expand to at most
+/// `2 * xml_declared_bytes + 4096` bytes across all XML parts in the archive.
+fn comments_xml_text_upper_bound(comments_xml: &str, xml_declared_bytes: usize) -> Option<usize> {
+    let mut r = Reader::from_str(comments_xml);
+    let mut fld_depth = 0usize;
+    let mut field_count = 0usize;
+    let mut in_instr = false;
+    let mut instr_buf = String::new();
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                match name {
+                    b"bookmarkStart" => return None,
+                    b"fldSimple" => {
+                        if fld_depth > 0 {
+                            return None;
+                        }
+                        if attr_local_cow(&e, b"instr")
+                            .is_some_and(|v| contains_set_or_ask_word(&v))
+                        {
+                            return None;
+                        }
+                        fld_depth = 1;
+                        field_count = field_count.saturating_add(1);
+                    }
+                    b"fldChar" => match field_char_type(&e).as_deref() {
+                        Some("begin") => {
+                            if fld_depth > 0 {
+                                return None;
+                            }
+                            fld_depth = 1;
+                            field_count = field_count.saturating_add(1);
+                        }
+                        Some("separate") => {
+                            if fld_depth == 0 {
+                                return None;
+                            }
+                        }
+                        Some("end") => {
+                            if fld_depth == 0 {
+                                return None;
+                            }
+                            fld_depth = 0;
+                        }
+                        _ => return None,
+                    },
+                    b"instrText" => {
+                        in_instr = true;
+                        instr_buf.clear();
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                match name {
+                    b"bookmarkStart" => return None,
+                    b"fldSimple" => {
+                        if fld_depth > 0 {
+                            return None;
+                        }
+                        if attr_local_cow(&e, b"instr")
+                            .is_some_and(|v| contains_set_or_ask_word(&v))
+                        {
+                            return None;
+                        }
+                        field_count = field_count.saturating_add(1);
+                    }
+                    b"fldChar" => match field_char_type(&e).as_deref() {
+                        Some("begin") => {
+                            if fld_depth > 0 {
+                                return None;
+                            }
+                            fld_depth = 1;
+                            field_count = field_count.saturating_add(1);
+                        }
+                        Some("separate") => {
+                            if fld_depth == 0 {
+                                return None;
+                            }
+                        }
+                        Some("end") => {
+                            if fld_depth == 0 {
+                                return None;
+                            }
+                            fld_depth = 0;
+                        }
+                        _ => return None,
+                    },
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(t)) if in_instr => {
+                if let Ok(s) = t.decode() {
+                    instr_buf.push_str(&s);
+                } else {
+                    return None;
+                }
+                if instr_buf.len() > 512 {
+                    return None;
+                }
+            }
+            Ok(Event::End(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                if name == b"fldSimple" {
+                    fld_depth = fld_depth.saturating_sub(1);
+                } else if name == b"instrText" {
+                    in_instr = false;
+                    if contains_set_or_ask_word(&instr_buf) {
+                        return None;
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+    if fld_depth != 0 {
+        return None;
+    }
+    let per_field = xml_declared_bytes.saturating_mul(2).saturating_add(4096);
+    Some(
+        comments_xml
+            .len()
+            .saturating_add(field_count.saturating_mul(per_field)),
+    )
+}
+
+fn contains_set_or_ask_word(s: &str) -> bool {
+    s.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w.eq_ignore_ascii_case("set") || w.eq_ignore_ascii_case("ask"))
+}
+
+fn has_xml_tag_prefix(tail: &[u8], name: &[u8]) -> bool {
+    tail.starts_with(name)
+        && tail
+            .get(name.len())
+            .is_some_and(|&next| matches!(next, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'))
 }
 
 fn resolve_main_document_path_fast(
@@ -663,6 +1136,8 @@ fn read_content_part_bounded(
 
 struct FastHfPart {
     raw: String,
+    xml_len: usize,
+    non_ws_len: usize,
     has_blocks: bool,
 }
 
@@ -713,6 +1188,9 @@ struct StoryStreamer<'a> {
     allow_hf_cached_page_field: bool,
     hf_field_phase: HfPageFieldPhase,
     hf_field_instr: String,
+    part_may_have_vanish: bool,
+    run_hidden: bool,
+    hidden_non_ws: usize,
     section_break_count: usize,
     hf_ref_sections: Vec<FastHfSection>,
     para_buf: String,
@@ -729,6 +1207,9 @@ impl<'a> StoryStreamer<'a> {
             allow_hf_cached_page_field: false,
             hf_field_phase: HfPageFieldPhase::None,
             hf_field_instr: String::new(),
+            part_may_have_vanish: false,
+            run_hidden: false,
+            hidden_non_ws: 0,
             section_break_count: 0,
             hf_ref_sections: Vec::new(),
             para_buf: String::with_capacity(256),
@@ -737,12 +1218,19 @@ impl<'a> StoryStreamer<'a> {
         }
     }
 
-    fn reset_part(&mut self, collect_sect_pr: bool, allow_hf_cached_page_field: bool) {
+    fn reset_part(
+        &mut self,
+        collect_sect_pr: bool,
+        allow_hf_cached_page_field: bool,
+        part_may_have_vanish: bool,
+    ) {
         self.xml_depth = 0;
         self.collect_sect_pr = collect_sect_pr;
         self.allow_hf_cached_page_field = allow_hf_cached_page_field;
         self.hf_field_phase = HfPageFieldPhase::None;
         self.hf_field_instr.clear();
+        self.part_may_have_vanish = part_may_have_vanish;
+        self.run_hidden = false;
         if collect_sect_pr {
             self.section_break_count = 0;
             self.hf_ref_sections.clear();
@@ -768,8 +1256,8 @@ impl<'a> StoryStreamer<'a> {
         self.xml_depth = self.xml_depth.saturating_sub(1);
     }
 
-    fn stream_document(&mut self, xml: &str, out: &mut String) -> StreamResult {
-        self.reset_part(true, false);
+    fn stream_document(&mut self, xml: &str, has_vanish: bool, out: &mut String) -> StreamResult {
+        self.reset_part(true, false, has_vanish);
         let mut r = Reader::from_str(xml);
         let mut emitted_any = false;
         let mut saw_body = false;
@@ -819,7 +1307,11 @@ impl<'a> StoryStreamer<'a> {
         // field can never compute a replacement unless a bookmark named `PAGE`
         // exists in the same part. Checking `!xml.contains("bookmarkStart")` makes
         // the cached-PAGE fast path 100% sound.
-        self.reset_part(false, !xml.contains("bookmarkStart"));
+        self.reset_part(
+            false,
+            !xml.contains("bookmarkStart"),
+            xml.contains("vanish"),
+        );
         let mut r = Reader::from_str(xml);
         let mut emitted_any = false;
         let mut saw_root = false;
@@ -851,7 +1343,7 @@ impl<'a> StoryStreamer<'a> {
     }
 
     fn stream_notes(&mut self, xml: &str, tag: &[u8], out: &mut String) -> StreamResult {
-        self.reset_part(false, false);
+        self.reset_part(false, false, xml.contains("vanish"));
         let mut r = Reader::from_str(xml);
         loop {
             match r.read_event() {
@@ -904,8 +1396,8 @@ impl<'a> StoryStreamer<'a> {
                 }
                 Ok(Event::Empty(e)) => {
                     self.on_empty()?;
-                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") && !took {
-                        took = true;
+                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") {
+                        return Err(StreamStop::Fallback);
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -1177,8 +1669,8 @@ impl<'a> StoryStreamer<'a> {
                 }
                 Ok(Event::Empty(e)) => {
                     self.on_empty()?;
-                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") && !took {
-                        took = true;
+                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") {
+                        return Err(StreamStop::Fallback);
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -1226,8 +1718,8 @@ impl<'a> StoryStreamer<'a> {
                 }
                 Ok(Event::Empty(e)) => {
                     self.on_empty()?;
-                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") && !took {
-                        took = true;
+                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") {
+                        return Err(StreamStop::Fallback);
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -1486,8 +1978,8 @@ impl<'a> StoryStreamer<'a> {
                 }
                 Ok(Event::Empty(e)) => {
                     self.on_empty()?;
-                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") && !took {
-                        took = true;
+                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") {
+                        return Err(StreamStop::Fallback);
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -1526,8 +2018,8 @@ impl<'a> StoryStreamer<'a> {
                 }
                 Ok(Event::Empty(e)) => {
                     self.on_empty()?;
-                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") && !took {
-                        took = true;
+                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") {
+                        return Err(StreamStop::Fallback);
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -1554,9 +2046,12 @@ impl<'a> StoryStreamer<'a> {
         let mut drawing_buf = std::mem::take(&mut self.drawing_buf);
         run_buf.clear();
         drawing_buf.clear();
+        let prev_hidden = self.run_hidden;
+        self.run_hidden = false;
 
         let res =
             self.read_run_children(r, &mut run_buf, &mut drawing_buf, has_drawing, struct_depth);
+        self.run_hidden = prev_hidden;
         if let Err(stop) = res {
             self.run_buf = run_buf;
             self.drawing_buf = drawing_buf;
@@ -1586,7 +2081,20 @@ impl<'a> StoryStreamer<'a> {
                     let qname = e.name();
                     let name = local(qname.as_ref());
                     match name {
-                        b"rPr" => self.skip_subtree_plain(r)?,
+                        b"rPr" => {
+                            if self.part_may_have_vanish {
+                                let mut hidden = false;
+                                self.read_rpr_hidden(r, &mut hidden, 0)?;
+                                if hidden && !run_buf.is_empty() {
+                                    // Non-schema `<w:rPr>` after `<w:t>` that toggles hidden:
+                                    // fall back so already-charged text stays exact.
+                                    return Err(StreamStop::Fallback);
+                                }
+                                self.run_hidden = hidden;
+                            } else {
+                                self.skip_subtree_plain(r)?;
+                            }
+                        }
                         b"t" => self.read_t_element(r, run_buf)?,
                         b"sym" => {
                             self.append_sym_char(run_buf, &e)?;
@@ -1679,8 +2187,8 @@ impl<'a> StoryStreamer<'a> {
                 }
                 Ok(Event::Empty(e)) => {
                     self.on_empty()?;
-                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") && !took {
-                        took = true;
+                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") {
+                        return Err(StreamStop::Fallback);
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -1773,11 +2281,97 @@ impl<'a> StoryStreamer<'a> {
     ) -> StreamResult {
         let mut txbx = String::new();
         let mut has_any = false;
-        self.walk_drawing(r, &mut txbx, &mut has_any, struct_depth)?;
+        let prev_hidden = self.run_hidden;
+        self.run_hidden = false;
+        let res = self.walk_drawing(r, &mut txbx, &mut has_any, struct_depth);
+        self.run_hidden = prev_hidden;
+        res?;
         if !txbx.trim().is_empty() {
             drawing_buf.push_str(&txbx);
         }
         Ok(())
+    }
+
+    fn read_rpr_hidden(
+        &mut self,
+        r: &mut Reader<&[u8]>,
+        hidden: &mut bool,
+        depth: usize,
+    ) -> StreamResult {
+        if depth > FAST_MAX_STRUCT_DEPTH {
+            return Err(StreamStop::Fallback);
+        }
+        loop {
+            match r.read_event() {
+                Ok(Event::Start(e)) => {
+                    self.on_start()?;
+                    let qname = e.name();
+                    let name = local(qname.as_ref());
+                    match name {
+                        b"rPrChange" => self.skip_subtree_plain(r)?,
+                        b"AlternateContent" => {
+                            self.read_rpr_alt_hidden(r, hidden, depth + 1)?;
+                        }
+                        b"vanish" => {
+                            *hidden = attr_toggle(&e, b"val");
+                            self.skip_subtree_plain(r)?;
+                        }
+                        _ => self.skip_subtree_plain(r)?,
+                    }
+                }
+                Ok(Event::Empty(e)) => {
+                    self.on_empty()?;
+                    if local(e.name().as_ref()) == b"vanish" {
+                        *hidden = attr_toggle(&e, b"val");
+                    }
+                }
+                Ok(Event::End(_)) => {
+                    self.on_end();
+                    return Ok(());
+                }
+                Ok(Event::Eof) | Err(_) => return Err(StreamStop::Fallback),
+                Ok(_) => {}
+            }
+        }
+    }
+
+    fn read_rpr_alt_hidden(
+        &mut self,
+        r: &mut Reader<&[u8]>,
+        hidden: &mut bool,
+        depth: usize,
+    ) -> StreamResult {
+        if depth > FAST_MAX_STRUCT_DEPTH {
+            return Err(StreamStop::Fallback);
+        }
+        let mut took = false;
+        loop {
+            match r.read_event() {
+                Ok(Event::Start(e)) => {
+                    self.on_start()?;
+                    let qname = e.name();
+                    let name = local(qname.as_ref());
+                    if matches!(name, b"Choice" | b"Fallback") && !took {
+                        took = true;
+                        self.read_rpr_hidden(r, hidden, depth + 1)?;
+                    } else {
+                        self.skip_subtree_plain(r)?;
+                    }
+                }
+                Ok(Event::Empty(e)) => {
+                    self.on_empty()?;
+                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") {
+                        return Err(StreamStop::Fallback);
+                    }
+                }
+                Ok(Event::End(_)) => {
+                    self.on_end();
+                    return Ok(());
+                }
+                Ok(Event::Eof) | Err(_) => return Err(StreamStop::Fallback),
+                Ok(_) => {}
+            }
+        }
     }
 
     fn walk_drawing(
@@ -1850,8 +2444,8 @@ impl<'a> StoryStreamer<'a> {
                 }
                 Ok(Event::Empty(e)) => {
                     self.on_empty()?;
-                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") && !took {
-                        took = true;
+                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") {
+                        return Err(StreamStop::Fallback);
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -1932,24 +2526,87 @@ impl<'a> StoryStreamer<'a> {
         Ok(())
     }
 
+    fn charge_run_str(&mut self, s: &str) -> StreamResult {
+        if self.hf_field_phase == HfPageFieldPhase::Result || s.is_empty() {
+            return Ok(());
+        }
+        // Charge in bounded 4 KiB slices BEFORE copying into `run_buf` so a
+        // single giant or unclosed `<w:t>` is rejected immediately with zero
+        // extra buffer allocation.
+        const CHUNK: usize = 4096;
+        if self.run_hidden {
+            // `body.rs` skips `TextBudget::charge_str` (and its whitespace
+            // `raw_ceiling`) when `props.hidden` is true, while visible
+            // non-whitespace bytes still count toward `max_text_bytes`.
+            let remaining = self.text_budget.remaining_bytes();
+            let mut rest = s;
+            while !rest.is_empty() {
+                let end = floor_char_boundary_step(rest, CHUNK);
+                let (head, tail) = rest.split_at(end);
+                self.hidden_non_ws = self.hidden_non_ws.saturating_add(count_non_ws_bytes(head));
+                if self.hidden_non_ws > remaining {
+                    return Err(StreamStop::TextBudgetExceeded);
+                }
+                rest = tail;
+            }
+            return Ok(());
+        }
+        if s.len() <= CHUNK {
+            if !self.text_budget.charge_str(s) {
+                return Err(StreamStop::TextBudgetExceeded);
+            }
+            return Ok(());
+        }
+        let mut rest = s;
+        while !rest.is_empty() {
+            let end = floor_char_boundary_step(rest, CHUNK);
+            let (head, tail) = rest.split_at(end);
+            if !self.text_budget.charge_str(head) {
+                return Err(StreamStop::TextBudgetExceeded);
+            }
+            rest = tail;
+        }
+        Ok(())
+    }
+
     fn read_t_element(&mut self, r: &mut Reader<&[u8]>, dst: &mut String) -> StreamResult {
         if self.hf_field_phase == HfPageFieldPhase::Instr {
             return Err(StreamStop::Fallback);
         }
-        let start = dst.len();
         loop {
             match r.read_event() {
                 Ok(Event::Text(t)) => match t.decode() {
-                    Ok(c) => dst.push_str(&c),
-                    Err(_) => dst.push_str(&String::from_utf8_lossy(t.into_inner().as_ref())),
+                    Ok(c) => {
+                        self.charge_run_str(&c)?;
+                        dst.push_str(&c);
+                    }
+                    Err(_) => {
+                        let raw = t.into_inner();
+                        let s = String::from_utf8_lossy(raw.as_ref());
+                        self.charge_run_str(&s)?;
+                        dst.push_str(&s);
+                    }
                 },
-                Ok(Event::GeneralRef(reference)) if !push_resolved_reference(&reference, dst) => {
-                    dst.push('&');
-                    dst.push_str(&String::from_utf8_lossy(reference.as_ref()));
-                    dst.push(';');
+                Ok(Event::GeneralRef(reference)) => {
+                    let mut resolved = String::new();
+                    if push_resolved_reference(&reference, &mut resolved) {
+                        self.charge_run_str(&resolved)?;
+                        dst.push_str(&resolved);
+                    } else {
+                        let raw_ref = String::from_utf8_lossy(reference.as_ref());
+                        self.charge_run_str("&")?;
+                        self.charge_run_str(&raw_ref)?;
+                        self.charge_run_str(";")?;
+                        dst.push('&');
+                        dst.push_str(&raw_ref);
+                        dst.push(';');
+                    }
                 }
                 Ok(Event::CData(t)) => {
-                    dst.push_str(&String::from_utf8_lossy(t.into_inner().as_ref()));
+                    let raw = t.into_inner();
+                    let s = String::from_utf8_lossy(raw.as_ref());
+                    self.charge_run_str(&s)?;
+                    dst.push_str(&s);
                 }
                 Ok(Event::Start(_)) => return Err(StreamStop::Fallback),
                 Ok(Event::Empty(_)) => self.on_empty()?,
@@ -1961,15 +2618,10 @@ impl<'a> StoryStreamer<'a> {
                 Ok(_) => {}
             }
         }
-        if self.hf_field_phase != HfPageFieldPhase::Result
-            && !self.text_budget.charge_str(&dst[start..])
-        {
-            return Err(StreamStop::TextBudgetExceeded);
-        }
         Ok(())
     }
 
-    fn append_sym_char(&self, dst: &mut String, e: &BytesStart<'_>) -> StreamResult {
+    fn append_sym_char(&mut self, dst: &mut String, e: &BytesStart<'_>) -> StreamResult {
         let Some(value) = attr_local_trimmed(e, b"char") else {
             return Ok(());
         };
@@ -1977,16 +2629,14 @@ impl<'a> StoryStreamer<'a> {
         if let Some(ch) = computed_run_symbol_char(font.as_deref(), &value) {
             let mut enc = [0u8; 4];
             let s = ch.encode_utf8(&mut enc);
+            self.charge_run_str(s)?;
             dst.push_str(s);
-            if !self.text_budget.charge_str(s) {
-                return Err(StreamStop::TextBudgetExceeded);
-            }
         }
         Ok(())
     }
 
     fn append_inline_marker(
-        &self,
+        &mut self,
         dst: &mut String,
         e: &BytesStart<'_>,
         name: &[u8],
@@ -2005,10 +2655,8 @@ impl<'a> StoryStreamer<'a> {
             b"softHyphen" => "\u{00ad}",
             _ => return Ok(()),
         };
+        self.charge_run_str(s)?;
         dst.push_str(s);
-        if !self.text_budget.charge_str(s) {
-            return Err(StreamStop::TextBudgetExceeded);
-        }
         Ok(())
     }
 
@@ -2118,8 +2766,8 @@ impl<'a> StoryStreamer<'a> {
                     if let Err(stop) = self.on_empty() {
                         break Err(stop);
                     }
-                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") && !took {
-                        took = true;
+                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") {
+                        break Err(StreamStop::Fallback);
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -2230,8 +2878,8 @@ impl<'a> StoryStreamer<'a> {
                     if let Err(stop) = self.on_empty() {
                         break Err(stop);
                     }
-                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") && !took {
-                        took = true;
+                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") {
+                        break Err(StreamStop::Fallback);
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -2453,8 +3101,8 @@ impl<'a> StoryStreamer<'a> {
                 }
                 Ok(Event::Empty(e)) => {
                     self.on_empty()?;
-                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") && !took {
-                        took = true;
+                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") {
+                        return Err(StreamStop::Fallback);
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -2540,8 +3188,8 @@ impl<'a> StoryStreamer<'a> {
                 }
                 Ok(Event::Empty(e)) => {
                     self.on_empty()?;
-                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") && !took {
-                        took = true;
+                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") {
+                        return Err(StreamStop::Fallback);
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -2628,8 +3276,8 @@ impl<'a> StoryStreamer<'a> {
                 }
                 Ok(Event::Empty(e)) => {
                     self.on_empty()?;
-                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") && !took {
-                        took = true;
+                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") {
+                        return Err(StreamStop::Fallback);
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -2717,8 +3365,8 @@ impl<'a> StoryStreamer<'a> {
                 }
                 Ok(Event::Empty(e)) => {
                     self.on_empty()?;
-                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") && !took {
-                        took = true;
+                    if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") {
+                        return Err(StreamStop::Fallback);
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -2883,6 +3531,17 @@ fn emit_paragraph_segment(seg: &str, out: &mut String, sink: &mut BlockSink<'_>)
             **has_any = true;
         }
     }
+}
+
+fn floor_char_boundary_step(s: &str, max_len: usize) -> usize {
+    if s.len() <= max_len {
+        return s.len();
+    }
+    let mut end = max_len;
+    while end < s.len() && !s.is_char_boundary(end) {
+        end += 1;
+    }
+    end
 }
 
 fn is_table_wrapper(name: &[u8]) -> bool {
@@ -3289,5 +3948,69 @@ mod tests {
         assert!(patched, "failed to locate word/document.xml central header");
         let err = crate::extract_text(&forged).expect_err("forged huge declared_size must fail");
         assert!(err.is_limit_exceeded(), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn fast_path_preserves_fast_streaming_for_clean_large_styles_vanish_and_prescan() {
+        // 1. Clean 1.2 MiB styles.xml (> DEFAULT_MAX_XML_GENERAL_REFS) stays on Fast path.
+        let doc = format!(
+            r#"<w:document {W_NS}><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let mut clean_styles = String::with_capacity(1_200_100);
+        clean_styles.push_str(&format!("<w:styles {W_NS}><!--"));
+        clean_styles.push_str(&"x".repeat(1_200_000));
+        clean_styles.push_str("--></w:styles>");
+        let bytes = minimal_docx(&doc, &[("word/styles.xml", clean_styles.as_bytes())]);
+        assert_eq!(assert_fast_matches_open(&bytes), "Hello");
+
+        // 2. Direct <w:vanish/> with 70k spaces stays on Fast path under max_text_bytes = 1024.
+        let hidden = minimal_docx(
+            &format!(
+                r#"<w:document {W_NS}><w:body><w:p><w:r><w:t>Keep</w:t></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t>{}</w:t></w:r></w:p></w:body></w:document>"#,
+                " ".repeat(70_000)
+            ),
+            &[],
+        );
+        let tight = DocumentLimits::new().with_max_text_bytes(1024);
+        assert_eq!(
+            try_extract_text_fast(&hidden, &tight).expect("fast hidden vanish"),
+            FastExtractOutcome::Fast("Keep".to_string())
+        );
+
+        // 3. Unclosed giant <w:t> fails directly on try_extract_text_fast (no Fallback).
+        let unclosed = minimal_docx(
+            &format!(
+                r#"<w:document {W_NS}><w:body><w:p><w:r><w:t>{}"#,
+                "A".repeat(256 * 1024)
+            ),
+            &[],
+        );
+        let err = try_extract_text_fast(&unclosed, &tight)
+            .expect_err("unclosed giant <w:t> must reject directly without fallback");
+        assert!(err.is_limit_exceeded(), "unexpected err: {err}");
+
+        // 4. Pre-scan triggers on fallback tags and ignores lookalikes/prose.
+        assert!(super::scan_doc_xml_tags(
+            br#"<w:document><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p></w:body></w:document>"#
+        )
+        .has_fallback_trigger);
+        assert!(
+            super::scan_doc_xml_tags(
+                br#"<w:document><w:body><c:chart r:id="rId1"/></w:body></w:document>"#
+            )
+            .has_fallback_trigger
+        );
+        assert!(
+            super::scan_doc_xml_tags(
+                br#"<w:document><w:body><w:del w:id="1"/></w:body></w:document>"#
+            )
+            .has_fallback_trigger
+        );
+        let clean_scan = super::scan_doc_xml_tags(
+            br#"<w:document><w:body><w:p><w:r><w:t>fldChar del chart altChunk</w:t></w:r></w:p><w:default/><w:delText/></w:body></w:document>"#,
+        );
+        assert!(!clean_scan.has_fallback_trigger);
+        assert!(!clean_scan.has_vanish);
+        assert!(super::scan_doc_xml_tags(br#"<w:rPr><w:vanish/></w:rPr>"#).has_vanish);
     }
 }
