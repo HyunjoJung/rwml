@@ -335,6 +335,244 @@ pub(crate) fn page_ref_context_with_properties(
     page_ref_context_with_preflight(xml, document_bookmarks, properties, legacy_forms, None)
 }
 
+pub(crate) fn page_ref_context_for_part(
+    xml: &str,
+    document_bookmarks: &HashMap<String, String>,
+    properties: FieldDocumentProperties<'_>,
+    legacy_forms: &LegacyFormContext,
+    preflight: Option<&crate::docx::xml_text::WmlPreflight>,
+    is_main: bool,
+) -> PageRefContext {
+    if !is_main
+        && preflight.is_some_and(|pf| {
+            pf.well_formed
+                && !pf.features.has_bookmark
+                && !pf.features.has_sect_pr
+                && !pf.features.has_page_break
+                && !pf.features.has_txbx_content
+                && !pf.features.has_revision
+        })
+    {
+        if let Some(fast) = try_fast_non_main_page_context(xml) {
+            return fast;
+        }
+    }
+    page_ref_context_with_preflight(xml, document_bookmarks, properties, legacy_forms, preflight)
+}
+
+/// Fast path for non-main parts (headers/footers) that have no bookmarks, no section
+/// properties, no page breaks, no text boxes, and no revisions: every `PAGE` field
+/// in such a part sits on physical/display page 1 with the default format, so we can
+/// skip `<w:rPr>`/`<w:pPr>`/`<w:drawing>`/`<w:pict>`/`<w:object>` and only read
+/// field instructions. Returns `None` on any `PAGEREF` or `AlternateContent` field
+/// edge case so the full scanner handles it identically.
+fn try_fast_non_main_page_context(xml: &str) -> Option<PageRefContext> {
+    let mut r = crate::docx::xml_text::xml_reader(xml, true);
+    let mut page_field_positions = Vec::new();
+    let mut current_instr: Option<String> = None;
+    let mut in_instr = false;
+    let mut xml_depth = 0usize;
+    let mut alternate_content_stack = Vec::new();
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                if should_skip_alternate_branch(&mut alternate_content_stack, xml_depth, name) {
+                    crate::docx::xml_text::skip_well_formed_subtree(&mut r, true, name);
+                    continue;
+                }
+                if matches!(
+                    name,
+                    b"rPr" | b"pPr" | b"drawing" | b"pict" | b"object" | b"del" | b"moveFrom"
+                ) {
+                    crate::docx::xml_text::skip_well_formed_subtree(&mut r, true, name);
+                    continue;
+                }
+                let mut consumed = false;
+                match name {
+                    b"AlternateContent" => {
+                        alternate_content_stack.push(AlternateContentBranchState {
+                            branch_depth: xml_depth + 1,
+                            took_branch: false,
+                        });
+                    }
+                    b"fldSimple" => {
+                        if current_instr.is_some() {
+                            return None;
+                        }
+                        let instr = attr_local(&e, b"instr");
+                        match instr.as_deref().map(FieldKind::from_instruction) {
+                            Some(FieldKind::Page) => {
+                                page_field_positions.push(Some(PageRefPosition {
+                                    physical_page: 1,
+                                    display_page: 1,
+                                    display_format: PageRefDisplayFormat::default(),
+                                    order: 0,
+                                }));
+                            }
+                            _ => return None,
+                        }
+                    }
+                    b"fldChar"
+                        if !fast_non_main_fld_char(
+                            &e,
+                            &mut current_instr,
+                            &mut in_instr,
+                            &mut page_field_positions,
+                        ) =>
+                    {
+                        return None;
+                    }
+                    b"instrText" => {
+                        consumed = true;
+                        if in_instr {
+                            if let Some(instr) = current_instr.as_mut() {
+                                read_text_into(&mut r, instr);
+                            } else {
+                                skip_subtree(&mut r);
+                            }
+                        } else {
+                            skip_subtree(&mut r);
+                        }
+                    }
+                    _ => {}
+                }
+                if !consumed {
+                    xml_depth = xml_depth.saturating_add(1);
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                if should_skip_alternate_branch(&mut alternate_content_stack, xml_depth, name) {
+                    continue;
+                }
+                match name {
+                    b"fldSimple" => {
+                        if current_instr.is_some() {
+                            return None;
+                        }
+                        let instr = attr_local(&e, b"instr");
+                        match instr.as_deref().map(FieldKind::from_instruction) {
+                            Some(FieldKind::Page) => {
+                                page_field_positions.push(Some(PageRefPosition {
+                                    physical_page: 1,
+                                    display_page: 1,
+                                    display_format: PageRefDisplayFormat::default(),
+                                    order: 0,
+                                }));
+                            }
+                            _ => return None,
+                        }
+                    }
+                    b"fldChar"
+                        if !fast_non_main_fld_char(
+                            &e,
+                            &mut current_instr,
+                            &mut in_instr,
+                            &mut page_field_positions,
+                        ) =>
+                    {
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) => {
+                if local(e.name().as_ref()) == b"AlternateContent" {
+                    alternate_content_stack.pop();
+                }
+                xml_depth = xml_depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => return None,
+            _ => {}
+        }
+    }
+    if current_instr.is_some() {
+        return None;
+    }
+    Some(PageRefContext {
+        page_field_positions,
+        ..PageRefContext::default()
+    })
+}
+
+fn fast_non_main_fld_char(
+    e: &BytesStart<'_>,
+    current_instr: &mut Option<String>,
+    in_instr: &mut bool,
+    page_field_positions: &mut Vec<Option<PageRefPosition>>,
+) -> bool {
+    match field_char_type(e).as_deref() {
+        Some("begin") => {
+            if current_instr.is_some() {
+                return false;
+            }
+            *current_instr = Some(String::new());
+            *in_instr = true;
+            true
+        }
+        Some("separate") => {
+            *in_instr = false;
+            let Some(instr) = current_instr.as_deref() else {
+                return false;
+            };
+            matches!(FieldKind::from_instruction(instr), FieldKind::Page)
+        }
+        Some("end") => {
+            *in_instr = false;
+            let Some(instr) = current_instr.take() else {
+                return false;
+            };
+            match FieldKind::from_instruction(&instr) {
+                FieldKind::Page => {
+                    page_field_positions.push(Some(PageRefPosition {
+                        physical_page: 1,
+                        display_page: 1,
+                        display_format: PageRefDisplayFormat::default(),
+                        order: 0,
+                    }));
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Fast non-empty check for `<w:t>...</w:t>` on verified well-formed XML: inspects
+/// raw bytes up to the next `<` and jumps in place to `</prefix:t>` via `r.get_mut()`,
+/// avoiding inner `quick-xml` event decoding and `Reader` re-allocation.
+#[inline]
+fn read_well_formed_t_has_content(r: &mut Xml<'_>, well_formed: bool) -> bool {
+    if well_formed {
+        let rest = *r.get_ref();
+        if let Some(lt) = rest.iter().position(|&b| b == b'<') {
+            if rest.get(lt + 1) == Some(&b'/') {
+                if let Some(gt_rel) = rest
+                    .get(lt + 2..)
+                    .and_then(|s| s.iter().position(|&b| b == b'>'))
+                {
+                    let end_name = &rest[lt + 2..lt + 2 + gt_rel];
+                    let trimmed = end_name
+                        .iter()
+                        .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                        .map_or(&[][..], |idx| &end_name[..=idx]);
+                    if local(trimmed) == b"t" {
+                        *r.get_mut() = &rest[lt..];
+                        let _ = r.read_event();
+                        return lt > 0;
+                    }
+                }
+            }
+        }
+    }
+    crate::docx::xml_text::read_text_has_content(r)
+}
+
 pub(crate) fn page_ref_context_with_preflight(
     xml: &str,
     document_bookmarks: &HashMap<String, String>,
@@ -342,7 +580,28 @@ pub(crate) fn page_ref_context_with_preflight(
     legacy_forms: &LegacyFormContext,
     preflight: Option<&crate::docx::xml_text::WmlPreflight>,
 ) -> PageRefContext {
-    let mut r = crate::docx::xml_text::xml_reader(xml, preflight.is_some_and(|pf| pf.well_formed));
+    let block_ranges = preflight.and_then(|pf| {
+        (pf.well_formed && pf.page_ref_spans_valid).then_some(pf.page_ref_blocks.as_slice())
+    });
+    page_ref_context_inner(
+        xml,
+        document_bookmarks,
+        properties,
+        legacy_forms,
+        preflight,
+        block_ranges,
+    )
+}
+
+fn page_ref_context_inner(
+    xml: &str,
+    document_bookmarks: &HashMap<String, String>,
+    properties: FieldDocumentProperties<'_>,
+    legacy_forms: &LegacyFormContext,
+    preflight: Option<&crate::docx::xml_text::WmlPreflight>,
+    block_ranges: Option<&[std::ops::Range<usize>]>,
+) -> PageRefContext {
+    let well_formed = preflight.is_some_and(|pf| pf.well_formed);
     let mut targets = HashMap::new();
     let (initial_page_number_start, initial_page_number_format) =
         single_section_initial_page_numbering_with_preflight(xml, preflight);
@@ -379,23 +638,125 @@ pub(crate) fn page_ref_context_with_preflight(
     let mut paragraph_forced_break_after_targets = Vec::new();
     let mut section_page_number_start = None;
     let mut section_page_number_format = None;
-    let mut xml_depth = 0usize;
-    let mut alternate_content_stack = Vec::new();
-    loop {
-        match r.read_event() {
-            Ok(Event::Start(e)) => {
-                let qname = e.name();
-                let name = local(qname.as_ref());
-                if should_skip_alternate_branch(&mut alternate_content_stack, xml_depth, name) {
-                    skip_subtree(&mut r);
-                    continue;
-                }
-                if matches!(name, b"del" | b"moveFrom" | b"pPrChange" | b"rPr") {
-                    skip_subtree(&mut r);
-                    continue;
-                }
-                if suppresses_page_ref_complex_result_scan(&current) {
+    let mut scan_slice = |slice: &str| {
+        let mut r = crate::docx::xml_text::xml_reader(slice, well_formed);
+        let mut xml_depth = 0usize;
+        let mut alternate_content_stack = Vec::new();
+        loop {
+            match r.read_event() {
+                Ok(Event::Start(e)) => {
+                    let qname = e.name();
+                    let name = local(qname.as_ref());
+                    if should_skip_alternate_branch(&mut alternate_content_stack, xml_depth, name) {
+                        crate::docx::xml_text::skip_well_formed_subtree(&mut r, well_formed, name);
+                        continue;
+                    }
+                    if matches!(name, b"del" | b"moveFrom" | b"pPrChange" | b"rPr") {
+                        crate::docx::xml_text::skip_well_formed_subtree(&mut r, well_formed, name);
+                        continue;
+                    }
+                    if suppresses_page_ref_complex_result_scan(&current) {
+                        match name {
+                            b"fldChar" => apply_page_ref_scan_fld_char(
+                                &e,
+                                current_page_ref_position(&pages, source_order),
+                                current_page_field_position(&pages, source_order),
+                                &mut current,
+                                &mut computed_fields,
+                                &mut PageRefFieldPositions {
+                                    field_positions: &mut field_positions,
+                                    field_orders: &mut field_orders,
+                                    page_field_positions: &mut page_field_positions,
+                                },
+                                &mut PageRefScanProgress {
+                                    source_order: &mut source_order,
+                                    saw_visible_content: &mut saw_visible_content,
+                                    pages: &mut pages,
+                                },
+                            ),
+                            b"instrText" | b"t" => {
+                                skip_subtree(&mut r);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        xml_depth = xml_depth.saturating_add(1);
+                        continue;
+                    }
+                    let mut consumed_element = false;
                     match name {
+                        b"AlternateContent" => {
+                            alternate_content_stack.push(AlternateContentBranchState {
+                                branch_depth: xml_depth + 1,
+                                took_branch: false,
+                            });
+                        }
+                        b"p" => {
+                            if paragraph_depth == 0 {
+                                paragraph_section_break_targets.clear();
+                                paragraph_forced_break_after_targets.clear();
+                            }
+                            paragraph_depth += 1;
+                        }
+                        b"pPr" => {
+                            paragraph_properties_depth += 1;
+                        }
+                        b"pageBreakBefore"
+                            if paragraph_properties_depth > 0 && page_ref_on_off_enabled(&e) =>
+                        {
+                            pages.advance_page_break_before(&mut source_order);
+                        }
+                        b"sectPr" => {
+                            section_properties_depth += 1;
+                            if section_properties_depth == 1 {
+                                section_type_seen = false;
+                                section_continuous_seen = false;
+                                section_is_paragraph_break = paragraph_properties_depth > 0;
+                                section_break_pending = None;
+                                section_page_number_start = None;
+                                section_page_number_format = None;
+                            }
+                        }
+                        b"type" if section_properties_depth > 0 && !section_type_seen => {
+                            section_type_seen = true;
+                            section_break_pending = page_ref_section_break(&e);
+                            section_continuous_seen = page_ref_section_is_continuous(&e);
+                        }
+                        b"pgNumType" if section_properties_depth > 0 => {
+                            if section_page_number_start.is_none() {
+                                section_page_number_start = page_ref_section_page_number_start(&e);
+                            }
+                            if section_page_number_format.is_none() {
+                                section_page_number_format =
+                                    page_ref_section_page_number_format(&e);
+                            }
+                        }
+                        b"fldSimple" => {
+                            let instruction = attr_local(&e, b"instr");
+                            if !record_page_ref_field_position(
+                                instruction.as_deref(),
+                                current_page_ref_position(&pages, source_order),
+                                current_page_field_position(&pages, source_order),
+                                &mut source_order,
+                                &mut field_positions,
+                                &mut field_orders,
+                                &mut page_field_positions,
+                            ) {
+                                if let Some(text) = computed_page_ref_scan_field_result(
+                                    instruction.as_deref(),
+                                    &mut computed_fields,
+                                ) {
+                                    note_page_ref_computed_scan_text(
+                                        &text,
+                                        &mut saw_visible_content,
+                                        &mut pages,
+                                        &mut source_order,
+                                    );
+                                    skip_subtree(&mut r);
+                                    continue;
+                                }
+                            }
+                        }
                         b"fldChar" => apply_page_ref_scan_fld_char(
                             &e,
                             current_page_ref_position(&pages, source_order),
@@ -413,193 +774,165 @@ pub(crate) fn page_ref_context_with_preflight(
                                 pages: &mut pages,
                             },
                         ),
-                        b"instrText" | b"t" => {
-                            skip_subtree(&mut r);
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    xml_depth = xml_depth.saturating_add(1);
-                    continue;
-                }
-                let mut consumed_element = false;
-                match name {
-                    b"AlternateContent" => {
-                        alternate_content_stack.push(AlternateContentBranchState {
-                            branch_depth: xml_depth + 1,
-                            took_branch: false,
-                        });
-                    }
-                    b"p" => {
-                        if paragraph_depth == 0 {
-                            paragraph_section_break_targets.clear();
-                            paragraph_forced_break_after_targets.clear();
-                        }
-                        paragraph_depth += 1;
-                    }
-                    b"pPr" => paragraph_properties_depth += 1,
-                    b"pageBreakBefore"
-                        if paragraph_properties_depth > 0 && page_ref_on_off_enabled(&e) =>
-                    {
-                        pages.advance_page_break_before(&mut source_order);
-                    }
-                    b"sectPr" => {
-                        section_properties_depth += 1;
-                        if section_properties_depth == 1 {
-                            section_type_seen = false;
-                            section_continuous_seen = false;
-                            section_is_paragraph_break = paragraph_properties_depth > 0;
-                            section_break_pending = None;
-                            section_page_number_start = None;
-                            section_page_number_format = None;
-                        }
-                    }
-                    b"type" if section_properties_depth > 0 && !section_type_seen => {
-                        section_type_seen = true;
-                        section_break_pending = page_ref_section_break(&e);
-                        section_continuous_seen = page_ref_section_is_continuous(&e);
-                    }
-                    b"pgNumType" if section_properties_depth > 0 => {
-                        if section_page_number_start.is_none() {
-                            section_page_number_start = page_ref_section_page_number_start(&e);
-                        }
-                        if section_page_number_format.is_none() {
-                            section_page_number_format = page_ref_section_page_number_format(&e);
-                        }
-                    }
-                    b"fldSimple" => {
-                        let instruction = attr_local(&e, b"instr");
-                        if !record_page_ref_field_position(
-                            instruction.as_deref(),
-                            current_page_ref_position(&pages, source_order),
-                            current_page_field_position(&pages, source_order),
-                            &mut source_order,
-                            &mut field_positions,
-                            &mut field_orders,
-                            &mut page_field_positions,
-                        ) {
-                            if let Some(text) = computed_page_ref_scan_field_result(
-                                instruction.as_deref(),
-                                &mut computed_fields,
-                            ) {
-                                note_page_ref_computed_scan_text(
-                                    &text,
-                                    &mut saw_visible_content,
-                                    &mut pages,
-                                    &mut source_order,
-                                );
-                                skip_subtree(&mut r);
-                                continue;
-                            }
-                        }
-                    }
-                    b"fldChar" => apply_page_ref_scan_fld_char(
-                        &e,
-                        current_page_ref_position(&pages, source_order),
-                        current_page_field_position(&pages, source_order),
-                        &mut current,
-                        &mut computed_fields,
-                        &mut PageRefFieldPositions {
-                            field_positions: &mut field_positions,
-                            field_orders: &mut field_orders,
-                            page_field_positions: &mut page_field_positions,
-                        },
-                        &mut PageRefScanProgress {
-                            source_order: &mut source_order,
-                            saw_visible_content: &mut saw_visible_content,
-                            pages: &mut pages,
-                        },
-                    ),
-                    b"instrText" => {
-                        consumed_element = true;
-                        if let Some(field) = current.as_mut() {
-                            if field.phase == FieldPhase::Instruction {
-                                read_text_into(&mut r, &mut field.instruction);
+                        b"instrText" => {
+                            consumed_element = true;
+                            if let Some(field) = current.as_mut() {
+                                if field.phase == FieldPhase::Instruction {
+                                    read_text_into(&mut r, &mut field.instruction);
+                                } else {
+                                    skip_subtree(&mut r);
+                                }
                             } else {
                                 skip_subtree(&mut r);
                             }
-                        } else {
-                            skip_subtree(&mut r);
                         }
-                    }
-                    b"bookmarkStart" => record_page_ref_bookmark_start(
-                        &e,
-                        &pages,
-                        saw_visible_content,
-                        paragraph_section_break_pending.is_some(),
-                        &mut source_order,
-                        &mut PageRefTargetSink {
-                            targets: &mut targets,
-                            rendered_targets: &mut rendered_targets,
-                            target_positions: &mut target_positions,
-                            unsupported_section_format_targets:
-                                &mut unsupported_section_format_targets,
-                            paragraph_section_break_targets: &mut paragraph_section_break_targets,
-                            paragraph_forced_break_after_targets:
-                                &mut paragraph_forced_break_after_targets,
-                        },
-                    ),
-                    b"t" => {
-                        let visible_text = crate::docx::xml_text::read_text_has_content(&mut r);
-                        consumed_element = true;
-                        saw_visible_content |= visible_text;
-                        if visible_text {
+                        b"bookmarkStart" => record_page_ref_bookmark_start(
+                            &e,
+                            &pages,
+                            saw_visible_content,
+                            paragraph_section_break_pending.is_some(),
+                            &mut source_order,
+                            &mut PageRefTargetSink {
+                                targets: &mut targets,
+                                rendered_targets: &mut rendered_targets,
+                                target_positions: &mut target_positions,
+                                unsupported_section_format_targets:
+                                    &mut unsupported_section_format_targets,
+                                paragraph_section_break_targets:
+                                    &mut paragraph_section_break_targets,
+                                paragraph_forced_break_after_targets:
+                                    &mut paragraph_forced_break_after_targets,
+                            },
+                        ),
+                        b"t" => {
+                            let visible_text = read_well_formed_t_has_content(&mut r, well_formed);
+                            consumed_element = true;
+                            saw_visible_content |= visible_text;
+                            if visible_text {
+                                pages.note_visible_content();
+                                source_order += 1;
+                            }
+                        }
+                        b"br" if is_page_break_type(&e) => {
+                            record_page_ref_forced_break_after_targets(
+                                source_order,
+                                &paragraph_forced_break_after_targets,
+                                &mut target_forced_break_after_orders,
+                            );
+                            pages.advance_explicit_break(
+                                saw_visible_content,
+                                saw_rendered_page_break,
+                                &mut source_order,
+                            );
+                        }
+                        b"lastRenderedPageBreak" => {
+                            saw_rendered_page_break = true;
+                            pages.advance_last_rendered_page_break(&mut source_order);
+                        }
+                        b"sym" if is_supported_run_symbol(&e) => {
+                            saw_visible_content = true;
                             pages.note_visible_content();
                             source_order += 1;
                         }
+                        _ if is_visible_reference_mark(name) => {
+                            saw_visible_content = true;
+                            pages.note_visible_content();
+                            source_order += 1;
+                        }
+                        b"tab" | b"cr" | b"noBreakHyphen" | b"softHyphen" | b"drawing"
+                        | b"pict" | b"object" => {
+                            saw_visible_content = true;
+                            pages.note_visible_content();
+                            source_order += 1;
+                        }
+                        b"br" => {
+                            saw_visible_content = true;
+                            pages.note_visible_content();
+                            source_order += 1;
+                        }
+                        _ => {}
                     }
-                    b"br" if is_page_break_type(&e) => {
-                        record_page_ref_forced_break_after_targets(
-                            source_order,
-                            &paragraph_forced_break_after_targets,
-                            &mut target_forced_break_after_orders,
-                        );
-                        pages.advance_explicit_break(
-                            saw_visible_content,
-                            saw_rendered_page_break,
-                            &mut source_order,
-                        );
+                    if !consumed_element {
+                        xml_depth = xml_depth.saturating_add(1);
                     }
-                    b"lastRenderedPageBreak" => {
-                        saw_rendered_page_break = true;
-                        pages.advance_last_rendered_page_break(&mut source_order);
-                    }
-                    b"sym" if is_supported_run_symbol(&e) => {
-                        saw_visible_content = true;
-                        pages.note_visible_content();
-                        source_order += 1;
-                    }
-                    _ if is_visible_reference_mark(name) => {
-                        saw_visible_content = true;
-                        pages.note_visible_content();
-                        source_order += 1;
-                    }
-                    b"tab" | b"cr" | b"noBreakHyphen" | b"softHyphen" | b"drawing" | b"pict"
-                    | b"object" => {
-                        saw_visible_content = true;
-                        pages.note_visible_content();
-                        source_order += 1;
-                    }
-                    b"br" => {
-                        saw_visible_content = true;
-                        pages.note_visible_content();
-                        source_order += 1;
-                    }
-                    _ => {}
                 }
-                if !consumed_element {
-                    xml_depth = xml_depth.saturating_add(1);
-                }
-            }
-            Ok(Event::Empty(e)) => {
-                let qname = e.name();
-                let name = local(qname.as_ref());
-                if should_skip_alternate_branch(&mut alternate_content_stack, xml_depth, name) {
-                    continue;
-                }
-                if suppresses_page_ref_complex_result_scan(&current) {
-                    if name == b"fldChar" {
-                        apply_page_ref_scan_fld_char(
+                Ok(Event::Empty(e)) => {
+                    let qname = e.name();
+                    let name = local(qname.as_ref());
+                    if should_skip_alternate_branch(&mut alternate_content_stack, xml_depth, name) {
+                        continue;
+                    }
+                    if suppresses_page_ref_complex_result_scan(&current) {
+                        if name == b"fldChar" {
+                            apply_page_ref_scan_fld_char(
+                                &e,
+                                current_page_ref_position(&pages, source_order),
+                                current_page_field_position(&pages, source_order),
+                                &mut current,
+                                &mut computed_fields,
+                                &mut PageRefFieldPositions {
+                                    field_positions: &mut field_positions,
+                                    field_orders: &mut field_orders,
+                                    page_field_positions: &mut page_field_positions,
+                                },
+                                &mut PageRefScanProgress {
+                                    source_order: &mut source_order,
+                                    saw_visible_content: &mut saw_visible_content,
+                                    pages: &mut pages,
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    match name {
+                        b"pageBreakBefore"
+                            if paragraph_properties_depth > 0 && page_ref_on_off_enabled(&e) =>
+                        {
+                            pages.advance_page_break_before(&mut source_order);
+                        }
+                        b"sectPr" if paragraph_properties_depth > 0 => {
+                            paragraph_section_break_pending =
+                                Some((PageRefSectionBreak::Next, None, None));
+                        }
+                        b"type" if section_properties_depth > 0 && !section_type_seen => {
+                            section_type_seen = true;
+                            section_break_pending = page_ref_section_break(&e);
+                            section_continuous_seen = page_ref_section_is_continuous(&e);
+                        }
+                        b"pgNumType" if section_properties_depth > 0 => {
+                            if section_page_number_start.is_none() {
+                                section_page_number_start = page_ref_section_page_number_start(&e);
+                            }
+                            if section_page_number_format.is_none() {
+                                section_page_number_format =
+                                    page_ref_section_page_number_format(&e);
+                            }
+                        }
+                        b"fldSimple" => {
+                            let instruction = attr_local(&e, b"instr");
+                            if !record_page_ref_field_position(
+                                instruction.as_deref(),
+                                current_page_ref_position(&pages, source_order),
+                                current_page_field_position(&pages, source_order),
+                                &mut source_order,
+                                &mut field_positions,
+                                &mut field_orders,
+                                &mut page_field_positions,
+                            ) {
+                                if let Some(text) = computed_page_ref_scan_field_result(
+                                    instruction.as_deref(),
+                                    &mut computed_fields,
+                                ) {
+                                    note_page_ref_computed_scan_text(
+                                        &text,
+                                        &mut saw_visible_content,
+                                        &mut pages,
+                                        &mut source_order,
+                                    );
+                                }
+                            }
+                        }
+                        b"fldChar" => apply_page_ref_scan_fld_char(
                             &e,
                             current_page_ref_position(&pages, source_order),
                             current_page_field_position(&pages, source_order),
@@ -615,215 +948,178 @@ pub(crate) fn page_ref_context_with_preflight(
                                 saw_visible_content: &mut saw_visible_content,
                                 pages: &mut pages,
                             },
-                        );
-                    }
-                    continue;
-                }
-                match name {
-                    b"pageBreakBefore"
-                        if paragraph_properties_depth > 0 && page_ref_on_off_enabled(&e) =>
-                    {
-                        pages.advance_page_break_before(&mut source_order);
-                    }
-                    b"sectPr" if paragraph_properties_depth > 0 => {
-                        paragraph_section_break_pending =
-                            Some((PageRefSectionBreak::Next, None, None));
-                    }
-                    b"type" if section_properties_depth > 0 && !section_type_seen => {
-                        section_type_seen = true;
-                        section_break_pending = page_ref_section_break(&e);
-                        section_continuous_seen = page_ref_section_is_continuous(&e);
-                    }
-                    b"pgNumType" if section_properties_depth > 0 => {
-                        if section_page_number_start.is_none() {
-                            section_page_number_start = page_ref_section_page_number_start(&e);
-                        }
-                        if section_page_number_format.is_none() {
-                            section_page_number_format = page_ref_section_page_number_format(&e);
-                        }
-                    }
-                    b"fldSimple" => {
-                        let instruction = attr_local(&e, b"instr");
-                        if !record_page_ref_field_position(
-                            instruction.as_deref(),
-                            current_page_ref_position(&pages, source_order),
-                            current_page_field_position(&pages, source_order),
-                            &mut source_order,
-                            &mut field_positions,
-                            &mut field_orders,
-                            &mut page_field_positions,
-                        ) {
-                            if let Some(text) = computed_page_ref_scan_field_result(
-                                instruction.as_deref(),
-                                &mut computed_fields,
-                            ) {
-                                note_page_ref_computed_scan_text(
-                                    &text,
-                                    &mut saw_visible_content,
-                                    &mut pages,
-                                    &mut source_order,
-                                );
-                            }
-                        }
-                    }
-                    b"fldChar" => apply_page_ref_scan_fld_char(
-                        &e,
-                        current_page_ref_position(&pages, source_order),
-                        current_page_field_position(&pages, source_order),
-                        &mut current,
-                        &mut computed_fields,
-                        &mut PageRefFieldPositions {
-                            field_positions: &mut field_positions,
-                            field_orders: &mut field_orders,
-                            page_field_positions: &mut page_field_positions,
-                        },
-                        &mut PageRefScanProgress {
-                            source_order: &mut source_order,
-                            saw_visible_content: &mut saw_visible_content,
-                            pages: &mut pages,
-                        },
-                    ),
-                    b"bookmarkStart" => record_page_ref_bookmark_start(
-                        &e,
-                        &pages,
-                        saw_visible_content,
-                        paragraph_section_break_pending.is_some(),
-                        &mut source_order,
-                        &mut PageRefTargetSink {
-                            targets: &mut targets,
-                            rendered_targets: &mut rendered_targets,
-                            target_positions: &mut target_positions,
-                            unsupported_section_format_targets:
-                                &mut unsupported_section_format_targets,
-                            paragraph_section_break_targets: &mut paragraph_section_break_targets,
-                            paragraph_forced_break_after_targets:
-                                &mut paragraph_forced_break_after_targets,
-                        },
-                    ),
-                    b"br" if is_page_break_type(&e) => {
-                        record_page_ref_forced_break_after_targets(
-                            source_order,
-                            &paragraph_forced_break_after_targets,
-                            &mut target_forced_break_after_orders,
-                        );
-                        pages.advance_explicit_break(
+                        ),
+                        b"bookmarkStart" => record_page_ref_bookmark_start(
+                            &e,
+                            &pages,
                             saw_visible_content,
-                            saw_rendered_page_break,
+                            paragraph_section_break_pending.is_some(),
                             &mut source_order,
-                        );
-                    }
-                    b"lastRenderedPageBreak" => {
-                        saw_rendered_page_break = true;
-                        pages.advance_last_rendered_page_break(&mut source_order);
-                    }
-                    b"sym" if is_supported_run_symbol(&e) => {
-                        saw_visible_content = true;
-                        pages.note_visible_content();
-                        source_order += 1;
-                    }
-                    _ if is_visible_reference_mark(name) => {
-                        saw_visible_content = true;
-                        pages.note_visible_content();
-                        source_order += 1;
-                    }
-                    b"tab" | b"br" | b"cr" | b"noBreakHyphen" | b"softHyphen" | b"drawing"
-                    | b"pict" | b"object" => {
-                        saw_visible_content = true;
-                        pages.note_visible_content();
-                        source_order += 1;
-                    }
-                    _ => {}
-                }
-            }
-            Ok(Event::End(e)) => {
-                let qname = e.name();
-                let name = local(qname.as_ref());
-                if suppresses_page_ref_complex_result_scan(&current) {
-                    xml_depth = xml_depth.saturating_sub(1);
-                    continue;
-                }
-                match name {
-                    b"AlternateContent" => {
-                        alternate_content_stack.pop();
-                    }
-                    b"sectPr" => {
-                        if section_properties_depth == 1 && section_is_paragraph_break {
-                            let section_break = if section_type_seen {
-                                section_break_pending
-                            } else {
-                                Some(PageRefSectionBreak::Next)
-                            };
-                            if let Some(section_break) = section_break {
-                                paragraph_section_break_pending = Some((
-                                    section_break,
-                                    section_page_number_start,
-                                    section_page_number_format,
-                                ));
-                            } else if section_continuous_seen
-                                && (section_page_number_start.is_some()
-                                    || section_page_number_format.is_some())
-                            {
-                                paragraph_continuous_restart_pending =
-                                    Some((section_page_number_start, section_page_number_format));
-                            }
+                            &mut PageRefTargetSink {
+                                targets: &mut targets,
+                                rendered_targets: &mut rendered_targets,
+                                target_positions: &mut target_positions,
+                                unsupported_section_format_targets:
+                                    &mut unsupported_section_format_targets,
+                                paragraph_section_break_targets:
+                                    &mut paragraph_section_break_targets,
+                                paragraph_forced_break_after_targets:
+                                    &mut paragraph_forced_break_after_targets,
+                            },
+                        ),
+                        b"br" if is_page_break_type(&e) => {
+                            record_page_ref_forced_break_after_targets(
+                                source_order,
+                                &paragraph_forced_break_after_targets,
+                                &mut target_forced_break_after_orders,
+                            );
+                            pages.advance_explicit_break(
+                                saw_visible_content,
+                                saw_rendered_page_break,
+                                &mut source_order,
+                            );
                         }
-                        section_properties_depth = section_properties_depth.saturating_sub(1);
-                        if section_properties_depth == 0 {
-                            section_type_seen = false;
-                            section_continuous_seen = false;
-                            section_is_paragraph_break = false;
-                            section_break_pending = None;
-                            section_page_number_start = None;
-                            section_page_number_format = None;
+                        b"lastRenderedPageBreak" => {
+                            saw_rendered_page_break = true;
+                            pages.advance_last_rendered_page_break(&mut source_order);
                         }
+                        b"sym" if is_supported_run_symbol(&e) => {
+                            saw_visible_content = true;
+                            pages.note_visible_content();
+                            source_order += 1;
+                        }
+                        _ if is_visible_reference_mark(name) => {
+                            saw_visible_content = true;
+                            pages.note_visible_content();
+                            source_order += 1;
+                        }
+                        b"tab" | b"br" | b"cr" | b"noBreakHyphen" | b"softHyphen" | b"drawing"
+                        | b"pict" | b"object" => {
+                            saw_visible_content = true;
+                            pages.note_visible_content();
+                            source_order += 1;
+                        }
+                        _ => {}
                     }
-                    b"p" => {
-                        if paragraph_depth == 1 {
-                            if let Some((section_break, page_number_start, page_number_format)) =
-                                paragraph_section_break_pending.take()
-                            {
-                                let break_order = source_order;
-                                pages.advance_section_break(
-                                    section_break,
-                                    saw_visible_content,
-                                    saw_rendered_page_break,
-                                    page_number_start,
-                                    page_number_format,
-                                    &mut source_order,
-                                );
-                                for name in paragraph_section_break_targets.drain(..) {
-                                    target_forced_break_after_orders
-                                        .entry(name)
-                                        .or_insert(break_order);
+                }
+                Ok(Event::End(e)) => {
+                    let qname = e.name();
+                    let name = local(qname.as_ref());
+                    if suppresses_page_ref_complex_result_scan(&current) {
+                        xml_depth = xml_depth.saturating_sub(1);
+                        continue;
+                    }
+                    match name {
+                        b"AlternateContent" => {
+                            alternate_content_stack.pop();
+                        }
+                        b"sectPr" => {
+                            if section_properties_depth == 1 && section_is_paragraph_break {
+                                let section_break = if section_type_seen {
+                                    section_break_pending
+                                } else {
+                                    Some(PageRefSectionBreak::Next)
+                                };
+                                if let Some(section_break) = section_break {
+                                    paragraph_section_break_pending = Some((
+                                        section_break,
+                                        section_page_number_start,
+                                        section_page_number_format,
+                                    ));
+                                } else if section_continuous_seen
+                                    && (section_page_number_start.is_some()
+                                        || section_page_number_format.is_some())
+                                {
+                                    paragraph_continuous_restart_pending = Some((
+                                        section_page_number_start,
+                                        section_page_number_format,
+                                    ));
                                 }
-                            } else if let Some((page_number_start, page_number_format)) =
-                                paragraph_continuous_restart_pending.take()
-                            {
-                                pages.apply_continuous_section_break(
-                                    saw_visible_content,
-                                    saw_rendered_page_break,
-                                    page_number_start,
-                                    page_number_format,
-                                    &mut source_order,
-                                );
+                            }
+                            section_properties_depth = section_properties_depth.saturating_sub(1);
+                            if section_properties_depth == 0 {
+                                section_type_seen = false;
+                                section_continuous_seen = false;
+                                section_is_paragraph_break = false;
+                                section_break_pending = None;
+                                section_page_number_start = None;
+                                section_page_number_format = None;
                             }
                         }
-                        paragraph_depth = paragraph_depth.saturating_sub(1);
-                        if paragraph_depth == 0 {
-                            paragraph_section_break_targets.clear();
-                            paragraph_forced_break_after_targets.clear();
+                        b"p" => {
+                            if paragraph_depth == 1 {
+                                if let Some((
+                                    section_break,
+                                    page_number_start,
+                                    page_number_format,
+                                )) = paragraph_section_break_pending.take()
+                                {
+                                    let break_order = source_order;
+                                    pages.advance_section_break(
+                                        section_break,
+                                        saw_visible_content,
+                                        saw_rendered_page_break,
+                                        page_number_start,
+                                        page_number_format,
+                                        &mut source_order,
+                                    );
+                                    for name in paragraph_section_break_targets.drain(..) {
+                                        target_forced_break_after_orders
+                                            .entry(name)
+                                            .or_insert(break_order);
+                                    }
+                                } else if let Some((page_number_start, page_number_format)) =
+                                    paragraph_continuous_restart_pending.take()
+                                {
+                                    pages.apply_continuous_section_break(
+                                        saw_visible_content,
+                                        saw_rendered_page_break,
+                                        page_number_start,
+                                        page_number_format,
+                                        &mut source_order,
+                                    );
+                                }
+                            }
+                            paragraph_depth = paragraph_depth.saturating_sub(1);
+                            if paragraph_depth == 0 {
+                                paragraph_section_break_targets.clear();
+                                paragraph_forced_break_after_targets.clear();
+                            }
                         }
+                        b"pPr" => {
+                            paragraph_properties_depth =
+                                paragraph_properties_depth.saturating_sub(1);
+                        }
+                        _ => {}
                     }
-                    b"pPr" => {
-                        paragraph_properties_depth = paragraph_properties_depth.saturating_sub(1);
-                    }
-                    _ => {}
+                    xml_depth = xml_depth.saturating_sub(1);
                 }
-                xml_depth = xml_depth.saturating_sub(1);
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
             }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
         }
+    };
+    if let Some(ranges) = block_ranges {
+        let mut all_valid = true;
+        for range in ranges {
+            let Some(slice) = xml.get(range.clone()) else {
+                all_valid = false;
+                break;
+            };
+            scan_slice(slice);
+        }
+        if !all_valid {
+            return page_ref_context_inner(
+                xml,
+                document_bookmarks,
+                properties,
+                legacy_forms,
+                preflight,
+                None,
+            );
+        }
+    } else {
+        scan_slice(xml);
     }
     let rendered_target_positions = rendered_targets.clone();
     if saw_rendered_page_break {
@@ -1284,16 +1580,43 @@ fn computed_page_ref_scan_field_result(
     let instruction = normalize_instruction(instruction?);
     let kind = field_kind(&instruction);
     match &kind {
-        FieldKind::Page | FieldKind::PageRef => return None,
-        FieldKind::Ref => {
-            return computed_page_ref_scan_ref_result(&instruction, state);
-        }
-        FieldKind::Dynamic(kind) if kind == "SET" => {
-            return computed_set_result(&instruction, &mut state.field_bookmarks);
-        }
-        FieldKind::Dynamic(kind) if kind == "ASK" => {
-            return computed_ask_result(&instruction, &mut state.field_bookmarks);
-        }
+        FieldKind::Page
+        | FieldKind::PageRef
+        | FieldKind::Toc
+        | FieldKind::NoteRef
+        | FieldKind::Hyperlink
+        | FieldKind::Filename
+        | FieldKind::MergeField
+        | FieldKind::InsertedContent(_)
+        | FieldKind::MailMerge(_)
+        | FieldKind::Compatibility(_)
+        | FieldKind::Barcode(_) => None,
+        FieldKind::Ref => computed_page_ref_scan_ref_result(&instruction, state),
+        FieldKind::TocEntry => computed_toc_entry_result(&instruction),
+        FieldKind::Sequence => computed_sequence_result(&instruction, &mut state.sequence_counters),
+        FieldKind::Dynamic(dyn_kind) => match dyn_kind.as_str() {
+            "SET" => computed_set_result(&instruction, &mut state.field_bookmarks),
+            "ASK" => computed_ask_result(&instruction, &mut state.field_bookmarks),
+            "=" => computed_formula_result_with_bookmark_context(
+                &instruction,
+                state.document_bookmarks,
+                &state.field_bookmarks,
+            ),
+            "IF" | "COMPARE" => computed_if_compare_result_with_bookmark_context(
+                &instruction,
+                state.document_bookmarks,
+                &state.field_bookmarks,
+            ),
+            "NEXTIF" | "SKIPIF" => computed_merge_control_result_with_bookmark_context(
+                &instruction,
+                state.document_bookmarks,
+                &state.field_bookmarks,
+            ),
+            "QUOTE" | "FILLIN" | "NEXT" => {
+                computed_dynamic_result_with_bookmarks(&instruction, &state.field_bookmarks)
+            }
+            _ => None,
+        },
         FieldKind::FormField(_) => {
             let result = computed_legacy_form_result(
                 &instruction,
@@ -1302,55 +1625,42 @@ fn computed_page_ref_scan_field_result(
                 state.form_field_index,
             );
             state.form_field_index += 1;
-            return result;
+            result
         }
-        _ => {}
-    }
-    if matches!(kind, FieldKind::Unknown(_)) {
-        if let Some(text) = computed_page_ref_scan_direct_bookmark_ref_result(&instruction, state) {
-            return Some(text);
+        FieldKind::Numbering(num_kind) => match num_kind.as_str() {
+            "AUTONUM" | "AUTONUMLGL" | "AUTONUMOUT" | "BIDIOUTLINE" => {
+                computed_numbering_result(&instruction, &mut state.autonum_counter)
+            }
+            "LISTNUM" => computed_listnum_result(&instruction, &mut state.listnum_counter),
+            _ => None,
+        },
+        FieldKind::Display(_) => computed_display_result(&instruction),
+        FieldKind::Action(_) => computed_action_result(&instruction),
+        FieldKind::DocumentStructure(doc_kind) if doc_kind == "REVNUM" => {
+            computed_revision_number_result(&instruction, state.properties.core)
+        }
+        FieldKind::DocumentStructure(_) => None,
+        FieldKind::DocumentInfo(_) => computed_document_info_result(
+            &instruction,
+            state.properties.core,
+            state.properties.custom,
+            state.properties.variables,
+            state.properties.extended,
+            state.properties.file_size_bytes,
+        ),
+        FieldKind::ReferenceIndex(_) => computed_reference_index_result(&instruction),
+        FieldKind::Unknown(token) => {
+            if token.starts_with('=') {
+                computed_formula_result_with_bookmark_context(
+                    &instruction,
+                    state.document_bookmarks,
+                    &state.field_bookmarks,
+                )
+            } else {
+                computed_page_ref_scan_direct_bookmark_ref_result(&instruction, state)
+            }
         }
     }
-    computed_numbering_result(&instruction, &mut state.autonum_counter)
-        .or_else(|| computed_listnum_result(&instruction, &mut state.listnum_counter))
-        .or_else(|| computed_sequence_result(&instruction, &mut state.sequence_counters))
-        .or_else(|| computed_dynamic_result_with_bookmarks(&instruction, &state.field_bookmarks))
-        .or_else(|| {
-            computed_formula_result_with_bookmark_context(
-                &instruction,
-                state.document_bookmarks,
-                &state.field_bookmarks,
-            )
-        })
-        .or_else(|| {
-            computed_if_compare_result_with_bookmark_context(
-                &instruction,
-                state.document_bookmarks,
-                &state.field_bookmarks,
-            )
-        })
-        .or_else(|| {
-            computed_merge_control_result_with_bookmark_context(
-                &instruction,
-                state.document_bookmarks,
-                &state.field_bookmarks,
-            )
-        })
-        .or_else(|| computed_display_result(&instruction))
-        .or_else(|| computed_action_result(&instruction))
-        .or_else(|| computed_revision_number_result(&instruction, state.properties.core))
-        .or_else(|| {
-            computed_document_info_result(
-                &instruction,
-                state.properties.core,
-                state.properties.custom,
-                state.properties.variables,
-                state.properties.extended,
-                state.properties.file_size_bytes,
-            )
-        })
-        .or_else(|| computed_reference_index_result(&instruction))
-        .or_else(|| computed_toc_entry_result(&instruction))
 }
 
 fn computed_page_ref_scan_ref_result(

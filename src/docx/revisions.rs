@@ -23,10 +23,6 @@ use super::{attr_local_trimmed, field_char_type, local};
 
 type Xml<'a> = Reader<&'a [u8]>;
 
-pub(crate) fn parse(xml: &str, ctx: &FieldResolutionContext<'_>) -> Vec<Revision> {
-    parse_with_well_formed(xml, ctx, false)
-}
-
 pub(crate) fn parse_with_well_formed(
     xml: &str,
     ctx: &FieldResolutionContext<'_>,

@@ -68,7 +68,7 @@ pub(crate) use self::document_info::{
 };
 #[cfg(test)]
 use self::formula::computed_formula_result;
-use self::formula::computed_formula_result_with_bookmarks;
+pub(crate) use self::formula::computed_formula_result_with_bookmarks;
 pub(crate) use self::formula::{
     supports_context_free_formula_field_syntax, supports_formula_field_syntax,
 };
@@ -93,7 +93,7 @@ use self::page_ref::{
 use self::page_ref::{cardinal_page_number_text, ordinal_page_number_text, page_ref_instruction};
 #[allow(unused_imports)]
 pub(crate) use self::page_ref::{
-    computed_page_ref_result, computed_page_result, page_ref_context,
+    computed_page_ref_result, computed_page_result, page_ref_context, page_ref_context_for_part,
     page_ref_context_with_preflight, page_ref_context_with_properties, supports_page_field_syntax,
     PageRefContext, PageRefPosition,
 };
@@ -133,7 +133,7 @@ use self::table_formula::{table_formula_context, table_formula_context_within};
 use self::toc::toc_entries;
 pub(crate) use self::toc::{
     computed_toc_entry_result, computed_toc_result, supports_toc_entry_field_syntax,
-    toc_entries_with_properties, toc_entries_with_properties_and_well_formed, TocEntry,
+    toc_entries_with_properties, toc_entries_with_properties_and_preflight, TocEntry,
     TocResolutionSources,
 };
 #[cfg(test)]
@@ -433,11 +433,11 @@ fn parse_fields_in_slice(
                 let qname = e.name();
                 let name = local(qname.as_ref());
                 if should_skip_alternate_branch(&mut alternate_content_stack, xml_depth, name) {
-                    skip_subtree(&mut r);
+                    super::xml_text::skip_well_formed_subtree(&mut r, well_formed, name);
                     continue;
                 }
                 if matches!(name, b"del" | b"moveFrom" | b"pPrChange" | b"rPr") {
-                    skip_subtree(&mut r);
+                    super::xml_text::skip_well_formed_subtree(&mut r, well_formed, name);
                     continue;
                 }
                 if name == b"r" {

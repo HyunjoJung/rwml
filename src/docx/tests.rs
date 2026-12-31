@@ -729,3 +729,553 @@ fn skip_image_bytes_never_skips_main_document_or_xml_targeted_by_rel_image() {
     assert_eq!(doc.text(), "Hello");
     assert!(doc.to_markdown().contains("# Hello"));
 }
+
+fn minimal_docx_with_parts(parts: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::Write;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let opt = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("[Content_Types].xml", opt).unwrap();
+        zw.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+</Types>"#,
+        )
+        .unwrap();
+        zw.start_file("_rels/.rels", opt).unwrap();
+        zw.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#,
+        )
+        .unwrap();
+        for (name, body) in parts {
+            zw.start_file(*name, opt).unwrap();
+            zw.write_all(body.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+#[test]
+fn adversarial_rpr_comments_cdata_nested_change_quoted_gt_and_unclosed() {
+    // 1. Comment containing fake `</w:rPr>`, CDATA containing fake `</w:rPr>`,
+    //    nested `<w:rPrChange><w:rPr>...</w:rPr></w:rPrChange>`, and attribute
+    //    value containing `/>` and `>` inside quotes.
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r>
+        <w:rPr><!-- </w:rPr> --><w:b/></w:rPr>
+        <w:t>CommentBold</w:t>
+      </w:r>
+      <w:r>
+        <w:rPr><![CDATA[</w:rPr>]]><w:i/></w:rPr>
+        <w:t>CdataItalic</w:t>
+      </w:r>
+      <w:r>
+        <w:rPr>
+          <w:b/>
+          <w:rPrChange w:id="1" w:author="A">
+            <w:rPr><w:i/><w:strike/></w:rPr>
+          </w:rPrChange>
+          <w:u w:val="single"/>
+        </w:rPr>
+        <w:t>NestedChange</w:t>
+      </w:r>
+      <w:r>
+        <w:rPr><w:rFonts w:ascii="a/>b>c"/><w:b/></w:rPr>
+        <w:t>QuotedGt</w:t>
+      </w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let bytes = minimal_docx_with_document_xml(doc_xml);
+    let doc = crate::Document::open(&bytes).expect("well-formed adversarial rPr");
+    assert!(doc.content_warnings().is_empty());
+    let crate::Block::Paragraph(p) = &doc.model().blocks[0] else {
+        panic!("expected paragraph");
+    };
+    assert_eq!(p.runs.len(), 4);
+    assert_eq!(p.runs[0].text, "CommentBold");
+    assert!(p.runs[0].props.bold);
+    assert_eq!(p.runs[1].text, "CdataItalic");
+    assert!(p.runs[1].props.italic);
+    assert_eq!(p.runs[2].text, "NestedChange");
+    assert!(p.runs[2].props.bold);
+    assert!(p.runs[2].props.underline);
+    assert!(
+        !p.runs[2].props.italic && !p.runs[2].props.strike,
+        "rPrChange inner formatting must not leak into current run"
+    );
+    assert_eq!(p.runs[3].text, "QuotedGt");
+    assert!(p.runs[3].props.bold);
+    assert_eq!(p.runs[3].props.font.as_deref(), Some("a/>b>c"));
+
+    // 2. Unclosed `<w:rPr>` (truncated XML): must emit TruncatedPart warning and never panic.
+    let truncated_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:rPr><w:b/>"#;
+    let trunc_bytes = minimal_docx_with_document_xml(truncated_xml);
+    let trunc_doc = crate::Document::open(&trunc_bytes).expect("truncated docx opens leniently");
+    assert!(
+        trunc_doc
+            .content_warnings()
+            .iter()
+            .any(|w| matches!(w, crate::ContentWarning::TruncatedPart { .. })),
+        "expected TruncatedPart warning, got {:?}",
+        trunc_doc.content_warnings()
+    );
+}
+
+#[test]
+fn max_text_bytes_whitespace_bomb_boundary() {
+    // Raw text exceeds `max_text_bytes` due to spaces, but non-whitespace is within limit vs over limit.
+    let spaces = " ".repeat(200);
+    let ok_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t xml:space="preserve">{spaces}abcde</w:t></w:r></w:p></w:body>
+</w:document>"#
+    );
+    let ok_bytes = minimal_docx_with_document_xml(&ok_xml);
+    let limits = crate::DocumentLimits::default().with_max_text_bytes(16);
+    let doc = crate::Document::open_with_limits(&ok_bytes, &limits)
+        .expect("whitespace-padded text whose finalized length fits should succeed");
+    assert_eq!(doc.text(), "abcde");
+    assert_eq!(
+        crate::OpenOptions::new()
+            .with_limits(limits.clone())
+            .extract_text(&ok_bytes)
+            .expect("extract_text matches open"),
+        "abcde"
+    );
+
+    let over_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t xml:space="preserve">{spaces}0123456789abcdefX</w:t></w:r></w:p></w:body>
+</w:document>"#
+    );
+    let over_bytes = minimal_docx_with_document_xml(&over_xml);
+    assert!(crate::Document::open_with_limits(&over_bytes, &limits).is_err());
+    assert!(crate::OpenOptions::new()
+        .with_limits(limits)
+        .extract_text(&over_bytes)
+        .is_err());
+}
+
+#[test]
+fn note_ref_inline_fusion_and_ppr_tabs_fallback_preserve_anchors_and_conversion() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Clean alpha</w:t></w:r>
+      <w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteReference w:id="1"/></w:r>
+      <w:r><w:t> tail</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>
+      <w:r><w:t>Tabbed beta</w:t></w:r>
+      <w:r><w:footnoteReference w:id="2"/></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let footnotes_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>
+  <w:footnote w:id="1"><w:p><w:r><w:t>First note</w:t></w:r></w:p></w:footnote>
+  <w:footnote w:id="2"><w:p><w:r><w:t>Second note</w:t></w:r></w:p></w:footnote>
+</w:footnotes>"#;
+    let bytes = minimal_docx_with_parts(&[
+        ("word/document.xml", doc_xml),
+        ("word/footnotes.xml", footnotes_xml),
+    ]);
+    let doc = crate::Document::open(&bytes).expect("open doc with footnotes");
+    let notes = doc.notes();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0].id, "1");
+    assert_eq!(
+        notes[0].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("Clean alpha tail")
+    );
+    assert_eq!(notes[1].id, "2");
+    // Paragraph 2 has `<w:pPr><w:tabs><w:tab/>` so inline fusion must fall back
+    // to the legacy block scanner, preserving the exact leading `\t` anchor text.
+    assert_eq!(
+        notes[1].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("\tTabbed beta")
+    );
+    assert_eq!(crate::extract_text(&bytes).unwrap(), doc.text());
+}
+
+#[test]
+fn toc_unstyled_para_fast_skip_preserves_bookmark_spans_and_tc_seq_entries() {
+    let styles_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style>
+</w:styles>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText> TOC \b ScopeBm \o "1-1" \f </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>stale</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+    <w:p><w:r><w:t>Unstyled outside before</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Outside Heading</w:t></w:r></w:p>
+    <w:p><w:bookmarkStart w:id="1" w:name="ScopeBm"/><w:r><w:t>Unstyled opening bookmark</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Plain unstyled middle paragraph</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Inside Heading</w:t></w:r></w:p>
+    <w:p>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText> TC "Custom TC Entry" \l 1 </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+    <w:p><w:r><w:t>Closing bookmark</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>
+  </w:body>
+</w:document>"#;
+    let bytes = minimal_docx_with_parts(&[
+        ("word/document.xml", doc_xml),
+        ("word/styles.xml", styles_xml),
+    ]);
+    let doc = crate::Document::open(&bytes).expect("open TOC bookmark span doc");
+    let toc_field = doc
+        .fields()
+        .into_iter()
+        .find(|f| f.kind == crate::FieldKind::Toc)
+        .expect("TOC field present");
+    let computed = toc_field.computed_result.expect("computed TOC result");
+    assert!(computed.contains("Inside Heading"), "got: {computed:?}");
+    assert!(computed.contains("Custom TC Entry"), "got: {computed:?}");
+    assert!(
+        !computed.contains("Outside Heading"),
+        "bookmark scope must exclude Outside Heading; got: {computed:?}"
+    );
+}
+
+#[test]
+fn comment_range_blocks_handles_multi_paragraph_and_wrapper_crossing_comments() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Unrelated preamble</w:t></w:r></w:p>
+    <w:p><w:commentRangeStart w:id="0"/><w:r><w:t>Line One</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Line Two</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Line Three</w:t></w:r><w:commentRangeEnd w:id="0"/></w:p>
+    <w:sdt><w:sdtContent>
+      <w:p><w:commentRangeStart w:id="1"/><w:r><w:t>Inside Sdt</w:t></w:r></w:p>
+    </w:sdtContent></w:sdt>
+    <w:p><w:r><w:t>After Sdt</w:t></w:r><w:commentRangeEnd w:id="1"/></w:p>
+  </w:body>
+</w:document>"#;
+    let comments_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:comment w:id="0" w:author="Reviewer"><w:p><w:r><w:t>Multi para note</w:t></w:r></w:p></w:comment>
+  <w:comment w:id="1" w:author="Reviewer"><w:p><w:r><w:t>Wrapper crossing note</w:t></w:r></w:p></w:comment>
+</w:comments>"#;
+    let bytes = minimal_docx_with_parts(&[
+        ("word/document.xml", doc_xml),
+        ("word/comments.xml", comments_xml),
+    ]);
+    let doc = crate::Document::open(&bytes).expect("open doc with spanning comments");
+    let comments = doc.comments();
+    assert_eq!(comments.len(), 2);
+    assert_eq!(
+        comments[0].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("Line One\nLine Two\nLine Three")
+    );
+    assert_eq!(
+        comments[1].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("Inside Sdt\nAfter Sdt")
+    );
+}
+
+#[test]
+fn extract_text_fallback_preloaded_handoff_respects_decompression_budget() {
+    let styles_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style>
+</w:styles>"#;
+    let pad = "x".repeat(4096);
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText> TOC \o "1-1" </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>stale</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter One</w:t></w:r></w:p>
+    <w:p><w:r><w:t>{pad}</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#
+    );
+    let bytes = minimal_docx_with_parts(&[
+        ("word/document.xml", &doc_xml),
+        ("word/styles.xml", styles_xml),
+    ]);
+    // Generous budget: fallback handoff succeeds and matches Document::open().text() identically.
+    let expected = crate::Document::open(&bytes).unwrap().text();
+    let got = crate::extract_text(&bytes).unwrap();
+    assert_eq!(got, expected);
+
+    // Tight budget slightly below document.xml size: both open and extract_text reject.
+    let tight = crate::DocumentLimits::default().with_max_decompressed_bytes(2048);
+    assert!(crate::Document::open_with_limits(&bytes, &tight).is_err());
+    assert!(crate::OpenOptions::new()
+        .with_limits(tight)
+        .extract_text(&bytes)
+        .is_err());
+
+    // Exact budget allowing all parts once (would fail if preloaded main part were double-charged).
+    let total_uncompressed = (doc_xml.len() + styles_xml.len() + 1024) as u64;
+    let exact = crate::DocumentLimits::default().with_max_decompressed_bytes(total_uncompressed);
+    let open_exact = crate::Document::open_with_limits(&bytes, &exact)
+        .expect("exact decompression budget succeeds for open")
+        .text();
+    let ext_exact = crate::OpenOptions::new()
+        .with_limits(exact)
+        .extract_text(&bytes)
+        .expect("exact decompression budget succeeds for extract_text without double-charging");
+    assert_eq!(ext_exact, open_exact);
+}
+
+#[test]
+fn b1_comments_and_note_refs_preceded_by_set_autonum_and_listnum_preserve_state() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:fldSimple w:instr=" SET MyVar HelloWorld "/>
+    </w:p>
+    <w:p>
+      <w:fldSimple w:instr=" AUTONUM "><w:r><w:t>0</w:t></w:r></w:fldSimple>
+      <w:fldSimple w:instr=" LISTNUM "><w:r><w:t>0</w:t></w:r></w:fldSimple>
+    </w:p>
+    <w:p>
+      <w:commentRangeStart w:id="0"/>
+      <w:fldSimple w:instr=" REF MyVar "><w:r><w:t>CachedOld</w:t></w:r></w:fldSimple>
+      <w:commentRangeEnd w:id="0"/>
+    </w:p>
+    <w:p>
+      <w:commentRangeStart w:id="1"/>
+      <w:fldSimple w:instr=" AUTONUM "><w:r><w:t>0</w:t></w:r></w:fldSimple>
+      <w:r><w:t> Second</w:t></w:r>
+      <w:commentRangeEnd w:id="1"/>
+    </w:p>
+    <w:p>
+      <w:commentRangeStart w:id="2"/>
+      <w:fldSimple w:instr=" LISTNUM "><w:r><w:t>0</w:t></w:r></w:fldSimple>
+      <w:r><w:t> Second</w:t></w:r>
+      <w:commentRangeEnd w:id="2"/>
+    </w:p>
+    <w:p>
+      <w:fldSimple w:instr=" REF MyVar "><w:r><w:t>CachedOld</w:t></w:r></w:fldSimple>
+      <w:r><w:footnoteReference w:id="1"/></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let comments_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:comment w:id="0" w:author="R"><w:p><w:r><w:t>SetComment</w:t></w:r></w:p></w:comment>
+  <w:comment w:id="1" w:author="R"><w:p><w:r><w:t>AutoNumComment</w:t></w:r></w:p></w:comment>
+  <w:comment w:id="2" w:author="R"><w:p><w:r><w:t>ListNumComment</w:t></w:r></w:p></w:comment>
+</w:comments>"#;
+    let footnotes_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:id="1"><w:p><w:r><w:t>Note body</w:t></w:r></w:p></w:footnote>
+</w:footnotes>"#;
+    let bytes = minimal_docx_with_parts(&[
+        ("word/document.xml", doc_xml),
+        ("word/comments.xml", comments_xml),
+        ("word/footnotes.xml", footnotes_xml),
+    ]);
+    let doc = crate::Document::open(&bytes).expect("open doc");
+    let comments = doc.comments();
+    assert_eq!(comments.len(), 3);
+    assert_eq!(
+        comments[0].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("HelloWorld")
+    );
+    assert_eq!(
+        comments[1].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("2 Second")
+    );
+    assert_eq!(
+        comments[2].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("2 Second")
+    );
+    let notes = doc.notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("CachedOld")
+    );
+}
+
+#[test]
+fn b2_pageref_ppr_tabs_tab_matches_full_scanner_visibility() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>
+    </w:p>
+    <w:p>
+      <w:r><w:br w:type="page"/></w:r>
+      <w:bookmarkStart w:id="0" w:name="Target"/>
+      <w:r><w:t>AfterBreak</w:t></w:r>
+      <w:bookmarkEnd w:id="0"/>
+    </w:p>
+    <w:p>
+      <w:r><w:lastRenderedPageBreak/><w:t>Page3</w:t></w:r>
+      <w:fldSimple w:instr=" PAGEREF Target "><w:r><w:t>?</w:t></w:r></w:fldSimple>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let bytes = minimal_docx_with_document_xml(doc_xml);
+    let doc = crate::Document::open(&bytes).expect("open pageref tabs doc");
+    let fields = doc.fields();
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].kind, crate::FieldKind::PageRef);
+    assert_eq!(
+        fields[0].computed_result, None,
+        "leading pPr/tabs/tab must mark visible content before explicit break just like full scan"
+    );
+    assert_eq!(doc.text(), "AfterBreak\nPage3?");
+    assert_eq!(crate::extract_text(&bytes).unwrap(), doc.text());
+}
+
+#[test]
+fn b3_header_complex_if_result_suppresses_nested_fldsimple_page_cursor() {
+    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdHdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+</Relationships>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p><w:r><w:t>Body text</w:t></w:r></w:p>
+    <w:sectPr><w:headerReference w:type="default" r:id="rIdHdr"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let header_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:p>
+    <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+    <w:r><w:instrText> IF 1 = 1 "Yes" "No" </w:instrText></w:r>
+    <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+    <w:fldSimple w:instr=" PAGE "><w:r><w:t>9</w:t></w:r></w:fldSimple>
+    <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    <w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>
+  </w:p>
+</w:hdr>"#;
+    let bytes = minimal_docx_with_parts(&[
+        ("word/_rels/document.xml.rels", doc_rels),
+        ("word/document.xml", doc_xml),
+        ("word/header1.xml", header_xml),
+    ]);
+    let doc = crate::Document::open(&bytes).expect("open header IF+PAGE doc");
+    let page_fields: Vec<_> = doc
+        .fields()
+        .into_iter()
+        .filter(|f| f.kind == crate::FieldKind::Page)
+        .collect();
+    assert_eq!(page_fields.len(), 2);
+    assert_eq!(page_fields[0].result, "9");
+    assert_eq!(page_fields[0].computed_result.as_deref(), Some("1"));
+    assert_eq!(page_fields[1].result, "1");
+    assert_eq!(
+        page_fields[1].computed_result, None,
+        "suppressed nested fldSimple PAGE inside computed IF must not add an extra PAGE cursor slot"
+    );
+}
+
+#[test]
+fn b4_spaceless_formula_field_matches_doc_fields_without_ref_targets() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:bookmarkStart w:id="0" w:name="B1"/>
+      <w:r><w:t>5</w:t></w:r>
+      <w:bookmarkEnd w:id="0"/>
+    </w:p>
+    <w:p>
+      <w:fldSimple w:instr="=B1+1"><w:r><w:t>0</w:t></w:r></w:fldSimple>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let bytes = minimal_docx_with_document_xml(doc_xml);
+    let doc = crate::Document::open(&bytes).expect("open spaceless formula doc");
+    assert_eq!(doc.text(), "5\n0");
+    assert_eq!(crate::extract_text(&bytes).unwrap(), "5\n0");
+    let fields = doc.fields();
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].computed_result, None);
+}
+
+#[test]
+fn b5_note_ref_pprchange_tabs_falls_back_to_legacy_anchor_text() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr>
+        <w:pPrChange w:id="1" w:author="A">
+          <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>
+        </w:pPrChange>
+      </w:pPr>
+      <w:r><w:t>Alpha</w:t></w:r>
+      <w:r><w:footnoteReference w:id="1"/></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let footnotes_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:id="1"><w:p><w:r><w:t>Footnote One</w:t></w:r></w:p></w:footnote>
+</w:footnotes>"#;
+    let bytes = minimal_docx_with_parts(&[
+        ("word/document.xml", doc_xml),
+        ("word/footnotes.xml", footnotes_xml),
+    ]);
+    let doc = crate::Document::open(&bytes).expect("open pPrChange tabs note doc");
+    let notes = doc.notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("\tAlpha")
+    );
+}
+
+#[test]
+fn nb2_leaf_rpr_fast_scanner_falls_back_on_non_ascii_tag_suffix() {
+    let doc_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
+  <w:body><w:p><w:r><w:rPr><w:b\u{00E9}/><w:i/></w:rPr><w:t>Hello</w:t></w:r></w:p></w:body>\
+</w:document>";
+    let bytes = minimal_docx_with_document_xml(doc_xml);
+    let doc = crate::Document::open(&bytes).expect("non-ASCII leaf suffix opens via quick-xml");
+    assert_eq!(doc.text(), "Hello");
+    let crate::Block::Paragraph(p) = &doc.model().blocks[0] else {
+        panic!("expected paragraph");
+    };
+    assert!(p.runs[0].props.italic);
+    assert!(!p.runs[0].props.bold);
+}

@@ -13,7 +13,7 @@ use super::fields::{
 };
 use super::xml_text::{
     inline_marker_text, read_text, skip_alternate_content_branch, skip_subtree,
-    AlternateContentBranchState,
+    skip_well_formed_subtree, xml_reader, AlternateContentBranchState, WmlPreflight,
 };
 use super::{attr_local_trimmed, field_char_type, local};
 
@@ -217,7 +217,6 @@ pub(crate) fn parse_anchors(
     xml: &str,
     ctx: &FieldResolutionContext<'_>,
 ) -> HashMap<String, TextAnchor> {
-    let mut r = Reader::from_str(xml);
     let mut anchors: HashMap<String, TextAnchor> = HashMap::new();
     let mut active: Vec<(String, bool)> = Vec::new();
     let mut complex_field = CommentComplexField::default();
@@ -230,6 +229,84 @@ pub(crate) fn parse_anchors(
     .with_section_context(ctx.sections)
     .with_style_ref_context_from(ctx.style_refs, 0)
     .with_legacy_form_context_from(ctx.legacy_forms, 0);
+    scan_anchors_slice(
+        xml,
+        false,
+        &mut anchors,
+        &mut active,
+        &mut complex_field,
+        &mut field_state,
+    );
+    anchors
+}
+
+/// Fast preflight-assisted variant of [`parse_anchors`]: when `preflight` captured
+/// clean body-block spans covering every `commentRangeStart`..`commentRangeEnd`
+/// range and no cross-block field cursor can advance outside those blocks, scans
+/// only the blocks that participate in comment ranges.
+pub(crate) fn parse_anchors_with_preflight(
+    xml: &str,
+    preflight: &WmlPreflight,
+    ctx: &FieldResolutionContext<'_>,
+) -> HashMap<String, TextAnchor> {
+    let fk = preflight.features.field_kinds;
+    let can_use_spans = preflight.well_formed
+        && preflight.comment_spans_valid
+        && (!preflight.features.has_fields()
+            || (preflight.field_spans_valid
+                && !fk.may_need_section
+                && !fk.may_need_style_ref
+                && !fk.may_need_legacy_form
+                && !fk.may_need_seq
+                && !fk.may_need_toc_inline_source));
+    let mut anchors: HashMap<String, TextAnchor> = HashMap::new();
+    let mut active: Vec<(String, bool)> = Vec::new();
+    let mut complex_field = CommentComplexField::default();
+    let mut field_state = ContextlessFieldState::with_document_and_note_context(
+        ctx.properties,
+        ctx.document_bookmarks,
+        ctx.note_refs,
+    )
+    .with_toc_context(ctx.toc_entries, ctx.bookmark_names)
+    .with_section_context(ctx.sections)
+    .with_style_ref_context_from(ctx.style_refs, 0)
+    .with_legacy_form_context_from(ctx.legacy_forms, 0);
+    if can_use_spans {
+        for range in &preflight.comment_range_blocks {
+            let Some(slice) = xml.get(range.clone()) else {
+                return parse_anchors(xml, ctx);
+            };
+            scan_anchors_slice(
+                slice,
+                true,
+                &mut anchors,
+                &mut active,
+                &mut complex_field,
+                &mut field_state,
+            );
+        }
+        return anchors;
+    }
+    scan_anchors_slice(
+        xml,
+        preflight.well_formed,
+        &mut anchors,
+        &mut active,
+        &mut complex_field,
+        &mut field_state,
+    );
+    anchors
+}
+
+fn scan_anchors_slice(
+    xml: &str,
+    well_formed: bool,
+    anchors: &mut HashMap<String, TextAnchor>,
+    active: &mut Vec<(String, bool)>,
+    complex_field: &mut CommentComplexField,
+    field_state: &mut ContextlessFieldState<'_>,
+) {
+    let mut r = xml_reader(xml, well_formed);
     let mut old_content_depth = 0usize;
     let mut embedded_body_depth = 0usize;
     let mut alternate_content_stack = Vec::new();
@@ -259,8 +336,8 @@ pub(crate) fn parse_anchors(
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"fldChar" => {
                 if old_content_depth == 0 && (!active.is_empty() || complex_field.is_active()) {
-                    if let Some(text) = complex_field.apply_field_char(&e, &mut field_state) {
-                        push_anchor_text(&active, &mut anchors, &text);
+                    if let Some(text) = complex_field.apply_field_char(&e, field_state) {
+                        push_anchor_text(active, anchors, &text);
                     }
                 }
                 skip_subtree(&mut r);
@@ -270,12 +347,12 @@ pub(crate) fn parse_anchors(
                     && old_content_depth == 0
                     && (!active.is_empty() || complex_field.is_active()) =>
             {
-                if let Some(text) = complex_field.apply_field_char(&e, &mut field_state) {
-                    push_anchor_text(&active, &mut anchors, &text);
+                if let Some(text) = complex_field.apply_field_char(&e, field_state) {
+                    push_anchor_text(active, anchors, &text);
                 }
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"rPr" => {
-                skip_subtree(&mut r);
+                skip_well_formed_subtree(&mut r, well_formed, b"rPr");
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"instrText" => {
                 if old_content_depth == 0 && (!active.is_empty() || complex_field.is_active()) {
@@ -290,7 +367,7 @@ pub(crate) fn parse_anchors(
                     && old_content_depth == 0
                     && embedded_body_depth == 0 =>
             {
-                push_anchor_paragraph_boundary(&active, &mut anchors);
+                push_anchor_paragraph_boundary(active, anchors);
             }
             Ok(Event::Start(e)) | Ok(Event::Empty(e))
                 if local(e.name().as_ref()) == b"commentRangeStart" && old_content_depth == 0 =>
@@ -311,14 +388,14 @@ pub(crate) fn parse_anchors(
                         if let Some(text) = computed_comment_simple_text_form_field_text(
                             &mut r,
                             &instruction,
-                            &mut field_state,
+                            field_state,
                         ) {
-                            push_anchor_text(&active, &mut anchors, &text);
+                            push_anchor_text(active, anchors, &text);
                         }
                     } else if let Some(text) =
-                        computed_comment_field_text(&instruction, &mut field_state)
+                        computed_comment_field_text(&instruction, field_state)
                     {
-                        push_anchor_text(&active, &mut anchors, &text);
+                        push_anchor_text(active, anchors, &text);
                         skip_subtree(&mut r);
                     }
                 }
@@ -326,8 +403,8 @@ pub(crate) fn parse_anchors(
             Ok(Event::Empty(e))
                 if local(e.name().as_ref()) == b"fldSimple" && old_content_depth == 0 =>
             {
-                if let Some(text) = computed_comment_simple_field_text(&e, &mut field_state) {
-                    push_anchor_text(&active, &mut anchors, &text);
+                if let Some(text) = computed_comment_simple_field_text(&e, field_state) {
+                    push_anchor_text(active, anchors, &text);
                 }
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"t" => {
@@ -335,7 +412,7 @@ pub(crate) fn parse_anchors(
                     let text = read_text(&mut r);
                     complex_field.append_result_text(&text);
                     if !complex_field.suppresses_result() {
-                        push_anchor_text(&active, &mut anchors, &text);
+                        push_anchor_text(active, anchors, &text);
                     }
                 } else {
                     skip_subtree(&mut r);
@@ -346,7 +423,7 @@ pub(crate) fn parse_anchors(
                     let text = read_text(&mut r);
                     complex_field.append_result_text(&text);
                     if !complex_field.suppresses_result() {
-                        push_anchor_text(&active, &mut anchors, &text);
+                        push_anchor_text(active, anchors, &text);
                     }
                 } else {
                     skip_subtree(&mut r);
@@ -365,13 +442,13 @@ pub(crate) fn parse_anchors(
                 if let Some(text) = inline_marker_text(&e) {
                     complex_field.append_result_text(text);
                     if !complex_field.suppresses_result() {
-                        push_anchor_text(&active, &mut anchors, text);
+                        push_anchor_text(active, anchors, text);
                     }
                 } else if let Some(ch) = comment_symbol_char(&e) {
                     complex_field.append_result_char(ch);
                     if !complex_field.suppresses_result() {
                         let text = ch.to_string();
-                        push_anchor_text(&active, &mut anchors, &text);
+                        push_anchor_text(active, anchors, &text);
                     }
                 }
             }
@@ -388,7 +465,6 @@ pub(crate) fn parse_anchors(
             _ => {}
         }
     }
-    anchors
 }
 
 /// Running source-order field cursors carried across comments in one part, so a

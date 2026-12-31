@@ -118,6 +118,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   compressed-size-bounded `Vec::with_capacity` pre-allocation — keeping 100%
   byte-identical no-op `save()`, `Send`/`Sync` guarantees, `DocumentLimits`, and
   `ContentWarning` semantics intact.
+- Accelerated `.docx` body, field-context, and fallback text-extraction hotspots
+  with O(1) `FieldKind` dispatch, zero-allocation in-place `Reader::get_mut()`
+  subtree jumps, a 16-slot MRU `<w:rPr>` style cache with borrowed run-property
+  decoding, reusable `paragraph_runs_scratch` buffers, preflight-verified
+  leaf-only `<w:rPr>` scanning and body-block indexing (`toc_blocks`,
+  `page_ref_blocks`, `comment_range_blocks`, field-free `anchor_blocks`), inline
+  note-reference capture fused into `body::parse_document`, auto-vectorized
+  `check_xml_general_refs` with O(1) length short-circuit, raw-length upper-bound
+  short-circuit for `max_text_bytes` and zero-allocation `assemble::count_blocks`,
+  and preloaded main-part handoff on `extract_text` fallback — cutting large
+  field/footnote/comment-heavy `.docx` open times by ~15–45% while preserving
+  100% byte-identical no-op `save()`, `DocumentLimits`, `ContentWarning`, PDF
+  render, and public API parity.
 - Cut large-`.docx` tail latency and peak memory across media-heavy, field-heavy,
   revision-heavy, and large-table workbooks via lazy per-part ZIP decompression
   in `opc::Package` (preserving exact CRC, `DecompressionBudget`, and verbatim

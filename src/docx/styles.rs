@@ -87,15 +87,12 @@ impl Styles {
     /// Resolve inherited paragraph + character style run properties merged with
     /// direct run overrides straight into `CharProps`, without cloning intermediate
     /// `RunProps` or wrapping direct strings in `Arc<str>`.
-    pub(crate) fn apply_resolved_run_props_direct(
-        &self,
-        paragraph_style_id: Option<&str>,
-        character_style_id: Option<&str>,
+    pub(crate) fn apply_resolved_run_props_with_p_and_c(
+        p: &RunProps,
+        c: Option<&RunProps>,
         direct: DirectRunPropsValues,
         props: &mut CharProps,
     ) {
-        let p = self.resolved_run_props_ref(paragraph_style_id);
-        let c = character_style_id.and_then(|id| self.character_run_props_ref(id));
         if let Some(v) = direct.bold.or_else(|| c.and_then(|x| x.bold)).or(p.bold) {
             props.bold = v;
         }

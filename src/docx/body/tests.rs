@@ -103,6 +103,10 @@ fn parse_with_media_styles_and_pagination(
         text_budget: None,
         section_column_capture: Default::default(),
         pagination_capture: Default::default(),
+        well_formed_xml: Default::default(),
+        rpr_cache: Default::default(),
+        paragraph_runs_scratch: Default::default(),
+        note_ref_capture: Default::default(),
         #[cfg(feature = "render")]
         render_notes: None,
         #[cfg(feature = "render")]
@@ -2523,6 +2527,10 @@ fn parses_real_notes_skipping_separators() {
         text_budget: None,
         section_column_capture: Default::default(),
         pagination_capture: Default::default(),
+        well_formed_xml: Default::default(),
+        rpr_cache: Default::default(),
+        paragraph_runs_scratch: Default::default(),
+        note_ref_capture: Default::default(),
         #[cfg(feature = "render")]
         render_notes: None,
         #[cfg(feature = "render")]
@@ -2615,6 +2623,10 @@ fn note_entries_use_single_alternate_content_branch() {
         text_budget: None,
         section_column_capture: Default::default(),
         pagination_capture: Default::default(),
+        well_formed_xml: Default::default(),
+        rpr_cache: Default::default(),
+        paragraph_runs_scratch: Default::default(),
+        note_ref_capture: Default::default(),
         #[cfg(feature = "render")]
         render_notes: None,
         #[cfg(feature = "render")]
@@ -2720,6 +2732,10 @@ fn parses_header_part_blocks() {
         text_budget: None,
         section_column_capture: Default::default(),
         pagination_capture: Default::default(),
+        well_formed_xml: Default::default(),
+        rpr_cache: Default::default(),
+        paragraph_runs_scratch: Default::default(),
+        note_ref_capture: Default::default(),
         #[cfg(feature = "render")]
         render_notes: None,
         #[cfg(feature = "render")]
