@@ -311,6 +311,7 @@ pub(crate) fn page_ref_context(
 ) -> PageRefContext {
     let core_properties = CoreProperties::default();
     let empty_properties = HashMap::new();
+    let legacy_forms = legacy_form_context(xml, false);
     page_ref_context_with_properties(
         xml,
         document_bookmarks,
@@ -321,7 +322,7 @@ pub(crate) fn page_ref_context(
             extended: &empty_properties,
             file_size_bytes: None,
         },
-        false,
+        &legacy_forms,
     )
 }
 
@@ -329,7 +330,7 @@ pub(crate) fn page_ref_context_with_properties(
     xml: &str,
     document_bookmarks: &HashMap<String, String>,
     properties: FieldDocumentProperties<'_>,
-    preserve_legacy_form_cache: bool,
+    legacy_forms: &LegacyFormContext,
 ) -> PageRefContext {
     let mut r = Reader::from_str(xml);
     let mut targets = HashMap::new();
@@ -350,11 +351,8 @@ pub(crate) fn page_ref_context_with_properties(
     let mut field_orders = Vec::new();
     let mut page_field_positions = Vec::new();
     let mut current: Option<PageRefScanField> = None;
-    let mut computed_fields = PageRefComputedFieldState::new(
-        document_bookmarks,
-        properties,
-        legacy_form_context(xml, preserve_legacy_form_cache),
-    );
+    let mut computed_fields =
+        PageRefComputedFieldState::new(document_bookmarks, properties, legacy_forms);
     let mut paragraph_depth = 0usize;
     let mut paragraph_properties_depth = 0usize;
     let mut section_properties_depth = 0usize;
@@ -1201,7 +1199,7 @@ fn record_page_ref_field_position(
 struct PageRefComputedFieldState<'a> {
     document_bookmarks: &'a HashMap<String, String>,
     properties: FieldDocumentProperties<'a>,
-    legacy_forms: LegacyFormContext,
+    legacy_forms: &'a LegacyFormContext,
     field_bookmarks: HashMap<String, String>,
     sequence_counters: HashMap<String, i64>,
     autonum_counter: i64,
@@ -1213,7 +1211,7 @@ impl<'a> PageRefComputedFieldState<'a> {
     fn new(
         document_bookmarks: &'a HashMap<String, String>,
         properties: FieldDocumentProperties<'a>,
-        legacy_forms: LegacyFormContext,
+        legacy_forms: &'a LegacyFormContext,
     ) -> Self {
         Self {
             document_bookmarks,
@@ -1249,7 +1247,7 @@ fn computed_page_ref_scan_field_result(
             let result = computed_legacy_form_result(
                 &instruction,
                 "",
-                &state.legacy_forms,
+                state.legacy_forms,
                 state.form_field_index,
             );
             state.form_field_index += 1;

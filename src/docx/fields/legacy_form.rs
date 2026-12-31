@@ -7,6 +7,13 @@ pub(crate) struct LegacyFormContext {
 }
 
 impl LegacyFormContext {
+    pub(crate) fn empty(preserve_cached: bool) -> Self {
+        Self {
+            results: Vec::new(),
+            preserve_cached,
+        }
+    }
+
     fn field_result(&self, index: usize) -> Option<String> {
         self.results.get(index).cloned().flatten()
     }

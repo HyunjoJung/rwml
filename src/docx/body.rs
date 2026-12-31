@@ -24,7 +24,7 @@ use super::styles::{
     apply_paragraph_layout_child, ParagraphLayoutProps, RunProps, Styles, TableCellStyleRegions,
     TableRowStyleRegions, TableStyleCellProps,
 };
-use super::xml_text::{inline_marker_text, read_i64_text, read_text, skip_subtree};
+use super::xml_text::{inline_marker_text, read_i64_text, read_text, skip_subtree, WmlPreflight};
 use super::{
     attr_f32, attr_i32, attr_i64, attr_local, attr_local_trimmed, attr_u16, attr_u32, attr_u8,
     field_char_type, is_column_break_type, is_page_break_type, local, toggle_on,
@@ -73,6 +73,7 @@ type Xml<'a> = Reader<&'a [u8]>;
 /// content the reader records that on [`Ctx`] and the document carries a
 /// `TooDeepPart` content warning, so text is never dropped silently.
 const MAX_DEPTH: u32 = MAX_TABLE_START_DEPTH + 16;
+pub(crate) const MAX_BODY_DEPTH: usize = MAX_DEPTH as usize;
 /// Deepest level at which a table may start. A table costs two levels, so this admits
 /// [`crate::model::MAX_MODEL_TABLE_DEPTH`] nested tables. The levels above it are kept
 /// for the paragraphs, links and content controls inside the innermost one: whatever
@@ -735,30 +736,128 @@ fn header_footer_ref(e: &BytesStart<'_>) -> Option<HeaderFooterRef> {
     })
 }
 
+/// All section-level properties extracted from `word/document.xml`'s `<w:sectPr>`
+/// elements in one consolidated pass (replacing 9 separate full-document XML scans).
+pub(crate) struct SectPrBundle {
+    pub(crate) hf_ref_sections: Vec<HeaderFooterRefs>,
+    pub(crate) page: PageSetup,
+    pub(crate) page_number_start: Option<u32>,
+    pub(crate) page_number_format: Option<PageNumberFormat>,
+    pub(crate) columns: Option<u16>,
+    pub(crate) text_direction: Option<TextDirection>,
+    pub(crate) doc_grid: Option<DocGrid>,
+    pub(crate) title_page: bool,
+    pub(crate) final_section_columns: FinalSectionColumnHints,
+}
+
+/// Extract [`SectPrBundle`] using `<w:sectPr>` byte spans captured during
+/// [`WmlPreflight`], falling back to full-document scans only for malformed XML
+/// or page-setup elements appearing outside `<w:sectPr>`.
+pub(crate) fn parse_sect_pr_bundle(xml: &str, preflight: &WmlPreflight) -> SectPrBundle {
+    if !preflight.well_formed {
+        return SectPrBundle {
+            hf_ref_sections: scan_hf_ref_sections(xml),
+            page: scan_page_setup(xml),
+            page_number_start: scan_page_number_start(xml),
+            page_number_format: scan_page_number_format(xml),
+            columns: scan_section_columns(xml),
+            text_direction: scan_section_text_direction(xml),
+            doc_grid: scan_section_doc_grid(xml),
+            title_page: scan_section_title_page(xml),
+            final_section_columns: scan_final_section_column_hints(xml),
+        };
+    }
+
+    let mut hf_ref_sections = Vec::with_capacity(preflight.sect_prs.len());
+    for captured in &preflight.sect_prs {
+        if captured.in_hf_revision_skip {
+            continue;
+        }
+        match &captured.range {
+            Some(range) => hf_ref_sections.extend(scan_hf_ref_sections(&xml[range.clone()])),
+            None => hf_ref_sections.push(HeaderFooterRefs::default()),
+        }
+    }
+
+    let page = if preflight.features.has_pg_setup_outside_sect_pr {
+        scan_page_setup(xml)
+    } else if preflight.sect_prs.is_empty() {
+        PageSetup::default()
+    } else {
+        let mut page = PageSetup::default();
+        let mut found = false;
+        for captured in &preflight.sect_prs {
+            if let Some(range) = &captured.range {
+                scan_page_setup_into(&xml[range.clone()], &mut page, &mut found);
+            }
+        }
+        if found {
+            page
+        } else {
+            PageSetup::default()
+        }
+    };
+
+    let last_slice = preflight
+        .sect_prs
+        .last()
+        .and_then(|captured| captured.range.as_ref())
+        .map(|range| &xml[range.clone()]);
+
+    match last_slice {
+        Some(slice) => SectPrBundle {
+            hf_ref_sections,
+            page,
+            page_number_start: scan_page_number_start(slice),
+            page_number_format: scan_page_number_format(slice),
+            columns: scan_section_columns(slice),
+            text_direction: scan_section_text_direction(slice),
+            doc_grid: scan_section_doc_grid(slice),
+            title_page: scan_section_title_page(slice),
+            final_section_columns: scan_final_section_column_hints(slice),
+        },
+        None => SectPrBundle {
+            hf_ref_sections,
+            page,
+            page_number_start: None,
+            page_number_format: None,
+            columns: None,
+            text_direction: None,
+            doc_grid: None,
+            title_page: false,
+            final_section_columns: FinalSectionColumnHints::default(),
+        },
+    }
+}
+
 /// Scan the body's section properties for page geometry (`<w:pgSz>` size +
 /// orientation, `<w:pgMar>` left margin) → [`crate::model::PageSetup`]. Uses the
 /// last `sectPr` (the final/primary section). Falls back to the A4 default when
 /// absent. Twips (1/20 pt) → points.
 pub(crate) fn scan_page_setup(xml: &str) -> PageSetup {
-    let mut r = Reader::from_str(xml);
     let mut page = PageSetup::default();
     let mut found = false;
-    loop {
-        match r.read_event() {
-            Ok(Event::Start(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
-                scan_page_setup_alternate_content(&mut r, &mut page, &mut found);
-            }
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if apply_page_setup_child(&mut page, &e) => {
-                found = true;
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
+    scan_page_setup_into(xml, &mut page, &mut found);
     if found {
         page
     } else {
         PageSetup::default()
+    }
+}
+
+fn scan_page_setup_into(xml: &str, page: &mut PageSetup, found: &mut bool) {
+    let mut r = Reader::from_str(xml);
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
+                scan_page_setup_alternate_content(&mut r, page, found);
+            }
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if apply_page_setup_child(page, &e) => {
+                *found = true;
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
     }
 }
 
@@ -1670,17 +1769,13 @@ fn read_note_entry(
     Some((id, blocks))
 }
 
-/// Scan `word/document.xml` for note reference ids and the containing top-level
-/// body block text. `tag` is `b"footnoteReference"` or `b"endnoteReference"`.
-pub(crate) fn scan_note_ref_anchors(
-    xml: &str,
-    tag: &[u8],
-    ctx: &super::fields::FieldResolutionContext<'_>,
-) -> HashMap<String, String> {
+/// Build note-reference anchor map (`id -> finalized block text`) from a
+/// pre-scanned [`NoteRefPositionScan`].
+pub(crate) fn anchors_from_note_ref_scan(scan: &NoteRefPositionScan) -> HashMap<String, String> {
     let mut anchors = HashMap::new();
-    for reference in scan_note_ref_positions(xml, tag, ctx).references {
+    for reference in &scan.references {
         anchors
-            .entry(reference.id)
+            .entry(reference.id.clone())
             .or_insert_with(|| text::finalize(&reference.block_text));
     }
     anchors
@@ -1709,13 +1804,63 @@ struct PendingNoteRef {
     custom_mark: bool,
 }
 
-pub(crate) fn scan_note_ref_positions(
+struct PendingNoteRefPair {
+    scan_footnotes: bool,
+    scan_endnotes: bool,
+    footnotes: Vec<PendingNoteRef>,
+    endnotes: Vec<PendingNoteRef>,
+}
+
+impl PendingNoteRefPair {
+    fn new(scan_footnotes: bool, scan_endnotes: bool) -> Self {
+        Self {
+            scan_footnotes,
+            scan_endnotes,
+            footnotes: Vec::new(),
+            endnotes: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.footnotes.clear();
+        self.endnotes.clear();
+    }
+
+    fn matches_and_record(&mut self, name: &[u8], e: &BytesStart<'_>, text: &str) -> bool {
+        if self.scan_footnotes && name == b"footnoteReference" {
+            if let Some(reference) = pending_note_ref(e, text) {
+                self.footnotes.push(reference);
+            }
+            return true;
+        }
+        if self.scan_endnotes && name == b"endnoteReference" {
+            if let Some(reference) = pending_note_ref(e, text) {
+                self.endnotes.push(reference);
+            }
+            return true;
+        }
+        false
+    }
+}
+
+/// Scan `word/document.xml` once for both `footnoteReference` and `endnoteReference`
+/// positions (only recording whichever kinds are requested).
+pub(crate) fn scan_all_note_ref_positions(
     xml: &str,
-    tag: &[u8],
+    scan_footnotes: bool,
+    scan_endnotes: bool,
     ctx: &super::fields::FieldResolutionContext<'_>,
-) -> NoteRefPositionScan {
+) -> (NoteRefPositionScan, NoteRefPositionScan) {
+    if !scan_footnotes && !scan_endnotes {
+        return (
+            NoteRefPositionScan::default(),
+            NoteRefPositionScan::default(),
+        );
+    }
     let mut r = Reader::from_str(xml);
-    let mut scan = NoteRefPositionScan::default();
+    let mut block_count = 0usize;
+    let mut footnote_refs = Vec::new();
+    let mut endnote_refs = Vec::new();
     let mut in_body = false;
     let mut body_depth = 0usize;
     let mut body_block_candidate_depths = vec![0usize];
@@ -1723,7 +1868,7 @@ pub(crate) fn scan_note_ref_positions(
     let mut current_block_index = None;
     let mut current_block_is_paragraph = false;
     let mut current_block_text = String::new();
-    let mut current_block_refs = Vec::new();
+    let mut current_block_refs = PendingNoteRefPair::new(scan_footnotes, scan_endnotes);
     let mut complex_field = NoteAnchorComplexField::default();
     let mut field_state = ContextlessFieldState::with_document_and_note_context(
         ctx.properties,
@@ -1749,7 +1894,7 @@ pub(crate) fn scan_note_ref_positions(
                     current_block_is_paragraph = false;
                     current_block_text.clear();
                     current_block_refs.clear();
-                    scan.block_count = 0;
+                    block_count = 0;
                     field_state.clear();
                     continue;
                 }
@@ -1765,9 +1910,9 @@ pub(crate) fn scan_note_ref_positions(
                         && is_note_anchor_body_block(name)
                     {
                         current_block_depth = Some(body_depth + 1);
-                        current_block_index = Some(scan.block_count);
+                        current_block_index = Some(block_count);
                         current_block_is_paragraph = name == b"p";
-                        scan.block_count = scan.block_count.saturating_add(1);
+                        block_count = block_count.saturating_add(1);
                         current_block_text.clear();
                         current_block_refs.clear();
                         complex_field = NoteAnchorComplexField::default();
@@ -1776,13 +1921,9 @@ pub(crate) fn scan_note_ref_positions(
                     body_depth += 1;
                 }
                 if current_block_depth.is_some() {
-                    if matches!(name, b"del" | b"moveFrom") {
-                        skip_subtree(&mut r);
-                        body_depth = body_depth.saturating_sub(1);
-                    } else if name == tag {
-                        if let Some(reference) = pending_note_ref(&e, &current_block_text) {
-                            current_block_refs.push(reference);
-                        }
+                    if matches!(name, b"del" | b"moveFrom")
+                        || current_block_refs.matches_and_record(name, &e, &current_block_text)
+                    {
                         skip_subtree(&mut r);
                         body_depth = body_depth.saturating_sub(1);
                     } else if name == b"fldChar" {
@@ -1841,7 +1982,6 @@ pub(crate) fn scan_note_ref_positions(
                     } else if name == b"AlternateContent" {
                         append_note_anchor_alternate_content(
                             &mut r,
-                            tag,
                             &mut current_block_text,
                             &mut current_block_refs,
                             &mut complex_field,
@@ -1859,10 +1999,7 @@ pub(crate) fn scan_note_ref_positions(
                 let qname = e.name();
                 let name = local(qname.as_ref());
                 if current_block_depth.is_some() {
-                    if name == tag {
-                        if let Some(reference) = pending_note_ref(&e, &current_block_text) {
-                            current_block_refs.push(reference);
-                        }
+                    if current_block_refs.matches_and_record(name, &e, &current_block_text) {
                     } else if name == b"fldChar" {
                         if let Some(text) = complex_field.apply_field_char(&e, &mut field_state) {
                             current_block_text.push_str(&text);
@@ -1903,13 +2040,25 @@ pub(crate) fn scan_note_ref_positions(
                 if in_body {
                     let ending_current_block = current_block_depth == Some(body_depth);
                     if ending_current_block {
-                        insert_note_anchor_block(
-                            &mut scan.references,
-                            &current_block_refs,
-                            &current_block_text,
-                            current_block_index.unwrap_or_default(),
-                            current_block_is_paragraph,
-                        );
+                        let block_index = current_block_index.unwrap_or_default();
+                        if !current_block_refs.footnotes.is_empty() {
+                            insert_note_anchor_block(
+                                &mut footnote_refs,
+                                &current_block_refs.footnotes,
+                                &current_block_text,
+                                block_index,
+                                current_block_is_paragraph,
+                            );
+                        }
+                        if !current_block_refs.endnotes.is_empty() {
+                            insert_note_anchor_block(
+                                &mut endnote_refs,
+                                &current_block_refs.endnotes,
+                                &current_block_text,
+                                block_index,
+                                current_block_is_paragraph,
+                            );
+                        }
                     }
                     if body_block_candidate_depths.last().copied() == Some(body_depth) {
                         body_block_candidate_depths.pop();
@@ -1930,7 +2079,16 @@ pub(crate) fn scan_note_ref_positions(
             _ => {}
         }
     }
-    scan
+    (
+        NoteRefPositionScan {
+            block_count,
+            references: footnote_refs,
+        },
+        NoteRefPositionScan {
+            block_count,
+            references: endnote_refs,
+        },
+    )
 }
 
 #[derive(Default)]
@@ -2143,9 +2301,8 @@ fn append_note_anchor_empty(out: &mut String, e: &BytesStart<'_>, name: &[u8]) {
 
 fn append_note_anchor_alternate_content(
     r: &mut Xml<'_>,
-    tag: &[u8],
     text: &mut String,
-    refs: &mut Vec<PendingNoteRef>,
+    refs: &mut PendingNoteRefPair,
     complex_field: &mut NoteAnchorComplexField,
     field_state: &mut ContextlessFieldState<'_>,
     depth: u32,
@@ -2162,7 +2319,6 @@ fn append_note_anchor_alternate_content(
                     took = true;
                     append_note_anchor_content(
                         r,
-                        tag,
                         text,
                         refs,
                         complex_field,
@@ -2180,9 +2336,8 @@ fn append_note_anchor_alternate_content(
 
 fn append_note_anchor_content(
     r: &mut Xml<'_>,
-    tag: &[u8],
     text: &mut String,
-    refs: &mut Vec<PendingNoteRef>,
+    refs: &mut PendingNoteRefPair,
     complex_field: &mut NoteAnchorComplexField,
     field_state: &mut ContextlessFieldState<'_>,
     depth: u32,
@@ -2196,10 +2351,7 @@ fn append_note_anchor_content(
             Ok(Event::Start(e)) => {
                 let qname = e.name();
                 let name = local(qname.as_ref());
-                if name == tag {
-                    if let Some(reference) = pending_note_ref(&e, text) {
-                        refs.push(reference);
-                    }
+                if refs.matches_and_record(name, &e, text) {
                     skip_subtree(r);
                 } else if name == b"fldChar" {
                     if let Some(computed) = complex_field.apply_field_char(&e, field_state) {
@@ -2229,7 +2381,6 @@ fn append_note_anchor_content(
                         } else {
                             append_note_anchor_content(
                                 r,
-                                tag,
                                 text,
                                 refs,
                                 complex_field,
@@ -2240,7 +2391,6 @@ fn append_note_anchor_content(
                     } else {
                         append_note_anchor_content(
                             r,
-                            tag,
                             text,
                             refs,
                             complex_field,
@@ -2269,7 +2419,6 @@ fn append_note_anchor_content(
                 } else if name == b"AlternateContent" {
                     append_note_anchor_alternate_content(
                         r,
-                        tag,
                         text,
                         refs,
                         complex_field,
@@ -2281,7 +2430,6 @@ fn append_note_anchor_content(
                 } else {
                     append_note_anchor_content(
                         r,
-                        tag,
                         text,
                         refs,
                         complex_field,
@@ -2293,10 +2441,7 @@ fn append_note_anchor_content(
             Ok(Event::Empty(e)) => {
                 let qname = e.name();
                 let name = local(qname.as_ref());
-                if name == tag {
-                    if let Some(reference) = pending_note_ref(&e, text) {
-                        refs.push(reference);
-                    }
+                if refs.matches_and_record(name, &e, text) {
                 } else if name == b"fldChar" {
                     if let Some(computed) = complex_field.apply_field_char(&e, field_state) {
                         text.push_str(&computed);

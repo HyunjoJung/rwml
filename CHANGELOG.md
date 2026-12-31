@@ -89,6 +89,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Eliminated redundant full-document `quick-xml` re-scans and `O(Fields × Bookmarks)`
+  bookmark-map clones in `.docx` opening via a single-pass `preflight_wml` inventory,
+  consolidated `<w:sectPr>` and note-reference scans, shared story field contexts,
+  and conservative feature-flag skipping — accelerating large `.docx` opens by ~4–6×
+  (49–79% fewer heap allocations) while preserving 100% byte-identical `save()`,
+  `DocumentLimits`, and `ContentWarning` semantics.
 - **Breaking (0.3.0):** Marked `DocumentFormat`, `EditReadOnlyReason`, `Error`, and
   `DocumentWarning` as `#[non_exhaustive]`, and added `DocumentFormat::Rtf`,
   `EditReadOnlyReason::Rtf`, and `Error::Rtf(String)`.

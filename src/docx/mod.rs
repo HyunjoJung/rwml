@@ -39,7 +39,10 @@ use crate::CoreProperties;
 
 use self::fields::TableFormulaResult;
 pub(crate) use self::xml_text::skip_subtree as skip_xml_subtree;
-use self::xml_text::{check_xml_depth, inline_marker_text, read_i64_text, read_text, skip_subtree};
+use self::xml_text::{
+    check_xml_depth, inline_marker_text, preflight_wml, read_i64_text, read_text, skip_subtree,
+    WmlPreflight,
+};
 
 mod altchunk;
 mod body;
@@ -634,10 +637,16 @@ pub(super) fn open_with_limits_inner(
     content_parts.decomp.ensure_within_limit()?;
 
     // The body is the one required part.
-    let doc_xml = content_parts.main(&mut zip, &main_document_path)?;
+    let (doc_xml, doc_preflight) = content_parts.main(&mut zip, &main_document_path)?;
+    let sect_pr_bundle = body::parse_sect_pr_bundle(&doc_xml, &doc_preflight);
+    let main_chart_rids = if doc_preflight.features.has_chart {
+        chart::scan_chart_rids(&doc_xml)
+    } else {
+        Vec::new()
+    };
     let main_chart_source = pictures::StoryChartSource {
         source_part: &main_document_path,
-        story_xml: &doc_xml,
+        chart_rids: &main_chart_rids,
         rels: &rels,
         max_xml_general_refs: limits.max_xml_general_refs,
     };
@@ -647,7 +656,9 @@ pub(super) fn open_with_limits_inner(
         content_parts.decomp,
         text_budget,
     )?;
-    let alt_chunks = if !altchunk::scan_altchunk_rids(&doc_xml).is_empty() {
+    let alt_chunks = if doc_preflight.features.has_alt_chunk
+        && !altchunk::scan_altchunk_rids(&doc_xml).is_empty()
+    {
         let ctypes = part_with_budget_ci(
             &mut zip,
             "[Content_Types].xml",
@@ -752,70 +763,36 @@ pub(super) fn open_with_limits_inner(
         extended: document_properties.extended,
         file_size_bytes: document_properties.file_size_bytes,
     };
-    let raw_ref_targets =
-        fields::ref_targets_with_properties(&doc_xml, field_properties, preserve_legacy_form_cache);
-    fields::check_ref_expansion_budget(&doc_xml, &raw_ref_targets, limits.max_text_bytes)?;
-    let ref_position_context = fields::ref_position_context(&doc_xml, &numbering);
-    let ref_number_context = fields::ref_number_context(&doc_xml, &numbering);
-    let note_ref_context = fields::note_ref_context_with_numbering(
-        &doc_xml,
-        &raw_ref_targets,
-        field_properties,
-        preserve_legacy_form_cache,
-        note_numbering,
-    );
-    let ref_targets = fields::ref_targets_with_note_context(
-        &doc_xml,
-        field_properties,
-        preserve_legacy_form_cache,
-        &note_ref_context,
-    );
-    let page_ref_context = fields::page_ref_context_with_properties(
-        &doc_xml,
-        &ref_targets,
-        field_properties,
-        preserve_legacy_form_cache,
-    );
-    let section_context = fields::section_context_with_properties(
-        &doc_xml,
-        &ref_targets,
-        field_properties,
-        preserve_legacy_form_cache,
-    );
-    let style_ref_context = fields::style_ref_context_with_properties(
-        &doc_xml,
-        &styles,
-        &numbering,
-        &fields::StyleRefResolutionSources {
-            document_bookmarks: &ref_targets,
-            note_refs: &note_ref_context,
-            sections: &section_context,
-        },
-        field_properties,
-        preserve_legacy_form_cache,
-    );
-    let legacy_form_context = fields::legacy_form_context(&doc_xml, preserve_legacy_form_cache);
     let formula_cells = fields::FormulaCellBudget::default();
-    let table_formula_context = fields::table_formula_context_with_properties(
+    let story_fields = StoryFieldContexts::build(
         &doc_xml,
-        &ref_targets,
-        &note_ref_context,
-        &section_context,
-        field_properties,
-        preserve_legacy_form_cache,
-        &formula_cells,
-    );
-    let sequence_heading_context = fields::sequence_heading_context(&doc_xml, &styles);
-    let toc_entries = fields::toc_entries_with_properties(
-        &doc_xml,
-        &styles,
-        &ref_targets,
-        &note_ref_context,
-        &section_context,
-        field_properties,
-        preserve_legacy_form_cache,
-    );
-    let bookmark_names = fields::bookmark_names(&doc_xml);
+        &doc_preflight,
+        StoryFieldBuildEnv {
+            styles: &styles,
+            numbering: &numbering,
+            properties: field_properties,
+            preserve_legacy_form_cache,
+            formula_cells: &formula_cells,
+            max_text_bytes: limits.max_text_bytes,
+            note_numbering,
+            is_main: true,
+        },
+    )?;
+    let ref_targets = story_fields.ref_targets;
+    let ref_position_context = story_fields.ref_position_context;
+    let ref_number_context = story_fields.ref_number_context;
+    let note_ref_context = story_fields.note_ref_context;
+    let page_ref_context = story_fields.page_ref_context;
+    let section_context = story_fields.section_context;
+    let style_ref_context = story_fields.style_ref_context;
+    let legacy_form_context = story_fields.legacy_form_context;
+    let table_formula_context = story_fields.table_formula_context;
+    let sequence_heading_context = story_fields.sequence_heading_context;
+    let toc_entries = story_fields.toc_entries;
+    let bookmark_names = story_fields.bookmark_names;
+    let body_computed_ref_targets = story_fields.computed_ref_targets;
+    let body_computed_note_refs = story_fields.computed_note_refs;
+    let body_computed_toc = story_fields.computed_toc;
 
     let ctx = body::Ctx {
         styles: &styles,
@@ -1030,20 +1007,30 @@ pub(super) fn open_with_limits_inner(
         note_part.chart_text.push_str(&endnote_part.chart_text);
     }
     extend_missing_comment_anchors(&mut note_part.comment_anchors, endnote_part.comment_anchors);
-    attach_note_reference_anchors(
-        &mut note_part.records,
-        &doc_xml,
-        &fields::FieldResolutionContext {
-            properties: field_properties,
-            document_bookmarks: &ref_targets,
-            note_refs: &note_ref_context,
-            sections: &section_context,
-            style_refs: &style_ref_context,
-            legacy_forms: &legacy_form_context,
-            toc_entries: &toc_entries,
-            bookmark_names: &bookmark_names,
-        },
-    );
+    let field_resolution_context = fields::FieldResolutionContext {
+        properties: field_properties,
+        document_bookmarks: &ref_targets,
+        note_refs: &note_ref_context,
+        sections: &section_context,
+        style_refs: &style_ref_context,
+        legacy_forms: &legacy_form_context,
+        toc_entries: &toc_entries,
+        bookmark_names: &bookmark_names,
+    };
+    let note_ref_scans = if !note_part.records.is_empty()
+        && (doc_preflight.features.has_footnote_ref || doc_preflight.features.has_endnote_ref)
+    {
+        let scans = body::scan_all_note_ref_positions(
+            &doc_xml,
+            doc_preflight.features.has_footnote_ref,
+            doc_preflight.features.has_endnote_ref,
+            &field_resolution_context,
+        );
+        attach_note_reference_anchors_from_scans(&mut note_part.records, &scans.0, &scans.1);
+        Some(scans)
+    } else {
+        None
+    };
     let shape_field_context = ShapeFieldContext {
         properties: field_properties,
         document_bookmarks: &ref_targets,
@@ -1059,22 +1046,33 @@ pub(super) fn open_with_limits_inner(
         style_refs: &style_ref_context,
         sequence_headings: &sequence_heading_context,
     };
-    let mut floating_shapes = read_floating_shapes(
-        &doc_xml,
-        shape_field_context,
-        Some(&source_block_anchors),
-        #[cfg(feature = "render")]
-        None,
-    );
+    let mut floating_shapes = if doc_preflight.features.has_wp_anchor {
+        read_floating_shapes(
+            &doc_xml,
+            shape_field_context,
+            Some(&source_block_anchors),
+            #[cfg(feature = "render")]
+            None,
+        )
+    } else {
+        Vec::new()
+    };
     #[cfg(feature = "render")]
     let body_shape_count = floating_shapes.len();
     floating_shapes.extend(note_part.floating_shapes);
-    let mut text_box_ctx = ctx.clone();
-    text_box_ctx.text_budget = None;
-    let mut text_boxes = read_text_boxes(&doc_xml, &text_box_ctx, &floating_shapes);
-    if text_box_ctx.content_too_deep.get() {
-        ctx.content_too_deep.set(true);
-    }
+    let mut text_boxes = if doc_preflight.features.has_txbx_content
+        || doc_preflight.max_depth >= body::MAX_BODY_DEPTH
+    {
+        let mut text_box_ctx = ctx.clone();
+        text_box_ctx.text_budget = None;
+        let boxes = read_text_boxes(&doc_xml, &text_box_ctx, &floating_shapes);
+        if text_box_ctx.content_too_deep.get() {
+            ctx.content_too_deep.set(true);
+        }
+        boxes
+    } else {
+        Vec::new()
+    };
     content_parts.record_depth(&main_document_path, &ctx);
     text_boxes.extend(note_part.text_boxes);
     // Running headers/footers referenced by the body's sectPr(s). `ctx` only holds
@@ -1094,7 +1092,7 @@ pub(super) fn open_with_limits_inner(
         &mut content_parts,
         &mut store,
         &mut copies,
-        &doc_xml,
+        &sect_pr_bundle.hf_ref_sections,
         &rels,
         part_env,
     )?;
@@ -1125,7 +1123,7 @@ pub(super) fn open_with_limits_inner(
     let running_raw = running_surfaces_text(&running);
     let final_header_footer = apply_section_header_footers(&mut blocks, running.blocks);
     content_parts.record_copies(&copies, &placer);
-    let comments_xml = content_parts.optional(&mut zip, &comments_path)?;
+    let comments_part = content_parts.optional(&mut zip, &comments_path)?;
     content_parts.decomp.ensure_within_limit()?;
     let comments_ext_xml = wml_part_with_budget(
         &mut zip,
@@ -1133,46 +1131,135 @@ pub(super) fn open_with_limits_inner(
         content_parts.decomp,
         limits.max_xml_general_refs,
     )?;
-    let mut comments = if let Some(xml) = comments_xml.as_deref() {
-        fields::check_ref_expansion_budget(xml, &ref_targets, limits.max_text_bytes)?;
-        let comments_section_context = fields::section_context_with_properties(
-            xml,
-            &ref_targets,
-            field_properties,
-            preserve_legacy_form_cache,
-        );
-        let comments_style_ref_context = fields::style_ref_context_with_properties(
-            xml,
-            &styles,
-            &numbering,
-            &fields::StyleRefResolutionSources {
-                document_bookmarks: &ref_targets,
-                note_refs: &note_ref_context,
-                sections: &comments_section_context,
-            },
-            field_properties,
-            preserve_legacy_form_cache,
-        );
+    let mut comments = if let Some((xml, comments_preflight)) = comments_part.as_ref() {
+        let comments_has_fields = comments_preflight.features.has_fields();
+        let comments_fk = comments_preflight.features.field_kinds;
+        // If `comments.xml` contains fields referencing body bookmarks/notes/TOC,
+        // lazily populate any body contexts skipped because the body had no fields.
+        let lazy_body_bookmarks = if comments_has_fields
+            && !body_computed_ref_targets
+            && doc_preflight.features.has_bookmark
+        {
+            Some(fields::ref_targets_with_properties(
+                &doc_xml,
+                field_properties,
+                &legacy_form_context,
+            ))
+        } else {
+            None
+        };
+        let doc_bookmarks_for_comments = lazy_body_bookmarks.as_ref().unwrap_or(&ref_targets);
+        let lazy_body_note_refs = if comments_has_fields
+            && !body_computed_note_refs
+            && comments_fk.may_need_note_ref
+            && (doc_preflight.features.has_footnote_ref
+                || doc_preflight.features.has_endnote_ref
+                || doc_preflight.features.has_comment_range)
+        {
+            Some(fields::note_ref_context_with_numbering(
+                &doc_xml,
+                doc_bookmarks_for_comments,
+                field_properties,
+                &legacy_form_context,
+                note_numbering,
+            ))
+        } else {
+            None
+        };
+        let doc_note_refs_for_comments = lazy_body_note_refs.as_ref().unwrap_or(&note_ref_context);
+        let lazy_body_bookmarks_with_notes = if let Some(nr) = lazy_body_note_refs.as_ref() {
+            if nr.has_targets() && doc_preflight.features.has_bookmark {
+                Some(fields::ref_targets_with_note_context(
+                    &doc_xml,
+                    field_properties,
+                    &legacy_form_context,
+                    nr,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let doc_bookmarks_for_comments = lazy_body_bookmarks_with_notes
+            .as_ref()
+            .unwrap_or(doc_bookmarks_for_comments);
+        let lazy_body_toc = if comments_has_fields && !body_computed_toc && comments_fk.may_need_toc
+        {
+            Some(fields::toc_entries_with_properties(
+                &doc_xml,
+                &styles,
+                &fields::TocResolutionSources {
+                    ref_targets: doc_bookmarks_for_comments,
+                    note_refs: doc_note_refs_for_comments,
+                    sections: &section_context,
+                    legacy_forms: &legacy_form_context,
+                    sequence_headings: &sequence_heading_context,
+                },
+                field_properties,
+            ))
+        } else {
+            None
+        };
+        let doc_toc_for_comments = lazy_body_toc.as_deref().unwrap_or(&toc_entries);
+
+        if comments_has_fields && !doc_bookmarks_for_comments.is_empty() {
+            fields::check_ref_expansion_budget(
+                xml,
+                doc_bookmarks_for_comments,
+                limits.max_text_bytes,
+            )?;
+        }
         let comments_legacy_form_context =
-            fields::legacy_form_context(xml, preserve_legacy_form_cache);
+            if comments_has_fields && comments_fk.may_need_legacy_form {
+                fields::legacy_form_context(xml, preserve_legacy_form_cache)
+            } else {
+                fields::LegacyFormContext::empty(preserve_legacy_form_cache)
+            };
+        let comments_section_context = if comments_has_fields && comments_fk.may_need_section {
+            fields::section_context_with_properties(
+                xml,
+                doc_bookmarks_for_comments,
+                field_properties,
+                &comments_legacy_form_context,
+            )
+        } else {
+            fields::SectionContext::default()
+        };
+        let comments_style_ref_context = if comments_has_fields && comments_fk.may_need_style_ref {
+            fields::style_ref_context_with_properties(
+                xml,
+                &styles,
+                &numbering,
+                &fields::StyleRefResolutionSources {
+                    document_bookmarks: doc_bookmarks_for_comments,
+                    note_refs: doc_note_refs_for_comments,
+                    sections: &comments_section_context,
+                },
+                field_properties,
+                &comments_legacy_form_context,
+            )
+        } else {
+            fields::StyleRefContext::default()
+        };
         comments::parse(
             xml,
             &fields::FieldResolutionContext {
                 properties: field_properties,
-                document_bookmarks: &ref_targets,
-                note_refs: &note_ref_context,
+                document_bookmarks: doc_bookmarks_for_comments,
+                note_refs: doc_note_refs_for_comments,
                 sections: &comments_section_context,
                 style_refs: &comments_style_ref_context,
                 legacy_forms: &comments_legacy_form_context,
-                toc_entries: &toc_entries,
+                toc_entries: doc_toc_for_comments,
                 bookmark_names: &bookmark_names,
             },
         )
     } else {
         Vec::new()
     };
-    if let (Some(comments_xml), Some(comments_ext_xml)) =
-        (comments_xml.as_deref(), comments_ext_xml.as_deref())
+    if let (Some((comments_xml, _)), Some(comments_ext_xml)) =
+        (comments_part.as_ref(), comments_ext_xml.as_deref())
     {
         comments::apply_extended_parent_ids(&mut comments, comments_xml, comments_ext_xml);
     }
@@ -1189,48 +1276,58 @@ pub(super) fn open_with_limits_inner(
         text_budget.charge_str(&comment.text);
     }
     text_budget.ensure_within_limit()?;
-    let field_resolution_context = fields::FieldResolutionContext {
-        properties: field_properties,
-        document_bookmarks: &ref_targets,
-        note_refs: &note_ref_context,
-        sections: &section_context,
-        style_refs: &style_ref_context,
-        legacy_forms: &legacy_form_context,
-        toc_entries: &toc_entries,
-        bookmark_names: &bookmark_names,
-    };
-    let fresh_conversion_notes = exact_fresh_conversion_notes(
-        &mut blocks,
-        &note_part.records,
-        &note_part.source_entries,
-        &doc_xml,
-        &field_resolution_context,
-    );
-    let mut comment_anchors = comments::parse_anchors(&doc_xml, &field_resolution_context);
-    extend_missing_comment_anchors(&mut comment_anchors, note_part.comment_anchors);
-    extend_missing_comment_anchors(&mut comment_anchors, header_footer_comment_anchors);
-    for comment in &mut comments {
-        comment.anchor = comment_anchors.get(&comment.id).cloned();
+    let fresh_conversion_notes = note_ref_scans.and_then(|(footnotes, endnotes)| {
+        exact_fresh_conversion_notes_from_scans(
+            &mut blocks,
+            &note_part.records,
+            &note_part.source_entries,
+            footnotes,
+            endnotes,
+        )
+    });
+    if !comments.is_empty() {
+        let mut comment_anchors = if doc_preflight.features.has_comment_range {
+            comments::parse_anchors(&doc_xml, &field_resolution_context)
+        } else {
+            HashMap::new()
+        };
+        extend_missing_comment_anchors(&mut comment_anchors, note_part.comment_anchors);
+        extend_missing_comment_anchors(&mut comment_anchors, header_footer_comment_anchors);
+        for comment in &mut comments {
+            comment.anchor = comment_anchors.get(&comment.id).cloned();
+        }
     }
-    let mut fields = fields::parse_with_note_numbering(
-        &doc_xml,
-        &styles,
-        fields::ResolvedStory {
-            toc_entries: &toc_entries,
-            table_formulas: &table_formula_context,
-        },
-        &numbering,
-        fields::FieldDocumentProperties {
-            core: &core_properties,
-            custom: &custom_property_fields,
-            variables: &document_variables,
-            extended: &extended_properties,
-            file_size_bytes: Some(bytes.len()),
-        },
-        preserve_legacy_form_cache,
-        note_numbering,
-    );
-    let mut revisions = revisions::parse(&doc_xml, &field_resolution_context);
+    let mut fields = if doc_preflight.features.has_fields() {
+        fields::parse_with_contexts(
+            &doc_xml,
+            fields::ComputedResultContexts {
+                bookmarks: &ref_targets,
+                ref_positions: &ref_position_context,
+                ref_numbers: &ref_number_context,
+                page_refs: &page_ref_context,
+                note_refs: &note_ref_context,
+                sections: &section_context,
+                style_refs: &style_ref_context,
+                legacy_forms: &legacy_form_context,
+                table_formulas: &table_formula_context,
+                sequence_headings: &sequence_heading_context,
+                toc_entries: &toc_entries,
+                bookmark_names: &bookmark_names,
+                core_properties: &core_properties,
+                custom_properties: &custom_property_fields,
+                document_variables: &document_variables,
+                extended_properties: &extended_properties,
+                file_size_bytes: Some(bytes.len()),
+            },
+        )
+    } else {
+        Vec::new()
+    };
+    let mut revisions = if doc_preflight.features.has_revision {
+        revisions::parse(&doc_xml, &field_resolution_context)
+    } else {
+        Vec::new()
+    };
     revisions.extend(note_part.revisions);
     revisions.extend(header_footer_revisions);
     let deleted_revision_bytes: usize = revisions
@@ -1310,20 +1407,20 @@ pub(super) fn open_with_limits_inner(
         custom_properties,
         custom_xml_items,
         setup: crate::model::DocSetup {
-            page: body::scan_page_setup(&doc_xml),
+            page: sect_pr_bundle.page,
             header,
             first_header,
             even_header,
             footer,
             first_footer,
             even_footer,
-            page_number_start: body::scan_page_number_start(&doc_xml),
-            page_number_format: body::scan_page_number_format(&doc_xml),
-            columns: body::scan_section_columns(&doc_xml),
-            text_direction: body::scan_section_text_direction(&doc_xml),
-            doc_grid: body::scan_section_doc_grid(&doc_xml),
+            page_number_start: sect_pr_bundle.page_number_start,
+            page_number_format: sect_pr_bundle.page_number_format,
+            columns: sect_pr_bundle.columns,
+            text_direction: sect_pr_bundle.text_direction,
+            doc_grid: sect_pr_bundle.doc_grid,
             document_id,
-            title_page: body::scan_section_title_page(&doc_xml),
+            title_page: sect_pr_bundle.title_page,
             title: core_properties.title.clone(),
             subject: core_properties.subject.clone(),
             creator: core_properties.creator.clone(),
@@ -1375,7 +1472,7 @@ pub(super) fn open_with_limits_inner(
     } else {
         crate::opc::Package::empty()
     };
-    let final_section_columns = body::scan_final_section_column_hints(&doc_xml);
+    let final_section_columns = sect_pr_bundle.final_section_columns;
     Ok(DocxState {
         model,
         notes: note_part.blocks,
@@ -1834,13 +1931,219 @@ struct PartParseEnv<'a> {
     endnotes_path: &'a str,
 }
 
+struct StoryFieldBuildEnv<'a> {
+    styles: &'a styles::Styles,
+    numbering: &'a numbering::Numbering,
+    properties: fields::FieldDocumentProperties<'a>,
+    preserve_legacy_form_cache: bool,
+    formula_cells: &'a fields::FormulaCellBudget,
+    max_text_bytes: usize,
+    note_numbering: fields::NoteNumbering,
+    is_main: bool,
+}
+
+struct StoryFieldContexts {
+    ref_targets: HashMap<String, String>,
+    ref_position_context: fields::RefPositionContext,
+    ref_number_context: fields::RefNumberContext,
+    page_ref_context: fields::PageRefContext,
+    fields_page_ref_context: Option<fields::PageRefContext>,
+    note_ref_context: fields::NoteRefContext,
+    section_context: fields::SectionContext,
+    style_ref_context: fields::StyleRefContext,
+    legacy_form_context: fields::LegacyFormContext,
+    table_formula_context: fields::TableFormulaContext,
+    sequence_heading_context: fields::SequenceHeadingContext,
+    toc_entries: Vec<fields::TocEntry>,
+    bookmark_names: HashSet<String>,
+    computed_ref_targets: bool,
+    computed_note_refs: bool,
+    computed_toc: bool,
+}
+
+impl StoryFieldContexts {
+    fn build(xml: &str, preflight: &WmlPreflight, env: StoryFieldBuildEnv<'_>) -> Result<Self> {
+        let StoryFieldBuildEnv {
+            styles,
+            numbering,
+            properties,
+            preserve_legacy_form_cache,
+            formula_cells,
+            max_text_bytes,
+            note_numbering,
+            is_main,
+        } = env;
+        let features = preflight.features;
+        let has_fields = features.has_fields();
+        let fk = features.field_kinds;
+
+        let legacy_form_context = if has_fields && fk.may_need_legacy_form {
+            fields::legacy_form_context(xml, preserve_legacy_form_cache)
+        } else {
+            fields::LegacyFormContext::empty(preserve_legacy_form_cache)
+        };
+
+        let compute_ref_targets = has_fields && features.has_bookmark && fk.may_need_ref_targets;
+        let raw_ref_targets = if compute_ref_targets {
+            fields::ref_targets_with_properties(xml, properties, &legacy_form_context)
+        } else {
+            HashMap::new()
+        };
+        if has_fields && !raw_ref_targets.is_empty() {
+            fields::check_ref_expansion_budget(xml, &raw_ref_targets, max_text_bytes)?;
+        }
+
+        let ref_position_context = if has_fields && fk.may_need_ref_pos_num {
+            fields::ref_position_context(xml, numbering)
+        } else {
+            fields::RefPositionContext::default()
+        };
+        let ref_number_context = if has_fields && fk.may_need_ref_pos_num {
+            fields::ref_number_context(xml, numbering)
+        } else {
+            fields::RefNumberContext::empty()
+        };
+
+        let need_render_notes = is_main
+            && cfg!(feature = "render")
+            && (features.has_footnote_ref || features.has_endnote_ref);
+        let compute_note_refs = (has_fields && fk.may_need_note_ref) || need_render_notes;
+        let note_ref_context = if compute_note_refs {
+            fields::note_ref_context_with_numbering(
+                xml,
+                &raw_ref_targets,
+                properties,
+                &legacy_form_context,
+                note_numbering,
+            )
+        } else {
+            fields::NoteRefContext::empty()
+        };
+
+        let ref_targets = if compute_ref_targets && note_ref_context.has_targets() {
+            fields::ref_targets_with_note_context(
+                xml,
+                properties,
+                &legacy_form_context,
+                &note_ref_context,
+            )
+        } else {
+            raw_ref_targets
+        };
+
+        let computed_page_ref = if has_fields && fk.may_need_page {
+            Some(fields::page_ref_context_with_properties(
+                xml,
+                &ref_targets,
+                properties,
+                &legacy_form_context,
+            ))
+        } else {
+            None
+        };
+        let (page_ref_context, fields_page_ref_context) = if is_main {
+            (
+                computed_page_ref.unwrap_or_else(fields::PageRefContext::empty),
+                None,
+            )
+        } else {
+            (fields::PageRefContext::empty(), computed_page_ref)
+        };
+
+        let section_context = if has_fields && fk.may_need_section {
+            fields::section_context_with_properties(
+                xml,
+                &ref_targets,
+                properties,
+                &legacy_form_context,
+            )
+        } else {
+            fields::SectionContext::default()
+        };
+
+        let style_ref_context = if has_fields && fk.may_need_style_ref {
+            fields::style_ref_context_with_properties(
+                xml,
+                styles,
+                numbering,
+                &fields::StyleRefResolutionSources {
+                    document_bookmarks: &ref_targets,
+                    note_refs: &note_ref_context,
+                    sections: &section_context,
+                },
+                properties,
+                &legacy_form_context,
+            )
+        } else {
+            fields::StyleRefContext::default()
+        };
+
+        let table_formula_context = if has_fields && fk.may_need_formula && features.has_tbl {
+            fields::table_formula_context_with_properties(
+                xml,
+                &ref_targets,
+                &note_ref_context,
+                &section_context,
+                properties,
+                &legacy_form_context,
+                formula_cells,
+            )
+        } else {
+            fields::TableFormulaContext::default()
+        };
+
+        let sequence_heading_context = if has_fields && (fk.may_need_seq || fk.may_need_toc) {
+            fields::sequence_heading_context(xml, styles)
+        } else {
+            fields::SequenceHeadingContext::default()
+        };
+
+        let compute_toc = has_fields && fk.may_need_toc;
+        let toc_entries = if compute_toc {
+            fields::toc_entries_with_properties(
+                xml,
+                styles,
+                &fields::TocResolutionSources {
+                    ref_targets: &ref_targets,
+                    note_refs: &note_ref_context,
+                    sections: &section_context,
+                    legacy_forms: &legacy_form_context,
+                    sequence_headings: &sequence_heading_context,
+                },
+                properties,
+            )
+        } else {
+            Vec::new()
+        };
+
+        Ok(Self {
+            ref_targets,
+            ref_position_context,
+            ref_number_context,
+            page_ref_context,
+            fields_page_ref_context,
+            note_ref_context,
+            section_context,
+            style_ref_context,
+            legacy_form_context,
+            table_formula_context,
+            sequence_heading_context,
+            toc_entries,
+            bookmark_names: preflight.bookmark_names.clone(),
+            computed_ref_targets: compute_ref_targets || !features.has_bookmark,
+            computed_note_refs: compute_note_refs,
+            computed_toc: compute_toc,
+        })
+    }
+}
+
 /// Read the header and footer parts referenced by the body's sectPr(s), each one once.
 fn read_headers_footers(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     content_parts: &mut ContentParts<'_>,
     store: &mut pictures::PictureStore,
     copies: &mut HeaderFooterCopies,
-    doc_xml: &str,
+    hf_ref_sections: &[body::HeaderFooterRefs],
     rels: &Rels,
     part_env: PartParseEnv<'_>,
 ) -> Result<HeaderFooterRead> {
@@ -1850,7 +2153,7 @@ fn read_headers_footers(
     let mut seen_records = HashSet::new();
     let mut inherited_surfaces: [Rc<RunningSurface>; 2] = Default::default();
 
-    for (section, refs) in body::scan_hf_ref_sections(doc_xml).into_iter().enumerate() {
+    for (section, refs) in hf_ref_sections.iter().enumerate() {
         let mut surfaces: [RunningSurface; 6] = Default::default();
         for (is_footer, refs) in [(false, &refs.headers), (true, &refs.footers)] {
             let mut seen = HashSet::new();
@@ -2052,7 +2355,7 @@ fn read_header_footer_part(
         footnotes_path: _,
         endnotes_path: _,
     } = env;
-    let Some(xml) = content_parts.referenced(zip, path)? else {
+    let Some((xml, part_preflight)) = content_parts.referenced(zip, path)? else {
         return Ok(None);
     };
     #[cfg(test)]
@@ -2067,9 +2370,14 @@ fn read_header_footer_part(
     .unwrap_or_default();
     let part_media = store.read(zip, path, &part_rels, content_parts.decomp);
     content_parts.decomp.ensure_within_limit()?;
+    let part_chart_rids = if part_preflight.features.has_chart {
+        chart::scan_chart_rids(&xml)
+    } else {
+        Vec::new()
+    };
     let part_chart_source = pictures::StoryChartSource {
         source_part: path,
-        story_xml: &xml,
+        chart_rids: &part_chart_rids,
         rels: &part_rels,
         max_xml_general_refs,
     };
@@ -2090,63 +2398,33 @@ fn read_header_footer_part(
         extended: properties.extended,
         file_size_bytes: properties.file_size_bytes,
     };
-    let raw_ref_targets =
-        fields::ref_targets_with_properties(&xml, field_properties, preserve_legacy_form_cache);
-    fields::check_ref_expansion_budget(&xml, &raw_ref_targets, text_budget.max_bytes())?;
-    let ref_position_context = fields::ref_position_context(&xml, numbering);
-    let ref_number_context = fields::ref_number_context(&xml, numbering);
-    let page_ref_context = fields::PageRefContext::empty();
-    let note_ref_context = fields::note_ref_context_with_properties(
+    let story_fields = StoryFieldContexts::build(
         &xml,
-        &raw_ref_targets,
-        field_properties,
-        preserve_legacy_form_cache,
-    );
-    let ref_targets = fields::ref_targets_with_note_context(
-        &xml,
-        field_properties,
-        preserve_legacy_form_cache,
-        &note_ref_context,
-    );
-    let section_context = fields::section_context_with_properties(
-        &xml,
-        &ref_targets,
-        field_properties,
-        preserve_legacy_form_cache,
-    );
-    let style_ref_context = fields::style_ref_context_with_properties(
-        &xml,
-        styles,
-        numbering,
-        &fields::StyleRefResolutionSources {
-            document_bookmarks: &ref_targets,
-            note_refs: &note_ref_context,
-            sections: &section_context,
+        &part_preflight,
+        StoryFieldBuildEnv {
+            styles,
+            numbering,
+            properties: field_properties,
+            preserve_legacy_form_cache,
+            formula_cells,
+            max_text_bytes: text_budget.max_bytes(),
+            note_numbering: fields::NoteNumbering::default(),
+            is_main: false,
         },
-        field_properties,
-        preserve_legacy_form_cache,
-    );
-    let legacy_form_context = fields::legacy_form_context(&xml, preserve_legacy_form_cache);
-    let table_formula_context = fields::table_formula_context_with_properties(
-        &xml,
-        &ref_targets,
-        &note_ref_context,
-        &section_context,
-        field_properties,
-        preserve_legacy_form_cache,
-        formula_cells,
-    );
-    let sequence_heading_context = fields::sequence_heading_context(&xml, styles);
-    let toc_entries = fields::toc_entries_with_properties(
-        &xml,
-        styles,
-        &ref_targets,
-        &note_ref_context,
-        &section_context,
-        field_properties,
-        preserve_legacy_form_cache,
-    );
-    let bookmark_names = fields::bookmark_names(&xml);
+    )?;
+    let ref_targets = story_fields.ref_targets;
+    let ref_position_context = story_fields.ref_position_context;
+    let ref_number_context = story_fields.ref_number_context;
+    let page_ref_context = story_fields.page_ref_context;
+    let fields_page_ref_context = story_fields.fields_page_ref_context;
+    let note_ref_context = story_fields.note_ref_context;
+    let section_context = story_fields.section_context;
+    let style_ref_context = story_fields.style_ref_context;
+    let legacy_form_context = story_fields.legacy_form_context;
+    let table_formula_context = story_fields.table_formula_context;
+    let sequence_heading_context = story_fields.sequence_heading_context;
+    let toc_entries = story_fields.toc_entries;
+    let bookmark_names = story_fields.bookmark_names;
     let field_resolution_context = fields::FieldResolutionContext {
         properties: field_properties,
         document_bookmarks: &ref_targets,
@@ -2210,56 +2488,95 @@ fn read_header_footer_part(
         render_note_entry: Default::default(),
     };
     // Ids are completed with the part name and reference type where they are used.
-    let mut hf_text_box_ctx = hf_ctx.clone();
-    hf_text_box_ctx.text_budget = None;
-    let text_boxes = read_text_boxes_with_prefix(&xml, &hf_text_box_ctx, &[], "");
-    if hf_text_box_ctx.content_too_deep.get() {
-        hf_ctx.content_too_deep.set(true);
-    }
-    let floating_shapes = read_floating_shapes(
-        &xml,
-        ShapeFieldContext {
-            properties: field_properties,
-            document_bookmarks: &ref_targets,
-            ref_positions: &ref_position_context,
-            ref_numbers: &ref_number_context,
-            page_refs: &page_ref_context,
-            note_refs: &note_ref_context,
-            sections: &section_context,
-            legacy_forms: &legacy_form_context,
-            table_formulas: &table_formula_context,
-            toc_entries: &toc_entries,
-            bookmark_names: &bookmark_names,
-            style_refs: &style_ref_context,
-            sequence_headings: &sequence_heading_context,
-        },
-        None,
-        #[cfg(feature = "render")]
-        None,
-    );
-    let fields = fields::parse(
-        &xml,
-        styles,
-        fields::ResolvedStory {
-            toc_entries: &toc_entries,
-            table_formulas: &table_formula_context,
-        },
-        numbering,
-        field_properties,
-        preserve_legacy_form_cache,
-    );
+    let text_boxes = if part_preflight.features.has_txbx_content
+        || part_preflight.max_depth >= body::MAX_BODY_DEPTH
+    {
+        let mut hf_text_box_ctx = hf_ctx.clone();
+        hf_text_box_ctx.text_budget = None;
+        let boxes = read_text_boxes_with_prefix(&xml, &hf_text_box_ctx, &[], "");
+        if hf_text_box_ctx.content_too_deep.get() {
+            hf_ctx.content_too_deep.set(true);
+        }
+        boxes
+    } else {
+        Vec::new()
+    };
+    let floating_shapes = if part_preflight.features.has_wp_anchor {
+        read_floating_shapes(
+            &xml,
+            ShapeFieldContext {
+                properties: field_properties,
+                document_bookmarks: &ref_targets,
+                ref_positions: &ref_position_context,
+                ref_numbers: &ref_number_context,
+                page_refs: &page_ref_context,
+                note_refs: &note_ref_context,
+                sections: &section_context,
+                legacy_forms: &legacy_form_context,
+                table_formulas: &table_formula_context,
+                toc_entries: &toc_entries,
+                bookmark_names: &bookmark_names,
+                style_refs: &style_ref_context,
+                sequence_headings: &sequence_heading_context,
+            },
+            None,
+            #[cfg(feature = "render")]
+            None,
+        )
+    } else {
+        Vec::new()
+    };
+    let fields = if part_preflight.features.has_fields() {
+        let fields_page_refs = fields_page_ref_context
+            .as_ref()
+            .unwrap_or(&page_ref_context);
+        fields::parse_with_contexts(
+            &xml,
+            fields::ComputedResultContexts {
+                bookmarks: &ref_targets,
+                ref_positions: &ref_position_context,
+                ref_numbers: &ref_number_context,
+                page_refs: fields_page_refs,
+                note_refs: &note_ref_context,
+                sections: &section_context,
+                style_refs: &style_ref_context,
+                legacy_forms: &legacy_form_context,
+                table_formulas: &table_formula_context,
+                sequence_headings: &sequence_heading_context,
+                toc_entries: &toc_entries,
+                bookmark_names: &bookmark_names,
+                core_properties: field_properties.core,
+                custom_properties: field_properties.custom,
+                document_variables: field_properties.variables,
+                extended_properties: field_properties.extended,
+                file_size_bytes: field_properties.file_size_bytes,
+            },
+        )
+    } else {
+        Vec::new()
+    };
     hf_ctx.begin_pagination_capture();
     let blocks = body::parse_hdrftr(&xml, &hf_ctx);
     text_budget.ensure_within_limit()?;
     content_parts.record_depth(path, &hf_ctx);
+    let comment_anchors = if part_preflight.features.has_comment_range {
+        comments::parse_anchors(&xml, &field_resolution_context)
+    } else {
+        HashMap::new()
+    };
+    let revisions = if part_preflight.features.has_revision {
+        revisions::parse(&xml, &field_resolution_context)
+    } else {
+        Vec::new()
+    };
     Ok(Some(HeaderFooterPart {
         path: path.to_string(),
         text: blocks_text(&blocks),
         blocks,
         hints: hf_ctx.take_layout_hints(),
-        comment_anchors: comments::parse_anchors(&xml, &field_resolution_context),
+        comment_anchors,
         text_boxes,
-        revisions: revisions::parse(&xml, &field_resolution_context),
+        revisions,
         floating_shapes,
         fields,
         chart_text: part_chart_text,
@@ -2366,7 +2683,7 @@ fn read_notes(
         NoteKind::Footnote => (footnotes_path, b"footnote"),
         NoteKind::Endnote => (endnotes_path, b"endnote"),
     };
-    let Some(xml) = content_parts.optional(zip, name)? else {
+    let Some((xml, part_preflight)) = content_parts.optional(zip, name)? else {
         return Ok(NotePartRead::default());
     };
     let part_rels = part_with_budget_ci(
@@ -2379,9 +2696,14 @@ fn read_notes(
     .unwrap_or_default();
     let part_media = store.read(zip, name, &part_rels, content_parts.decomp);
     content_parts.decomp.ensure_within_limit()?;
+    let part_chart_rids = if part_preflight.features.has_chart {
+        chart::scan_chart_rids(&xml)
+    } else {
+        Vec::new()
+    };
     let part_chart_source = pictures::StoryChartSource {
         source_part: name,
-        story_xml: &xml,
+        chart_rids: &part_chart_rids,
         rels: &part_rels,
         max_xml_general_refs,
     };
@@ -2402,63 +2724,33 @@ fn read_notes(
         extended: properties.extended,
         file_size_bytes: properties.file_size_bytes,
     };
-    let raw_ref_targets =
-        fields::ref_targets_with_properties(&xml, field_properties, preserve_legacy_form_cache);
-    fields::check_ref_expansion_budget(&xml, &raw_ref_targets, text_budget.max_bytes())?;
-    let ref_position_context = fields::ref_position_context(&xml, numbering);
-    let ref_number_context = fields::ref_number_context(&xml, numbering);
-    let page_ref_context = fields::PageRefContext::empty();
-    let note_ref_context = fields::note_ref_context_with_properties(
+    let story_fields = StoryFieldContexts::build(
         &xml,
-        &raw_ref_targets,
-        field_properties,
-        preserve_legacy_form_cache,
-    );
-    let ref_targets = fields::ref_targets_with_note_context(
-        &xml,
-        field_properties,
-        preserve_legacy_form_cache,
-        &note_ref_context,
-    );
-    let section_context = fields::section_context_with_properties(
-        &xml,
-        &ref_targets,
-        field_properties,
-        preserve_legacy_form_cache,
-    );
-    let style_ref_context = fields::style_ref_context_with_properties(
-        &xml,
-        styles,
-        numbering,
-        &fields::StyleRefResolutionSources {
-            document_bookmarks: &ref_targets,
-            note_refs: &note_ref_context,
-            sections: &section_context,
+        &part_preflight,
+        StoryFieldBuildEnv {
+            styles,
+            numbering,
+            properties: field_properties,
+            preserve_legacy_form_cache,
+            formula_cells,
+            max_text_bytes: text_budget.max_bytes(),
+            note_numbering: fields::NoteNumbering::default(),
+            is_main: false,
         },
-        field_properties,
-        preserve_legacy_form_cache,
-    );
-    let legacy_form_context = fields::legacy_form_context(&xml, preserve_legacy_form_cache);
-    let table_formula_context = fields::table_formula_context_with_properties(
-        &xml,
-        &ref_targets,
-        &note_ref_context,
-        &section_context,
-        field_properties,
-        preserve_legacy_form_cache,
-        formula_cells,
-    );
-    let sequence_heading_context = fields::sequence_heading_context(&xml, styles);
-    let toc_entries = fields::toc_entries_with_properties(
-        &xml,
-        styles,
-        &ref_targets,
-        &note_ref_context,
-        &section_context,
-        field_properties,
-        preserve_legacy_form_cache,
-    );
-    let bookmark_names = fields::bookmark_names(&xml);
+    )?;
+    let ref_targets = story_fields.ref_targets;
+    let ref_position_context = story_fields.ref_position_context;
+    let ref_number_context = story_fields.ref_number_context;
+    let page_ref_context = story_fields.page_ref_context;
+    let fields_page_ref_context = story_fields.fields_page_ref_context;
+    let note_ref_context = story_fields.note_ref_context;
+    let section_context = story_fields.section_context;
+    let style_ref_context = story_fields.style_ref_context;
+    let legacy_form_context = story_fields.legacy_form_context;
+    let table_formula_context = story_fields.table_formula_context;
+    let sequence_heading_context = story_fields.sequence_heading_context;
+    let toc_entries = story_fields.toc_entries;
+    let bookmark_names = story_fields.bookmark_names;
     let field_resolution_context = fields::FieldResolutionContext {
         properties: field_properties,
         document_bookmarks: &ref_targets,
@@ -2523,64 +2815,89 @@ fn read_notes(
     };
     let mut blocks = Vec::new();
     let mut records = Vec::new();
-    let comment_anchors = comments::parse_anchors(&xml, &field_resolution_context);
-    let revisions = revisions::parse(&xml, &field_resolution_context);
-    let floating_shapes = read_floating_shapes(
-        &xml,
-        ShapeFieldContext {
-            properties: fields::FieldDocumentProperties {
-                core: properties.core,
-                custom: properties.custom,
-                variables: properties.variables,
-                extended: properties.extended,
-                file_size_bytes: properties.file_size_bytes,
+    let comment_anchors = if part_preflight.features.has_comment_range {
+        comments::parse_anchors(&xml, &field_resolution_context)
+    } else {
+        HashMap::new()
+    };
+    let revisions = if part_preflight.features.has_revision {
+        revisions::parse(&xml, &field_resolution_context)
+    } else {
+        Vec::new()
+    };
+    let floating_shapes = if part_preflight.features.has_wp_anchor {
+        read_floating_shapes(
+            &xml,
+            ShapeFieldContext {
+                properties: field_properties,
+                document_bookmarks: &ref_targets,
+                ref_positions: &ref_position_context,
+                ref_numbers: &ref_number_context,
+                page_refs: &page_ref_context,
+                note_refs: &note_ref_context,
+                sections: &section_context,
+                legacy_forms: &legacy_form_context,
+                table_formulas: &table_formula_context,
+                toc_entries: &toc_entries,
+                bookmark_names: &bookmark_names,
+                style_refs: &style_ref_context,
+                sequence_headings: &sequence_heading_context,
             },
-            document_bookmarks: &ref_targets,
-            ref_positions: &ref_position_context,
-            ref_numbers: &ref_number_context,
-            page_refs: &page_ref_context,
-            note_refs: &note_ref_context,
-            sections: &section_context,
-            legacy_forms: &legacy_form_context,
-            table_formulas: &table_formula_context,
-            toc_entries: &toc_entries,
-            bookmark_names: &bookmark_names,
-            style_refs: &style_ref_context,
-            sequence_headings: &sequence_heading_context,
-        },
-        None,
-        #[cfg(feature = "render")]
-        None,
-    );
-    let text_box_id_prefix = format!("{name}-text-box");
-    let mut note_text_box_ctx = ctx.clone();
-    note_text_box_ctx.text_budget = None;
-    let text_boxes = read_text_boxes_with_prefix(
-        &xml,
-        &note_text_box_ctx,
-        &floating_shapes,
-        &text_box_id_prefix,
-    );
-    if note_text_box_ctx.content_too_deep.get() {
-        ctx.content_too_deep.set(true);
-    }
-    let fields = fields::parse(
-        &xml,
-        styles,
-        fields::ResolvedStory {
-            toc_entries: &toc_entries,
-            table_formulas: &table_formula_context,
-        },
-        numbering,
-        fields::FieldDocumentProperties {
-            core: properties.core,
-            custom: properties.custom,
-            variables: properties.variables,
-            extended: properties.extended,
-            file_size_bytes: properties.file_size_bytes,
-        },
-        preserve_legacy_form_cache,
-    );
+            None,
+            #[cfg(feature = "render")]
+            None,
+        )
+    } else {
+        Vec::new()
+    };
+    let text_boxes = if part_preflight.features.has_txbx_content
+        || part_preflight.max_depth >= body::MAX_BODY_DEPTH
+    {
+        let text_box_id_prefix = format!("{name}-text-box");
+        let mut note_text_box_ctx = ctx.clone();
+        note_text_box_ctx.text_budget = None;
+        let boxes = read_text_boxes_with_prefix(
+            &xml,
+            &note_text_box_ctx,
+            &floating_shapes,
+            &text_box_id_prefix,
+        );
+        if note_text_box_ctx.content_too_deep.get() {
+            ctx.content_too_deep.set(true);
+        }
+        boxes
+    } else {
+        Vec::new()
+    };
+    let fields = if part_preflight.features.has_fields() {
+        let fields_page_refs = fields_page_ref_context
+            .as_ref()
+            .unwrap_or(&page_ref_context);
+        fields::parse_with_contexts(
+            &xml,
+            fields::ComputedResultContexts {
+                bookmarks: &ref_targets,
+                ref_positions: &ref_position_context,
+                ref_numbers: &ref_number_context,
+                page_refs: fields_page_refs,
+                note_refs: &note_ref_context,
+                sections: &section_context,
+                style_refs: &style_ref_context,
+                legacy_forms: &legacy_form_context,
+                table_formulas: &table_formula_context,
+                sequence_headings: &sequence_heading_context,
+                toc_entries: &toc_entries,
+                bookmark_names: &bookmark_names,
+                core_properties: field_properties.core,
+                custom_properties: field_properties.custom,
+                document_variables: field_properties.variables,
+                extended_properties: field_properties.extended,
+                file_size_bytes: field_properties.file_size_bytes,
+            },
+        )
+    } else {
+        Vec::new()
+    };
     #[cfg(feature = "render")]
     let render_ctx = render_note_context
         .has_render_targets_for(kind == NoteKind::Endnote)
@@ -5529,7 +5846,7 @@ impl<'a> ContentParts<'a> {
         &mut self,
         zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
         name: &str,
-    ) -> Result<String> {
+    ) -> Result<(String, WmlPreflight)> {
         let index =
             entry_index_ci(zip, name).ok_or_else(|| Error::Docx(format!("missing {name}")))?;
         let xml = content_part_with_budget(zip, index, self.decomp)
@@ -5537,9 +5854,10 @@ impl<'a> ContentParts<'a> {
         self.decomp.ensure_within_limit()?;
         check_xml_general_refs(xml.as_bytes(), self.max_xml_general_refs)
             .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
-        check_xml_depth(&xml).map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
-        self.warnings.extend(markup_warnings(name, &xml));
-        Ok(xml)
+        let mut preflight = preflight_wml(name, &xml, true)
+            .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
+        self.warnings.append(&mut preflight.warnings);
+        Ok((xml, preflight))
     }
 
     /// A part found by its conventional name; its absence is normal.
@@ -5547,7 +5865,7 @@ impl<'a> ContentParts<'a> {
         &mut self,
         zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
         name: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(String, WmlPreflight)>> {
         if entry_index_ci(zip, name).is_none() {
             return Ok(None);
         }
@@ -5562,22 +5880,22 @@ impl<'a> ContentParts<'a> {
         &mut self,
         zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
         name: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(String, WmlPreflight)>> {
         let raw = entry_index_ci(zip, name)
             .ok_or_else(|| "the part is missing from the file".to_string())
             .and_then(|index| content_part_with_budget(zip, index, self.decomp));
         self.decomp.ensure_within_limit()?;
-        let read = match raw {
+        let mut read = match raw {
             Ok(xml) => {
                 check_xml_general_refs(xml.as_bytes(), self.max_xml_general_refs)
                     .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
-                check_xml_depth(&xml).map(|()| xml)
+                preflight_wml(name, &xml, false).map(|preflight| (xml, preflight))
             }
             Err(reason) => Err(reason),
         };
         if self.checked.insert(name.to_string()) {
-            match &read {
-                Ok(xml) => self.warnings.extend(markup_warnings(name, xml)),
+            match &mut read {
+                Ok((_, preflight)) => self.warnings.append(&mut preflight.warnings),
                 Err(reason) => self.warnings.push(ContentWarning::UnreadablePart {
                     part: name.to_string(),
                     reason: reason.clone(),
@@ -5890,18 +6208,16 @@ fn copy_without_large_content(blocks: &mut [Block]) -> Vec<Block> {
     copy
 }
 
-fn exact_fresh_conversion_notes(
+fn exact_fresh_conversion_notes_from_scans(
     blocks: &mut [Block],
     notes: &[Note],
     source_entries: &[NoteSourceEntry],
-    doc_xml: &str,
-    ctx: &fields::FieldResolutionContext<'_>,
+    footnotes: body::NoteRefPositionScan,
+    endnotes: body::NoteRefPositionScan,
 ) -> Option<FreshConversionNotes> {
     if notes.is_empty() {
         return None;
     }
-    let footnotes = body::scan_note_ref_positions(doc_xml, b"footnoteReference", ctx);
-    let endnotes = body::scan_note_ref_positions(doc_xml, b"endnoteReference", ctx);
     if footnotes.block_count != blocks.len() || endnotes.block_count != blocks.len() {
         return None;
     }
@@ -6023,13 +6339,13 @@ fn note_kind_key(kind: NoteKind) -> u8 {
     }
 }
 
-fn attach_note_reference_anchors(
+fn attach_note_reference_anchors_from_scans(
     notes: &mut [Note],
-    doc_xml: &str,
-    ctx: &fields::FieldResolutionContext<'_>,
+    footnotes: &body::NoteRefPositionScan,
+    endnotes: &body::NoteRefPositionScan,
 ) {
-    let footnote_refs = body::scan_note_ref_anchors(doc_xml, b"footnoteReference", ctx);
-    let endnote_refs = body::scan_note_ref_anchors(doc_xml, b"endnoteReference", ctx);
+    let footnote_refs = body::anchors_from_note_ref_scan(footnotes);
+    let endnote_refs = body::anchors_from_note_ref_scan(endnotes);
     for note in notes {
         let anchor_text = match note.kind {
             NoteKind::Footnote => footnote_refs.get(&note.id),
@@ -6158,26 +6474,31 @@ pub(crate) fn main_text_with_revision_view(state: &DocxState, view: crate::Revis
     let styles = package_text_part(&state.package, &styles_path)
         .map(|xml| styles::parse(&xml))
         .unwrap_or_default();
+    let legacy_form_context = fields::legacy_form_context(&doc_xml, preserve_legacy_form_cache);
     let raw_document_bookmarks =
-        fields::ref_targets_with_properties(&doc_xml, properties, preserve_legacy_form_cache);
+        fields::ref_targets_with_properties(&doc_xml, properties, &legacy_form_context);
     let note_ref_context = fields::note_ref_context_with_numbering(
         &doc_xml,
         &raw_document_bookmarks,
         properties,
-        preserve_legacy_form_cache,
+        &legacy_form_context,
         note_numbering,
     );
-    let document_bookmarks = fields::ref_targets_with_note_context(
-        &doc_xml,
-        properties,
-        preserve_legacy_form_cache,
-        &note_ref_context,
-    );
+    let document_bookmarks = if note_ref_context.has_targets() {
+        fields::ref_targets_with_note_context(
+            &doc_xml,
+            properties,
+            &legacy_form_context,
+            &note_ref_context,
+        )
+    } else {
+        raw_document_bookmarks
+    };
     let section_context = fields::section_context_with_properties(
         &doc_xml,
         &document_bookmarks,
         properties,
-        preserve_legacy_form_cache,
+        &legacy_form_context,
     );
     let style_ref_context = fields::style_ref_context_with_properties(
         &doc_xml,
@@ -6189,18 +6510,21 @@ pub(crate) fn main_text_with_revision_view(state: &DocxState, view: crate::Revis
             sections: &section_context,
         },
         properties,
-        preserve_legacy_form_cache,
+        &legacy_form_context,
     );
+    let sequence_heading_context = fields::sequence_heading_context(&doc_xml, &styles);
     let toc_entries = fields::toc_entries_with_properties(
         &doc_xml,
         &styles,
-        &document_bookmarks,
-        &note_ref_context,
-        &section_context,
+        &fields::TocResolutionSources {
+            ref_targets: &document_bookmarks,
+            note_refs: &note_ref_context,
+            sections: &section_context,
+            legacy_forms: &legacy_form_context,
+            sequence_headings: &sequence_heading_context,
+        },
         properties,
-        preserve_legacy_form_cache,
     );
-    let legacy_form_context = fields::legacy_form_context(&doc_xml, preserve_legacy_form_cache);
     let bookmark_names = fields::bookmark_names(&doc_xml);
     revisions::main_text_with_view(
         &doc_xml,

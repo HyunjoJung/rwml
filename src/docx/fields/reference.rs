@@ -3,6 +3,7 @@ use super::*;
 pub(crate) fn ref_targets(xml: &str) -> HashMap<String, String> {
     let core_properties = CoreProperties::default();
     let empty_properties = HashMap::new();
+    let legacy_forms = legacy_form_context(xml, false);
     ref_targets_with_properties(
         xml,
         FieldDocumentProperties {
@@ -12,39 +13,33 @@ pub(crate) fn ref_targets(xml: &str) -> HashMap<String, String> {
             extended: &empty_properties,
             file_size_bytes: None,
         },
-        false,
+        &legacy_forms,
     )
 }
 
 pub(crate) fn ref_targets_with_properties(
     xml: &str,
     properties: FieldDocumentProperties<'_>,
-    preserve_legacy_form_cache: bool,
+    legacy_forms: &LegacyFormContext,
 ) -> HashMap<String, String> {
-    ref_targets_with_optional_note_context(xml, properties, preserve_legacy_form_cache, None)
+    ref_targets_with_optional_note_context(xml, properties, legacy_forms, None)
 }
 
 pub(crate) fn ref_targets_with_note_context(
     xml: &str,
     properties: FieldDocumentProperties<'_>,
-    preserve_legacy_form_cache: bool,
+    legacy_forms: &LegacyFormContext,
     note_refs: &NoteRefContext,
 ) -> HashMap<String, String> {
-    ref_targets_with_optional_note_context(
-        xml,
-        properties,
-        preserve_legacy_form_cache,
-        Some(note_refs),
-    )
+    ref_targets_with_optional_note_context(xml, properties, legacy_forms, Some(note_refs))
 }
 
 fn ref_targets_with_optional_note_context(
     xml: &str,
     properties: FieldDocumentProperties<'_>,
-    preserve_legacy_form_cache: bool,
+    legacy_forms: &LegacyFormContext,
     note_refs: Option<&NoteRefContext>,
 ) -> HashMap<String, String> {
-    let legacy_forms = legacy_form_context(xml, preserve_legacy_form_cache);
     let mut r = Reader::from_str(xml);
     let mut active: Vec<(String, String)> = Vec::new();
     let mut out: HashMap<String, String> = HashMap::new();
@@ -84,7 +79,7 @@ fn ref_targets_with_optional_note_context(
                             &mut current,
                             &mut out,
                             &mut RefTargetCtx {
-                                legacy_forms: &legacy_forms,
+                                legacy_forms,
                                 properties,
                                 note_refs,
                                 autonum_counter: &mut autonum_counter,
@@ -106,7 +101,7 @@ fn ref_targets_with_optional_note_context(
                             &mut current,
                             &mut out,
                             &mut RefTargetCtx {
-                                legacy_forms: &legacy_forms,
+                                legacy_forms,
                                 properties,
                                 note_refs,
                                 autonum_counter: &mut autonum_counter,
@@ -155,7 +150,7 @@ fn ref_targets_with_optional_note_context(
                             &out,
                             &[],
                             &mut RefTargetCtx {
-                                legacy_forms: &legacy_forms,
+                                legacy_forms,
                                 properties,
                                 note_refs,
                                 autonum_counter: &mut autonum_counter,
@@ -183,7 +178,7 @@ fn ref_targets_with_optional_note_context(
                             &out,
                             &[],
                             &mut RefTargetCtx {
-                                legacy_forms: &legacy_forms,
+                                legacy_forms,
                                 properties,
                                 note_refs,
                                 autonum_counter: &mut autonum_counter,
@@ -206,7 +201,7 @@ fn ref_targets_with_optional_note_context(
                             &mut current,
                             &mut out,
                             &mut RefTargetCtx {
-                                legacy_forms: &legacy_forms,
+                                legacy_forms,
                                 properties,
                                 note_refs,
                                 autonum_counter: &mut autonum_counter,
@@ -294,7 +289,7 @@ fn ref_targets_with_optional_note_context(
                             &mut current,
                             &mut out,
                             &mut RefTargetCtx {
-                                legacy_forms: &legacy_forms,
+                                legacy_forms,
                                 properties,
                                 note_refs,
                                 autonum_counter: &mut autonum_counter,
@@ -340,7 +335,7 @@ fn ref_targets_with_optional_note_context(
                             &out,
                             &[],
                             &mut RefTargetCtx {
-                                legacy_forms: &legacy_forms,
+                                legacy_forms,
                                 properties,
                                 note_refs,
                                 autonum_counter: &mut autonum_counter,
@@ -365,7 +360,7 @@ fn ref_targets_with_optional_note_context(
                             &out,
                             &[],
                             &mut RefTargetCtx {
-                                legacy_forms: &legacy_forms,
+                                legacy_forms,
                                 properties,
                                 note_refs,
                                 autonum_counter: &mut autonum_counter,
@@ -387,7 +382,7 @@ fn ref_targets_with_optional_note_context(
                             &mut current,
                             &mut out,
                             &mut RefTargetCtx {
-                                legacy_forms: &legacy_forms,
+                                legacy_forms,
                                 properties,
                                 note_refs,
                                 autonum_counter: &mut autonum_counter,
