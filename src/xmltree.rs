@@ -868,10 +868,20 @@ pub(crate) enum WmlAtomicBodyBlockKind {
     ContentControl,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Default)]
+struct WmlTableCellScan {
+    group: WmlTextRunGroup,
+    first_paragraph: Option<NodeId>,
+    unsafe_construct: bool,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum WmlTableCellEditTarget {
-    Runs(Vec<NodeId>),
-    EmptyParagraph(NodeId),
+    Group(WmlTextRunGroup),
+    EmptyParagraph {
+        paragraph: NodeId,
+        marker_nodes: Vec<NodeId>,
+    },
 }
 
 #[derive(Default)]
@@ -1463,8 +1473,9 @@ impl XmlTree {
                     Node::Element { attrs, .. } => attrs.as_slice(),
                     _ => &[],
                 };
-                let range_id =
-                    attr_value_ns_local(attrs, &scope, WML_NS, b"id").ok_or_else(|| {
+                let range_id = attr_value_ns_local(attrs, &scope, WML_NS, b"id")
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
                         Error::Docx("body range marker bookmarkStart is missing its id".into())
                     })?;
                 let key = body_marker_key(b"bookmark", range_id)?;
@@ -1490,8 +1501,9 @@ impl XmlTree {
                     Node::Element { attrs, .. } => attrs.as_slice(),
                     _ => &[],
                 };
-                let range_id =
-                    attr_value_ns_local(attrs, &scope, WML_NS, b"id").ok_or_else(|| {
+                let range_id = attr_value_ns_local(attrs, &scope, WML_NS, b"id")
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
                         Error::Docx("body range marker bookmarkEnd is missing its id".into())
                     })?;
                 let key = body_marker_key(b"bookmark", range_id)?;
@@ -2262,11 +2274,30 @@ impl XmlTree {
         Ok(())
     }
 
+    /// Detach an explicit set of marker nodes from the tree (for example,
+    /// stale `<w:br/>` or `<w:tab/>` markers inside a marker-only table cell).
+    pub(crate) fn detach_wml_nodes(&mut self, nodes: &[NodeId]) -> Result<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let mut removed = HashSet::new();
+        removed
+            .try_reserve(nodes.len())
+            .map_err(|_| Error::Docx("xml: out of memory collecting marker nodes".into()))?;
+        removed.extend(nodes.iter().copied());
+        for node in &mut self.nodes {
+            node.children.retain(|child| !removed.contains(child));
+        }
+        self.roots.retain(|root| !removed.contains(root));
+        Ok(())
+    }
+
     /// Target for a body table cell plain-text edit: either existing visible
-    /// direct-content `w:t` runs or the first accepted `<w:p>` inside an empty
-    /// cell. Descendant nested tables are excluded so a parent-cell edit cannot
-    /// rewrite a nested table's text, and cells carrying fields, hyperlinks,
-    /// comment anchors, or ruby annotations fail closed.
+    /// direct-content `w:t` runs (plus replaceable run markers) or the first
+    /// accepted `<w:p>` inside an empty cell. Descendant nested tables are
+    /// excluded so a parent-cell edit cannot rewrite a nested table's text, and
+    /// cells carrying fields, inline content controls, hyperlinks, comment
+    /// anchors, or ruby annotations fail closed.
     pub(crate) fn wml_table_cell_edit_target_under(
         &self,
         body: NodeId,
@@ -2286,29 +2317,31 @@ impl XmlTree {
         let cell = self
             .wml_table_cell_at(table, &mut scope, row_index, cell_index)
             .ok_or_else(index_error)?;
-        let mut runs = Vec::new();
-        let mut first_paragraph = None;
-        let mut unsafe_construct = false;
+        let mut scan = WmlTableCellScan::default();
         let mut cell_scope = self.ns_scope_at(cell);
         for i in 0..self.nodes[cell.0 as usize].children.len() {
             let c = self.nodes[cell.0 as usize].children[i];
             self.collect_wml_table_cell_content(
                 c,
+                Some(cell),
                 &mut cell_scope,
-                &mut runs,
-                &mut first_paragraph,
-                &mut unsafe_construct,
+                false,
+                false,
+                &mut scan,
             );
-            if unsafe_construct {
+            if scan.unsafe_construct {
                 return Err(Error::Docx(format!(
-                    "table={table_index} row={row_index} cell={cell_index} contains fields, hyperlinks, comment anchors, or ruby annotations and cannot be edited as plain text"
+                    "table={table_index} row={row_index} cell={cell_index} contains fields, inline content controls, hyperlinks, comment anchors, or ruby annotations and cannot be edited as plain text"
                 )));
             }
         }
-        if !runs.is_empty() {
-            Ok(WmlTableCellEditTarget::Runs(runs))
-        } else if let Some(paragraph) = first_paragraph {
-            Ok(WmlTableCellEditTarget::EmptyParagraph(paragraph))
+        if !scan.group.text_runs().is_empty() {
+            Ok(WmlTableCellEditTarget::Group(scan.group))
+        } else if let Some(paragraph) = scan.first_paragraph {
+            Ok(WmlTableCellEditTarget::EmptyParagraph {
+                paragraph,
+                marker_nodes: scan.group.marker_nodes().to_vec(),
+            })
         } else {
             Err(Error::Docx(format!(
                 "table={table_index} row={row_index} cell={cell_index} has no visible text"
@@ -2318,7 +2351,8 @@ impl XmlTree {
 
     /// Append a new `<w:r>` containing WML run content (`w:t`, `w:tab`, `w:br`)
     /// to an empty paragraph while preserving any `<w:pPr>` and existing prefix
-    /// bindings on the paragraph.
+    /// bindings on the paragraph. Retains an empty `<w:t></w:t>` anchor when
+    /// `text` consists solely of tabs/breaks so later edits remain refillable.
     pub(crate) fn insert_wml_run_into_paragraph(
         &mut self,
         paragraph: NodeId,
@@ -2342,7 +2376,7 @@ impl XmlTree {
                 .rev()
                 .find(|(candidate, _)| candidate.as_slice() == raw_prefix)
                 .is_some_and(|(_, uri)| uri.as_slice() == WML_NS);
-        let content = wml_text_run_content_xml_with_prefix(text, prefix, false, false);
+        let content = wml_text_run_content_xml_with_prefix(text, prefix, false, true);
         if content.is_empty() {
             return Ok(());
         }
@@ -2555,6 +2589,27 @@ impl XmlTree {
         {
             scope.truncate(base);
             return None;
+        }
+        match self.selected_alternate_content_branch(id, scope) {
+            AlternateContentBranch::Selected(branch) => {
+                let branch_base = scope.len();
+                self.push_xmlns(branch, scope);
+                for i in 0..self.nodes[branch.0 as usize].children.len() {
+                    let c = self.nodes[branch.0 as usize].children[i];
+                    if let Some(table) = self.find_wml_body_table(c, scope, table_index, seen) {
+                        scope.truncate(base);
+                        return Some(table);
+                    }
+                }
+                scope.truncate(branch_base);
+                scope.truncate(base);
+                return None;
+            }
+            AlternateContentBranch::Missing => {
+                scope.truncate(base);
+                return None;
+            }
+            AlternateContentBranch::NotAlternateContent => {}
         }
         if self.resolves_to(id, WML_NS, b"tbl", scope) {
             let found = (*seen == table_index).then_some(id);
@@ -2903,6 +2958,24 @@ impl XmlTree {
             scope.truncate(base);
             return;
         }
+        match self.selected_alternate_content_branch(id, scope) {
+            AlternateContentBranch::Selected(branch) => {
+                let branch_base = scope.len();
+                self.push_xmlns(branch, scope);
+                for i in 0..self.nodes[branch.0 as usize].children.len() {
+                    let c = self.nodes[branch.0 as usize].children[i];
+                    self.collect_wml_table_rows(c, scope, out);
+                }
+                scope.truncate(branch_base);
+                scope.truncate(base);
+                return;
+            }
+            AlternateContentBranch::Missing => {
+                scope.truncate(base);
+                return;
+            }
+            AlternateContentBranch::NotAlternateContent => {}
+        }
         if self.resolves_to(id, WML_NS, b"tr", scope) {
             out.push(id);
             scope.truncate(base);
@@ -2930,6 +3003,24 @@ impl XmlTree {
         {
             scope.truncate(base);
             return;
+        }
+        match self.selected_alternate_content_branch(id, scope) {
+            AlternateContentBranch::Selected(branch) => {
+                let branch_base = scope.len();
+                self.push_xmlns(branch, scope);
+                for i in 0..self.nodes[branch.0 as usize].children.len() {
+                    let c = self.nodes[branch.0 as usize].children[i];
+                    self.collect_wml_row_cells(c, scope, out);
+                }
+                scope.truncate(branch_base);
+                scope.truncate(base);
+                return;
+            }
+            AlternateContentBranch::Missing => {
+                scope.truncate(base);
+                return;
+            }
+            AlternateContentBranch::NotAlternateContent => {}
         }
         if self.resolves_to(id, WML_NS, b"tc", scope) {
             out.push(id);
@@ -3006,12 +3097,13 @@ impl XmlTree {
     fn collect_wml_table_cell_content(
         &self,
         id: NodeId,
+        parent: Option<NodeId>,
         scope: &mut Vec<(Vec<u8>, Vec<u8>)>,
-        runs: &mut Vec<NodeId>,
-        first_paragraph: &mut Option<NodeId>,
-        unsafe_construct: &mut bool,
+        in_paragraph: bool,
+        in_run_content: bool,
+        scan: &mut WmlTableCellScan,
     ) {
-        if *unsafe_construct {
+        if scan.unsafe_construct {
             return;
         }
         let base = scope.len();
@@ -3039,10 +3131,11 @@ impl XmlTree {
             AlternateContentBranch::Selected(branch) => {
                 self.collect_wml_table_cell_content(
                     branch,
+                    Some(id),
                     scope,
-                    runs,
-                    first_paragraph,
-                    unsafe_construct,
+                    in_paragraph,
+                    in_run_content,
+                    scan,
                 );
                 scope.truncate(base);
                 return;
@@ -3053,35 +3146,65 @@ impl XmlTree {
             }
             AlternateContentBranch::NotAlternateContent => {}
         }
-        if [
-            b"fldChar".as_slice(),
-            b"instrText".as_slice(),
-            b"fldSimple".as_slice(),
-            b"hyperlink".as_slice(),
-            b"commentRangeStart".as_slice(),
-            b"commentRangeEnd".as_slice(),
-            b"commentReference".as_slice(),
-            b"ruby".as_slice(),
-        ]
-        .into_iter()
-        .any(|local| self.resolves_to(id, WML_NS, local, scope))
+        if (in_paragraph && self.resolves_to(id, WML_NS, b"sdt", scope))
+            || [
+                b"fldChar".as_slice(),
+                b"instrText".as_slice(),
+                b"fldSimple".as_slice(),
+                b"hyperlink".as_slice(),
+                b"commentRangeStart".as_slice(),
+                b"commentRangeEnd".as_slice(),
+                b"commentReference".as_slice(),
+                b"ruby".as_slice(),
+            ]
+            .into_iter()
+            .any(|local| self.resolves_to(id, WML_NS, local, scope))
         {
-            *unsafe_construct = true;
+            scan.unsafe_construct = true;
             scope.truncate(base);
             return;
         }
-        if first_paragraph.is_none() && self.resolves_to(id, WML_NS, b"p", scope) {
-            *first_paragraph = Some(id);
+        let is_paragraph = self.resolves_to(id, WML_NS, b"p", scope);
+        if is_paragraph && scan.first_paragraph.is_none() {
+            scan.first_paragraph = Some(id);
         }
+        let child_in_paragraph = in_paragraph || is_paragraph;
+        let child_in_run_content = self.resolves_to(id, WML_NS, b"r", scope)
+            || (in_run_content
+                && (self.resolves_to(id, MC_NS, b"Choice", scope)
+                    || self.resolves_to(id, MC_NS, b"Fallback", scope)));
         if self.resolves_to(id, WML_NS, b"t", scope) {
-            runs.push(id);
+            scan.group.push_text_run(id, parent);
             scope.truncate(base);
             return;
+        }
+        if in_run_content && self.resolves_to(id, WML_NS, b"tab", scope) {
+            scan.group.marker_nodes.push(id);
+            scope.truncate(base);
+            return;
+        }
+        if in_run_content && self.resolves_to(id, WML_NS, b"br", scope) {
+            let text_wrapping = match &self.nodes[id.0 as usize].node {
+                Node::Element { attrs, .. } => wml_break_is_text_wrapping(attrs, scope),
+                _ => false,
+            };
+            if text_wrapping {
+                scan.group.marker_nodes.push(id);
+                scope.truncate(base);
+                return;
+            }
         }
         for i in 0..self.nodes[id.0 as usize].children.len() {
             let c = self.nodes[id.0 as usize].children[i];
-            self.collect_wml_table_cell_content(c, scope, runs, first_paragraph, unsafe_construct);
-            if *unsafe_construct {
+            self.collect_wml_table_cell_content(
+                c,
+                Some(id),
+                scope,
+                child_in_paragraph,
+                child_in_run_content,
+                scan,
+            );
+            if scan.unsafe_construct {
                 break;
             }
         }
@@ -3293,11 +3416,11 @@ impl XmlTree {
             scope.truncate(base);
             return;
         }
+        if self.resolves_to(id, WML_NS, b"rt", scope) {
+            scope.truncate(base);
+            return;
+        }
         if matches!(alternate_content, AlternateContentTraversal::Selected) {
-            if self.resolves_to(id, WML_NS, b"rt", scope) {
-                scope.truncate(base);
-                return;
-            }
             match self.selected_alternate_content_branch(id, scope) {
                 AlternateContentBranch::Selected(branch) => {
                     self.collect_wml_t_with_alternate_content(

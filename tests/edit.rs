@@ -6458,6 +6458,26 @@ fn cjk_ruby_replace_targets_ruby_base_and_preserves_furigana() {
         body.contains("<w:rubyBase><w:r><w:t>大阪</w:t></w:r></w:rubyBase>"),
         "base text <w:rubyBase> was not updated: {body}"
     );
+
+    // Part-level replacement also skips `<w:rt>` furigana and targets `<w:rubyBase>`.
+    let mut reopened = Document::open(&saved).unwrap();
+    assert_eq!(
+        reopened
+            .replace_text_in_part("word/document.xml", "とうきょう", "PART_MODIFIED")
+            .unwrap(),
+        0,
+        "replace_text_in_part must not rewrite <w:rt> furigana runs"
+    );
+    assert_eq!(
+        reopened
+            .replace_text_in_part("word/document.xml", "大阪", "京都")
+            .unwrap(),
+        1
+    );
+    let saved2 = reopened.save().unwrap();
+    let body2 = String::from_utf8(unzip_parts(&saved2)["word/document.xml"].clone()).unwrap();
+    assert!(body2.contains("<w:rt><w:r><w:t>とうきょう</w:t></w:r></w:rt>"));
+    assert!(body2.contains("<w:rubyBase><w:r><w:t>京都</w:t></w:r></w:rubyBase>"));
 }
 
 #[test]
@@ -6639,4 +6659,192 @@ fn deferred_corrupt_crc_part_is_reported_incomplete_by_edit_capability_and_rejec
         "{inspected}"
     );
     assert!(inspected.contains(r#""incomplete_package""#), "{inspected}");
+}
+
+#[test]
+fn set_table_cell_text_edits_alternate_content_wrapped_tables_rows_and_cells() {
+    let ct = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+
+    // 1. `<mc:AlternateContent>` wrapping `<w:tbl>` followed by a direct `<w:tbl>`.
+    let ac_tbl = docx_fixture(&[
+        ("[Content_Types].xml", ct),
+        ("_rels/.rels", rels),
+        (
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><mc:AlternateContent><mc:Choice Requires="w14"><w:tbl><w:tr><w:tc><w:p><w:r><w:t>AC_T0</w:t></w:r></w:p></w:tc></w:tr></w:tbl></mc:Choice><mc:Fallback><w:tbl><w:tr><w:tc><w:p><w:r><w:t>FB_T0</w:t></w:r></w:p></w:tc></w:tr></w:tbl></mc:Fallback></mc:AlternateContent><w:tbl><w:tr><w:tc><w:p><w:r><w:t>DIRECT_T1</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+        ),
+    ]);
+    let mut doc = Document::open(&ac_tbl).unwrap();
+    doc.set_table_cell_text(0, 0, 0, "EDITED_T0").unwrap();
+    let saved = doc.save().unwrap();
+    let xml = String::from_utf8(unzip_parts(&saved)["word/document.xml"].clone()).unwrap();
+    assert!(xml.contains("<w:t>EDITED_T0</w:t>"), "{xml}");
+    assert!(xml.contains("<w:t>FB_T0</w:t>"), "fallback mutated: {xml}");
+    assert!(
+        xml.contains("<w:t>DIRECT_T1</w:t>"),
+        "table 1 mutated: {xml}"
+    );
+    assert_eq!(
+        Document::open(&saved).unwrap().main_text(),
+        "EDITED_T0\nDIRECT_T1"
+    );
+
+    // 2. `<mc:AlternateContent>` wrapping `<w:tr>` followed by a direct `<w:tr>`.
+    let ac_row = docx_fixture(&[
+        ("[Content_Types].xml", ct),
+        ("_rels/.rels", rels),
+        (
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:tbl><mc:AlternateContent><mc:Choice Requires="w14"><w:tr><w:tc><w:p><w:r><w:t>AC_R0</w:t></w:r></w:p></w:tc></w:tr></mc:Choice><mc:Fallback><w:tr><w:tc><w:p><w:r><w:t>FB_R0</w:t></w:r></w:p></w:tc></w:tr></mc:Fallback></mc:AlternateContent><w:tr><w:tc><w:p><w:r><w:t>DIRECT_R1</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+        ),
+    ]);
+    let mut doc = Document::open(&ac_row).unwrap();
+    doc.set_table_cell_text(0, 0, 0, "EDITED_R0").unwrap();
+    let saved = doc.save().unwrap();
+    let xml = String::from_utf8(unzip_parts(&saved)["word/document.xml"].clone()).unwrap();
+    assert!(xml.contains("<w:t>EDITED_R0</w:t>"), "{xml}");
+    assert!(xml.contains("<w:t>FB_R0</w:t>"), "fallback mutated: {xml}");
+    assert!(xml.contains("<w:t>DIRECT_R1</w:t>"), "row 1 mutated: {xml}");
+    assert_eq!(
+        Document::open(&saved).unwrap().main_text(),
+        "EDITED_R0\nDIRECT_R1"
+    );
+
+    // 3. `<mc:AlternateContent>` wrapping `<w:tc>` followed by a direct `<w:tc>`.
+    let ac_cell = docx_fixture(&[
+        ("[Content_Types].xml", ct),
+        ("_rels/.rels", rels),
+        (
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:tbl><w:tr><mc:AlternateContent><mc:Choice Requires="w14"><w:tc><w:p><w:r><w:t>AC_C0</w:t></w:r></w:p></w:tc></mc:Choice><mc:Fallback><w:tc><w:p><w:r><w:t>FB_C0</w:t></w:r></w:p></w:tc></mc:Fallback></mc:AlternateContent><w:tc><w:p><w:r><w:t>DIRECT_C1</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+        ),
+    ]);
+    let mut doc = Document::open(&ac_cell).unwrap();
+    doc.set_table_cell_text(0, 0, 0, "EDITED_C0").unwrap();
+    let saved = doc.save().unwrap();
+    let xml = String::from_utf8(unzip_parts(&saved)["word/document.xml"].clone()).unwrap();
+    assert!(xml.contains("<w:t>EDITED_C0</w:t>"), "{xml}");
+    assert!(xml.contains("<w:t>FB_C0</w:t>"), "fallback mutated: {xml}");
+    assert!(
+        xml.contains("<w:t>DIRECT_C1</w:t>"),
+        "cell 1 mutated: {xml}"
+    );
+    assert_eq!(
+        Document::open(&saved).unwrap().main_text(),
+        "EDITED_C0\tDIRECT_C1"
+    );
+}
+
+#[test]
+fn set_table_cell_text_preflights_part_size_before_allocating() {
+    let fixture = docx_fixture(&[
+        (
+            "[Content_Types].xml",
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        ),
+        (
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>NonEmpty</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+        ),
+    ]);
+
+    let huge_plain = "a".repeat(65 * 1024 * 1024);
+    let huge_escaped = "&".repeat(16 * 1024 * 1024); // 80 MiB as &amp;
+
+    for col in [0usize, 1usize] {
+        for payload in [&huge_plain, &huge_escaped] {
+            let mut doc = Document::open(&fixture).unwrap();
+            let err = doc
+                .set_table_cell_text(0, 0, col, payload)
+                .expect_err("oversized table cell edit must fail preflight");
+            assert!(
+                err.to_string()
+                    .contains("part word/document.xml exceeds the size budget"),
+                "col={col}: {err}"
+            );
+            assert!(err.is_limit_exceeded(), "col={col}: {err}");
+            assert!(doc.edited_parts().is_empty());
+        }
+    }
+}
+
+#[test]
+fn set_table_cell_text_marker_only_edits_are_cleanly_refillable_and_clearable() {
+    let fixture = docx_fixture(&[
+        (
+            "[Content_Types].xml",
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        ),
+        (
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tr><w:tc><w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr></w:p></w:tc><w:tc><w:p/></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:tab/></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Keep</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+        ),
+    ]);
+
+    let mut doc = Document::open(&fixture).unwrap();
+    // Empty cell -> marker-only "\n" -> refill "After" must not retain stale <w:br/>.
+    doc.set_table_cell_text(0, 0, 0, "\n").unwrap();
+    doc.set_table_cell_text(0, 0, 0, "After").unwrap();
+    // Empty cell -> marker-only "\t" -> clear "" must remove <w:tab/>.
+    doc.set_table_cell_text(0, 0, 1, "\t").unwrap();
+    doc.set_table_cell_text(0, 0, 1, "").unwrap();
+    // Pre-existing marker-only cell `<w:r><w:tab/></w:r>` -> "ADDED" must not retain stale <w:tab/>.
+    doc.set_table_cell_text(0, 1, 0, "ADDED").unwrap();
+
+    let saved = doc.save().unwrap();
+    let xml = String::from_utf8(unzip_parts(&saved)["word/document.xml"].clone()).unwrap();
+    assert!(
+        xml.contains(r#"<w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs>"#),
+        "paragraph tab stops must be preserved: {xml}"
+    );
+    assert!(!xml.contains("<w:br/>"), "stale <w:br/> remained: {xml}");
+    assert!(!xml.contains("<w:tab/>"), "stale <w:tab/> remained: {xml}");
+    let reopened = Document::open(&saved).unwrap();
+    assert_eq!(reopened.main_text(), "After\nADDED\tKeep");
+}
+
+#[test]
+fn set_table_cell_text_allows_block_sdt_but_rejects_inline_sdt_inside_paragraph() {
+    let fixture = docx_fixture(&[
+        (
+            "[Content_Types].xml",
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        ),
+        (
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tr><w:tc><w:sdt><w:sdtPr><w:tag w:val="blk"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>BlockSdt</w:t></w:r></w:p></w:sdtContent></w:sdt></w:tc><w:tc><w:p><w:r><w:t>Pre </w:t></w:r><w:sdt><w:sdtPr><w:tag w:val="inl"/></w:sdtPr><w:sdtContent><w:r><w:t>CtrlVal</w:t></w:r></w:sdtContent></w:sdt></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+        ),
+    ]);
+    let before = unzip_parts(&fixture);
+    let mut doc = Document::open(&fixture).unwrap();
+
+    // Inline <w:sdt> inside <w:p> must fail closed without mutating the package.
+    let err = doc
+        .set_table_cell_text(0, 0, 1, "OVERWRITE")
+        .expect_err("inline SDT inside table cell paragraph must be rejected");
+    assert!(
+        err.to_string().contains("cannot be edited as plain text"),
+        "{err}"
+    );
+    assert!(doc.edited_parts().is_empty());
+    assert_eq!(unzip_parts(&doc.save().unwrap()), before);
+
+    // Block-level <w:tc><w:sdt><w:sdtContent><w:p> remains editable.
+    doc.set_table_cell_text(0, 0, 0, "BlockSdtUpdated").unwrap();
+    let saved = doc.save().unwrap();
+    let reopened = Document::open(&saved).unwrap();
+    assert_eq!(reopened.main_text(), "BlockSdtUpdated\tPre CtrlVal");
 }

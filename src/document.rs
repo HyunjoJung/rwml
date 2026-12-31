@@ -2764,11 +2764,11 @@ impl Document {
     /// `<w:r>` is appended to the first paragraph while preserving `<w:pPr>`);
     /// surrounding table structure and other cells are preserved.
     ///
-    /// Cells containing fields, hyperlinks, comment anchors, or ruby annotations
-    /// are rejected rather than silently overwritten. When a parent cell contains a
-    /// nested table, only the parent's direct text is replaced; nested table
-    /// content and structure remain untouched. Read views remain stale until
-    /// explicitly refreshed or reopened.
+    /// Cells containing fields, inline content controls, hyperlinks, comment
+    /// anchors, or ruby annotations are rejected rather than silently
+    /// overwritten. When a parent cell contains a nested table, only the parent's
+    /// direct text is replaced; nested table content and structure remain
+    /// untouched. Read views remain stale until explicitly refreshed or reopened.
     /// Available with the default `docx` feature.
     #[cfg(feature = "docx")]
     pub fn set_table_cell_text(
@@ -2780,14 +2780,43 @@ impl Document {
     ) -> Result<()> {
         let d = self.docx_tree_editable()?;
         let main_part = d.package.main_document_path();
+        let encoded_bytes = wml_encoded_run_text_bytes(text);
+        if exceeds_part_byte_budget(encoded_bytes) {
+            return Err(Error::Docx(format!(
+                "part {main_part} exceeds the size budget"
+            )));
+        }
+        let raw_len = d
+            .package
+            .part(&main_part)
+            .ok_or_else(|| Error::Docx(format!("missing {main_part}")))?
+            .len();
         let mut pkg = d.package.clone();
         let mut mutated = false;
         {
             let tree = pkg.part_tree_mut(&main_part)?;
             let body = tree.wml_body_strict()?;
             match tree.wml_table_cell_edit_target_under(body, table_index, row_index, cell_index)? {
-                xmltree::WmlTableCellEditTarget::Runs(runs) => {
-                    let new_nodes = wml_grouped_text_run_replacement_new_nodes(tree, &runs, text)?;
+                xmltree::WmlTableCellEditTarget::Group(group) => {
+                    let current_len: usize = group
+                        .text_runs()
+                        .iter()
+                        .map(|&id| tree.text_of(id).len())
+                        .sum();
+                    let projected_part_bytes = raw_len
+                        .saturating_sub(current_len)
+                        .checked_add(encoded_bytes)
+                        .ok_or_else(|| {
+                            Error::Docx(format!("part {main_part} exceeds the size budget"))
+                        })?;
+                    if exceeds_part_byte_budget(projected_part_bytes) {
+                        return Err(Error::Docx(format!(
+                            "part {main_part} exceeds the size budget"
+                        )));
+                    }
+
+                    let new_nodes =
+                        wml_grouped_template_text_replacement_new_nodes(tree, &group, text)?;
                     if tree.node_count().saturating_add(new_nodes) > xmltree::node_budget() {
                         return Err(Error::Docx(
                             "set_table_cell_text: edit would exceed the node budget".into(),
@@ -2795,7 +2824,7 @@ impl Document {
                     }
 
                     if wml_replacement_needs_space_attr_preflight(text)
-                        && !tree.can_set_attr(runs[0], b"xml:space")
+                        && !tree.can_set_attr(group.text_runs()[0], b"xml:space")
                     {
                         return Err(Error::Docx(
                             "set_table_cell_text: edit would exceed an element's attribute budget"
@@ -2803,11 +2832,25 @@ impl Document {
                         ));
                     }
 
-                    set_wml_text_runs(tree, runs, text)?;
+                    tree.prepare_wml_text_groups_for_replacement(std::slice::from_ref(&group))?;
+                    set_wml_template_text_runs(tree, group.into_replacement_text_runs(), text)?;
                     mutated = true;
                 }
-                xmltree::WmlTableCellEditTarget::EmptyParagraph(paragraph) => {
-                    let content_nodes = xmltree::wml_text_run_content_node_count(text)?;
+                xmltree::WmlTableCellEditTarget::EmptyParagraph {
+                    paragraph,
+                    marker_nodes,
+                } => {
+                    let projected_part_bytes =
+                        raw_len.checked_add(encoded_bytes).ok_or_else(|| {
+                            Error::Docx(format!("part {main_part} exceeds the size budget"))
+                        })?;
+                    if exceeds_part_byte_budget(projected_part_bytes) {
+                        return Err(Error::Docx(format!(
+                            "part {main_part} exceeds the size budget"
+                        )));
+                    }
+
+                    let content_nodes = xmltree::wml_anchored_text_run_content_node_count(text)?;
                     if content_nodes > 0 {
                         let new_nodes = 1usize.saturating_add(content_nodes);
                         if tree.node_count().saturating_add(new_nodes) > xmltree::node_budget() {
@@ -2815,6 +2858,12 @@ impl Document {
                                 "set_table_cell_text: edit would exceed the node budget".into(),
                             ));
                         }
+                    }
+                    if !marker_nodes.is_empty() {
+                        tree.detach_wml_nodes(&marker_nodes)?;
+                        mutated = true;
+                    }
+                    if content_nodes > 0 {
                         tree.insert_wml_run_into_paragraph(paragraph, text)?;
                         mutated = true;
                     }

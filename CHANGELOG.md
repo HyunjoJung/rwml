@@ -159,15 +159,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Hardened plain-text paragraph and table-cell editing (`set_body_paragraph_text`,
   `wasm::inspect_editable_paragraphs`, `set_table_cell_text`) to fail closed on
   `<w:hyperlink>`, `<w:commentRangeStart>`/`<w:commentRangeEnd>`/`<w:commentReference>`,
-  `<w:ruby>` CJK furigana annotations, and table-cell fields (`<w:fldChar>`/
-  `<w:fldSimple>`/`<w:instrText>`), preventing silent ghost links, collapsed
-  comment ranges, and ruby base-text erasure; excluded `<w:rt>` furigana runs
-  from `replace_body_text` / `replace_body_substring` so replacements target
-  `<w:rubyBase>` base text.
-- Extended `Document::set_table_cell_text` to traverse `<w:sdt>`/`<w:sdtContent>`
-  (and accepted structural wrapper) rows and cells in parity with `DocModel` and
-  to insert a new `<w:r>` into empty cells carrying a `<w:p>` (preserving
-  `<w:pPr>`, edge whitespace, tabs, and line breaks).
+  `<w:ruby>` CJK furigana annotations, inline `<w:sdt>` inside table-cell
+  paragraphs, and table-cell fields (`<w:fldChar>`/`<w:fldSimple>`/`<w:instrText>`),
+  preventing silent ghost links, collapsed comment ranges, inline content-control
+  erasure, and ruby base-text erasure; excluded `<w:rt>` furigana runs from
+  `replace_body_text`, `replace_body_substring`, and `replace_text_in_part` so
+  replacements target `<w:rubyBase>` base text.
+- Extended `Document::set_table_cell_text` to traverse `<w:sdt>`/`<w:sdtContent>`,
+  `<mc:AlternateContent>` selected branches, and accepted structural wrappers
+  across tables, rows, and cells in parity with `DocModel`, to preflight
+  projected part size against `DEFAULT_MAX_PART_BYTES` before fragment
+  allocation/parsing, and to insert an anchor-bearing `<w:r>` into empty or
+  marker-only cells carrying a `<w:p>` (preserving `<w:pPr>`, edge whitespace,
+  tabs, and line breaks while cleanly removing stale markers on later edits).
 - Made `Document::edit_capability` and edit-session preflights verify lazily
   retained deferred OPC entries on demand (with zero impact on `Document::open`)
   so CRC-corrupt deferred parts report `EditReadOnlyReason::IncompletePackage`

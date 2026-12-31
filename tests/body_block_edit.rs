@@ -380,6 +380,7 @@ fn direct_body_bookmarks_wrapping_or_crossing_blocks_remain_rejected() {
         r#"<w:bookmarkStart w:id="0" w:name="Cross"/><w:p><w:r><w:t>Cross</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#,
         r#"<w:p><w:bookmarkStart w:id="0" w:name="Cross"/><w:r><w:t>Cross</w:t></w:r></w:p><w:bookmarkEnd w:id="0"/>"#,
         r#"<w:bookmarkStart w:id="0" w:name="Unclosed"/><w:p><w:r><w:t>A</w:t></w:r></w:p>"#,
+        r#"<w:bookmarkStart w:id="" w:name="_GoBack"/><w:bookmarkEnd w:id=""/><w:p><w:r><w:t>A</w:t></w:r></w:p>"#,
     ] {
         let bytes = docx_fixture(&format!(
             r#"<w:document xmlns:w="{WML_NS}"><w:body>{body}<w:sectPr/></w:body></w:document>"#
