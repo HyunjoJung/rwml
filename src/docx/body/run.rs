@@ -39,9 +39,68 @@ pub(super) fn push_drawing_runs(images: &mut Vec<Run>, img: Option<Image>, txbx:
     }
 }
 
+const RPR_CACHE_CAP: usize = 16;
+
+#[derive(Clone, Default)]
+pub(super) struct RprCacheEntry {
+    pstyle: Option<String>,
+    raw: Vec<u8>,
+    props: CharProps,
+}
+
+#[derive(Clone, Default)]
+pub(in crate::docx) struct RprCache {
+    entries: Vec<RprCacheEntry>,
+}
+
+impl RprCache {
+    pub(super) fn get(&mut self, pstyle: Option<&str>, raw: &[u8]) -> Option<CharProps> {
+        let idx = self
+            .entries
+            .iter()
+            .position(|e| e.raw.as_slice() == raw && e.pstyle.as_deref() == pstyle)?;
+        if idx > 0 {
+            self.entries[..=idx].rotate_right(1);
+        }
+        Some(self.entries[0].props.clone())
+    }
+
+    pub(super) fn insert(&mut self, pstyle: Option<&str>, raw: &[u8], props: CharProps) {
+        if self.entries.len() < RPR_CACHE_CAP {
+            self.entries.insert(
+                0,
+                RprCacheEntry {
+                    pstyle: pstyle.map(str::to_owned),
+                    raw: raw.to_vec(),
+                    props,
+                },
+            );
+        } else if let Some(mut recycled) = self.entries.pop() {
+            match (recycled.pstyle.as_mut(), pstyle) {
+                (Some(dst), Some(src)) => {
+                    dst.clear();
+                    dst.push_str(src);
+                }
+                (None, Some(src)) => recycled.pstyle = Some(src.to_owned()),
+                (_, None) => recycled.pstyle = None,
+            }
+            recycled.raw.clear();
+            recycled.raw.extend_from_slice(raw);
+            recycled.props = props;
+            self.entries.insert(0, recycled);
+        }
+    }
+}
+
+enum DeferredRpr<'a> {
+    None,
+    RawSlice(&'a [u8]),
+    Parsed(CharProps),
+}
+
 #[inline]
-pub(super) fn read_run_into(
-    r: &mut Xml<'_>,
+pub(super) fn read_run_into<'a>(
+    r: &mut Xml<'a>,
     ctx: &Ctx<'_>,
     paragraph_style_id: Option<&str>,
     link: Option<&str>,
@@ -57,7 +116,8 @@ pub(super) fn read_run_into(
         return;
     }
     let base_index = runs.len();
-    let mut direct_props = DirectRunProps::default();
+    let well_formed = ctx.well_formed_xml.get();
+    let mut deferred_rpr: DeferredRpr<'a> = DeferredRpr::None;
     let mut text = String::new();
     let mut text_is_field_result = false;
     let mut has_field_markup = false;
@@ -66,14 +126,30 @@ pub(super) fn read_run_into(
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
-                b"rPr" => direct_props = read_rpr(r),
+                b"rPr" => {
+                    if well_formed {
+                        let rest = *r.get_ref();
+                        if let Some((close_start, _close_end)) =
+                            crate::docx::xml_text::find_matching_end_tag(rest, 0, b"rPr")
+                        {
+                            deferred_rpr = DeferredRpr::RawSlice(&rest[..close_start]);
+                            *r.get_mut() = &rest[close_start..];
+                            let _ = r.read_event();
+                            continue;
+                        }
+                    }
+                    deferred_rpr =
+                        DeferredRpr::Parsed(read_rpr_resolved(r, ctx.styles, paragraph_style_id));
+                }
                 b"fldChar" => {
                     has_field_markup = true;
+                    ctx.mark_inline_note_ref_ineligible();
                     apply_complex_field_char(&e, ctx, complex_field.as_deref_mut(), base_index);
                     skip_subtree(r);
                 }
                 b"instrText" => {
                     has_field_markup = true;
+                    ctx.mark_inline_note_ref_ineligible();
                     let instruction = read_text(r);
                     if let Some(tracker) = complex_field.as_deref_mut() {
                         tracker.push_instruction(&instruction);
@@ -111,6 +187,7 @@ pub(super) fn read_run_into(
                     skip_subtree(r);
                 }
                 b"drawing" | b"pict" | b"object" => {
+                    ctx.mark_inline_note_ref_ineligible();
                     let start = images.len();
                     let (img, txbx) = read_drawing(r, ctx, depth);
                     push_drawing_runs(&mut images, img, txbx);
@@ -124,6 +201,7 @@ pub(super) fn read_run_into(
                 // AlternateContent can wrap either ordinary run children or the
                 // DrawingML/VML forms of the same shape; materialize one branch.
                 b"AlternateContent" => {
+                    ctx.mark_inline_note_ref_ineligible();
                     append_run_alternate_content(
                         r,
                         ctx,
@@ -139,8 +217,24 @@ pub(super) fn read_run_into(
                         },
                     );
                 }
+                b"footnoteReference" | b"endnoteReference" => {
+                    ctx.record_inline_note_ref(
+                        local(e.name().as_ref()) == b"endnoteReference",
+                        &e,
+                        text.chars().count(),
+                    );
+                    #[cfg(feature = "render")]
+                    {
+                        append_render_note_marker(&mut text, &e, ctx);
+                        mark_complex_field_result_text(
+                            complex_field.as_deref(),
+                            &mut text_is_field_result,
+                        );
+                    }
+                    skip_subtree(r);
+                }
                 #[cfg(feature = "render")]
-                b"footnoteReference" | b"endnoteReference" | b"footnoteRef" | b"endnoteRef" => {
+                b"footnoteRef" | b"endnoteRef" => {
                     append_render_note_marker(&mut text, &e, ctx);
                     mark_complex_field_result_text(
                         complex_field.as_deref(),
@@ -148,11 +242,26 @@ pub(super) fn read_run_into(
                     );
                     skip_subtree(r);
                 }
-                _ => skip_subtree(r),
+                _ => {
+                    if !matches!(
+                        local(e.name().as_ref()),
+                        b"del"
+                            | b"moveFrom"
+                            | b"footnoteRef"
+                            | b"endnoteRef"
+                            | b"commentReference"
+                            | b"lastRenderedPageBreak"
+                            | b"proofErr"
+                    ) {
+                        ctx.mark_inline_note_ref_ineligible();
+                    }
+                    skip_subtree(r);
+                }
             },
             Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"fldChar" => {
                     has_field_markup = true;
+                    ctx.mark_inline_note_ref_ineligible();
                     apply_complex_field_char(&e, ctx, complex_field.as_deref_mut(), base_index)
                 }
                 b"tab" | b"br" | b"cr" | b"noBreakHyphen" | b"softHyphen" => {
@@ -172,8 +281,23 @@ pub(super) fn read_run_into(
                         text_is_field_result = true;
                     }
                 }
+                b"footnoteReference" | b"endnoteReference" => {
+                    ctx.record_inline_note_ref(
+                        local(e.name().as_ref()) == b"endnoteReference",
+                        &e,
+                        text.chars().count(),
+                    );
+                    #[cfg(feature = "render")]
+                    {
+                        append_render_note_marker(&mut text, &e, ctx);
+                        mark_complex_field_result_text(
+                            complex_field.as_deref(),
+                            &mut text_is_field_result,
+                        );
+                    }
+                }
                 #[cfg(feature = "render")]
-                b"footnoteReference" | b"endnoteReference" | b"footnoteRef" | b"endnoteRef" => {
+                b"footnoteRef" | b"endnoteRef" => {
                     append_render_note_marker(&mut text, &e, ctx);
                     mark_complex_field_result_text(
                         complex_field.as_deref(),
@@ -193,16 +317,23 @@ pub(super) fn read_run_into(
             .as_deref()
             .is_some_and(|tracker| tracker.preserve_empty_runs && tracker.phase.is_none());
     if !text.is_empty() || preserve_empty_run {
-        let props = effective_run_props(ctx, paragraph_style_id, direct_props);
+        let props = match deferred_rpr {
+            DeferredRpr::Parsed(props) => props,
+            DeferredRpr::None => resolve_cached_rpr(ctx, paragraph_style_id, &[]),
+            DeferredRpr::RawSlice(raw) => resolve_cached_rpr(ctx, paragraph_style_id, raw),
+        };
         if !props.hidden && !text.is_empty() && !text_is_field_result {
             let _ = ctx.charge_text(&text);
+        }
+        if !text.is_empty() {
+            ctx.add_inline_note_ref_chars(text.chars().count());
         }
         if text_is_field_result {
             if let Some(tracker) = complex_field.as_deref_mut() {
                 tracker.push_result_run(runs.len(), &text, link.is_some());
             }
         }
-        if runs.is_empty() {
+        if runs.is_empty() && runs.capacity() == 0 {
             runs.reserve_exact(1);
         }
         runs.push(Run {
@@ -474,7 +605,7 @@ pub(super) fn append_run_alternate_content_branch(
                 }
                 b"hyperlink" => {
                     let start = images.len();
-                    images.extend(read_hyperlink(r, &e, ctx, paragraph_style_id, depth));
+                    read_hyperlink_into(r, &e, ctx, paragraph_style_id, depth, images);
                     if complex_field
                         .as_deref()
                         .is_some_and(ComplexFieldTracker::in_result)
@@ -594,33 +725,69 @@ pub(super) fn apply_complex_field_char(
     }
 }
 
-#[derive(Default)]
-pub(super) struct DirectRunProps {
-    style_id: Option<String>,
-    props: DirectRunPropsValues,
+fn resolve_cached_rpr(ctx: &Ctx<'_>, paragraph_style_id: Option<&str>, raw: &[u8]) -> CharProps {
+    if let Ok(mut cache) = ctx.rpr_cache.try_borrow_mut() {
+        if let Some(hit) = cache.get(paragraph_style_id, raw) {
+            return hit;
+        }
+    }
+    let props = if raw.is_empty() {
+        let mut props = CharProps::default();
+        let p = ctx.styles.resolved_run_props_ref(paragraph_style_id);
+        Styles::apply_resolved_run_props_with_p_and_c(
+            p,
+            None,
+            DirectRunPropsValues::default(),
+            &mut props,
+        );
+        props
+    } else {
+        let mut sub_reader = crate::docx::xml_text::xml_reader_bytes(raw, true);
+        read_rpr_resolved(&mut sub_reader, ctx.styles, paragraph_style_id)
+    };
+    if let Ok(mut cache) = ctx.rpr_cache.try_borrow_mut() {
+        cache.insert(paragraph_style_id, raw, props.clone());
+    }
+    props
 }
 
-/// Read `<w:rPr>` formatting overrides and an optional character style.
-pub(super) fn read_rpr(r: &mut Xml<'_>) -> DirectRunProps {
-    let mut p = DirectRunProps::default();
+/// Read `<w:rPr>` formatting overrides and resolve directly against `styles`
+/// without allocating a `String` for `<w:rStyle>`.
+fn read_rpr_resolved(
+    r: &mut Xml<'_>,
+    styles: &Styles,
+    paragraph_style_id: Option<&str>,
+) -> CharProps {
+    let mut direct = DirectRunPropsValues::default();
+    let mut char_style: Option<&crate::docx::styles::RunProps> = None;
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"rPrChange" => {
                 skip_subtree(r);
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
-                read_rpr_alternate_content(r, &mut p);
+                read_rpr_alternate_content_resolved(r, styles, &mut char_style, &mut direct);
             }
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => apply_rpr_child(&mut p, &e),
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                apply_rpr_child_resolved(styles, &mut char_style, &mut direct, &e);
+            }
             Ok(Event::End(e)) if local(e.name().as_ref()) == b"rPr" => break,
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
     }
-    p
+    let mut props = CharProps::default();
+    let p = styles.resolved_run_props_ref(paragraph_style_id);
+    Styles::apply_resolved_run_props_with_p_and_c(p, char_style, direct, &mut props);
+    props
 }
 
-pub(super) fn read_rpr_alternate_content(r: &mut Xml<'_>, props: &mut DirectRunProps) {
+fn read_rpr_alternate_content_resolved<'s>(
+    r: &mut Xml<'_>,
+    styles: &'s Styles,
+    char_style: &mut Option<&'s crate::docx::styles::RunProps>,
+    direct: &mut DirectRunPropsValues,
+) {
     let mut took = false;
     loop {
         match r.read_event() {
@@ -630,7 +797,9 @@ pub(super) fn read_rpr_alternate_content(r: &mut Xml<'_>, props: &mut DirectRunP
                 match name {
                     b"Choice" | b"Fallback" if !took => {
                         took = true;
-                        read_rpr_alternate_content_branch(r, props, name);
+                        read_rpr_alternate_content_branch_resolved(
+                            r, styles, char_style, direct, name,
+                        );
                     }
                     _ => skip_subtree(r),
                 }
@@ -642,9 +811,11 @@ pub(super) fn read_rpr_alternate_content(r: &mut Xml<'_>, props: &mut DirectRunP
     }
 }
 
-pub(super) fn read_rpr_alternate_content_branch(
+fn read_rpr_alternate_content_branch_resolved<'s>(
     r: &mut Xml<'_>,
-    props: &mut DirectRunProps,
+    styles: &'s Styles,
+    char_style: &mut Option<&'s crate::docx::styles::RunProps>,
+    direct: &mut DirectRunPropsValues,
     branch: &[u8],
 ) {
     loop {
@@ -653,9 +824,11 @@ pub(super) fn read_rpr_alternate_content_branch(
                 skip_subtree(r);
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
-                read_rpr_alternate_content(r, props);
+                read_rpr_alternate_content_resolved(r, styles, char_style, direct);
             }
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => apply_rpr_child(props, &e),
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                apply_rpr_child_resolved(styles, char_style, direct, &e);
+            }
             Ok(Event::End(e)) if local(e.name().as_ref()) == branch => break,
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -663,29 +836,24 @@ pub(super) fn read_rpr_alternate_content_branch(
     }
 }
 
-pub(super) fn apply_rpr_child(props: &mut DirectRunProps, e: &BytesStart<'_>) {
+#[inline]
+fn apply_rpr_child_resolved<'s>(
+    styles: &'s Styles,
+    char_style: &mut Option<&'s crate::docx::styles::RunProps>,
+    direct: &mut DirectRunPropsValues,
+    e: &BytesStart<'_>,
+) {
     match local(e.name().as_ref()) {
-        b"rStyle" => props.style_id = attr_local_trimmed(e, b"val"),
-        _ => apply_direct_run_props_child(&mut props.props, e),
+        b"rStyle" => {
+            *char_style = attr_local_cow(e, b"val").and_then(|value| {
+                let trimmed = value.trim();
+                (!trimmed.is_empty())
+                    .then(|| styles.character_run_props_ref(trimmed))
+                    .flatten()
+            });
+        }
+        _ => apply_direct_run_props_child(direct, e),
     }
-}
-
-pub(super) fn effective_run_props(
-    ctx: &Ctx<'_>,
-    paragraph_style_id: Option<&str>,
-    direct_props: DirectRunProps,
-) -> CharProps {
-    let mut props = CharProps::default();
-    // Intentional ceiling: this uses layered property override. Full ECMA-376
-    // toggle XOR semantics and table-style conditional `tblStylePr` are the
-    // upgrade path.
-    ctx.styles.apply_resolved_run_props_direct(
-        paragraph_style_id,
-        direct_props.style_id.as_deref(),
-        direct_props.props,
-        &mut props,
-    );
-    props
 }
 
 /// Scan a `<w:drawing>`/`<w:pict>` subtree for the first image or modeled chart
@@ -987,16 +1155,26 @@ pub(super) fn blip_image(e: &BytesStart<'_>, ctx: &Ctx<'_>) -> Option<Image> {
 }
 
 /// Read `<w:hyperlink>`: resolve its target (external `r:id` rel, or `#anchor`)
-/// and tag its runs with the link.
-pub(super) fn read_hyperlink(
+/// and append its tagged runs directly into `runs`.
+pub(super) fn read_hyperlink_into(
     r: &mut Xml<'_>,
     start: &BytesStart<'_>,
     ctx: &Ctx<'_>,
     paragraph_style_id: Option<&str>,
     depth: u32,
-) -> Vec<Run> {
+    runs: &mut Vec<Run>,
+) {
     let url = hyperlink_url(start, ctx);
-    read_runs_container_with_complex(r, ctx, paragraph_style_id, url.as_deref(), depth + 1, false)
+    let mut complex_field = ComplexFieldTracker::default();
+    append_runs_container_with_complex(
+        r,
+        ctx,
+        paragraph_style_id,
+        url.as_deref(),
+        depth + 1,
+        runs,
+        &mut complex_field,
+    );
 }
 
 pub(super) fn hyperlink_url(start: &BytesStart<'_>, ctx: &Ctx<'_>) -> Option<String> {
@@ -1108,73 +1286,32 @@ pub(super) fn unsupported_simple_field_reason_hint(
     instruction: &str,
     ctx: &Ctx<'_>,
 ) -> Option<FieldUnsupportedReason> {
-    if let Some(reason) = unsupported_ref_reason_hint(instruction, ctx) {
-        return Some(reason);
+    match FieldKind::from_instruction(instruction) {
+        FieldKind::Ref => unsupported_ref_reason_hint(instruction, ctx),
+        FieldKind::PageRef => unsupported_page_ref_reason_hint(instruction, ctx),
+        FieldKind::NoteRef => unsupported_note_ref_reason_hint(instruction, ctx),
+        FieldKind::Toc => unsupported_toc_reason_hint(instruction, ctx),
+        FieldKind::TocEntry => unsupported_toc_entry_reason_hint(instruction),
+        FieldKind::Page => unsupported_page_reason_hint(instruction, ctx),
+        FieldKind::ReferenceIndex(_) => unsupported_reference_index_reason_hint(instruction),
+        FieldKind::DocumentStructure(_) => unsupported_document_structure_reason_hint(instruction),
+        FieldKind::Dynamic(_) => unsupported_dynamic_reason_hint(instruction),
+        FieldKind::Compatibility(_) => unsupported_compatibility_reason_hint(instruction),
+        FieldKind::InsertedContent(_) => unsupported_inserted_content_reason_hint(instruction),
+        FieldKind::MailMerge(_) => unsupported_mail_merge_reason_hint(instruction),
+        FieldKind::Barcode(_) => unsupported_barcode_reason_hint(instruction),
+        FieldKind::FormField(_) => unsupported_form_field_reason_hint(instruction),
+        FieldKind::Display(_) => unsupported_display_reason_hint(instruction),
+        FieldKind::Action(_) => unsupported_action_reason_hint(instruction),
+        FieldKind::Sequence => unsupported_sequence_reason_hint(instruction),
+        FieldKind::Numbering(_) => unsupported_numbering_reason_hint(instruction),
+        FieldKind::DocumentInfo(_) => unsupported_document_info_reason_hint(instruction),
+        FieldKind::Filename => unsupported_filename_reason_hint(instruction),
+        FieldKind::Hyperlink => unsupported_hyperlink_reason_hint(instruction),
+        FieldKind::MergeField => unsupported_merge_field_reason_hint(instruction),
+        FieldKind::Unknown(_) => unsupported_ref_reason_hint(instruction, ctx)
+            .or_else(|| unsupported_dynamic_reason_hint(instruction)),
     }
-    if let Some(reason) = unsupported_page_ref_reason_hint(instruction, ctx) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_note_ref_reason_hint(instruction, ctx) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_toc_reason_hint(instruction, ctx) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_toc_entry_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_page_reason_hint(instruction, ctx) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_reference_index_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_document_structure_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_dynamic_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_compatibility_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_inserted_content_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_mail_merge_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_barcode_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_form_field_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_display_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_action_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_sequence_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_numbering_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_document_info_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_filename_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_hyperlink_reason_hint(instruction) {
-        return Some(reason);
-    }
-    if let Some(reason) = unsupported_merge_field_reason_hint(instruction) {
-        return Some(reason);
-    }
-    None
 }
 
 pub(super) fn unsupported_ref_reason_hint(
@@ -1630,218 +1767,183 @@ pub(super) fn computed_simple_field_result_inner(
     current_result: &str,
 ) -> Option<String> {
     ctx.last_formula_field_used_table_context.set(false);
-    let (ref_position, note_ref_position) = ref_field_positions(instruction, ctx);
-    let ref_result = {
-        let field_bookmarks = ctx.field_bookmarks.borrow();
-        let ref_ctx = crate::docx::fields::RefResultContext {
-            bookmarks: ctx.ref_targets,
-            ref_positions: ctx.ref_position_context,
-            ref_numbers: ctx.ref_number_context,
-            note_refs: ctx.note_ref_context,
-            field_bookmarks: &field_bookmarks,
-        };
-        crate::docx::fields::computed_ref_result(
-            instruction,
-            &ref_ctx,
-            ref_position,
-            note_ref_position,
-        )
-    };
-    ref_result
-        .or_else(|| {
-            let position = if FieldKind::from_instruction(instruction) == FieldKind::Page {
-                let index = {
-                    let mut cursor = ctx.page_field_cursor.borrow_mut();
-                    let index = *cursor;
-                    *cursor += 1;
-                    index
-                };
-                ctx.last_page_field_unsupported_display_format.replace(Some(
-                    ctx.page_ref_context
-                        .page_field_uses_unsupported_display_format(index),
-                ));
-                ctx.page_ref_context.page_field_position(index)
-            } else {
-                None
+    match FieldKind::from_instruction(instruction) {
+        FieldKind::Ref => {
+            let (ref_position, note_ref_position) = ref_field_positions(instruction, ctx);
+            let field_bookmarks = ctx.field_bookmarks.borrow();
+            let ref_ctx = crate::docx::fields::RefResultContext {
+                bookmarks: ctx.ref_targets,
+                ref_positions: ctx.ref_position_context,
+                ref_numbers: ctx.ref_number_context,
+                note_refs: ctx.note_ref_context,
+                field_bookmarks: &field_bookmarks,
             };
+            crate::docx::fields::computed_ref_result(
+                instruction,
+                &ref_ctx,
+                ref_position,
+                note_ref_position,
+            )
+        }
+        FieldKind::Page => {
+            let index = {
+                let mut cursor = ctx.page_field_cursor.borrow_mut();
+                let index = *cursor;
+                *cursor += 1;
+                index
+            };
+            ctx.last_page_field_unsupported_display_format.replace(Some(
+                ctx.page_ref_context
+                    .page_field_uses_unsupported_display_format(index),
+            ));
+            let position = ctx.page_ref_context.page_field_position(index);
             crate::docx::fields::computed_page_result(instruction, position)
-        })
-        .or_else(|| {
-            let (position, order) =
-                if FieldKind::from_instruction(instruction) == FieldKind::PageRef {
-                    let index = {
-                        let mut cursor = ctx.page_ref_field_cursor.borrow_mut();
-                        let index = *cursor;
-                        *cursor += 1;
-                        index
-                    };
-                    (
-                        ctx.page_ref_context.field_position(index),
-                        ctx.page_ref_context.field_order(index),
-                    )
-                } else {
-                    (None, None)
-                };
+        }
+        FieldKind::PageRef => {
+            let index = {
+                let mut cursor = ctx.page_ref_field_cursor.borrow_mut();
+                let index = *cursor;
+                *cursor += 1;
+                index
+            };
+            let position = ctx.page_ref_context.field_position(index);
+            let order = ctx.page_ref_context.field_order(index);
             crate::docx::fields::computed_page_ref_result(
                 instruction,
                 ctx.page_ref_context,
                 position,
                 order,
             )
-        })
-        .or_else(|| {
-            let position = if FieldKind::from_instruction(instruction) == FieldKind::NoteRef {
-                let index = {
-                    let mut cursor = ctx.note_ref_field_cursor.borrow_mut();
-                    let index = *cursor;
-                    *cursor += 1;
-                    index
-                };
-                ctx.note_ref_context.field_position(index)
-            } else {
-                None
+        }
+        FieldKind::NoteRef => {
+            let index = {
+                let mut cursor = ctx.note_ref_field_cursor.borrow_mut();
+                let index = *cursor;
+                *cursor += 1;
+                index
             };
+            let position = ctx.note_ref_context.field_position(index);
             crate::docx::fields::computed_note_ref_result(
                 instruction,
                 ctx.note_ref_context,
                 position,
             )
-        })
-        .or_else(|| {
-            if FieldKind::from_instruction(instruction) == FieldKind::Sequence {
-                let heading_scope = *ctx.sequence_heading_counts.borrow();
-                let mut counters = ctx.sequence_counters.borrow_mut();
-                let mut heading_scopes = ctx.sequence_heading_scopes.borrow_mut();
-                crate::docx::fields::computed_sequence_result_with_heading_scope(
-                    instruction,
-                    &mut counters,
-                    Some(heading_scope),
-                    &mut heading_scopes,
-                )
-            } else {
-                None
-            }
-        })
-        .or_else(|| crate::docx::fields::computed_toc_entry_result(instruction))
-        .or_else(|| {
-            if matches!(
-                FieldKind::from_instruction(instruction),
-                FieldKind::Numbering(kind)
-                    if kind == "AUTONUM"
-                        || kind == "AUTONUMLGL"
-                        || kind == "AUTONUMOUT"
-                        || kind == "BIDIOUTLINE"
-            ) {
+        }
+        FieldKind::Sequence => {
+            let heading_scope = *ctx.sequence_heading_counts.borrow();
+            let mut counters = ctx.sequence_counters.borrow_mut();
+            let mut heading_scopes = ctx.sequence_heading_scopes.borrow_mut();
+            crate::docx::fields::computed_sequence_result_with_heading_scope(
+                instruction,
+                &mut counters,
+                Some(heading_scope),
+                &mut heading_scopes,
+            )
+        }
+        FieldKind::TocEntry => crate::docx::fields::computed_toc_entry_result(instruction),
+        FieldKind::Toc => crate::docx::fields::computed_toc_result(
+            instruction,
+            ctx.toc_entries,
+            ctx.bookmark_names,
+        ),
+        FieldKind::Numbering(kind) => match kind.as_str() {
+            "AUTONUM" | "AUTONUMLGL" | "AUTONUMOUT" | "BIDIOUTLINE" => {
                 let mut counter = ctx.autonum_counter.borrow_mut();
                 crate::docx::fields::computed_numbering_result(instruction, &mut counter)
-            } else {
-                None
             }
-        })
-        .or_else(|| {
-            if matches!(
-                FieldKind::from_instruction(instruction),
-                FieldKind::Numbering(kind) if kind == "LISTNUM"
-            ) {
+            "LISTNUM" => {
                 let mut counter = ctx.listnum_counter.borrow_mut();
                 crate::docx::fields::computed_listnum_result(instruction, &mut counter)
-            } else {
-                None
             }
-        })
-        .or_else(|| {
-            let position = if crate::docx::fields::is_section_field_instruction(instruction) {
+            _ => None,
+        },
+        FieldKind::DocumentStructure(kind) => match kind.as_str() {
+            "SECTION" | "SECTIONPAGES"
+                if crate::docx::fields::is_section_field_instruction(instruction) =>
+            {
                 let index = {
                     let mut cursor = ctx.section_field_cursor.borrow_mut();
                     let index = *cursor;
                     *cursor += 1;
                     index
                 };
-                ctx.section_context.field_position(index)
-            } else {
-                None
-            };
-            crate::docx::fields::computed_section_result(instruction, position)
-        })
-        .or_else(|| {
-            crate::docx::fields::computed_revision_number_result(instruction, ctx.core_properties)
-        })
-        .or_else(|| {
-            let position = if crate::docx::fields::is_style_ref_field_instruction(instruction) {
+                let position = ctx.section_context.field_position(index);
+                crate::docx::fields::computed_section_result(instruction, position)
+            }
+            "REVNUM" => crate::docx::fields::computed_revision_number_result(
+                instruction,
+                ctx.core_properties,
+            ),
+            "STYLEREF" if crate::docx::fields::is_style_ref_field_instruction(instruction) => {
                 let index = {
                     let mut cursor = ctx.style_ref_field_cursor.borrow_mut();
                     let index = *cursor;
                     *cursor += 1;
                     index
                 };
-                ctx.style_ref_context.field_position(index)
-            } else {
-                None
-            };
-            crate::docx::fields::computed_style_ref_result(
-                instruction,
-                ctx.style_ref_context,
-                position,
-            )
-        })
-        .or_else(|| computed_dynamic_field_result(instruction, ctx))
-        .or_else(|| {
-            if matches!(
-                FieldKind::from_instruction(instruction),
-                FieldKind::Dynamic(kind) if kind == "ASK"
-            ) {
+                let position = ctx.style_ref_context.field_position(index);
+                crate::docx::fields::computed_style_ref_result(
+                    instruction,
+                    ctx.style_ref_context,
+                    position,
+                )
+            }
+            _ => None,
+        },
+        FieldKind::Dynamic(kind) => match kind.as_str() {
+            "ASK" => {
                 let mut field_bookmarks = ctx.field_bookmarks.borrow_mut();
                 crate::docx::fields::computed_ask_result(instruction, &mut field_bookmarks)
-            } else {
-                None
             }
-        })
-        .or_else(|| {
-            if matches!(
-                FieldKind::from_instruction(instruction),
-                FieldKind::Dynamic(kind) if kind == "SET"
-            ) {
+            "SET" => {
                 let mut field_bookmarks = ctx.field_bookmarks.borrow_mut();
                 crate::docx::fields::computed_set_result(instruction, &mut field_bookmarks)
-            } else {
-                None
             }
-        })
-        .or_else(|| {
-            crate::docx::fields::computed_document_info_result(
+            _ => computed_dynamic_field_result(instruction, ctx),
+        },
+        FieldKind::DocumentInfo(_) => crate::docx::fields::computed_document_info_result(
+            instruction,
+            ctx.core_properties,
+            ctx.custom_properties,
+            ctx.document_variables,
+            ctx.extended_properties,
+            ctx.file_size_bytes,
+        ),
+        FieldKind::ReferenceIndex(_) => {
+            crate::docx::fields::computed_reference_index_result(instruction)
+        }
+        FieldKind::Display(_) => crate::docx::fields::computed_display_result(instruction),
+        FieldKind::Action(_) => crate::docx::fields::computed_action_result(instruction),
+        FieldKind::FormField(_) => {
+            let index = {
+                let mut cursor = ctx.form_field_cursor.borrow_mut();
+                let index = *cursor;
+                *cursor += 1;
+                index
+            };
+            crate::docx::fields::computed_legacy_form_result(
                 instruction,
-                ctx.core_properties,
-                ctx.custom_properties,
-                ctx.document_variables,
-                ctx.extended_properties,
-                ctx.file_size_bytes,
+                current_result,
+                ctx.legacy_form_context,
+                index,
             )
-        })
-        .or_else(|| crate::docx::fields::computed_reference_index_result(instruction))
-        .or_else(|| crate::docx::fields::computed_display_result(instruction))
-        .or_else(|| crate::docx::fields::computed_action_result(instruction))
-        .or_else(|| {
-            if matches!(
-                FieldKind::from_instruction(instruction),
-                FieldKind::FormField(_)
-            ) {
-                let index = {
-                    let mut cursor = ctx.form_field_cursor.borrow_mut();
-                    let index = *cursor;
-                    *cursor += 1;
-                    index
-                };
-                crate::docx::fields::computed_legacy_form_result(
+        }
+        FieldKind::Hyperlink
+        | FieldKind::Filename
+        | FieldKind::MergeField
+        | FieldKind::InsertedContent(_)
+        | FieldKind::MailMerge(_)
+        | FieldKind::Compatibility(_)
+        | FieldKind::Barcode(_) => None,
+        FieldKind::Unknown(token) => {
+            if token.starts_with('=') {
+                let field_bookmarks = ctx.field_bookmarks.borrow();
+                return crate::docx::fields::computed_formula_result_with_bookmark_context(
                     instruction,
-                    current_result,
-                    ctx.legacy_form_context,
-                    index,
-                )
-            } else {
-                None
+                    ctx.ref_targets,
+                    &field_bookmarks,
+                );
             }
-        })
-        .or_else(|| {
             let (position, note_ref_position) =
                 if crate::docx::fields::is_direct_bookmark_ref_field_instruction(instruction) {
                     let index = {
@@ -1871,12 +1973,6 @@ pub(super) fn computed_simple_field_result_inner(
                 position,
                 note_ref_position,
             )
-        })
-        .or_else(|| {
-            crate::docx::fields::computed_toc_result(
-                instruction,
-                ctx.toc_entries,
-                ctx.bookmark_names,
-            )
-        })
+        }
+    }
 }

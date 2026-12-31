@@ -83,12 +83,39 @@ pub(crate) fn toc_entries_with_properties_and_well_formed(
     properties: FieldDocumentProperties<'_>,
     well_formed: bool,
 ) -> Vec<TocEntry> {
+    toc_entries_inner(xml, styles, sources, properties, well_formed, None)
+}
+
+pub(crate) fn toc_entries_with_properties_and_preflight(
+    xml: &str,
+    styles: &Styles,
+    sources: &TocResolutionSources<'_>,
+    properties: FieldDocumentProperties<'_>,
+    preflight: Option<&crate::docx::xml_text::WmlPreflight>,
+) -> Vec<TocEntry> {
+    let well_formed = preflight.is_some_and(|pf| pf.well_formed);
+    let block_ranges = preflight.and_then(|pf| {
+        (pf.well_formed
+            && pf.toc_spans_valid
+            && !pf.features.field_kinds.may_need_toc_inline_source)
+            .then_some(pf.toc_blocks.as_slice())
+    });
+    toc_entries_inner(xml, styles, sources, properties, well_formed, block_ranges)
+}
+
+fn toc_entries_inner(
+    xml: &str,
+    styles: &Styles,
+    sources: &TocResolutionSources<'_>,
+    properties: FieldDocumentProperties<'_>,
+    well_formed: bool,
+    block_ranges: Option<&[std::ops::Range<usize>]>,
+) -> Vec<TocEntry> {
     let ref_targets = sources.ref_targets;
     let note_refs = sources.note_refs;
     let sections = sources.sections;
     let legacy_forms = sources.legacy_forms;
     let sequence_headings = sources.sequence_headings;
-    let mut r = crate::docx::xml_text::xml_reader(xml, well_formed);
     let mut entries = Vec::new();
     let mut active_bookmarks = Vec::new();
     let mut sequence_counters = HashMap::new();
@@ -101,101 +128,120 @@ pub(crate) fn toc_entries_with_properties_and_well_formed(
     let mut ref_field_index = 0usize;
     let mut note_ref_field_index = 0usize;
     let mut section_field_index = 0usize;
-    let mut xml_depth = 0usize;
-    let mut alternate_content_stack = Vec::new();
     let mut para_text_buf = String::new();
-    loop {
-        match r.read_event() {
-            Ok(Event::Start(e)) => {
-                let qname = e.name();
-                let name = local(qname.as_ref());
-                if should_skip_alternate_branch(&mut alternate_content_stack, xml_depth, name) {
-                    skip_subtree(&mut r);
-                    continue;
-                }
-                if matches!(name, b"del" | b"moveFrom") {
-                    skip_subtree(&mut r);
-                    continue;
-                }
-                let mut consumed_element = false;
-                match name {
-                    b"AlternateContent" => {
-                        alternate_content_stack.push(AlternateContentBranchState {
-                            branch_depth: xml_depth + 1,
-                            took_branch: false,
-                        });
+    let mut scan_slice = |slice: &str| {
+        let mut r = crate::docx::xml_text::xml_reader(slice, well_formed);
+        let mut xml_depth = 0usize;
+        let mut alternate_content_stack = Vec::new();
+        loop {
+            match r.read_event() {
+                Ok(Event::Start(e)) => {
+                    let qname = e.name();
+                    let name = local(qname.as_ref());
+                    if should_skip_alternate_branch(&mut alternate_content_stack, xml_depth, name) {
+                        crate::docx::xml_text::skip_well_formed_subtree(&mut r, well_formed, name);
+                        continue;
                     }
-                    b"p" => {
-                        para_text_buf.clear();
-                        read_toc_paragraph(
-                            &mut r,
-                            styles,
-                            &mut active_bookmarks,
-                            &mut para_text_buf,
-                            TocParagraphScan {
-                                entries: &mut entries,
-                                sequence_counters: &mut sequence_counters,
-                                sequence_heading_scopes: &mut sequence_heading_scopes,
-                                sequence_field_index: &mut sequence_field_index,
-                                sequence_headings,
-                            },
-                            &mut TocSourceCtx {
-                                ref_targets,
-                                note_refs,
-                                sections,
-                                legacy_forms,
-                                properties,
-                                autonum_counter: &mut autonum_counter,
-                                listnum_counter: &mut listnum_counter,
-                                field_bookmarks: &mut field_bookmarks,
-                                form_field_index: &mut form_field_index,
-                                ref_field_index: &mut ref_field_index,
-                                note_ref_field_index: &mut note_ref_field_index,
-                                section_field_index: &mut section_field_index,
-                            },
-                        );
-                        consumed_element = true;
+                    if matches!(name, b"del" | b"moveFrom") {
+                        crate::docx::xml_text::skip_well_formed_subtree(&mut r, well_formed, name);
+                        continue;
                     }
-                    b"bookmarkStart" => {
-                        push_active_bookmark(&mut active_bookmarks, &e);
+                    let mut consumed_element = false;
+                    match name {
+                        b"AlternateContent" => {
+                            alternate_content_stack.push(AlternateContentBranchState {
+                                branch_depth: xml_depth + 1,
+                                took_branch: false,
+                            });
+                        }
+                        b"p" => {
+                            para_text_buf.clear();
+                            read_toc_paragraph(
+                                &mut r,
+                                well_formed,
+                                styles,
+                                &mut active_bookmarks,
+                                &mut para_text_buf,
+                                TocParagraphScan {
+                                    entries: &mut entries,
+                                    sequence_counters: &mut sequence_counters,
+                                    sequence_heading_scopes: &mut sequence_heading_scopes,
+                                    sequence_field_index: &mut sequence_field_index,
+                                    sequence_headings,
+                                },
+                                &mut TocSourceCtx {
+                                    ref_targets,
+                                    note_refs,
+                                    sections,
+                                    legacy_forms,
+                                    properties,
+                                    autonum_counter: &mut autonum_counter,
+                                    listnum_counter: &mut listnum_counter,
+                                    field_bookmarks: &mut field_bookmarks,
+                                    form_field_index: &mut form_field_index,
+                                    ref_field_index: &mut ref_field_index,
+                                    note_ref_field_index: &mut note_ref_field_index,
+                                    section_field_index: &mut section_field_index,
+                                },
+                            );
+                            consumed_element = true;
+                        }
+                        b"bookmarkStart" => {
+                            push_active_bookmark(&mut active_bookmarks, &e);
+                        }
+                        b"bookmarkEnd" => {
+                            remove_active_bookmark(&mut active_bookmarks, &e);
+                        }
+                        _ => {}
                     }
-                    b"bookmarkEnd" => {
-                        remove_active_bookmark(&mut active_bookmarks, &e);
+                    if !consumed_element {
+                        xml_depth = xml_depth.saturating_add(1);
                     }
-                    _ => {}
                 }
-                if !consumed_element {
-                    xml_depth = xml_depth.saturating_add(1);
+                Ok(Event::Empty(e)) => {
+                    let qname = e.name();
+                    let name = local(qname.as_ref());
+                    if should_skip_alternate_branch(&mut alternate_content_stack, xml_depth, name) {
+                        continue;
+                    }
+                    match name {
+                        b"bookmarkStart" => {
+                            push_active_bookmark(&mut active_bookmarks, &e);
+                        }
+                        b"bookmarkEnd" => {
+                            remove_active_bookmark(&mut active_bookmarks, &e);
+                        }
+                        _ => {}
+                    }
                 }
+                Ok(Event::End(e)) => {
+                    let qname = e.name();
+                    let name = local(qname.as_ref());
+                    if name == b"AlternateContent" {
+                        alternate_content_stack.pop();
+                    }
+                    xml_depth = xml_depth.saturating_sub(1);
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
             }
-            Ok(Event::Empty(e)) => {
-                let qname = e.name();
-                let name = local(qname.as_ref());
-                if should_skip_alternate_branch(&mut alternate_content_stack, xml_depth, name) {
-                    continue;
-                }
-                match name {
-                    b"bookmarkStart" => {
-                        push_active_bookmark(&mut active_bookmarks, &e);
-                    }
-                    b"bookmarkEnd" => {
-                        remove_active_bookmark(&mut active_bookmarks, &e);
-                    }
-                    _ => {}
-                }
-            }
-            Ok(Event::End(e)) => {
-                let qname = e.name();
-                let name = local(qname.as_ref());
-                if name == b"AlternateContent" {
-                    alternate_content_stack.pop();
-                }
-                xml_depth = xml_depth.saturating_sub(1);
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
         }
+    };
+    if let Some(ranges) = block_ranges {
+        let mut all_valid = true;
+        for range in ranges {
+            let Some(slice) = xml.get(range.clone()) else {
+                all_valid = false;
+                break;
+            };
+            scan_slice(slice);
+        }
+        if all_valid {
+            return entries;
+        }
+        return toc_entries_inner(xml, styles, sources, properties, well_formed, None);
     }
+    scan_slice(xml);
     entries
 }
 
@@ -238,6 +284,7 @@ struct TocParagraphScan<'a> {
 
 fn read_toc_paragraph(
     r: &mut Xml<'_>,
+    well_formed: bool,
     styles: &Styles,
     active_bookmarks: &mut Vec<(String, String)>,
     text: &mut String,
@@ -277,11 +324,11 @@ fn read_toc_paragraph(
                 let qname = e.name();
                 let name = local(qname.as_ref());
                 if should_skip_alternate_branch(&mut alternate_content_stack, xml_depth, name) {
-                    skip_subtree(r);
+                    crate::docx::xml_text::skip_well_formed_subtree(r, well_formed, name);
                     continue;
                 }
                 if matches!(name, b"del" | b"moveFrom" | b"rPr") {
-                    skip_subtree(r);
+                    crate::docx::xml_text::skip_well_formed_subtree(r, well_formed, name);
                     continue;
                 }
                 let mut consumed_element = false;
@@ -1079,11 +1126,6 @@ fn computed_toc_source_field_result(
     current_result: &str,
 ) -> Option<String> {
     let instruction = normalize_instruction(instruction?);
-    if is_tc_instruction(&instruction)
-        || seq_identifier_from_instruction(Some(&instruction)).is_some()
-    {
-        return None;
-    }
     let ref_targets = ctx.ref_targets;
     let note_refs = ctx.note_refs;
     let sections = ctx.sections;
@@ -1097,77 +1139,113 @@ fn computed_toc_source_field_result(
     let note_ref_field_index = &mut *ctx.note_ref_field_index;
     let section_field_index = &mut *ctx.section_field_index;
     match FieldKind::from_instruction(&instruction) {
-        FieldKind::Dynamic(kind) if kind == "SET" => {
-            return super::computed_set_result(&instruction, field_bookmarks);
-        }
-        FieldKind::Dynamic(kind) if kind == "ASK" => {
-            return super::computed_ask_result(&instruction, field_bookmarks);
-        }
+        FieldKind::TocEntry
+        | FieldKind::Sequence
+        | FieldKind::Page
+        | FieldKind::PageRef
+        | FieldKind::Toc
+        | FieldKind::Hyperlink
+        | FieldKind::Filename
+        | FieldKind::MergeField
+        | FieldKind::InsertedContent(_)
+        | FieldKind::MailMerge(_)
+        | FieldKind::Compatibility(_)
+        | FieldKind::Barcode(_) => None,
+        FieldKind::Dynamic(kind) => match kind.as_str() {
+            "SET" => super::computed_set_result(&instruction, field_bookmarks),
+            "ASK" => super::computed_ask_result(&instruction, field_bookmarks),
+            "=" => super::computed_formula_result_with_bookmark_context(
+                &instruction,
+                ref_targets,
+                field_bookmarks,
+            ),
+            "QUOTE" => super::computed_quote_result(&instruction),
+            "FILLIN" => super::computed_fill_in_result(&instruction),
+            "IF" | "COMPARE" => super::computed_if_compare_result_with_bookmark_context(
+                &instruction,
+                ref_targets,
+                field_bookmarks,
+            ),
+            "NEXTIF" | "SKIPIF" | "NEXT" => {
+                super::computed_merge_control_result_with_bookmark_context(
+                    &instruction,
+                    ref_targets,
+                    field_bookmarks,
+                )
+            }
+            _ => None,
+        },
         FieldKind::FormField(_) => {
             let index = *form_field_index;
             *form_field_index += 1;
-            return computed_legacy_form_result(&instruction, current_result, legacy_forms, index);
+            computed_legacy_form_result(&instruction, current_result, legacy_forms, index)
         }
-        FieldKind::DocumentStructure(kind)
-            if (kind == "SECTION" || kind == "SECTIONPAGES")
-                && is_section_field_instruction(&instruction) =>
-        {
-            let position = sections.field_position(*section_field_index);
-            *section_field_index += 1;
-            return computed_section_result(&instruction, position);
+        FieldKind::DocumentStructure(kind) => match kind.as_str() {
+            "SECTION" | "SECTIONPAGES" if is_section_field_instruction(&instruction) => {
+                let position = sections.field_position(*section_field_index);
+                *section_field_index += 1;
+                computed_section_result(&instruction, position)
+            }
+            "REVNUM" => computed_revision_number_result(&instruction, properties.core),
+            _ => None,
+        },
+        FieldKind::Ref => {
+            let note_ref_field_position =
+                toc_source_note_ref_field_position(&instruction, note_refs, ref_field_index);
+            computed_toc_source_ref_result(&instruction, ref_targets, field_bookmarks).or_else(
+                || {
+                    computed_toc_source_ref_note_reference_result(
+                        &instruction,
+                        note_refs,
+                        note_ref_field_position,
+                    )
+                },
+            )
         }
-        _ => {}
-    }
-    let note_ref_field_position =
-        toc_source_note_ref_field_position(&instruction, note_refs, ref_field_index);
-    let direct_note_ref_field_position =
-        note_ref_source_field_position(&instruction, note_refs, note_ref_field_index);
-    if let Some(text) = computed_toc_source_ref_result(&instruction, ref_targets, field_bookmarks) {
-        return Some(text);
-    }
-    computed_toc_source_ref_note_reference_result(&instruction, note_refs, note_ref_field_position)
-        .or_else(|| {
+        FieldKind::NoteRef => {
+            let direct_note_ref_field_position =
+                note_ref_source_field_position(&instruction, note_refs, note_ref_field_index);
             computed_note_ref_result(&instruction, note_refs, direct_note_ref_field_position)
-        })
-        .or_else(|| computed_numbering_result(&instruction, autonum_counter))
-        .or_else(|| computed_listnum_result(&instruction, listnum_counter))
-        .or_else(|| {
-            super::computed_formula_result_with_bookmark_context(
-                &instruction,
-                ref_targets,
-                field_bookmarks,
+        }
+        FieldKind::Numbering(kind) => match kind.as_str() {
+            "AUTONUM" | "AUTONUMLGL" | "AUTONUMOUT" | "BIDIOUTLINE" => {
+                computed_numbering_result(&instruction, autonum_counter)
+            }
+            "LISTNUM" => computed_listnum_result(&instruction, listnum_counter),
+            _ => None,
+        },
+        FieldKind::Display(_) => computed_display_result(&instruction),
+        FieldKind::Action(_) => computed_action_result(&instruction),
+        FieldKind::DocumentInfo(_) => computed_document_info_result(
+            &instruction,
+            properties.core,
+            properties.custom,
+            properties.variables,
+            properties.extended,
+            properties.file_size_bytes,
+        ),
+        FieldKind::ReferenceIndex(_) => computed_reference_index_result(&instruction),
+        FieldKind::Unknown(token) => {
+            if token.starts_with('=') {
+                return super::computed_formula_result_with_bookmark_context(
+                    &instruction,
+                    ref_targets,
+                    field_bookmarks,
+                );
+            }
+            let note_ref_field_position =
+                toc_source_note_ref_field_position(&instruction, note_refs, ref_field_index);
+            computed_toc_source_ref_result(&instruction, ref_targets, field_bookmarks).or_else(
+                || {
+                    computed_toc_source_ref_note_reference_result(
+                        &instruction,
+                        note_refs,
+                        note_ref_field_position,
+                    )
+                },
             )
-        })
-        .or_else(|| super::computed_quote_result(&instruction))
-        .or_else(|| super::computed_fill_in_result(&instruction))
-        .or_else(|| {
-            super::computed_if_compare_result_with_bookmark_context(
-                &instruction,
-                ref_targets,
-                field_bookmarks,
-            )
-        })
-        .or_else(|| {
-            super::computed_merge_control_result_with_bookmark_context(
-                &instruction,
-                ref_targets,
-                field_bookmarks,
-            )
-        })
-        .or_else(|| computed_display_result(&instruction))
-        .or_else(|| computed_action_result(&instruction))
-        .or_else(|| computed_revision_number_result(&instruction, properties.core))
-        .or_else(|| {
-            computed_document_info_result(
-                &instruction,
-                properties.core,
-                properties.custom,
-                properties.variables,
-                properties.extended,
-                properties.file_size_bytes,
-            )
-        })
-        .or_else(|| computed_reference_index_result(&instruction))
+        }
+    }
 }
 
 fn computed_toc_source_ref_note_reference_result(

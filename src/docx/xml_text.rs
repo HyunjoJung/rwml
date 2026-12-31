@@ -34,6 +34,10 @@ pub(crate) struct FieldKindFlags {
     pub(crate) may_need_formula: bool,
     pub(crate) may_need_seq: bool,
     pub(crate) may_need_toc: bool,
+    /// True when the story may contain any field that can emit TOC entries (`TC`/`SEQ`)
+    /// or mutate TOC-source field counters/bookmarks (`SET`/`ASK`/`AUTONUM`/`LISTNUM`/`REF`/etc.).
+    /// False when every field is `PAGEREF`/`PAGE`/`NUMPAGES`/`TOC`/`HYPERLINK`.
+    pub(crate) may_need_toc_inline_source: bool,
 }
 
 impl FieldKindFlags {
@@ -48,6 +52,7 @@ impl FieldKindFlags {
         may_need_formula: true,
         may_need_seq: true,
         may_need_toc: true,
+        may_need_toc_inline_source: true,
     };
 
     pub(crate) fn classify_instruction(&mut self, instruction: &str) {
@@ -60,6 +65,7 @@ impl FieldKindFlags {
         if trimmed.starts_with('=') {
             self.may_need_formula = true;
             self.may_need_ref_targets = true;
+            self.may_need_toc_inline_source = true;
             return;
         }
         let token = trimmed
@@ -80,18 +86,24 @@ impl FieldKindFlags {
             || token.eq_ignore_ascii_case("NUMPAGES")
         {
             self.may_need_page = true;
-        } else if token.eq_ignore_ascii_case("TOC") || token.eq_ignore_ascii_case("TC") {
+        } else if token.eq_ignore_ascii_case("TOC") {
             self.may_need_toc = true;
+        } else if token.eq_ignore_ascii_case("TC") {
+            self.may_need_toc = true;
+            self.may_need_toc_inline_source = true;
         } else if token.eq_ignore_ascii_case("REF") {
             self.may_need_ref_targets = true;
             self.may_need_ref_pos_num = true;
             self.may_need_note_ref = true;
+            self.may_need_toc_inline_source = true;
         } else if token.eq_ignore_ascii_case("NOTEREF") {
             self.may_need_note_ref = true;
+            self.may_need_toc_inline_source = true;
         } else if token.eq_ignore_ascii_case("SECTION")
             || token.eq_ignore_ascii_case("SECTIONPAGES")
         {
             self.may_need_section = true;
+            self.may_need_toc_inline_source = true;
         } else if token.eq_ignore_ascii_case("STYLEREF") {
             self.may_need_style_ref = true;
         } else if token.eq_ignore_ascii_case("FORMTEXT")
@@ -99,8 +111,10 @@ impl FieldKindFlags {
             || token.eq_ignore_ascii_case("FORMDROPDOWN")
         {
             self.may_need_legacy_form = true;
+            self.may_need_toc_inline_source = true;
         } else if token.eq_ignore_ascii_case("SEQ") {
             self.may_need_seq = true;
+            self.may_need_toc_inline_source = true;
         } else if token.eq_ignore_ascii_case("IF")
             || token.eq_ignore_ascii_case("COMPARE")
             || token.eq_ignore_ascii_case("NEXTIF")
@@ -111,14 +125,21 @@ impl FieldKindFlags {
             || token.eq_ignore_ascii_case("QUOTE")
         {
             self.may_need_ref_targets = true;
+            self.may_need_toc_inline_source = true;
+        } else if token.eq_ignore_ascii_case("HYPERLINK") {
+            // HYPERLINK never mutates TOC source counters or emits TOC entries.
         } else if is_known_self_contained_field_token(token) {
-            // Known field family that does not require cross-story pre-scans.
+            // Known field family that does not require cross-story pre-scans,
+            // though some (`AUTONUM`, `LISTNUM`, `FILLIN`, `DOCPROPERTY`, ...)
+            // can still mutate or contribute to TOC-source text.
+            self.may_need_toc_inline_source = true;
         } else {
             // Unknown token — could be a direct bookmark reference (`{ MyBookmark }`)
             // or a split/non-standard field instruction; fall back conservatively.
             self.may_need_ref_targets = true;
             self.may_need_ref_pos_num = true;
             self.may_need_note_ref = true;
+            self.may_need_toc_inline_source = true;
         }
     }
 }
@@ -191,6 +212,8 @@ pub(crate) struct XmlFeatureFlags {
     pub(crate) has_alt_chunk: bool,
     pub(crate) has_chart: bool,
     pub(crate) has_pg_setup_outside_sect_pr: bool,
+    pub(crate) has_page_break: bool,
+    pub(crate) has_sect_pr: bool,
     pub(crate) field_kinds: FieldKindFlags,
 }
 
@@ -214,6 +237,8 @@ impl XmlFeatureFlags {
             has_alt_chunk: true,
             has_chart: true,
             has_pg_setup_outside_sect_pr: true,
+            has_page_break: true,
+            has_sect_pr: true,
             field_kinds: FieldKindFlags::ALL,
         }
     }
@@ -254,6 +279,12 @@ pub(crate) struct WmlPreflight {
     pub(crate) has_anchor_outside_body_block: bool,
     pub(crate) field_blocks: Vec<Range<usize>>,
     pub(crate) field_spans_valid: bool,
+    pub(crate) comment_range_blocks: Vec<Range<usize>>,
+    pub(crate) comment_spans_valid: bool,
+    pub(crate) toc_blocks: Vec<Range<usize>>,
+    pub(crate) toc_spans_valid: bool,
+    pub(crate) page_ref_blocks: Vec<Range<usize>>,
+    pub(crate) page_ref_spans_valid: bool,
     pub(crate) txbx_spans: Vec<Range<usize>>,
     pub(crate) txbx_spans_valid: bool,
     pub(crate) max_depth: usize,
@@ -278,6 +309,12 @@ impl WmlPreflight {
             has_anchor_outside_body_block: true,
             field_blocks: Vec::new(),
             field_spans_valid: false,
+            comment_range_blocks: Vec::new(),
+            comment_spans_valid: false,
+            toc_blocks: Vec::new(),
+            toc_spans_valid: false,
+            page_ref_blocks: Vec::new(),
+            page_ref_spans_valid: false,
             txbx_spans: Vec::new(),
             txbx_spans_valid: false,
             max_depth: MAX_WML_XML_DEPTH,
@@ -290,7 +327,13 @@ impl WmlPreflight {
 /// verification when `preflight_wml` has already proved `xml` is well-formed.
 #[inline]
 pub(crate) fn xml_reader(xml: &str, well_formed: bool) -> Reader<&[u8]> {
-    let mut r = Reader::from_str(xml);
+    xml_reader_bytes(xml.as_bytes(), well_formed)
+}
+
+/// Construct a `quick_xml::Reader` over raw UTF-8 `bytes`.
+#[inline]
+pub(crate) fn xml_reader_bytes(bytes: &[u8], well_formed: bool) -> Reader<&[u8]> {
+    let mut r = Reader::from_reader(bytes);
     if well_formed {
         r.config_mut().check_end_names = false;
     }
@@ -503,6 +546,214 @@ struct PreflightBookmarkAlt {
 /// If any XML syntax error is encountered, falls back to the exact original
 /// `check_xml_depth` + `markup_warnings` + conservative feature flags so error
 /// recovery and warning offsets stay byte-identical.
+struct ActiveBodyBlock {
+    depth: usize,
+    note_ref_index: usize,
+    anchor_index: usize,
+    start_byte: usize,
+    has_note_ref: bool,
+    has_anchor: bool,
+    has_field: bool,
+    has_comment: bool,
+    has_toc_signal: bool,
+    has_page_ref_signal: bool,
+    has_confirmed_visible_content: bool,
+    has_maybe_visible_content: bool,
+}
+
+fn record_comment_range_event(
+    name: &[u8],
+    e: &BytesStart<'_>,
+    in_skipped_subtree: bool,
+    active_body_block: &mut Option<ActiveBodyBlock>,
+    open_comment_ids: &mut Vec<String>,
+    comment_spans_valid: &mut bool,
+) {
+    if !*comment_spans_valid || !matches!(name, b"commentRangeStart" | b"commentRangeEnd") {
+        return;
+    }
+    if in_skipped_subtree {
+        *comment_spans_valid = false;
+        return;
+    }
+    let Some(block) = active_body_block.as_mut() else {
+        *comment_spans_valid = false;
+        return;
+    };
+    block.has_comment = true;
+    match name {
+        b"commentRangeStart" => {
+            if let Some(id) = attr_local_trimmed(e, b"id") {
+                open_comment_ids.push(id);
+            } else {
+                *comment_spans_valid = false;
+            }
+        }
+        b"commentRangeEnd" => {
+            if let Some(id) = attr_local_trimmed(e, b"id") {
+                if let Some(pos) = open_comment_ids.iter().rposition(|open| open == &id) {
+                    open_comment_ids.remove(pos);
+                } else {
+                    *comment_spans_valid = false;
+                }
+            } else {
+                *comment_spans_valid = false;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Fast byte-level verification and skip for standard leaf-only `<w:rPr>...</w:rPr>`
+/// subtrees inside `preflight_wml`.
+///
+/// Only succeeds when every child inside `<w:rPr>` is a self-closing leaf formatting
+/// tag from the explicit WordprocessingML allowlist, with valid ASCII tag names and
+/// balanced quotes (no `<` inside attribute values), terminated by the exact matching
+/// `</prefix:rPr>` closing tag. On any non-leaf tag (`<w:rPrChange>`,
+/// `<mc:AlternateContent>`), comment, CDATA, unknown tag, or syntax anomaly, returns
+/// `None` so the standard `quick-xml` loop validates the subtree identically.
+fn try_fast_scan_leaf_rpr(bytes: &[u8], mut i: usize, open_qname: &[u8]) -> Option<(usize, bool)> {
+    let len = bytes.len();
+    let mut saw_child = false;
+    loop {
+        while i < len && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'<' {
+            return None;
+        }
+        let lt = i;
+        i += 1;
+        if i >= len {
+            return None;
+        }
+        if bytes[i] == b'/' {
+            i += 1;
+            let end_name = i.checked_add(open_qname.len())?;
+            if bytes.get(i..end_name) != Some(open_qname) {
+                return None;
+            }
+            i = end_name;
+            while i < len && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            if bytes.get(i) != Some(&b'>') {
+                return None;
+            }
+            return Some((lt, saw_child));
+        }
+        let name_start = i;
+        let first = *bytes.get(i)?;
+        if !first.is_ascii_alphabetic() && first != b'_' {
+            return None;
+        }
+        i += 1;
+        let mut local_start = name_start;
+        while i < len {
+            let b = bytes[i];
+            if b == b':' {
+                local_start = i + 1;
+                i += 1;
+            } else if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if local_start >= i || !is_safe_leaf_rpr_child(&bytes[local_start..i]) {
+            return None;
+        }
+        // Scan attributes through the mandatory `/>` self-closing terminator.
+        let mut quote: u8 = 0;
+        let mut found_self_close = false;
+        while i < len {
+            let b = bytes[i];
+            if quote != 0 {
+                if b == quote {
+                    quote = 0;
+                } else if b == b'<' {
+                    return None;
+                }
+                i += 1;
+            } else {
+                match b {
+                    b'"' | b'\'' => {
+                        quote = b;
+                        i += 1;
+                    }
+                    b'<' => return None,
+                    b'/' => {
+                        if bytes.get(i + 1) == Some(&b'>') {
+                            i += 2;
+                            found_self_close = true;
+                            break;
+                        }
+                        return None;
+                    }
+                    b'>' => return None,
+                    _ => i += 1,
+                }
+            }
+        }
+        if !found_self_close {
+            return None;
+        }
+        saw_child = true;
+    }
+}
+
+#[inline]
+fn is_safe_leaf_rpr_child(local_name: &[u8]) -> bool {
+    matches!(
+        local_name,
+        b"rStyle"
+            | b"rFonts"
+            | b"rtl"
+            | b"cs"
+            | b"noProof"
+            | b"lang"
+            | b"webHidden"
+            | b"sz"
+            | b"szCs"
+            | b"b"
+            | b"bCs"
+            | b"i"
+            | b"iCs"
+            | b"u"
+            | b"color"
+            | b"shd"
+            | b"spacing"
+            | b"kern"
+            | b"w"
+            | b"position"
+            | b"highlight"
+            | b"vertAlign"
+            | b"caps"
+            | b"smallCaps"
+            | b"vanish"
+            | b"specVanish"
+            | b"strike"
+            | b"dstrike"
+            | b"snapToGrid"
+            | b"eastAsianLayout"
+            | b"em"
+            | b"oMath"
+            | b"bdr"
+            | b"effect"
+            | b"fitText"
+            | b"imprint"
+            | b"outline"
+            | b"shadow"
+            | b"emboss"
+            | b"ligatures"
+            | b"numForm"
+            | b"numSpacing"
+            | b"stylisticSets"
+            | b"cntxtAlts"
+    )
+}
+
 pub(crate) fn preflight_wml(
     part: &str,
     xml: &str,
@@ -519,6 +770,9 @@ pub(crate) fn preflight_wml(
     let mut note_ref_blocks = Vec::new();
     let mut anchor_blocks = Vec::new();
     let mut field_blocks: Vec<Range<usize>> = Vec::new();
+    let mut comment_range_blocks: Vec<Range<usize>> = Vec::new();
+    let mut toc_blocks: Vec<Range<usize>> = Vec::new();
+    let mut page_ref_blocks: Vec<Range<usize>> = Vec::new();
     let mut txbx_spans = Vec::new();
 
     // Exact tracking matching `fields::bookmark_names` without calling `skip_subtree`
@@ -538,7 +792,7 @@ pub(crate) fn preflight_wml(
     let mut active_sect_pr: Option<(usize, usize, bool, bool)> = None;
 
     // Top-level `<w:body>` block span tracking (used when `collect_sect_pr` is set to
-    // jump straight to the blocks containing note references, floating shapes, or fields).
+    // jump straight to the blocks containing note references, floating shapes, fields, or comments).
     let mut body_count = 0usize;
     let mut in_body = false;
     let mut body_depth = 0usize;
@@ -547,11 +801,17 @@ pub(crate) fn preflight_wml(
     let mut anchor_block_count = 0usize;
     let mut body_block_spans_valid = collect_sect_pr;
     let mut has_anchor_outside_body_block = false;
-    // (element_depth, note_ref_block_idx, anchor_block_idx, start_byte, has_note_ref, has_anchor, has_field)
-    let mut active_body_block: Option<(usize, usize, usize, usize, bool, bool, bool)> = None;
+    let mut active_body_block: Option<ActiveBodyBlock> = None;
     let mut field_spans_valid = collect_sect_pr;
     let mut field_span_open_depth = 0usize;
     let mut active_field_span_start: Option<usize> = None;
+    let mut comment_spans_valid = collect_sect_pr;
+    let mut open_comment_ids: Vec<String> = Vec::new();
+    let mut active_comment_span_start: Option<usize> = None;
+    let mut toc_spans_valid = collect_sect_pr;
+    let mut page_ref_spans_valid = collect_sect_pr;
+    let mut need_next_visible_block_for_page_ref = true;
+    let mut visible_t_depth: Option<usize> = None;
     // Outermost drawing/pict/object/AlternateContent/txbxContent span for text-box fast path.
     // (element_depth, start_byte, has_txbx_content)
     let mut active_txbx_root: Option<(usize, usize, bool)> = None;
@@ -567,14 +827,15 @@ pub(crate) fn preflight_wml(
     let mut del_instr_text_depth: Option<usize> = None;
 
     loop {
-        let event_start = usize::try_from(reader.buffer_position()).unwrap_or(usize::MAX);
+        let event_start = xml.len().saturating_sub(reader.get_ref().len());
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 if depth >= MAX_WML_XML_DEPTH {
                     return Err(xml_depth_reason());
                 }
                 let qname = e.name();
-                let name = local(qname.as_ref());
+                let qname_bytes = qname.as_ref();
+                let name = local(qname_bytes);
                 root_seen = true;
                 let parent_depth = depth;
                 depth += 1;
@@ -582,8 +843,37 @@ pub(crate) fn preflight_wml(
                     max_depth = depth;
                 }
 
+                // Fast path for standard leaf-only `<w:rPr>...</w:rPr>` blocks
+                // (33–43% of large documents' XML volume): verifies leaf children,
+                // balanced quotes, depth cap, and exact matching closing tag, then
+                // jumps to `</prefix:rPr>` and lets `quick-xml` consume it in place
+                // (zero `Reader` re-allocation, full native end-tag validation).
+                if name == b"rPr"
+                    && depth < MAX_WML_XML_DEPTH
+                    && active_sect_pr.is_none()
+                    && instr_text_depth.is_none()
+                    && del_instr_text_depth.is_none()
+                {
+                    let rest = *reader.get_ref();
+                    if let Some((close_start, saw_child)) =
+                        try_fast_scan_leaf_rpr(rest, 0, qname_bytes)
+                    {
+                        if saw_child && depth + 1 > max_depth {
+                            max_depth = depth + 1;
+                        }
+                        *reader.get_mut() = &rest[close_start..];
+                        match reader.read_event() {
+                            Ok(Event::End(_)) => {
+                                depth -= 1;
+                                continue;
+                            }
+                            _ => return preflight_fallback(part, xml),
+                        }
+                    }
+                }
+
                 // Fast-path single dispatch over all tags of interest. High-frequency
-                // structural/formatting tags (`r`, `t`, `rPr`, `tc`, `tcPr`, `tcBorders`,
+                // structural/formatting tags (`r`, `t`, `tc`, `tcPr`, `tcBorders`,
                 // `tr`, `sz`, `rFonts`, `ind`, `jc`, ...) hit `_ => {}` immediately.
                 match name {
                     b"AlternateContent" => {
@@ -645,6 +935,23 @@ pub(crate) fn preflight_wml(
                     b"pPr" => {
                         ppr_depth += 1;
                     }
+                    b"pStyle" | b"outlineLvl" if collect_sect_pr && bm_skip_depth.is_none() => {
+                        if let Some(block) = active_body_block.as_mut() {
+                            block.has_toc_signal = true;
+                        } else {
+                            toc_spans_valid = false;
+                        }
+                    }
+                    b"t" if collect_sect_pr
+                        && page_ref_spans_valid
+                        && need_next_visible_block_for_page_ref
+                        && bm_skip_depth.is_none()
+                        && ppr_depth == 0
+                        && active_body_block.is_some()
+                        && visible_t_depth.is_none() =>
+                    {
+                        visible_t_depth = Some(depth);
+                    }
                     b"del" | b"moveFrom" => {
                         features.has_revision = true;
                         if bm_skip_depth.is_none() {
@@ -677,36 +984,134 @@ pub(crate) fn preflight_wml(
                             if let Some(bm) = attr_local_trimmed(&e, b"name") {
                                 bookmark_names.insert(bm);
                             }
+                            if collect_sect_pr {
+                                if let Some(block) = active_body_block.as_mut() {
+                                    block.has_toc_signal = true;
+                                    block.has_page_ref_signal = true;
+                                } else {
+                                    toc_spans_valid = false;
+                                    page_ref_spans_valid = false;
+                                }
+                            }
                         }
                     }
                     b"bookmarkEnd" => {
                         features.has_bookmark = true;
-                    }
-                    b"sectPr" if collect_sect_pr && active_sect_pr.is_none() => {
-                        if alt_content_depth > 0 {
-                            features.has_pg_setup_outside_sect_pr = true;
+                        if collect_sect_pr && bm_skip_depth.is_none() {
+                            if let Some(block) = active_body_block.as_mut() {
+                                block.has_toc_signal = true;
+                            } else {
+                                toc_spans_valid = false;
+                            }
                         }
-                        if xml.as_bytes().get(event_start) == Some(&b'<') {
-                            active_sect_pr = Some((
-                                depth,
-                                event_start,
-                                hf_rev_skip_depth.is_some(),
-                                ppr_depth > 0,
-                            ));
-                        } else {
-                            return preflight_fallback(part, xml);
+                    }
+                    b"sectPr" => {
+                        features.has_sect_pr = true;
+                        if collect_sect_pr {
+                            if let Some(block) = active_body_block.as_mut() {
+                                block.has_page_ref_signal = true;
+                            }
+                            if active_sect_pr.is_none() {
+                                if alt_content_depth > 0 {
+                                    features.has_pg_setup_outside_sect_pr = true;
+                                }
+                                if xml.as_bytes().get(event_start) == Some(&b'<') {
+                                    active_sect_pr = Some((
+                                        depth,
+                                        event_start,
+                                        hf_rev_skip_depth.is_some(),
+                                        ppr_depth > 0,
+                                    ));
+                                } else {
+                                    return preflight_fallback(part, xml);
+                                }
+                            }
+                        }
+                    }
+                    b"pageBreakBefore" | b"lastRenderedPageBreak" => {
+                        features.has_page_break = true;
+                        if collect_sect_pr && bm_skip_depth.is_none() {
+                            if let Some(block) = active_body_block.as_mut() {
+                                block.has_page_ref_signal = true;
+                            } else {
+                                page_ref_spans_valid = false;
+                            }
+                        }
+                    }
+                    b"br" => {
+                        if is_page_break_type(&e) {
+                            features.has_page_break = true;
+                            if collect_sect_pr && bm_skip_depth.is_none() {
+                                if let Some(block) = active_body_block.as_mut() {
+                                    block.has_page_ref_signal = true;
+                                } else {
+                                    page_ref_spans_valid = false;
+                                }
+                            }
+                        } else if collect_sect_pr
+                            && page_ref_spans_valid
+                            && need_next_visible_block_for_page_ref
+                            && bm_skip_depth.is_none()
+                            && ppr_depth == 0
+                        {
+                            if let Some(block) = active_body_block.as_mut() {
+                                if alt_content_depth == 0 {
+                                    block.has_confirmed_visible_content = true;
+                                } else {
+                                    block.has_maybe_visible_content = true;
+                                }
+                            }
+                        }
+                    }
+                    b"tab" | b"cr" | b"noBreakHyphen" | b"softHyphen"
+                        if collect_sect_pr
+                            && page_ref_spans_valid
+                            && need_next_visible_block_for_page_ref
+                            && bm_skip_depth.is_none()
+                            && ppr_depth == 0 =>
+                    {
+                        if let Some(block) = active_body_block.as_mut() {
+                            if alt_content_depth == 0 {
+                                block.has_confirmed_visible_content = true;
+                            } else {
+                                block.has_maybe_visible_content = true;
+                            }
+                        }
+                    }
+                    b"sym"
+                        if collect_sect_pr
+                            && page_ref_spans_valid
+                            && need_next_visible_block_for_page_ref
+                            && bm_skip_depth.is_none()
+                            && ppr_depth == 0 =>
+                    {
+                        if let Some(block) = active_body_block.as_mut() {
+                            block.has_maybe_visible_content = true;
                         }
                     }
                     b"pgSz" | b"pgMar" if collect_sect_pr && active_sect_pr.is_none() => {
                         features.has_pg_setup_outside_sect_pr = true;
                     }
-                    b"drawing" | b"pict" | b"object"
-                        if collect_sect_pr && active_txbx_root.is_none() =>
-                    {
-                        if xml.as_bytes().get(event_start) == Some(&b'<') {
-                            active_txbx_root = Some((depth, event_start, false));
-                        } else {
-                            txbx_spans_valid = false;
+                    b"drawing" | b"pict" | b"object" if collect_sect_pr => {
+                        if page_ref_spans_valid
+                            && need_next_visible_block_for_page_ref
+                            && bm_skip_depth.is_none()
+                            && ppr_depth == 0
+                        {
+                            if let Some(block) = active_body_block.as_mut() {
+                                if alt_content_depth == 0 {
+                                    block.has_confirmed_visible_content = true;
+                                } else {
+                                    block.has_maybe_visible_content = true;
+                                }
+                            }
+                        }
+                        if active_txbx_root.is_none() {
+                            if xml.as_bytes().get(event_start) == Some(&b'<') {
+                                active_txbx_root = Some((depth, event_start, false));
+                            } else {
+                                txbx_spans_valid = false;
+                            }
                         }
                     }
                     b"txbxContent" => {
@@ -742,15 +1147,20 @@ pub(crate) fn preflight_wml(
                         && body_block_candidate_depths.last() == Some(&body_depth) =>
                     {
                         if xml.as_bytes().get(event_start) == Some(&b'<') {
-                            active_body_block = Some((
+                            active_body_block = Some(ActiveBodyBlock {
                                 depth,
-                                note_ref_block_count,
-                                anchor_block_count,
-                                event_start,
-                                false,
-                                false,
-                                false,
-                            ));
+                                note_ref_index: note_ref_block_count,
+                                anchor_index: anchor_block_count,
+                                start_byte: event_start,
+                                has_note_ref: false,
+                                has_anchor: false,
+                                has_field: false,
+                                has_comment: false,
+                                has_toc_signal: false,
+                                has_page_ref_signal: field_span_open_depth > 0,
+                                has_confirmed_visible_content: false,
+                                has_maybe_visible_content: false,
+                            });
                             note_ref_block_count = note_ref_block_count.saturating_add(1);
                             anchor_block_count = anchor_block_count.saturating_add(1);
                         } else {
@@ -765,15 +1175,20 @@ pub(crate) fn preflight_wml(
                             && body_block_candidate_depths.last() == Some(&body_depth)
                         {
                             if xml.as_bytes().get(event_start) == Some(&b'<') {
-                                active_body_block = Some((
+                                active_body_block = Some(ActiveBodyBlock {
                                     depth,
-                                    note_ref_block_count,
-                                    anchor_block_count,
-                                    event_start,
-                                    false,
-                                    false,
-                                    false,
-                                ));
+                                    note_ref_index: note_ref_block_count,
+                                    anchor_index: anchor_block_count,
+                                    start_byte: event_start,
+                                    has_note_ref: false,
+                                    has_anchor: false,
+                                    has_field: false,
+                                    has_comment: false,
+                                    has_toc_signal: false,
+                                    has_page_ref_signal: field_span_open_depth > 0,
+                                    has_confirmed_visible_content: false,
+                                    has_maybe_visible_content: false,
+                                });
                                 note_ref_block_count = note_ref_block_count.saturating_add(1);
                                 anchor_block_count = anchor_block_count.saturating_add(1);
                             } else {
@@ -795,22 +1210,41 @@ pub(crate) fn preflight_wml(
                     }
                     b"footnoteReference" => {
                         features.has_footnote_ref = true;
-                        if let Some((_, _, _, _, has_note_ref, _, _)) = active_body_block.as_mut() {
-                            *has_note_ref = true;
+                        if let Some(block) = active_body_block.as_mut() {
+                            block.has_note_ref = true;
+                            if need_next_visible_block_for_page_ref
+                                && bm_skip_depth.is_none()
+                                && ppr_depth == 0
+                            {
+                                if alt_content_depth == 0 {
+                                    block.has_confirmed_visible_content = true;
+                                } else {
+                                    block.has_maybe_visible_content = true;
+                                }
+                            }
                         }
                     }
                     b"endnoteReference" => {
                         features.has_endnote_ref = true;
-                        if let Some((_, _, _, _, has_note_ref, _, _)) = active_body_block.as_mut() {
-                            *has_note_ref = true;
+                        if let Some(block) = active_body_block.as_mut() {
+                            block.has_note_ref = true;
+                            if need_next_visible_block_for_page_ref
+                                && bm_skip_depth.is_none()
+                                && ppr_depth == 0
+                            {
+                                if alt_content_depth == 0 {
+                                    block.has_confirmed_visible_content = true;
+                                } else {
+                                    block.has_maybe_visible_content = true;
+                                }
+                            }
                         }
                     }
                     b"anchor" => {
                         features.has_wp_anchor = true;
                         if collect_sect_pr {
-                            if let Some((_, _, _, _, _, has_anchor, _)) = active_body_block.as_mut()
-                            {
-                                *has_anchor = true;
+                            if let Some(block) = active_body_block.as_mut() {
+                                block.has_anchor = true;
                             } else {
                                 has_anchor_outside_body_block = true;
                             }
@@ -822,10 +1256,9 @@ pub(crate) fn preflight_wml(
                             if collect_sect_pr {
                                 if ppr_depth > 0 {
                                     field_spans_valid = false;
-                                } else if let Some((_, _, _, _, _, _, has_field)) =
-                                    active_body_block.as_mut()
-                                {
-                                    *has_field = true;
+                                } else if let Some(block) = active_body_block.as_mut() {
+                                    block.has_field = true;
+                                    block.has_page_ref_signal = true;
                                 } else {
                                     field_spans_valid = false;
                                 }
@@ -857,10 +1290,9 @@ pub(crate) fn preflight_wml(
                             if collect_sect_pr {
                                 if ppr_depth > 0 {
                                     field_spans_valid = false;
-                                } else if let Some((_, _, _, _, _, _, has_field)) =
-                                    active_body_block.as_mut()
-                                {
-                                    *has_field = true;
+                                } else if let Some(block) = active_body_block.as_mut() {
+                                    block.has_field = true;
+                                    block.has_page_ref_signal = true;
                                 } else {
                                     field_spans_valid = false;
                                 }
@@ -889,6 +1321,31 @@ pub(crate) fn preflight_wml(
                     }
                     b"commentRangeStart" | b"commentRangeEnd" | b"commentReference" => {
                         features.has_comment_range = true;
+                        if name == b"commentReference"
+                            && collect_sect_pr
+                            && page_ref_spans_valid
+                            && need_next_visible_block_for_page_ref
+                            && bm_skip_depth.is_none()
+                            && ppr_depth == 0
+                        {
+                            if let Some(block) = active_body_block.as_mut() {
+                                if alt_content_depth == 0 {
+                                    block.has_confirmed_visible_content = true;
+                                } else {
+                                    block.has_maybe_visible_content = true;
+                                }
+                            }
+                        }
+                        if collect_sect_pr {
+                            record_comment_range_event(
+                                name,
+                                &e,
+                                bm_skip_depth.is_some(),
+                                &mut active_body_block,
+                                &mut open_comment_ids,
+                                &mut comment_spans_valid,
+                            );
+                        }
                     }
                     b"altChunk" => {
                         features.has_alt_chunk = true;
@@ -931,26 +1388,144 @@ pub(crate) fn preflight_wml(
                                 }
                             });
                     }
+                    b"pStyle" | b"outlineLvl" if collect_sect_pr && bm_skip_depth.is_none() => {
+                        if let Some(block) = active_body_block.as_mut() {
+                            block.has_toc_signal = true;
+                        } else {
+                            toc_spans_valid = false;
+                        }
+                    }
                     b"bookmarkStart" => {
                         features.has_bookmark = true;
                         if bm_skip_depth.is_none() {
                             if let Some(bm) = attr_local_trimmed(&e, b"name") {
                                 bookmark_names.insert(bm);
                             }
+                            if collect_sect_pr {
+                                if let Some(block) = active_body_block.as_mut() {
+                                    block.has_toc_signal = true;
+                                    block.has_page_ref_signal = true;
+                                } else {
+                                    let end_byte = xml.len().saturating_sub(reader.get_ref().len());
+                                    if event_start < end_byte
+                                        && end_byte <= xml.len()
+                                        && xml.is_char_boundary(event_start)
+                                        && xml.is_char_boundary(end_byte)
+                                    {
+                                        if toc_spans_valid {
+                                            toc_blocks.push(event_start..end_byte);
+                                        }
+                                        if page_ref_spans_valid {
+                                            page_ref_blocks.push(event_start..end_byte);
+                                        }
+                                    } else {
+                                        toc_spans_valid = false;
+                                        page_ref_spans_valid = false;
+                                    }
+                                }
+                            }
                         }
                     }
                     b"bookmarkEnd" => {
                         features.has_bookmark = true;
-                    }
-                    b"sectPr" if collect_sect_pr && active_sect_pr.is_none() => {
-                        if alt_content_depth > 0 {
-                            features.has_pg_setup_outside_sect_pr = true;
+                        if collect_sect_pr && bm_skip_depth.is_none() {
+                            if let Some(block) = active_body_block.as_mut() {
+                                block.has_toc_signal = true;
+                            } else {
+                                let end_byte = xml.len().saturating_sub(reader.get_ref().len());
+                                if event_start < end_byte
+                                    && end_byte <= xml.len()
+                                    && xml.is_char_boundary(event_start)
+                                    && xml.is_char_boundary(end_byte)
+                                {
+                                    if toc_spans_valid {
+                                        toc_blocks.push(event_start..end_byte);
+                                    }
+                                } else {
+                                    toc_spans_valid = false;
+                                }
+                            }
                         }
-                        sect_prs.push(CapturedSectPr {
-                            range: None,
-                            in_hf_revision_skip: hf_rev_skip_depth.is_some(),
-                            in_ppr: ppr_depth > 0,
-                        });
+                    }
+                    b"sectPr" => {
+                        features.has_sect_pr = true;
+                        if collect_sect_pr {
+                            if let Some(block) = active_body_block.as_mut() {
+                                block.has_page_ref_signal = true;
+                            }
+                            if active_sect_pr.is_none() {
+                                if alt_content_depth > 0 {
+                                    features.has_pg_setup_outside_sect_pr = true;
+                                }
+                                sect_prs.push(CapturedSectPr {
+                                    range: None,
+                                    in_hf_revision_skip: hf_rev_skip_depth.is_some(),
+                                    in_ppr: ppr_depth > 0,
+                                });
+                            }
+                        }
+                    }
+                    b"pageBreakBefore" | b"lastRenderedPageBreak" => {
+                        features.has_page_break = true;
+                        if collect_sect_pr && bm_skip_depth.is_none() {
+                            if let Some(block) = active_body_block.as_mut() {
+                                block.has_page_ref_signal = true;
+                            } else {
+                                page_ref_spans_valid = false;
+                            }
+                        }
+                    }
+                    b"br" => {
+                        if is_page_break_type(&e) {
+                            features.has_page_break = true;
+                            if collect_sect_pr && bm_skip_depth.is_none() {
+                                if let Some(block) = active_body_block.as_mut() {
+                                    block.has_page_ref_signal = true;
+                                } else {
+                                    page_ref_spans_valid = false;
+                                }
+                            }
+                        } else if collect_sect_pr
+                            && page_ref_spans_valid
+                            && need_next_visible_block_for_page_ref
+                            && bm_skip_depth.is_none()
+                            && ppr_depth == 0
+                        {
+                            if let Some(block) = active_body_block.as_mut() {
+                                if alt_content_depth == 0 {
+                                    block.has_confirmed_visible_content = true;
+                                } else {
+                                    block.has_maybe_visible_content = true;
+                                }
+                            }
+                        }
+                    }
+                    b"tab" | b"cr" | b"noBreakHyphen" | b"softHyphen" | b"drawing" | b"pict"
+                    | b"object"
+                        if collect_sect_pr
+                            && page_ref_spans_valid
+                            && need_next_visible_block_for_page_ref
+                            && bm_skip_depth.is_none()
+                            && ppr_depth == 0 =>
+                    {
+                        if let Some(block) = active_body_block.as_mut() {
+                            if alt_content_depth == 0 {
+                                block.has_confirmed_visible_content = true;
+                            } else {
+                                block.has_maybe_visible_content = true;
+                            }
+                        }
+                    }
+                    b"sym"
+                        if collect_sect_pr
+                            && page_ref_spans_valid
+                            && need_next_visible_block_for_page_ref
+                            && bm_skip_depth.is_none()
+                            && ppr_depth == 0 =>
+                    {
+                        if let Some(block) = active_body_block.as_mut() {
+                            block.has_maybe_visible_content = true;
+                        }
                     }
                     b"pgSz" | b"pgMar" if collect_sect_pr && active_sect_pr.is_none() => {
                         features.has_pg_setup_outside_sect_pr = true;
@@ -974,22 +1549,41 @@ pub(crate) fn preflight_wml(
                     }
                     b"footnoteReference" => {
                         features.has_footnote_ref = true;
-                        if let Some((_, _, _, _, has_note_ref, _, _)) = active_body_block.as_mut() {
-                            *has_note_ref = true;
+                        if let Some(block) = active_body_block.as_mut() {
+                            block.has_note_ref = true;
+                            if need_next_visible_block_for_page_ref
+                                && bm_skip_depth.is_none()
+                                && ppr_depth == 0
+                            {
+                                if alt_content_depth == 0 {
+                                    block.has_confirmed_visible_content = true;
+                                } else {
+                                    block.has_maybe_visible_content = true;
+                                }
+                            }
                         }
                     }
                     b"endnoteReference" => {
                         features.has_endnote_ref = true;
-                        if let Some((_, _, _, _, has_note_ref, _, _)) = active_body_block.as_mut() {
-                            *has_note_ref = true;
+                        if let Some(block) = active_body_block.as_mut() {
+                            block.has_note_ref = true;
+                            if need_next_visible_block_for_page_ref
+                                && bm_skip_depth.is_none()
+                                && ppr_depth == 0
+                            {
+                                if alt_content_depth == 0 {
+                                    block.has_confirmed_visible_content = true;
+                                } else {
+                                    block.has_maybe_visible_content = true;
+                                }
+                            }
                         }
                     }
                     b"anchor" => {
                         features.has_wp_anchor = true;
                         if collect_sect_pr {
-                            if let Some((_, _, _, _, _, has_anchor, _)) = active_body_block.as_mut()
-                            {
-                                *has_anchor = true;
+                            if let Some(block) = active_body_block.as_mut() {
+                                block.has_anchor = true;
                             } else {
                                 has_anchor_outside_body_block = true;
                             }
@@ -1001,10 +1595,9 @@ pub(crate) fn preflight_wml(
                             if collect_sect_pr {
                                 if ppr_depth > 0 {
                                     field_spans_valid = false;
-                                } else if let Some((_, _, _, _, _, _, has_field)) =
-                                    active_body_block.as_mut()
-                                {
-                                    *has_field = true;
+                                } else if let Some(block) = active_body_block.as_mut() {
+                                    block.has_field = true;
+                                    block.has_page_ref_signal = true;
                                 } else {
                                     field_spans_valid = false;
                                 }
@@ -1036,10 +1629,9 @@ pub(crate) fn preflight_wml(
                             if collect_sect_pr {
                                 if ppr_depth > 0 {
                                     field_spans_valid = false;
-                                } else if let Some((_, _, _, _, _, _, has_field)) =
-                                    active_body_block.as_mut()
-                                {
-                                    *has_field = true;
+                                } else if let Some(block) = active_body_block.as_mut() {
+                                    block.has_field = true;
+                                    block.has_page_ref_signal = true;
                                 } else {
                                     field_spans_valid = false;
                                 }
@@ -1056,6 +1648,31 @@ pub(crate) fn preflight_wml(
                     }
                     b"commentRangeStart" | b"commentRangeEnd" | b"commentReference" => {
                         features.has_comment_range = true;
+                        if name == b"commentReference"
+                            && collect_sect_pr
+                            && page_ref_spans_valid
+                            && need_next_visible_block_for_page_ref
+                            && bm_skip_depth.is_none()
+                            && ppr_depth == 0
+                        {
+                            if let Some(block) = active_body_block.as_mut() {
+                                if alt_content_depth == 0 {
+                                    block.has_confirmed_visible_content = true;
+                                } else {
+                                    block.has_maybe_visible_content = true;
+                                }
+                            }
+                        }
+                        if collect_sect_pr {
+                            record_comment_range_event(
+                                name,
+                                &e,
+                                bm_skip_depth.is_some(),
+                                &mut active_body_block,
+                                &mut open_comment_ids,
+                                &mut comment_spans_valid,
+                            );
+                        }
                     }
                     b"txbxContent" => {
                         features.has_txbx_content = true;
@@ -1070,6 +1687,15 @@ pub(crate) fn preflight_wml(
                 }
             }
             Ok(Event::Text(t)) => {
+                if visible_t_depth.is_some() && !t.is_empty() {
+                    if let Some(block) = active_body_block.as_mut() {
+                        if alt_content_depth == 0 {
+                            block.has_confirmed_visible_content = true;
+                        } else {
+                            block.has_maybe_visible_content = true;
+                        }
+                    }
+                }
                 if instr_text_depth.is_some() && bm_skip_depth.is_none() {
                     match t.decode() {
                         Ok(s) => fld_tracker.push_instr_str(&s),
@@ -1085,6 +1711,15 @@ pub(crate) fn preflight_wml(
                 }
             }
             Ok(Event::GeneralRef(reference)) => {
+                if visible_t_depth.is_some() {
+                    if let Some(block) = active_body_block.as_mut() {
+                        if alt_content_depth == 0 {
+                            block.has_confirmed_visible_content = true;
+                        } else {
+                            block.has_maybe_visible_content = true;
+                        }
+                    }
+                }
                 if instr_text_depth.is_some() && bm_skip_depth.is_none() {
                     if let Some(val) = resolve_reference(&reference) {
                         fld_tracker.push_instr_str(&val);
@@ -1100,6 +1735,15 @@ pub(crate) fn preflight_wml(
                 }
             }
             Ok(Event::CData(t)) => {
+                if visible_t_depth.is_some() && !t.is_empty() {
+                    if let Some(block) = active_body_block.as_mut() {
+                        if alt_content_depth == 0 {
+                            block.has_confirmed_visible_content = true;
+                        } else {
+                            block.has_maybe_visible_content = true;
+                        }
+                    }
+                }
                 if instr_text_depth.is_some() && bm_skip_depth.is_none() {
                     fld_tracker.push_instr_str(&String::from_utf8_lossy(t.into_inner().as_ref()));
                 } else if del_instr_text_depth.is_some() {
@@ -1109,6 +1753,9 @@ pub(crate) fn preflight_wml(
             }
             Ok(Event::End(e)) => {
                 let closing_depth = depth;
+                if visible_t_depth == Some(closing_depth) {
+                    visible_t_depth = None;
+                }
                 if instr_text_depth == Some(closing_depth) {
                     instr_text_depth = None;
                 }
@@ -1117,8 +1764,7 @@ pub(crate) fn preflight_wml(
                 }
                 if let Some((sect_depth, start_byte, in_hf_rev_skip, in_ppr)) = active_sect_pr {
                     if closing_depth == sect_depth {
-                        let end_byte =
-                            usize::try_from(reader.buffer_position()).unwrap_or(usize::MAX);
+                        let end_byte = xml.len().saturating_sub(reader.get_ref().len());
                         if start_byte < end_byte
                             && end_byte <= xml.len()
                             && xml.is_char_boundary(start_byte)
@@ -1139,8 +1785,7 @@ pub(crate) fn preflight_wml(
                     if let Some((root_depth, start_byte, has_txbx)) = active_txbx_root {
                         if closing_depth == root_depth {
                             if has_txbx {
-                                let end_byte =
-                                    usize::try_from(reader.buffer_position()).unwrap_or(usize::MAX);
+                                let end_byte = xml.len().saturating_sub(reader.get_ref().len());
                                 if start_byte < end_byte
                                     && end_byte <= xml.len()
                                     && xml.is_char_boundary(start_byte)
@@ -1162,48 +1807,53 @@ pub(crate) fn preflight_wml(
                             if active_field_span_start.is_some() || field_span_open_depth > 0 {
                                 field_spans_valid = false;
                             }
+                            if active_comment_span_start.is_some() || !open_comment_ids.is_empty() {
+                                comment_spans_valid = false;
+                            }
                         }
                     } else if in_body {
-                        if let Some((
-                            block_depth,
-                            nr_idx,
-                            an_idx,
-                            start_byte,
-                            has_note_ref,
-                            has_anchor,
-                            has_field,
-                        )) = active_body_block
-                        {
-                            if closing_depth == block_depth {
-                                let need_end = has_note_ref
-                                    || has_anchor
+                        if let Some(block) = active_body_block.as_ref() {
+                            if closing_depth == block.depth {
+                                let need_page_ref_block = page_ref_spans_valid
+                                    && (block.has_page_ref_signal
+                                        || field_span_open_depth > 0
+                                        || (need_next_visible_block_for_page_ref
+                                            && (block.has_confirmed_visible_content
+                                                || block.has_maybe_visible_content)));
+                                let need_end = block.has_note_ref
+                                    || block.has_anchor
                                     || (field_spans_valid
-                                        && (has_field || active_field_span_start.is_some()));
+                                        && (block.has_field || active_field_span_start.is_some()))
+                                    || (comment_spans_valid
+                                        && (block.has_comment
+                                            || active_comment_span_start.is_some()))
+                                    || (toc_spans_valid && block.has_toc_signal)
+                                    || need_page_ref_block;
                                 if need_end {
-                                    let end_byte = usize::try_from(reader.buffer_position())
-                                        .unwrap_or(usize::MAX);
-                                    if start_byte < end_byte
+                                    let end_byte = xml.len().saturating_sub(reader.get_ref().len());
+                                    if block.start_byte < end_byte
                                         && end_byte <= xml.len()
-                                        && xml.is_char_boundary(start_byte)
+                                        && xml.is_char_boundary(block.start_byte)
                                         && xml.is_char_boundary(end_byte)
                                     {
-                                        if has_note_ref {
+                                        if block.has_note_ref {
                                             note_ref_blocks.push(CapturedBodyBlock {
-                                                block_index: nr_idx,
-                                                range: start_byte..end_byte,
+                                                block_index: block.note_ref_index,
+                                                range: block.start_byte..end_byte,
                                             });
                                         }
-                                        if has_anchor {
+                                        if block.has_anchor {
                                             anchor_blocks.push(CapturedBodyBlock {
-                                                block_index: an_idx,
-                                                range: start_byte..end_byte,
+                                                block_index: block.anchor_index,
+                                                range: block.start_byte..end_byte,
                                             });
                                         }
                                         if field_spans_valid
-                                            && (has_field || active_field_span_start.is_some())
+                                            && (block.has_field
+                                                || active_field_span_start.is_some())
                                         {
                                             let span_start =
-                                                active_field_span_start.unwrap_or(start_byte);
+                                                active_field_span_start.unwrap_or(block.start_byte);
                                             if field_span_open_depth == 0 {
                                                 field_blocks.push(span_start..end_byte);
                                                 active_field_span_start = None;
@@ -1215,9 +1865,41 @@ pub(crate) fn preflight_wml(
                                                 active_field_span_start = None;
                                             }
                                         }
+                                        if comment_spans_valid
+                                            && (block.has_comment
+                                                || active_comment_span_start.is_some())
+                                        {
+                                            let span_start = active_comment_span_start
+                                                .unwrap_or(block.start_byte);
+                                            if open_comment_ids.is_empty() {
+                                                comment_range_blocks.push(span_start..end_byte);
+                                                active_comment_span_start = None;
+                                            } else if body_block_candidate_depths.len() == 1 {
+                                                active_comment_span_start = Some(span_start);
+                                            } else {
+                                                comment_spans_valid = false;
+                                                active_comment_span_start = None;
+                                            }
+                                        }
+                                        if toc_spans_valid && block.has_toc_signal {
+                                            toc_blocks.push(block.start_byte..end_byte);
+                                        }
+                                        if need_page_ref_block {
+                                            page_ref_blocks.push(block.start_byte..end_byte);
+                                            if block.has_page_ref_signal
+                                                || field_span_open_depth > 0
+                                            {
+                                                need_next_visible_block_for_page_ref = true;
+                                            } else if block.has_confirmed_visible_content {
+                                                need_next_visible_block_for_page_ref = false;
+                                            }
+                                        }
                                     } else {
                                         body_block_spans_valid = false;
                                         field_spans_valid = false;
+                                        comment_spans_valid = false;
+                                        toc_spans_valid = false;
+                                        page_ref_spans_valid = false;
                                     }
                                 }
                                 active_body_block = None;
@@ -1228,6 +1910,10 @@ pub(crate) fn preflight_wml(
                             if active_field_span_start.is_some() {
                                 field_spans_valid = false;
                                 active_field_span_start = None;
+                            }
+                            if active_comment_span_start.is_some() {
+                                comment_spans_valid = false;
+                                active_comment_span_start = None;
                             }
                         }
                         body_depth = body_depth.saturating_sub(1);
@@ -1278,6 +1964,10 @@ pub(crate) fn preflight_wml(
         }
     }
 
+    if depth != 0 {
+        return preflight_fallback(part, xml);
+    }
+
     if !fld_tracker.is_empty() || !del_fld_tracker.is_empty() {
         features.field_kinds = FieldKindFlags::ALL;
     }
@@ -1307,6 +1997,19 @@ pub(crate) fn preflight_wml(
             && field_spans_valid
             && active_field_span_start.is_none()
             && field_span_open_depth == 0,
+        comment_range_blocks,
+        comment_spans_valid: spans_ok
+            && comment_spans_valid
+            && active_comment_span_start.is_none()
+            && open_comment_ids.is_empty(),
+        toc_blocks,
+        toc_spans_valid: spans_ok && toc_spans_valid,
+        page_ref_blocks,
+        page_ref_spans_valid: spans_ok
+            && field_spans_valid
+            && active_field_span_start.is_none()
+            && field_span_open_depth == 0
+            && page_ref_spans_valid,
         txbx_spans,
         txbx_spans_valid,
         max_depth,
@@ -1382,6 +2085,116 @@ pub(crate) fn check_xml_depth(xml: &str) -> std::result::Result<(), String> {
 
 fn xml_depth_reason() -> String {
     format!("XML nesting exceeds {MAX_WML_XML_DEPTH} elements")
+}
+
+/// Scan from just after an opening tag's name to its closing `>`, respecting
+/// single/double quotes inside attributes. Returns `(gt_pos, is_self_closing)`.
+#[inline]
+fn find_tag_end(bytes: &[u8], mut i: usize) -> Option<(usize, bool)> {
+    let len = bytes.len();
+    let mut quote: u8 = 0;
+    let mut prev: u8 = 0;
+    while i < len {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = b,
+                b'>' => return Some((i, prev == b'/')),
+                b'<' => return None,
+                _ => {}
+            }
+        }
+        prev = b;
+        i += 1;
+    }
+    None
+}
+
+/// Find the byte span `(close_start, close_end)` of the closing tag matching an
+/// already-opened element whose local name is `local_name`, starting at `start_pos`
+/// (the byte offset immediately after the opening tag's `>`).
+///
+/// `close_start` points to `<` of `</prefix:local_name>` and `close_end` points
+/// immediately after `>`. Tracks nested same-local-name elements (e.g.
+/// `<w:rPrChange><w:rPr>...</w:rPr></w:rPrChange>`) and respects quoted attribute
+/// values. Returns `None` on XML comments/CDATA/PIs (`<!`/`<?`) or malformed markup
+/// so callers fall back safely to standard `quick-xml` traversal.
+pub(crate) fn find_matching_end_tag(
+    bytes: &[u8],
+    start_pos: usize,
+    local_name: &[u8],
+) -> Option<(usize, usize)> {
+    let len = bytes.len();
+    let mut i = start_pos;
+    let mut depth = 1usize;
+    while i < len {
+        let rel = bytes[i..].iter().position(|&b| b == b'<')?;
+        let lt = i + rel;
+        let next = *bytes.get(lt + 1)?;
+        if next == b'!' || next == b'?' {
+            return None;
+        }
+        if next == b'/' {
+            let name_start = lt + 2;
+            let mut j = name_start;
+            while j < len && !matches!(bytes[j], b'>' | b' ' | b'\t' | b'\r' | b'\n') {
+                j += 1;
+            }
+            let tag_local = local(&bytes[name_start..j]);
+            while j < len && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                j += 1;
+            }
+            if bytes.get(j) != Some(&b'>') {
+                return None;
+            }
+            if tag_local == local_name {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((lt, j + 1));
+                }
+            }
+            i = j + 1;
+        } else {
+            let name_start = lt + 1;
+            let mut j = name_start;
+            while j < len && !matches!(bytes[j], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+                j += 1;
+            }
+            let tag_local = local(&bytes[name_start..j]);
+            let (gt, self_closing) = find_tag_end(bytes, j)?;
+            if !self_closing && tag_local == local_name {
+                depth = depth.saturating_add(1);
+            }
+            i = gt + 1;
+        }
+    }
+    None
+}
+
+/// Skip the remainder of an already-opened subtree on verified well-formed XML,
+/// jumping in place to the matching closing tag via `r.get_mut()` and letting
+/// `quick-xml` consume that end tag cleanly (zero `Reader` allocations, exact
+/// internal stack balance). Falls back to [`skip_subtree`] whenever `well_formed`
+/// is false or the fast byte scan encounters comments/CDATA/anomalies.
+#[inline]
+pub(crate) fn skip_well_formed_subtree(
+    r: &mut Reader<&[u8]>,
+    well_formed: bool,
+    local_name: &[u8],
+) {
+    if well_formed {
+        let rest = *r.get_ref();
+        if let Some((close_start, _close_end)) = find_matching_end_tag(rest, 0, local_name) {
+            *r.get_mut() = &rest[close_start..];
+            let _ = r.read_event();
+            return;
+        }
+    }
+    skip_subtree(r);
 }
 
 pub(crate) fn skip_subtree(r: &mut Reader<&[u8]>) {

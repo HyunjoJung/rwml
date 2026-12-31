@@ -3767,8 +3767,8 @@ fn count_blocks<'a>(blocks: impl IntoIterator<Item = &'a Block>, s: &mut Stats) 
         match b {
             Block::Paragraph(p) => {
                 s.paragraphs = s.paragraphs.saturating_add(1);
-                s.text_chars += p.text().chars().count();
                 for r in &p.runs {
+                    s.text_chars += r.text.chars().count();
                     if r.image.is_some() {
                         s.figures = s.figures.saturating_add(1);
                     }

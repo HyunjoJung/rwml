@@ -573,11 +573,23 @@ impl RenderOptions {
 /// Pre-parse guard on `&` entity/character references in one XML part.
 #[cfg(feature = "docx")]
 pub(crate) fn check_xml_general_refs(xml: &[u8], limit: usize) -> std::result::Result<(), String> {
+    // Each XML entity/character reference requires at least one `&` byte, so a
+    // payload whose byte length is within `limit` can never exceed `limit`.
+    if xml.len() <= limit {
+        return Ok(());
+    }
     let mut count = 0usize;
     for chunk in xml.chunks(4096) {
-        let n = chunk
-            .iter()
-            .fold(0usize, |acc, &byte| acc + usize::from(byte == b'&'));
+        let mut n = 0usize;
+        // Accumulate into `u8` over 240-byte sub-chunks (< 256, divisible by 16)
+        // so LLVM auto-vectorizes byte comparisons (`pcmpeqb` + `psubb`).
+        for sub in chunk.chunks(240) {
+            let mut sub_count: u8 = 0;
+            for &byte in sub {
+                sub_count = sub_count.wrapping_add(u8::from(byte == b'&'));
+            }
+            n += usize::from(sub_count);
+        }
         count = count.saturating_add(n);
         if count > limit {
             return Err(format!(
@@ -795,5 +807,26 @@ mod tests {
         assert!(check_xml_general_refs(&buf, 5).is_err());
         assert!(check_xml_general_refs(&buf, 0).is_err());
         assert!(check_xml_general_refs(b"no refs here", 0).is_ok());
+    }
+
+    #[test]
+    fn check_xml_general_refs_len_short_circuit_and_u8_subchunk_boundaries() {
+        // Exact `xml.len() == limit` short-circuit (even all `&` bytes cannot exceed `limit`).
+        let all_amps_8 = [b'&'; 8];
+        assert!(check_xml_general_refs(&all_amps_8, 8).is_ok());
+        assert!(check_xml_general_refs(&all_amps_8, 7).is_err());
+
+        // `xml.len() == limit + 1`: `limit` ampersands allowed, `limit + 1` rejected.
+        let mut nine = [b'&'; 9];
+        assert!(check_xml_general_refs(&nine, 8).is_err());
+        nine[8] = b'x';
+        assert!(check_xml_general_refs(&nine, 8).is_ok());
+
+        // 240-byte and 255-byte sub-chunk boundaries (ensuring u8 lane accumulator never overflows).
+        for size in [239usize, 240, 241, 255, 256, 480, 512, 4096, 4097] {
+            let all_amps = vec![b'&'; size];
+            assert!(check_xml_general_refs(&all_amps, size).is_ok());
+            assert!(check_xml_general_refs(&all_amps, size - 1).is_err());
+        }
     }
 }

@@ -142,15 +142,23 @@ pub(super) fn read_floating_shapes_with_preflight(
     source_block_anchors: Option<&[Option<usize>]>,
     #[cfg(feature = "render")] render_notes: Option<body::RenderNotes<'_>>,
 ) -> Vec<FloatingShape> {
+    let anchor_blocks_field_free = !preflight.features.has_fields()
+        || (preflight.field_spans_valid
+            && preflight.anchor_blocks.iter().all(|b| {
+                doc_xml
+                    .get(b.range.clone())
+                    .is_some_and(|s| !s.contains("fldChar") && !s.contains("fldSimple"))
+            }));
     if !preflight.well_formed
         || !preflight.body_block_spans_valid
         || preflight.has_anchor_outside_body_block
-        || preflight.features.has_fields()
+        || !anchor_blocks_field_free
     {
-        return read_floating_shapes(
+        return read_floating_shapes_with_well_formed(
             doc_xml,
             cx,
             source_block_anchors,
+            preflight.well_formed,
             #[cfg(feature = "render")]
             render_notes,
         );
@@ -187,13 +195,17 @@ pub(super) fn read_floating_shapes_with_preflight(
         let anchor_block_index = source_block_anchors.map_or(Some(source_index), |anchors| {
             anchors.get(source_index).copied().flatten()
         });
-        let mut r = Reader::from_str(slice);
+        let mut r = xml_text::xml_reader(slice, true);
         let mut scan_depth = 0usize;
         loop {
             match r.read_event() {
                 Ok(Event::Start(e)) => {
                     let qname = e.name();
                     let name = local(qname.as_ref());
+                    if name == b"rPr" {
+                        xml_text::skip_well_formed_subtree(&mut r, true, b"rPr");
+                        continue;
+                    }
                     if should_skip_redundant_alternate_branch(
                         &mut alternate_content_stack,
                         scan_depth,
@@ -314,7 +326,24 @@ pub(super) fn read_floating_shapes(
     source_block_anchors: Option<&[Option<usize>]>,
     #[cfg(feature = "render")] render_notes: Option<body::RenderNotes<'_>>,
 ) -> Vec<FloatingShape> {
-    let mut r = Reader::from_str(doc_xml);
+    read_floating_shapes_with_well_formed(
+        doc_xml,
+        cx,
+        source_block_anchors,
+        false,
+        #[cfg(feature = "render")]
+        render_notes,
+    )
+}
+
+pub(super) fn read_floating_shapes_with_well_formed(
+    doc_xml: &str,
+    cx: ShapeFieldContext<'_>,
+    source_block_anchors: Option<&[Option<usize>]>,
+    well_formed: bool,
+    #[cfg(feature = "render")] render_notes: Option<body::RenderNotes<'_>>,
+) -> Vec<FloatingShape> {
+    let mut r = xml_text::xml_reader(doc_xml, well_formed);
     let mut shapes = Vec::new();
     let mut shape_field_cursor = ShapeFieldCursor::default();
     let mut scan_depth = 0usize;
@@ -341,6 +370,10 @@ pub(super) fn read_floating_shapes(
             Ok(Event::Start(e)) => {
                 let qname = e.name();
                 let name = local(qname.as_ref());
+                if name == b"rPr" {
+                    xml_text::skip_well_formed_subtree(&mut r, well_formed, b"rPr");
+                    continue;
+                }
                 if should_skip_redundant_alternate_branch(
                     &mut alternate_content_stack,
                     scan_depth,

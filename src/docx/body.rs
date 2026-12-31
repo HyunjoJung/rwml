@@ -25,7 +25,8 @@ use super::styles::{
     ParagraphLayoutProps, Styles, TableCellStyleRegions, TableRowStyleRegions, TableStyleCellProps,
 };
 use super::xml_text::{
-    inline_marker_text, read_i64_text, read_text, read_text_into, skip_subtree, WmlPreflight,
+    inline_marker_text, read_i64_text, read_text, read_text_into, skip_subtree,
+    skip_well_formed_subtree, WmlPreflight,
 };
 use super::{
     attr_eq_ascii, attr_f32, attr_i32, attr_i64, attr_local, attr_local_cow, attr_local_trimmed,
@@ -224,6 +225,36 @@ impl<'a> RenderNotes<'a> {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct CapturedParagraphNoteRefs {
+    footnotes: Vec<PendingNoteRef>,
+    endnotes: Vec<PendingNoteRef>,
+    block_text: String,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct InlineNoteRefResult {
+    block_count: usize,
+    valid: bool,
+    blocks: HashMap<usize, CapturedParagraphNoteRefs>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct InlineNoteRefCapture {
+    scan_footnotes: bool,
+    scan_endnotes: bool,
+    valid: bool,
+    suspended: usize,
+    next_block_index: usize,
+    in_paragraph: bool,
+    current_block_index: usize,
+    current_ineligible: bool,
+    current_chars: usize,
+    current_footnotes: Vec<PendingNoteRef>,
+    current_endnotes: Vec<PendingNoteRef>,
+    blocks: HashMap<usize, CapturedParagraphNoteRefs>,
+}
+
 /// Resolved supplementary tables, passed down the descent.
 #[derive(Clone)]
 pub(crate) struct Ctx<'a> {
@@ -278,6 +309,10 @@ pub(crate) struct Ctx<'a> {
     pub text_budget: Option<&'a crate::limits::TextBudget>,
     pub(super) section_column_capture: std::cell::RefCell<Option<SectionColumnCapture>>,
     pub(super) pagination_capture: std::cell::RefCell<Option<PaginationCapture>>,
+    pub(super) well_formed_xml: std::cell::Cell<bool>,
+    pub(super) rpr_cache: std::cell::RefCell<RprCache>,
+    pub(super) paragraph_runs_scratch: std::cell::RefCell<Vec<Run>>,
+    pub(super) note_ref_capture: std::cell::RefCell<Option<InlineNoteRefCapture>>,
     #[cfg(feature = "render")]
     pub(super) render_notes: Option<RenderNotes<'a>>,
     #[cfg(feature = "render")]
@@ -350,11 +385,164 @@ impl Ctx<'_> {
             .unwrap_or_default()
     }
 
+    pub(crate) fn begin_inline_note_ref_capture(&self, scan_footnotes: bool, scan_endnotes: bool) {
+        if scan_footnotes || scan_endnotes {
+            *self.note_ref_capture.borrow_mut() = Some(InlineNoteRefCapture {
+                scan_footnotes,
+                scan_endnotes,
+                valid: true,
+                ..InlineNoteRefCapture::default()
+            });
+        }
+    }
+
+    pub(crate) fn take_inline_note_ref_capture(&self) -> Option<InlineNoteRefResult> {
+        let capture = self.note_ref_capture.borrow_mut().take()?;
+        capture.valid.then_some(InlineNoteRefResult {
+            block_count: capture.next_block_index,
+            valid: capture.valid,
+            blocks: capture.blocks,
+        })
+    }
+
+    fn advance_inline_note_ref_table_block(&self) {
+        if let Some(capture) = self.note_ref_capture.borrow_mut().as_mut() {
+            if capture.valid && capture.suspended == 0 && !capture.in_paragraph {
+                capture.next_block_index = capture.next_block_index.saturating_add(1);
+            }
+        }
+    }
+
+    fn invalidate_inline_note_ref_capture(&self) {
+        if let Some(capture) = self.note_ref_capture.borrow_mut().as_mut() {
+            if capture.suspended == 0 {
+                capture.valid = false;
+            }
+        }
+    }
+
+    fn begin_inline_note_ref_paragraph(&self) {
+        if let Some(capture) = self.note_ref_capture.borrow_mut().as_mut() {
+            if capture.valid && capture.suspended == 0 {
+                if capture.in_paragraph {
+                    capture.valid = false;
+                    return;
+                }
+                capture.in_paragraph = true;
+                capture.current_block_index = capture.next_block_index;
+                capture.next_block_index = capture.next_block_index.saturating_add(1);
+                capture.current_ineligible = false;
+                capture.current_chars = 0;
+                capture.current_footnotes.clear();
+                capture.current_endnotes.clear();
+            }
+        }
+    }
+
+    pub(super) fn mark_inline_note_ref_ineligible(&self) {
+        if let Some(capture) = self.note_ref_capture.borrow_mut().as_mut() {
+            if capture.in_paragraph && capture.suspended == 0 {
+                capture.current_ineligible = true;
+            }
+        }
+    }
+
+    pub(super) fn record_inline_note_ref(
+        &self,
+        is_endnote: bool,
+        e: &BytesStart<'_>,
+        run_char_offset: usize,
+    ) {
+        if let Some(capture) = self.note_ref_capture.borrow_mut().as_mut() {
+            if !capture.valid
+                || !capture.in_paragraph
+                || capture.suspended != 0
+                || capture.current_ineligible
+            {
+                return;
+            }
+            let want = if is_endnote {
+                capture.scan_endnotes
+            } else {
+                capture.scan_footnotes
+            };
+            if !want {
+                return;
+            }
+            if let Some(id) = attr_local_trimmed(e, b"id") {
+                let pending = PendingNoteRef {
+                    id,
+                    text_offset: capture.current_chars.saturating_add(run_char_offset),
+                    custom_mark: attr_local(e, b"customMarkFollows")
+                        .is_some_and(|value| toggle_on(Some(value))),
+                };
+                if is_endnote {
+                    capture.current_endnotes.push(pending);
+                } else {
+                    capture.current_footnotes.push(pending);
+                }
+            }
+        }
+    }
+
+    pub(super) fn add_inline_note_ref_chars(&self, count: usize) {
+        if let Some(capture) = self.note_ref_capture.borrow_mut().as_mut() {
+            if capture.valid
+                && capture.in_paragraph
+                && capture.suspended == 0
+                && !capture.current_ineligible
+            {
+                capture.current_chars = capture.current_chars.saturating_add(count);
+            }
+        }
+    }
+
+    fn finish_inline_note_ref_paragraph(&self, runs: &[Run], had_ineligible: bool) {
+        if let Some(capture) = self.note_ref_capture.borrow_mut().as_mut() {
+            if !capture.in_paragraph || capture.suspended != 0 {
+                return;
+            }
+            capture.in_paragraph = false;
+            if capture.valid
+                && !capture.current_ineligible
+                && !had_ineligible
+                && (!capture.current_footnotes.is_empty() || !capture.current_endnotes.is_empty())
+                && !runs.iter().any(|run| {
+                    run.text.contains(PAGE_BREAK_MARKER) || run.text.contains(COLUMN_BREAK_MARKER)
+                })
+            {
+                let total_len: usize = runs.iter().map(|run| run.text.len()).sum();
+                let mut block_text = String::with_capacity(total_len);
+                for run in runs {
+                    block_text.push_str(&run.text);
+                }
+                let index = capture.current_block_index;
+                let footnotes = std::mem::take(&mut capture.current_footnotes);
+                let endnotes = std::mem::take(&mut capture.current_endnotes);
+                capture.blocks.insert(
+                    index,
+                    CapturedParagraphNoteRefs {
+                        footnotes,
+                        endnotes,
+                        block_text,
+                    },
+                );
+            }
+            capture.current_footnotes.clear();
+            capture.current_endnotes.clear();
+            capture.current_chars = 0;
+            capture.current_ineligible = false;
+        }
+    }
+
     fn suspend_block_captures(&self) {
         if let Some(capture) = self.section_column_capture.borrow_mut().as_mut() {
             capture.suspended = capture.suspended.saturating_add(1);
         }
         if let Some(capture) = self.pagination_capture.borrow_mut().as_mut() {
+            capture.suspended = capture.suspended.saturating_add(1);
+        }
+        if let Some(capture) = self.note_ref_capture.borrow_mut().as_mut() {
             capture.suspended = capture.suspended.saturating_add(1);
         }
     }
@@ -364,6 +552,9 @@ impl Ctx<'_> {
             capture.suspended = capture.suspended.saturating_sub(1);
         }
         if let Some(capture) = self.pagination_capture.borrow_mut().as_mut() {
+            capture.suspended = capture.suspended.saturating_sub(1);
+        }
+        if let Some(capture) = self.note_ref_capture.borrow_mut().as_mut() {
             capture.suspended = capture.suspended.saturating_sub(1);
         }
     }
@@ -570,16 +761,21 @@ pub(crate) fn parse_document_with_well_formed(
     ctx: &Ctx<'_>,
     well_formed: bool,
 ) -> Vec<Block> {
+    let prev = ctx.well_formed_xml.replace(well_formed);
     let mut r = super::xml_text::xml_reader(xml, well_formed);
+    let mut blocks = Vec::new();
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"body" => {
-                return read_blocks(&mut r, ctx, 0);
+                blocks = read_blocks(&mut r, ctx, 0);
+                break;
             }
-            Ok(Event::Eof) | Err(_) => return Vec::new(),
+            Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
     }
+    ctx.well_formed_xml.set(prev);
+    blocks
 }
 
 mod note_anchor;
@@ -608,17 +804,34 @@ pub(crate) use table::{
 
 /// Parse a `word/headerN.xml` / `footerN.xml` part (root `<w:hdr>` / `<w:ftr>`)
 /// into block-level nodes, reusing the same grammar as the body.
+#[cfg(test)]
 pub(crate) fn parse_hdrftr(xml: &str, ctx: &Ctx<'_>) -> Vec<Block> {
-    let mut r = Reader::from_str(xml);
+    parse_hdrftr_with_well_formed(xml, ctx, false)
+}
+
+/// Parse a `word/headerN.xml` / `footerN.xml` part, optionally reusing
+/// preflight-verified well-formedness to skip redundant end-tag checks and
+/// enable `<w:rPr>` raw byte slice caching.
+pub(crate) fn parse_hdrftr_with_well_formed(
+    xml: &str,
+    ctx: &Ctx<'_>,
+    well_formed: bool,
+) -> Vec<Block> {
+    let prev = ctx.well_formed_xml.replace(well_formed);
+    let mut r = super::xml_text::xml_reader(xml, well_formed);
+    let mut blocks = Vec::new();
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) if matches!(local(e.name().as_ref()), b"hdr" | b"ftr") => {
-                return read_blocks(&mut r, ctx, 0);
+                blocks = read_blocks(&mut r, ctx, 0);
+                break;
             }
-            Ok(Event::Eof) | Err(_) => return Vec::new(),
+            Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
     }
+    ctx.well_formed_xml.set(prev);
+    blocks
 }
 
 /// Parse `word/footnotes.xml` / `endnotes.xml`: the real notes' block content,
@@ -635,12 +848,25 @@ pub(crate) fn parse_notes(xml: &str, ctx: &Ctx<'_>, tag: &[u8]) -> Vec<Block> {
 /// Parse `word/footnotes.xml` / `endnotes.xml` into individual real note
 /// entries. Each entry keeps the OOXML note id plus the block content parsed
 /// with the same grammar as the flattened note reader.
+#[cfg(test)]
 pub(crate) fn parse_note_entries(
     xml: &str,
     ctx: &Ctx<'_>,
     tag: &[u8],
 ) -> Vec<(String, Vec<Block>)> {
-    let mut r = Reader::from_str(xml);
+    parse_note_entries_with_well_formed(xml, ctx, tag, false)
+}
+
+/// Parse `word/footnotes.xml` / `endnotes.xml` into individual real note
+/// entries, optionally reusing preflight-verified well-formedness.
+pub(crate) fn parse_note_entries_with_well_formed(
+    xml: &str,
+    ctx: &Ctx<'_>,
+    tag: &[u8],
+    well_formed: bool,
+) -> Vec<(String, Vec<Block>)> {
+    let prev = ctx.well_formed_xml.replace(well_formed);
+    let mut r = super::xml_text::xml_reader(xml, well_formed);
     let mut entries = Vec::new();
     loop {
         match r.read_event() {
@@ -656,6 +882,7 @@ pub(crate) fn parse_note_entries(
             _ => {}
         }
     }
+    ctx.well_formed_xml.set(prev);
     entries
 }
 
@@ -815,13 +1042,15 @@ impl PendingNoteRefPair {
 /// Fast preflight-assisted variant of [`scan_all_note_ref_positions`]: when the
 /// preflight captured clean top-level body-block byte spans and no cross-block
 /// field cursor (`SECTION`, `STYLEREF`, or legacy form) can advance across blocks,
-/// scans only the blocks that actually contain `footnoteReference` / `endnoteReference`.
-pub(crate) fn scan_all_note_ref_positions_with_preflight(
+/// reuses clean paragraph captures recorded inline during `parse_document` and
+/// scans only residual blocks (tables or paragraphs with fields/tabs/drawings).
+pub(crate) fn scan_note_ref_positions_with_inline(
     xml: &str,
     preflight: &WmlPreflight,
     scan_footnotes: bool,
     scan_endnotes: bool,
     ctx: &super::fields::FieldResolutionContext<'_>,
+    inline: Option<InlineNoteRefResult>,
 ) -> (NoteRefPositionScan, NoteRefPositionScan) {
     if !scan_footnotes && !scan_endnotes {
         return (
@@ -837,6 +1066,10 @@ pub(crate) fn scan_all_note_ref_positions_with_preflight(
     if !can_use_spans {
         return scan_all_note_ref_positions(xml, scan_footnotes, scan_endnotes, ctx);
     }
+    let mut inline_blocks = inline
+        .filter(|res| res.valid && res.block_count == preflight.body_block_count)
+        .map(|res| res.blocks)
+        .unwrap_or_default();
     let mut footnote_refs = Vec::new();
     let mut endnote_refs = Vec::new();
     let mut current_block_text = String::new();
@@ -852,6 +1085,27 @@ pub(crate) fn scan_all_note_ref_positions_with_preflight(
     .with_legacy_form_context_from(ctx.legacy_forms, 0);
 
     for captured in &preflight.note_ref_blocks {
+        if let Some(inline_para) = inline_blocks.remove(&captured.block_index) {
+            if !inline_para.footnotes.is_empty() {
+                insert_note_anchor_block(
+                    &mut footnote_refs,
+                    &inline_para.footnotes,
+                    &inline_para.block_text,
+                    captured.block_index,
+                    true,
+                );
+            }
+            if !inline_para.endnotes.is_empty() {
+                insert_note_anchor_block(
+                    &mut endnote_refs,
+                    &inline_para.endnotes,
+                    &inline_para.block_text,
+                    captured.block_index,
+                    true,
+                );
+            }
+            continue;
+        }
         let Some(slice) = xml.get(captured.range.clone()) else {
             return scan_all_note_ref_positions(xml, scan_footnotes, scan_endnotes, ctx);
         };
@@ -876,8 +1130,10 @@ pub(crate) fn scan_all_note_ref_positions_with_preflight(
                     if matches!(
                         name,
                         b"del" | b"moveFrom" | b"rPr" | b"tcPr" | b"tblPr" | b"trPr" | b"tblGrid"
-                    ) || current_block_refs.matches_and_record(name, &e, &current_block_text)
-                    {
+                    ) {
+                        skip_well_formed_subtree(&mut r, true, name);
+                        depth = depth.saturating_sub(1);
+                    } else if current_block_refs.matches_and_record(name, &e, &current_block_text) {
                         skip_subtree(&mut r);
                         depth = depth.saturating_sub(1);
                     } else if name == b"fldChar" {
@@ -1701,6 +1957,7 @@ fn read_blocks_with_mode(
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"p" => read_paragraph_into_batch(&mut batch, r, ctx, depth + 1, collect_hints),
                 b"tbl" => {
+                    ctx.advance_inline_note_ref_table_block();
                     if let Some((table, pagination)) =
                         read_table_block(r, ctx, depth + 1, collect_hints)
                     {
@@ -1718,12 +1975,15 @@ fn read_blocks_with_mode(
                 b"sdtContent" | b"customXml" | b"smartTag" | b"ins" | b"moveTo" => {
                     batch.extend(read_blocks_with_mode(r, ctx, depth + 1, collect_hints))
                 }
-                b"AlternateContent" => batch.extend(read_alternate_content_blocks_with_mode(
-                    r,
-                    ctx,
-                    depth + 1,
-                    collect_hints,
-                )),
+                b"AlternateContent" => {
+                    ctx.invalidate_inline_note_ref_capture();
+                    batch.extend(read_alternate_content_blocks_with_mode(
+                        r,
+                        ctx,
+                        depth + 1,
+                        collect_hints,
+                    ));
+                }
                 b"altChunk" => {
                     push_altchunk_from_element(&e, ctx, &mut batch, collect_hints);
                     skip_subtree(r);
@@ -1799,6 +2059,7 @@ fn read_content_control_blocks_with_mode(
                 }
                 b"p" => read_paragraph_into_batch(&mut batch, r, ctx, depth + 1, collect_hints),
                 b"tbl" => {
+                    ctx.advance_inline_note_ref_table_block();
                     if let Some((table, pagination)) =
                         read_table_block(r, ctx, depth + 1, collect_hints)
                     {
@@ -1817,6 +2078,7 @@ fn read_content_control_blocks_with_mode(
                     batch.extend(read_blocks_with_mode(r, ctx, depth + 1, collect_hints))
                 }
                 b"AlternateContent" => {
+                    ctx.invalidate_inline_note_ref_capture();
                     read_content_control_blocks_alternate_content(
                         r,
                         ctx,
@@ -2028,6 +2290,7 @@ fn read_paragraph(
     Option<LineSpacingHint>,
 ) {
     if depth > MAX_DEPTH {
+        ctx.invalidate_inline_note_ref_capture();
         skip_over_depth_subtree(r, ctx);
         return (
             Paragraph::default(),
@@ -2039,7 +2302,16 @@ fn read_paragraph(
         );
     }
     ctx.begin_paragraph_charts();
-    let mut runs: Vec<Run> = Vec::new();
+    ctx.begin_inline_note_ref_paragraph();
+    let mut borrowed_scratch = ctx.paragraph_runs_scratch.try_borrow_mut().ok();
+    let mut local_runs: Vec<Run> = Vec::new();
+    let runs: &mut Vec<Run> = match borrowed_scratch.as_deref_mut() {
+        Some(scratch) => {
+            scratch.clear();
+            scratch
+        }
+        None => &mut local_runs,
+    };
     let mut pp = PPr::default();
     let mut sequence_heading_applied = false;
     let mut complex_field = ComplexFieldTracker::default();
@@ -2060,22 +2332,23 @@ fn read_paragraph(
                         None,
                         depth + 1,
                         Some(&mut complex_field),
-                        &mut runs,
+                        runs,
                     );
-                    complex_field.apply_pending(&mut runs);
-                    apply_active_bookmark(&mut runs, start, &bookmarks);
+                    complex_field.apply_pending(runs);
+                    apply_active_bookmark(runs, start, &bookmarks);
                 }
                 b"hyperlink" => {
                     let start = runs.len();
-                    runs.extend(read_hyperlink(r, &e, ctx, pp.style_id.as_deref(), depth));
-                    mark_complex_field_result_runs(&mut complex_field, &runs, start);
-                    apply_active_bookmark(&mut runs, start, &bookmarks);
+                    read_hyperlink_into(r, &e, ctx, pp.style_id.as_deref(), depth, runs);
+                    mark_complex_field_result_runs(&mut complex_field, runs, start);
+                    apply_active_bookmark(runs, start, &bookmarks);
                 }
                 b"fldSimple" => {
+                    ctx.mark_inline_note_ref_ineligible();
                     let start = runs.len();
                     runs.extend(read_fldsimple(r, &e, ctx, pp.style_id.as_deref(), depth));
-                    mark_complex_field_result_runs(&mut complex_field, &runs, start);
-                    apply_active_bookmark(&mut runs, start, &bookmarks);
+                    mark_complex_field_result_runs(&mut complex_field, runs, start);
+                    apply_active_bookmark(runs, start, &bookmarks);
                 }
                 b"sdt" => {
                     let start = runs.len();
@@ -2085,10 +2358,10 @@ fn read_paragraph(
                         pp.style_id.as_deref(),
                         None,
                         depth + 1,
-                        &mut runs,
+                        runs,
                         &mut complex_field,
                     );
-                    apply_active_bookmark(&mut runs, start, &bookmarks);
+                    apply_active_bookmark(runs, start, &bookmarks);
                 }
                 b"customXml" | b"ins" | b"moveTo" | b"smartTag" | b"sdtContent" | b"bdo"
                 | b"dir" => {
@@ -2099,12 +2372,13 @@ fn read_paragraph(
                         pp.style_id.as_deref(),
                         None,
                         depth + 1,
-                        &mut runs,
+                        runs,
                         &mut complex_field,
                     );
-                    apply_active_bookmark(&mut runs, start, &bookmarks);
+                    apply_active_bookmark(runs, start, &bookmarks);
                 }
                 b"AlternateContent" => {
+                    ctx.mark_inline_note_ref_ineligible();
                     let start = runs.len();
                     append_alternate_content_runs_with_complex(
                         r,
@@ -2112,10 +2386,10 @@ fn read_paragraph(
                         pp.style_id.as_deref(),
                         None,
                         depth + 1,
-                        &mut runs,
+                        runs,
                         &mut complex_field,
                     );
-                    apply_active_bookmark(&mut runs, start, &bookmarks);
+                    apply_active_bookmark(runs, start, &bookmarks);
                 }
                 b"bookmarkStart" => {
                     push_active_bookmark(&mut bookmarks, &e);
@@ -2126,16 +2400,31 @@ fn read_paragraph(
                     skip_subtree(r);
                 }
                 // `w:del` = tracked deletion (removed text) → drop.
-                _ => skip_subtree(r),
+                other => {
+                    if !matches!(
+                        other,
+                        b"del"
+                            | b"moveFrom"
+                            | b"proofErr"
+                            | b"permStart"
+                            | b"permEnd"
+                            | b"commentRangeStart"
+                            | b"commentRangeEnd"
+                    ) {
+                        ctx.mark_inline_note_ref_ineligible();
+                    }
+                    skip_subtree(r);
+                }
             },
             Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"bookmarkStart" => push_active_bookmark(&mut bookmarks, &e),
                 b"bookmarkEnd" => remove_active_bookmark(&mut bookmarks, &e),
                 b"fldSimple" => {
+                    ctx.mark_inline_note_ref_ineligible();
                     let start = runs.len();
-                    push_empty_fldsimple_run(&mut runs, &e, ctx);
-                    mark_complex_field_result_runs(&mut complex_field, &runs, start);
-                    apply_active_bookmark(&mut runs, start, &bookmarks);
+                    push_empty_fldsimple_run(runs, &e, ctx);
+                    mark_complex_field_result_runs(&mut complex_field, runs, start);
+                    apply_active_bookmark(runs, start, &bookmarks);
                 }
                 _ => {}
             },
@@ -2143,9 +2432,19 @@ fn read_paragraph(
             _ => {}
         }
     }
+    ctx.finish_inline_note_ref_paragraph(runs, pp.had_inline_marker_risk);
+    let final_runs = match borrowed_scratch {
+        Some(mut scratch) => {
+            let mut out = Vec::with_capacity(scratch.len());
+            out.extend(scratch.drain(..));
+            drop(scratch);
+            out
+        }
+        None => local_runs,
+    };
     apply_sequence_heading_scope(&pp, ctx, &mut sequence_heading_applied);
     let section = pp.section.take();
-    let (paragraph, pagination, tab_stops, line_spacing) = finalize_paragraph(runs, pp, ctx);
+    let (paragraph, pagination, tab_stops, line_spacing) = finalize_paragraph(final_runs, pp, ctx);
     let charts = ctx.end_paragraph_charts();
     (
         paragraph,
@@ -2706,6 +3005,7 @@ struct PPr {
     widow_control: Option<bool>,
     tab_stops: Vec<TabStop>,
     section: Option<ParsedSectionSetup>,
+    had_inline_marker_risk: bool,
 }
 
 fn read_runs_container_with_complex(
@@ -2766,10 +3066,11 @@ fn append_runs_container_with_complex(
                 }
                 b"hyperlink" => {
                     let start = runs.len();
-                    runs.extend(read_hyperlink(r, &e, ctx, paragraph_style_id, depth));
+                    read_hyperlink_into(r, &e, ctx, paragraph_style_id, depth, runs);
                     mark_complex_field_result_runs(complex_field, runs, start);
                 }
                 b"fldSimple" => {
+                    ctx.mark_inline_note_ref_ineligible();
                     let start = runs.len();
                     runs.extend(read_fldsimple(r, &e, ctx, paragraph_style_id, depth));
                     mark_complex_field_result_runs(complex_field, runs, start);
@@ -2793,18 +3094,38 @@ fn append_runs_container_with_complex(
                     runs,
                     complex_field,
                 ),
-                b"AlternateContent" => append_alternate_content_runs_with_complex(
-                    r,
-                    ctx,
-                    paragraph_style_id,
-                    link,
-                    depth + 1,
-                    runs,
-                    complex_field,
-                ),
-                _ => skip_subtree(r),
+                b"AlternateContent" => {
+                    ctx.mark_inline_note_ref_ineligible();
+                    append_alternate_content_runs_with_complex(
+                        r,
+                        ctx,
+                        paragraph_style_id,
+                        link,
+                        depth + 1,
+                        runs,
+                        complex_field,
+                    );
+                }
+                other => {
+                    if !matches!(
+                        other,
+                        b"del"
+                            | b"moveFrom"
+                            | b"proofErr"
+                            | b"permStart"
+                            | b"permEnd"
+                            | b"commentRangeStart"
+                            | b"commentRangeEnd"
+                            | b"bookmarkStart"
+                            | b"bookmarkEnd"
+                    ) {
+                        ctx.mark_inline_note_ref_ineligible();
+                    }
+                    skip_subtree(r);
+                }
             },
             Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"fldSimple" => {
+                ctx.mark_inline_note_ref_ineligible();
                 let start = runs.len();
                 push_empty_fldsimple_run(runs, &e, ctx);
                 mark_complex_field_result_runs(complex_field, runs, start);
@@ -2857,10 +3178,11 @@ fn append_content_control_runs_with_complex(
                 }
                 b"hyperlink" => {
                     let start = runs.len();
-                    runs.extend(read_hyperlink(r, &e, ctx, paragraph_style_id, depth));
+                    read_hyperlink_into(r, &e, ctx, paragraph_style_id, depth, runs);
                     mark_complex_field_result_runs(complex_field, runs, start);
                 }
                 b"fldSimple" => {
+                    ctx.mark_inline_note_ref_ineligible();
                     let start = runs.len();
                     runs.extend(read_fldsimple(r, &e, ctx, paragraph_style_id, depth));
                     mark_complex_field_result_runs(complex_field, runs, start);
@@ -2885,21 +3207,41 @@ fn append_content_control_runs_with_complex(
                         complex_field,
                     )
                 }
-                b"AlternateContent" => append_content_control_runs_alternate_content_with_complex(
-                    r,
-                    ctx,
-                    paragraph_style_id,
-                    link,
-                    depth + 1,
-                    &mut ContentControlSink {
-                        control: &mut control,
-                        runs: &mut *runs,
-                        complex_field: &mut *complex_field,
-                    },
-                ),
-                _ => skip_subtree(r),
+                b"AlternateContent" => {
+                    ctx.mark_inline_note_ref_ineligible();
+                    append_content_control_runs_alternate_content_with_complex(
+                        r,
+                        ctx,
+                        paragraph_style_id,
+                        link,
+                        depth + 1,
+                        &mut ContentControlSink {
+                            control: &mut control,
+                            runs: &mut *runs,
+                            complex_field: &mut *complex_field,
+                        },
+                    );
+                }
+                other => {
+                    if !matches!(
+                        other,
+                        b"del"
+                            | b"moveFrom"
+                            | b"proofErr"
+                            | b"permStart"
+                            | b"permEnd"
+                            | b"commentRangeStart"
+                            | b"commentRangeEnd"
+                            | b"bookmarkStart"
+                            | b"bookmarkEnd"
+                    ) {
+                        ctx.mark_inline_note_ref_ineligible();
+                    }
+                    skip_subtree(r);
+                }
             },
             Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"fldSimple" => {
+                ctx.mark_inline_note_ref_ineligible();
                 let start = runs.len();
                 push_empty_fldsimple_run(runs, &e, ctx);
                 mark_complex_field_result_runs(complex_field, runs, start);
@@ -3001,10 +3343,11 @@ fn append_content_control_runs_alternate_content_branch_with_complex(
                 }
                 b"hyperlink" => {
                     let start = runs.len();
-                    runs.extend(read_hyperlink(r, &e, ctx, paragraph_style_id, depth));
+                    read_hyperlink_into(r, &e, ctx, paragraph_style_id, depth, runs);
                     mark_complex_field_result_runs(complex_field, runs, start);
                 }
                 b"fldSimple" => {
+                    ctx.mark_inline_note_ref_ineligible();
                     let start = runs.len();
                     runs.extend(read_fldsimple(r, &e, ctx, paragraph_style_id, depth));
                     mark_complex_field_result_runs(complex_field, runs, start);
@@ -3247,12 +3590,22 @@ fn read_ppr_child(
     match local(e.name().as_ref()) {
         b"pPrChange" if is_start => skip_subtree(r),
         b"AlternateContent" if is_start => {
+            pp.had_inline_marker_risk = true;
             read_ppr_alternate_content(r, pp, num_id, ilvl, depth + 1);
         }
         b"sectPr" if is_start => pp.section = Some(read_sect_pr(r, depth + 1)),
         b"sectPr" => pp.section = Some(ParsedSectionSetup::default()),
         b"numPr" if is_start => read_num_pr(r, num_id, ilvl, depth + 1),
-        b"tabs" if is_start => read_ppr_tabs(r, pp, depth + 1),
+        b"tabs" if is_start => {
+            pp.had_inline_marker_risk = true;
+            read_ppr_tabs(r, pp, depth + 1);
+        }
+        b"tab" => {
+            pp.had_inline_marker_risk = true;
+            if is_start {
+                skip_subtree(r);
+            }
+        }
         name if is_ppr_leaf(name) => {
             read_ppr_item(pp, e, num_id, ilvl);
             if is_start {
@@ -3849,6 +4202,7 @@ fn finalize_paragraph(
         widow_control,
         tab_stops,
         section: _,
+        had_inline_marker_risk: _,
     } = pp;
     let inherited = ctx.styles.paragraph_props_ref(style_id.as_deref());
     let mut resolved_layout = inherited.layout;

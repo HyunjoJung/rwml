@@ -48,6 +48,7 @@ const FAST_MAX_TABLE_DEPTH: usize = crate::model::MAX_MODEL_TABLE_DEPTH;
 const FAST_MAX_STRUCT_DEPTH: usize = 120;
 
 /// Outcome of attempting the lightweight streaming `.docx` text extractor.
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FastExtractOutcome {
     /// Fast streaming path produced normalized plain text identical to
@@ -58,23 +59,39 @@ pub(crate) enum FastExtractOutcome {
     Fallback,
 }
 
+enum FastExtractInternal {
+    Fast(String),
+    Fallback(Option<super::PreloadedMainPart>),
+}
+
 /// Extract normalized `.docx` plain text under `limits`, matching
 /// `Document::open_with_limits(bytes, limits).map(|d| d.text())` byte-for-byte.
 pub(crate) fn extract_text_with_limits(bytes: &[u8], limits: &DocumentLimits) -> Result<String> {
-    match try_extract_text_fast(bytes, limits)? {
-        FastExtractOutcome::Fast(text) => Ok(text),
-        FastExtractOutcome::Fallback => {
-            let state = super::open_with_limits(bytes, limits)?;
+    match try_extract_text_fast_inner(bytes, limits)? {
+        FastExtractInternal::Fast(text) => Ok(text),
+        FastExtractInternal::Fallback(preloaded) => {
+            let state = super::open_with_limits_with_preloaded(bytes, limits, preloaded)?;
             Ok(state.text)
         }
     }
 }
 
 /// Attempt lightweight streaming `.docx` plain-text extraction.
+#[cfg(test)]
 pub(crate) fn try_extract_text_fast(
     bytes: &[u8],
     limits: &DocumentLimits,
 ) -> Result<FastExtractOutcome> {
+    match try_extract_text_fast_inner(bytes, limits)? {
+        FastExtractInternal::Fast(text) => Ok(FastExtractOutcome::Fast(text)),
+        FastExtractInternal::Fallback(_) => Ok(FastExtractOutcome::Fallback),
+    }
+}
+
+fn try_extract_text_fast_inner(
+    bytes: &[u8],
+    limits: &DocumentLimits,
+) -> Result<FastExtractInternal> {
     opc::check_zip_entry_budget_with_limit(bytes, limits.max_archive_entries)?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| Error::Docx(format!("not a valid OPC (zip) package: {e}")))?;
@@ -88,7 +105,7 @@ pub(crate) fn try_extract_text_fast(
     opc::validate_zip_compression(&mut zip)?;
 
     let Some(index) = build_zip_index(&mut zip, limits)? else {
-        return Ok(FastExtractOutcome::Fallback);
+        return Ok(FastExtractInternal::Fallback(None));
     };
 
     let mut decomp = DecompressionBudget::new(limits.max_part_bytes, limits.max_decompressed_bytes);
@@ -117,7 +134,7 @@ pub(crate) fn try_extract_text_fast(
                 "cannot read {main_document_path}: {reason}"
             )));
         }
-        Err(PartReadError::StreamOrUtf8) => return Ok(FastExtractOutcome::Fallback),
+        Err(PartReadError::StreamOrUtf8) => return Ok(FastExtractInternal::Fallback(None)),
     };
     decomp.ensure_within_limit()?;
     check_xml_general_refs(doc_xml.as_bytes(), limits.max_xml_general_refs)
@@ -129,7 +146,12 @@ pub(crate) fn try_extract_text_fast(
     // `<w:rPr>` can use the fastest skip path when absent.
     let doc_scan = scan_doc_xml_tags(doc_xml.as_bytes());
     if doc_scan.has_fallback_trigger {
-        return Ok(FastExtractOutcome::Fallback);
+        return Ok(FastExtractInternal::Fallback(Some(
+            super::PreloadedMainPart {
+                path: main_document_path,
+                xml: doc_xml,
+            },
+        )));
     }
 
     let text_budget = TextBudget::new(limits.max_text_bytes);
@@ -139,7 +161,14 @@ pub(crate) fn try_extract_text_fast(
     // 1. Main body.
     match streamer.stream_document(&doc_xml, doc_scan.has_vanish, &mut raw) {
         Ok(()) => {}
-        Err(StreamStop::Fallback) => return Ok(FastExtractOutcome::Fallback),
+        Err(StreamStop::Fallback) => {
+            return Ok(FastExtractInternal::Fallback(Some(
+                super::PreloadedMainPart {
+                    path: main_document_path,
+                    xml: doc_xml,
+                },
+            )));
+        }
         Err(StreamStop::DepthLimit) => {
             return Err(Error::Docx(format!(
                 "{main_document_path}: XML nesting exceeds {MAX_WML_XML_DEPTH} elements"
@@ -249,13 +278,27 @@ pub(crate) fn try_extract_text_fast(
             &mut read_indices,
         )? {
             RefXmlPart::Missing => continue,
-            RefXmlPart::Fallback => return Ok(FastExtractOutcome::Fallback),
+            RefXmlPart::Fallback => {
+                return Ok(FastExtractInternal::Fallback(Some(
+                    super::PreloadedMainPart {
+                        path: main_document_path,
+                        xml: doc_xml,
+                    },
+                )));
+            }
             RefXmlPart::Xml(xml) => xml,
         };
         let note_start = raw.len();
         match streamer.stream_notes(&xml, note_tag, &mut raw) {
             Ok(()) => {}
-            Err(StreamStop::Fallback) => return Ok(FastExtractOutcome::Fallback),
+            Err(StreamStop::Fallback) => {
+                return Ok(FastExtractInternal::Fallback(Some(
+                    super::PreloadedMainPart {
+                        path: main_document_path,
+                        xml: doc_xml,
+                    },
+                )));
+            }
             Err(StreamStop::DepthLimit) => {
                 // Referenced note part exceeding 512 nesting is skipped (not fatal),
                 // matching `ContentParts::referenced()`.
@@ -322,7 +365,12 @@ pub(crate) fn try_extract_text_fast(
                                         })
                                     }
                                     Err(StreamStop::Fallback) => {
-                                        return Ok(FastExtractOutcome::Fallback);
+                                        return Ok(FastExtractInternal::Fallback(Some(
+                                            super::PreloadedMainPart {
+                                                path: main_document_path,
+                                                xml: doc_xml,
+                                            },
+                                        )));
                                     }
                                     Err(StreamStop::DepthLimit) => None,
                                     Err(StreamStop::TextBudgetExceeded) => {
@@ -339,7 +387,14 @@ pub(crate) fn try_extract_text_fast(
                                 }
                             }
                             RefXmlPart::Missing => None,
-                            RefXmlPart::Fallback => return Ok(FastExtractOutcome::Fallback),
+                            RefXmlPart::Fallback => {
+                                return Ok(FastExtractInternal::Fallback(Some(
+                                    super::PreloadedMainPart {
+                                        path: main_document_path,
+                                        xml: doc_xml,
+                                    },
+                                )));
+                            }
                         };
                         text_budget.ensure_within_limit()?;
                         hf_cache.insert(path.clone(), parsed);
@@ -410,7 +465,12 @@ pub(crate) fn try_extract_text_fast(
                                 .saturating_add(4096);
                             hf_repeat_est_bytes = hf_repeat_est_bytes.saturating_add(est_copy_size);
                             if hf_repeat_est_bytes > limits.max_repeated_header_footer_bytes {
-                                return Ok(FastExtractOutcome::Fallback);
+                                return Ok(FastExtractInternal::Fallback(Some(
+                                    super::PreloadedMainPart {
+                                        path: main_document_path,
+                                        xml: doc_xml,
+                                    },
+                                )));
                             }
                         }
                     }
@@ -433,7 +493,12 @@ pub(crate) fn try_extract_text_fast(
                             // `emitted_non_ws <= limits.max_text_bytes`, so overflow came from
                             // repeated whitespace hitting `raw_ceiling`; fall back before
                             // allocating unbounded repeated whitespace.
-                            return Ok(FastExtractOutcome::Fallback);
+                            return Ok(FastExtractInternal::Fallback(Some(
+                                super::PreloadedMainPart {
+                                    path: main_document_path,
+                                    xml: doc_xml,
+                                },
+                            )));
                         }
                         raw.push_str(&part.raw);
                     }
@@ -463,7 +528,12 @@ pub(crate) fn try_extract_text_fast(
             .len()
             .saturating_add(usize::try_from(comments_entry.declared_size).unwrap_or(usize::MAX));
         if max_possible > limits.max_text_bytes {
-            return Ok(FastExtractOutcome::Fallback);
+            return Ok(FastExtractInternal::Fallback(Some(
+                super::PreloadedMainPart {
+                    path: main_document_path,
+                    xml: doc_xml,
+                },
+            )));
         }
         let RefXmlPart::Xml(comments_xml) = read_referenced_xml_part(
             &mut zip,
@@ -474,17 +544,32 @@ pub(crate) fn try_extract_text_fast(
             &mut read_indices,
         )?
         else {
-            return Ok(FastExtractOutcome::Fallback);
+            return Ok(FastExtractInternal::Fallback(Some(
+                super::PreloadedMainPart {
+                    path: main_document_path,
+                    xml: doc_xml,
+                },
+            )));
         };
         let Some(upper_bound) =
             comments_xml_text_upper_bound(&comments_xml, index.xml_declared_bytes)
         else {
-            return Ok(FastExtractOutcome::Fallback);
+            return Ok(FastExtractInternal::Fallback(Some(
+                super::PreloadedMainPart {
+                    path: main_document_path,
+                    xml: doc_xml,
+                },
+            )));
         };
         if finalized.len().saturating_add(upper_bound) > limits.max_text_bytes
             || !text_budget.charge_raw_bytes(upper_bound)
         {
-            return Ok(FastExtractOutcome::Fallback);
+            return Ok(FastExtractInternal::Fallback(Some(
+                super::PreloadedMainPart {
+                    path: main_document_path,
+                    xml: doc_xml,
+                },
+            )));
         }
     }
 
@@ -503,11 +588,16 @@ pub(crate) fn try_extract_text_fast(
             &mut decomp,
             limits.max_xml_general_refs,
         )? {
-            return Ok(FastExtractOutcome::Fallback);
+            return Ok(FastExtractInternal::Fallback(Some(
+                super::PreloadedMainPart {
+                    path: main_document_path,
+                    xml: doc_xml,
+                },
+            )));
         }
     }
 
-    Ok(FastExtractOutcome::Fast(finalized))
+    Ok(FastExtractInternal::Fast(finalized))
 }
 
 struct ZipEntryMeta {
@@ -704,12 +794,12 @@ fn handle_text_budget_exceeded(
     text_budget: &TextBudget,
     streamer: &StoryStreamer<'_>,
     max_text_bytes: usize,
-) -> Result<FastExtractOutcome> {
+) -> Result<FastExtractInternal> {
     if streamer.hidden_non_ws <= text_budget.remaining_bytes() && text_budget.remaining_bytes() > 0
     {
         if let Some(styles_entry) = index.find_ci(styles_path) {
             if entry_contains_ascii_bytes(zip, styles_entry.index, decomp, b"vanish") {
-                return Ok(FastExtractOutcome::Fallback);
+                return Ok(FastExtractInternal::Fallback(None));
             }
         }
     }

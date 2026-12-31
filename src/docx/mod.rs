@@ -512,11 +512,36 @@ pub(crate) fn extract_text_with_limits(bytes: &[u8], limits: &DocumentLimits) ->
     fast_text::extract_text_with_limits(bytes, limits)
 }
 
+/// Main document XML already decompressed and general-reference checked by
+/// [`fast_text`], handed off to [`open_with_limits_with_preloaded`] on fallback
+/// to avoid decompressing `word/document.xml` a second time.
+pub(super) struct PreloadedMainPart {
+    pub(super) path: String,
+    pub(super) xml: String,
+}
+
 /// Open and decode a `.docx` from its raw bytes under caller-specified resource limits.
 pub(crate) fn open_with_limits(bytes: &[u8], limits: &DocumentLimits) -> Result<DocxState> {
+    open_with_limits_with_preloaded(bytes, limits, None)
+}
+
+/// Open and decode a `.docx`, optionally reusing an already-decompressed main
+/// document XML part handed off from [`fast_text`].
+pub(super) fn open_with_limits_with_preloaded(
+    bytes: &[u8],
+    limits: &DocumentLimits,
+    preloaded_main: Option<PreloadedMainPart>,
+) -> Result<DocxState> {
     let mut decomp = DecompressionBudget::new(limits.max_part_bytes, limits.max_decompressed_bytes);
     let text_budget = crate::limits::TextBudget::new(limits.max_text_bytes);
-    open_with_limits_inner(bytes, limits, 0, &mut decomp, &text_budget)
+    open_with_limits_inner_with_preloaded(
+        bytes,
+        limits,
+        0,
+        &mut decomp,
+        &text_budget,
+        preloaded_main,
+    )
 }
 
 /// Internal `.docx` open supporting bounded recursive `<w:altChunk>` `.docx` nesting
@@ -528,13 +553,29 @@ pub(super) fn open_with_limits_inner(
     decomp: &mut DecompressionBudget,
     text_budget: &crate::limits::TextBudget,
 ) -> Result<DocxState> {
+    open_with_limits_inner_with_preloaded(bytes, limits, altchunk_depth, decomp, text_budget, None)
+}
+
+fn open_with_limits_inner_with_preloaded(
+    bytes: &[u8],
+    limits: &DocumentLimits,
+    altchunk_depth: u8,
+    decomp: &mut DecompressionBudget,
+    text_budget: &crate::limits::TextBudget,
+    preloaded_main: Option<PreloadedMainPart>,
+) -> Result<DocxState> {
     if altchunk_depth == 0 {
         // Top-level open: decompress the ZIP exactly once into the retained OPC
         // `Package` and borrow parts zero-copy during model extraction, avoiding a
         // redundant second ZIP open and full re-decompression.
         let package = crate::opc::Package::from_zip_with_limits(bytes, limits)?;
-        decomp.charge(package.decompressed_bytes());
-        let mut source = DocxSource::Package(&package);
+        let pkg_decompressed = package.decompressed_bytes();
+        decomp.charge(pkg_decompressed);
+        // Only hand off `preloaded_main` when `Package` kept non-metadata entries
+        // deferred (if `pkg_decompressed >= preloaded.xml.len()`, `Package` may
+        // already hold the decompressed main part in `Part::Raw`).
+        let preloaded_main = preloaded_main.filter(|pre| pkg_decompressed < pre.xml.len() as u64);
+        let mut source = DocxSource::Package(&package, preloaded_main);
         let mut state = open_from_source(
             &mut source,
             bytes.len(),
@@ -883,6 +924,10 @@ fn open_from_source(
         text_budget: Some(text_budget),
         section_column_capture: Default::default(),
         pagination_capture: Default::default(),
+        well_formed_xml: Default::default(),
+        rpr_cache: Default::default(),
+        paragraph_runs_scratch: Default::default(),
+        note_ref_capture: Default::default(),
         #[cfg(feature = "render")]
         render_notes: None,
         #[cfg(feature = "render")]
@@ -896,11 +941,20 @@ fn open_from_source(
     });
     ctx.begin_section_column_capture();
     ctx.begin_pagination_capture();
+    if doc_preflight.features.has_footnote_ref || doc_preflight.features.has_endnote_ref {
+        ctx.begin_inline_note_ref_capture(
+            doc_preflight.features.has_footnote_ref,
+            doc_preflight.features.has_endnote_ref,
+        );
+    }
     let mut blocks =
         body::parse_document_with_well_formed(&doc_xml, &ctx, doc_preflight.well_formed); // body only
+    let inline_note_refs = ctx.take_inline_note_ref_capture();
     text_budget.ensure_within_limit()?;
-    let body_non_ws_bytes = blocks_non_ws_text_bytes(&blocks);
-    if body_non_ws_bytes > limits.max_text_bytes {
+    let body_raw_bytes = blocks_raw_text_bytes(&blocks);
+    if body_raw_bytes > limits.max_text_bytes
+        && blocks_non_ws_text_bytes(&blocks) > limits.max_text_bytes
+    {
         return Err(Error::Docx(format!(
             "extracted text exceeds limit ({} bytes)",
             limits.max_text_bytes
@@ -969,10 +1023,13 @@ fn open_from_source(
     )?;
     content_parts.decomp.ensure_within_limit()?;
     text_budget.ensure_within_limit()?;
-    if body_non_ws_bytes
-        .saturating_add(blocks_non_ws_text_bytes(&note_part.blocks))
-        .saturating_add(blocks_non_ws_text_bytes(&endnote_part.blocks))
-        > limits.max_text_bytes
+    let notes_raw_bytes = blocks_raw_text_bytes(&note_part.blocks)
+        .saturating_add(blocks_raw_text_bytes(&endnote_part.blocks));
+    if body_raw_bytes.saturating_add(notes_raw_bytes) > limits.max_text_bytes
+        && blocks_non_ws_text_bytes(&blocks)
+            .saturating_add(blocks_non_ws_text_bytes(&note_part.blocks))
+            .saturating_add(blocks_non_ws_text_bytes(&endnote_part.blocks))
+            > limits.max_text_bytes
     {
         return Err(Error::Docx(format!(
             "extracted text exceeds limit ({} bytes)",
@@ -1063,12 +1120,13 @@ fn open_from_source(
     let note_ref_scans = if !note_part.records.is_empty()
         && (doc_preflight.features.has_footnote_ref || doc_preflight.features.has_endnote_ref)
     {
-        let scans = body::scan_all_note_ref_positions_with_preflight(
+        let scans = body::scan_note_ref_positions_with_inline(
             &doc_xml,
             &doc_preflight,
             doc_preflight.features.has_footnote_ref,
             doc_preflight.features.has_endnote_ref,
             &field_resolution_context,
+            inline_note_refs,
         );
         attach_note_reference_anchors_from_scans(&mut note_part.records, &scans.0, &scans.1);
         Some(scans)
@@ -1340,7 +1398,11 @@ fn open_from_source(
     });
     if !comments.is_empty() {
         let mut comment_anchors = if doc_preflight.features.has_comment_range {
-            comments::parse_anchors(&doc_xml, &field_resolution_context)
+            comments::parse_anchors_with_preflight(
+                &doc_xml,
+                &doc_preflight,
+                &field_resolution_context,
+            )
         } else {
             HashMap::new()
         };
@@ -2103,12 +2165,13 @@ impl StoryFieldContexts {
         };
 
         let computed_page_ref = if has_fields && fk.may_need_page {
-            Some(fields::page_ref_context_with_preflight(
+            Some(fields::page_ref_context_for_part(
                 xml,
                 &ref_targets,
                 properties,
                 &legacy_form_context,
                 Some(&*preflight),
+                is_main,
             ))
         } else {
             None
@@ -2172,7 +2235,7 @@ impl StoryFieldContexts {
 
         let compute_toc = has_fields && fk.may_need_toc;
         let toc_entries = if compute_toc {
-            fields::toc_entries_with_properties_and_well_formed(
+            fields::toc_entries_with_properties_and_preflight(
                 xml,
                 styles,
                 &fields::TocResolutionSources {
@@ -2183,7 +2246,7 @@ impl StoryFieldContexts {
                     sequence_headings: &sequence_heading_context,
                 },
                 properties,
-                preflight.well_formed,
+                Some(&*preflight),
             )
         } else {
             Vec::new()
@@ -2555,6 +2618,10 @@ fn read_header_footer_part(
         text_budget: Some(text_budget),
         section_column_capture: Default::default(),
         pagination_capture: Default::default(),
+        well_formed_xml: Default::default(),
+        rpr_cache: Default::default(),
+        paragraph_runs_scratch: Default::default(),
+        note_ref_capture: Default::default(),
         #[cfg(feature = "render")]
         render_notes: None,
         #[cfg(feature = "render")]
@@ -2575,8 +2642,9 @@ fn read_header_footer_part(
         Vec::new()
     };
     let floating_shapes = if part_preflight.features.has_wp_anchor {
-        read_floating_shapes(
+        read_floating_shapes_with_preflight(
             &xml,
+            &part_preflight,
             ShapeFieldContext {
                 properties: field_properties,
                 document_bookmarks: &ref_targets,
@@ -2603,8 +2671,9 @@ fn read_header_footer_part(
         let fields_page_refs = fields_page_ref_context
             .as_ref()
             .unwrap_or(&page_ref_context);
-        fields::parse_with_contexts(
+        fields::parse_with_contexts_and_preflight(
             &xml,
+            Some(&part_preflight),
             fields::ComputedResultContexts {
                 bookmarks: &ref_targets,
                 ref_positions: &ref_position_context,
@@ -2629,16 +2698,20 @@ fn read_header_footer_part(
         Vec::new()
     };
     hf_ctx.begin_pagination_capture();
-    let blocks = body::parse_hdrftr(&xml, &hf_ctx);
+    let blocks = body::parse_hdrftr_with_well_formed(&xml, &hf_ctx, part_preflight.well_formed);
     text_budget.ensure_within_limit()?;
     content_parts.record_depth(path, &hf_ctx);
     let comment_anchors = if part_preflight.features.has_comment_range {
-        comments::parse_anchors(&xml, &field_resolution_context)
+        comments::parse_anchors_with_preflight(&xml, &part_preflight, &field_resolution_context)
     } else {
         HashMap::new()
     };
     let revisions = if part_preflight.features.has_revision {
-        revisions::parse(&xml, &field_resolution_context)
+        revisions::parse_with_well_formed(
+            &xml,
+            &field_resolution_context,
+            part_preflight.well_formed,
+        )
     } else {
         Vec::new()
     };
@@ -2881,6 +2954,10 @@ fn read_notes(
         text_budget: Some(text_budget),
         section_column_capture: Default::default(),
         pagination_capture: Default::default(),
+        well_formed_xml: Default::default(),
+        rpr_cache: Default::default(),
+        paragraph_runs_scratch: Default::default(),
+        note_ref_capture: Default::default(),
         #[cfg(feature = "render")]
         render_notes: None,
         #[cfg(feature = "render")]
@@ -2889,18 +2966,23 @@ fn read_notes(
     let mut blocks = Vec::new();
     let mut records = Vec::new();
     let comment_anchors = if part_preflight.features.has_comment_range {
-        comments::parse_anchors(&xml, &field_resolution_context)
+        comments::parse_anchors_with_preflight(&xml, &part_preflight, &field_resolution_context)
     } else {
         HashMap::new()
     };
     let revisions = if part_preflight.features.has_revision {
-        revisions::parse(&xml, &field_resolution_context)
+        revisions::parse_with_well_formed(
+            &xml,
+            &field_resolution_context,
+            part_preflight.well_formed,
+        )
     } else {
         Vec::new()
     };
     let floating_shapes = if part_preflight.features.has_wp_anchor {
-        read_floating_shapes(
+        read_floating_shapes_with_preflight(
             &xml,
+            &part_preflight,
             ShapeFieldContext {
                 properties: field_properties,
                 document_bookmarks: &ref_targets,
@@ -2946,8 +3028,9 @@ fn read_notes(
         let fields_page_refs = fields_page_ref_context
             .as_ref()
             .unwrap_or(&page_ref_context);
-        fields::parse_with_contexts(
+        fields::parse_with_contexts_and_preflight(
             &xml,
+            Some(&part_preflight),
             fields::ComputedResultContexts {
                 bookmarks: &ref_targets,
                 ref_positions: &ref_position_context,
@@ -2980,10 +3063,13 @@ fn read_notes(
             render_ctx
         });
     ctx.begin_pagination_capture();
-    let note_entries = body::parse_note_entries(&xml, &ctx, tag);
+    let note_entries =
+        body::parse_note_entries_with_well_formed(&xml, &ctx, tag, part_preflight.well_formed);
     text_budget.ensure_within_limit()?;
     content_parts.record_depth(name, &ctx);
     let layout_hints = ctx.take_layout_hints();
+    blocks.reserve(note_entries.len());
+    records.reserve(note_entries.len());
     let mut source_entries = Vec::with_capacity(note_entries.len());
     let mut block_offset = 0usize;
     #[cfg(feature = "render")]
@@ -3043,7 +3129,9 @@ fn read_notes(
         ctx.begin_pagination_capture();
         let mut rendered = Vec::new();
         let mut starts = Vec::new();
-        for (_, mut entry) in body::parse_note_entries(&xml, &ctx, tag) {
+        for (_, mut entry) in
+            body::parse_note_entries_with_well_formed(&xml, &ctx, tag, part_preflight.well_formed)
+        {
             TakenContent::take(&mut entry);
             if !entry.is_empty() {
                 starts.push(rendered.len());
@@ -3592,28 +3680,42 @@ fn canonical_zip_name_ci(
 /// OPC [`crate::opc::Package`] on top-level opens, or streaming reads from a raw
 /// [`zip::ZipArchive`] on nested `<w:altChunk>` `.docx` opens.
 pub(super) enum DocxSource<'a> {
-    Package(&'a crate::opc::Package),
+    Package(&'a crate::opc::Package, Option<PreloadedMainPart>),
     Zip(zip::ZipArchive<std::io::Cursor<&'a [u8]>>),
 }
 
 impl<'a> DocxSource<'a> {
+    fn take_preloaded_main(&mut self, name: &str) -> Option<String> {
+        let Self::Package(_, preloaded) = self else {
+            return None;
+        };
+        if preloaded
+            .as_ref()
+            .is_some_and(|pre| pre.path.eq_ignore_ascii_case(name))
+        {
+            preloaded.take().map(|pre| pre.xml)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn has_entry_ci(&self, name: &str) -> bool {
         match self {
-            Self::Package(pkg) => pkg.has_entry_ci(name),
+            Self::Package(pkg, _) => pkg.has_entry_ci(name),
             Self::Zip(zip) => entry_index_ci(zip, name).is_some(),
         }
     }
 
     fn has_entry_or_error_ci(&self, name: &str) -> bool {
         match self {
-            Self::Package(pkg) => pkg.has_entry_or_error_ci(name),
+            Self::Package(pkg, _) => pkg.has_entry_or_error_ci(name),
             Self::Zip(zip) => entry_index_ci(zip, name).is_some(),
         }
     }
 
     fn canonical_name_ci(&self, name: &str) -> Option<String> {
         match self {
-            Self::Package(pkg) => pkg.canonical_part_name(name),
+            Self::Package(pkg, _) => pkg.canonical_part_name(name),
             Self::Zip(zip) => canonical_zip_name_ci(zip, name),
         }
     }
@@ -3625,7 +3727,7 @@ impl<'a> DocxSource<'a> {
         max_xml_general_refs: usize,
     ) -> Result<Option<std::borrow::Cow<'a, str>>> {
         match self {
-            Self::Package(pkg) => {
+            Self::Package(pkg, _) => {
                 let before = pkg.decompressed_bytes();
                 let loaded = pkg.load_part_ci(name);
                 charge_pkg_delta(pkg, before, budget);
@@ -3659,7 +3761,7 @@ impl<'a> DocxSource<'a> {
         max_xml_general_refs: usize,
     ) -> Result<Option<std::borrow::Cow<'a, str>>> {
         match self {
-            Self::Package(pkg) => {
+            Self::Package(pkg, _) => {
                 let before = pkg.decompressed_bytes();
                 let loaded = pkg.load_part(name);
                 charge_pkg_delta(pkg, before, budget);
@@ -3705,7 +3807,7 @@ impl<'a> DocxSource<'a> {
         budget: &mut DecompressionBudget,
     ) -> std::result::Result<std::borrow::Cow<'a, str>, String> {
         match self {
-            Self::Package(pkg) => {
+            Self::Package(pkg, _) => {
                 let before = pkg.decompressed_bytes();
                 let loaded = pkg.load_part_ci(name);
                 charge_pkg_delta(pkg, before, budget);
@@ -3746,7 +3848,7 @@ impl<'a> DocxSource<'a> {
         budget: &mut DecompressionBudget,
     ) -> Option<std::borrow::Cow<'a, [u8]>> {
         match self {
-            Self::Package(pkg) => {
+            Self::Package(pkg, _) => {
                 let before = pkg.decompressed_bytes();
                 let loaded = pkg.load_part_ci(name);
                 charge_pkg_delta(pkg, before, budget);
@@ -3772,7 +3874,7 @@ impl<'a> DocxSource<'a> {
         budget: &mut DecompressionBudget,
     ) -> Option<std::borrow::Cow<'a, [u8]>> {
         match self {
-            Self::Package(pkg) => {
+            Self::Package(pkg, _) => {
                 let before = pkg.decompressed_bytes();
                 let loaded = pkg.load_part_ci(name);
                 charge_pkg_delta(pkg, before, budget);
@@ -3813,7 +3915,7 @@ impl<'a> DocxSource<'a> {
         budget: &mut DecompressionBudget,
     ) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
         match self {
-            Self::Package(pkg) => {
+            Self::Package(pkg, _) => {
                 let before = pkg.decompressed_bytes();
                 let loaded = pkg.load_part_ci(name);
                 charge_pkg_delta(pkg, before, budget);
@@ -3846,7 +3948,7 @@ impl<'a> DocxSource<'a> {
     fn custom_xml_item_names(&self) -> Vec<(usize, String)> {
         let mut names = Vec::new();
         match self {
-            Self::Package(pkg) => {
+            Self::Package(pkg, _) => {
                 for name in pkg.part_names() {
                     if let Some(number) = custom_xml_item_number(name) {
                         names.push((number, name.to_owned()));
@@ -4131,6 +4233,14 @@ impl<'a> ContentParts<'a> {
         if !source.has_entry_or_error_ci(name) {
             return Err(Error::Docx(format!("missing {name}")));
         }
+        if let Some(xml) = source.take_preloaded_main(name) {
+            self.decomp.charge(xml.len() as u64);
+            self.decomp.ensure_within_limit()?;
+            let mut preflight = preflight_wml(name, &xml, true)
+                .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
+            self.warnings.append(&mut preflight.warnings);
+            return Ok((std::borrow::Cow::Owned(xml), preflight));
+        }
         let xml = source
             .content_part_str(name, self.decomp)
             .map_err(|reason| Error::Docx(format!("cannot read {name}: {reason}")))?;
@@ -4322,6 +4432,33 @@ fn part_bytes(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> 
     part_bytes_with_budget(zip, name, &mut budget)
 }
 
+/// Upper bound on [`blocks_non_ws_text_bytes`]: sums raw `run.text.len()` over
+/// non-hidden runs without per-character UTF-8 decoding.
+fn blocks_raw_text_bytes(blocks: &[Block]) -> usize {
+    fn walk(blocks: &[Block], total: &mut usize) {
+        for block in blocks {
+            match block {
+                Block::Paragraph(paragraph) => {
+                    for run in &paragraph.runs {
+                        if !run.props.hidden {
+                            *total = total.saturating_add(run.text.len());
+                        }
+                    }
+                }
+                Block::Table(table) => {
+                    for cell in table.rows.iter().flat_map(|row| &row.cells) {
+                        walk(&cell.blocks, total);
+                    }
+                }
+                Block::Image(_) | Block::Chart(_) | Block::PageBreak | Block::SectionBreak(_) => {}
+            }
+        }
+    }
+    let mut total = 0usize;
+    walk(blocks, &mut total);
+    total
+}
+
 /// Lower bound on the UTF-8 byte length that `text::finalize` will emit for `blocks`.
 fn blocks_non_ws_text_bytes(blocks: &[Block]) -> usize {
     fn walk(blocks: &[Block], total: &mut usize) {
@@ -4463,7 +4600,12 @@ fn body_text(model: &DocModel) -> String {
 }
 
 pub(crate) fn blocks_text(blocks: &[Block]) -> String {
-    let mut raw = String::new();
+    if let [Block::Paragraph(p)] = blocks {
+        if let [r] = p.runs.as_slice() {
+            return text::finalize(&r.text);
+        }
+    }
+    let mut raw = String::with_capacity(blocks_raw_text_bytes(blocks).saturating_add(blocks.len()));
     flatten(blocks, &mut raw);
     text::finalize(&raw)
 }
@@ -4886,6 +5028,9 @@ pub(crate) fn attr_local_cow<'a>(
     e: &'a BytesStart<'_>,
     key: &[u8],
 ) -> Option<std::borrow::Cow<'a, str>> {
+    if e.len() == e.name().as_ref().len() {
+        return None;
+    }
     e.attributes().with_checks(false).flatten().find_map(|a| {
         if local(a.key.as_ref()) == key {
             a.decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
