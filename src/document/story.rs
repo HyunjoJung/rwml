@@ -188,7 +188,10 @@ pub(super) fn wml_single_text_run_replacement_new_nodes(
     }
 }
 
-#[cfg(feature = "docx")]
+#[cfg(all(
+    feature = "docx",
+    any(not(target_arch = "wasm32"), feature = "external-wasm-bindings")
+))]
 pub(super) fn wml_grouped_text_run_replacement_new_nodes(
     tree: &xmltree::XmlTree,
     runs: &[xmltree::NodeId],
