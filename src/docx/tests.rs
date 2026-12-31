@@ -1054,3 +1054,228 @@ fn extract_text_fallback_preloaded_handoff_respects_decompression_budget() {
         .expect("exact decompression budget succeeds for extract_text without double-charging");
     assert_eq!(ext_exact, open_exact);
 }
+
+#[test]
+fn b1_comments_and_note_refs_preceded_by_set_autonum_and_listnum_preserve_state() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:fldSimple w:instr=" SET MyVar HelloWorld "/>
+    </w:p>
+    <w:p>
+      <w:fldSimple w:instr=" AUTONUM "><w:r><w:t>0</w:t></w:r></w:fldSimple>
+      <w:fldSimple w:instr=" LISTNUM "><w:r><w:t>0</w:t></w:r></w:fldSimple>
+    </w:p>
+    <w:p>
+      <w:commentRangeStart w:id="0"/>
+      <w:fldSimple w:instr=" REF MyVar "><w:r><w:t>CachedOld</w:t></w:r></w:fldSimple>
+      <w:commentRangeEnd w:id="0"/>
+    </w:p>
+    <w:p>
+      <w:commentRangeStart w:id="1"/>
+      <w:fldSimple w:instr=" AUTONUM "><w:r><w:t>0</w:t></w:r></w:fldSimple>
+      <w:r><w:t> Second</w:t></w:r>
+      <w:commentRangeEnd w:id="1"/>
+    </w:p>
+    <w:p>
+      <w:commentRangeStart w:id="2"/>
+      <w:fldSimple w:instr=" LISTNUM "><w:r><w:t>0</w:t></w:r></w:fldSimple>
+      <w:r><w:t> Second</w:t></w:r>
+      <w:commentRangeEnd w:id="2"/>
+    </w:p>
+    <w:p>
+      <w:fldSimple w:instr=" REF MyVar "><w:r><w:t>CachedOld</w:t></w:r></w:fldSimple>
+      <w:r><w:footnoteReference w:id="1"/></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let comments_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:comment w:id="0" w:author="R"><w:p><w:r><w:t>SetComment</w:t></w:r></w:p></w:comment>
+  <w:comment w:id="1" w:author="R"><w:p><w:r><w:t>AutoNumComment</w:t></w:r></w:p></w:comment>
+  <w:comment w:id="2" w:author="R"><w:p><w:r><w:t>ListNumComment</w:t></w:r></w:p></w:comment>
+</w:comments>"#;
+    let footnotes_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:id="1"><w:p><w:r><w:t>Note body</w:t></w:r></w:p></w:footnote>
+</w:footnotes>"#;
+    let bytes = minimal_docx_with_parts(&[
+        ("word/document.xml", doc_xml),
+        ("word/comments.xml", comments_xml),
+        ("word/footnotes.xml", footnotes_xml),
+    ]);
+    let doc = crate::Document::open(&bytes).expect("open doc");
+    let comments = doc.comments();
+    assert_eq!(comments.len(), 3);
+    assert_eq!(
+        comments[0].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("HelloWorld")
+    );
+    assert_eq!(
+        comments[1].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("2 Second")
+    );
+    assert_eq!(
+        comments[2].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("2 Second")
+    );
+    let notes = doc.notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("CachedOld")
+    );
+}
+
+#[test]
+fn b2_pageref_ppr_tabs_tab_matches_full_scanner_visibility() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>
+    </w:p>
+    <w:p>
+      <w:r><w:br w:type="page"/></w:r>
+      <w:bookmarkStart w:id="0" w:name="Target"/>
+      <w:r><w:t>AfterBreak</w:t></w:r>
+      <w:bookmarkEnd w:id="0"/>
+    </w:p>
+    <w:p>
+      <w:r><w:lastRenderedPageBreak/><w:t>Page3</w:t></w:r>
+      <w:fldSimple w:instr=" PAGEREF Target "><w:r><w:t>?</w:t></w:r></w:fldSimple>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let bytes = minimal_docx_with_document_xml(doc_xml);
+    let doc = crate::Document::open(&bytes).expect("open pageref tabs doc");
+    let fields = doc.fields();
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].kind, crate::FieldKind::PageRef);
+    assert_eq!(
+        fields[0].computed_result, None,
+        "leading pPr/tabs/tab must mark visible content before explicit break just like full scan"
+    );
+    assert_eq!(doc.text(), "AfterBreak\nPage3?");
+    assert_eq!(crate::extract_text(&bytes).unwrap(), doc.text());
+}
+
+#[test]
+fn b3_header_complex_if_result_suppresses_nested_fldsimple_page_cursor() {
+    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdHdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+</Relationships>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p><w:r><w:t>Body text</w:t></w:r></w:p>
+    <w:sectPr><w:headerReference w:type="default" r:id="rIdHdr"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+    let header_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:p>
+    <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+    <w:r><w:instrText> IF 1 = 1 "Yes" "No" </w:instrText></w:r>
+    <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+    <w:fldSimple w:instr=" PAGE "><w:r><w:t>9</w:t></w:r></w:fldSimple>
+    <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    <w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>
+  </w:p>
+</w:hdr>"#;
+    let bytes = minimal_docx_with_parts(&[
+        ("word/_rels/document.xml.rels", doc_rels),
+        ("word/document.xml", doc_xml),
+        ("word/header1.xml", header_xml),
+    ]);
+    let doc = crate::Document::open(&bytes).expect("open header IF+PAGE doc");
+    let page_fields: Vec<_> = doc
+        .fields()
+        .into_iter()
+        .filter(|f| f.kind == crate::FieldKind::Page)
+        .collect();
+    assert_eq!(page_fields.len(), 2);
+    assert_eq!(page_fields[0].result, "9");
+    assert_eq!(page_fields[0].computed_result.as_deref(), Some("1"));
+    assert_eq!(page_fields[1].result, "1");
+    assert_eq!(
+        page_fields[1].computed_result, None,
+        "suppressed nested fldSimple PAGE inside computed IF must not add an extra PAGE cursor slot"
+    );
+}
+
+#[test]
+fn b4_spaceless_formula_field_matches_doc_fields_without_ref_targets() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:bookmarkStart w:id="0" w:name="B1"/>
+      <w:r><w:t>5</w:t></w:r>
+      <w:bookmarkEnd w:id="0"/>
+    </w:p>
+    <w:p>
+      <w:fldSimple w:instr="=B1+1"><w:r><w:t>0</w:t></w:r></w:fldSimple>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let bytes = minimal_docx_with_document_xml(doc_xml);
+    let doc = crate::Document::open(&bytes).expect("open spaceless formula doc");
+    assert_eq!(doc.text(), "5\n0");
+    assert_eq!(crate::extract_text(&bytes).unwrap(), "5\n0");
+    let fields = doc.fields();
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].computed_result, None);
+}
+
+#[test]
+fn b5_note_ref_pprchange_tabs_falls_back_to_legacy_anchor_text() {
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr>
+        <w:pPrChange w:id="1" w:author="A">
+          <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>
+        </w:pPrChange>
+      </w:pPr>
+      <w:r><w:t>Alpha</w:t></w:r>
+      <w:r><w:footnoteReference w:id="1"/></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let footnotes_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:id="1"><w:p><w:r><w:t>Footnote One</w:t></w:r></w:p></w:footnote>
+</w:footnotes>"#;
+    let bytes = minimal_docx_with_parts(&[
+        ("word/document.xml", doc_xml),
+        ("word/footnotes.xml", footnotes_xml),
+    ]);
+    let doc = crate::Document::open(&bytes).expect("open pPrChange tabs note doc");
+    let notes = doc.notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("\tAlpha")
+    );
+}
+
+#[test]
+fn nb2_leaf_rpr_fast_scanner_falls_back_on_non_ascii_tag_suffix() {
+    let doc_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
+  <w:body><w:p><w:r><w:rPr><w:b\u{00E9}/><w:i/></w:rPr><w:t>Hello</w:t></w:r></w:p></w:body>\
+</w:document>";
+    let bytes = minimal_docx_with_document_xml(doc_xml);
+    let doc = crate::Document::open(&bytes).expect("non-ASCII leaf suffix opens via quick-xml");
+    assert_eq!(doc.text(), "Hello");
+    let crate::Block::Paragraph(p) = &doc.model().blocks[0] else {
+        panic!("expected paragraph");
+    };
+    assert!(p.runs[0].props.italic);
+    assert!(!p.runs[0].props.bold);
+}

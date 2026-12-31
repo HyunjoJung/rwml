@@ -398,6 +398,9 @@ fn try_fast_non_main_page_context(xml: &str) -> Option<PageRefContext> {
                         });
                     }
                     b"fldSimple" => {
+                        if current_instr.is_some() {
+                            return None;
+                        }
                         let instr = attr_local(&e, b"instr");
                         match instr.as_deref().map(FieldKind::from_instruction) {
                             Some(FieldKind::Page) => {
@@ -408,8 +411,7 @@ fn try_fast_non_main_page_context(xml: &str) -> Option<PageRefContext> {
                                     order: 0,
                                 }));
                             }
-                            Some(FieldKind::PageRef) => return None,
-                            _ => {}
+                            _ => return None,
                         }
                     }
                     b"fldChar"
@@ -448,6 +450,9 @@ fn try_fast_non_main_page_context(xml: &str) -> Option<PageRefContext> {
                 }
                 match name {
                     b"fldSimple" => {
+                        if current_instr.is_some() {
+                            return None;
+                        }
                         let instr = attr_local(&e, b"instr");
                         match instr.as_deref().map(FieldKind::from_instruction) {
                             Some(FieldKind::Page) => {
@@ -458,8 +463,7 @@ fn try_fast_non_main_page_context(xml: &str) -> Option<PageRefContext> {
                                     order: 0,
                                 }));
                             }
-                            Some(FieldKind::PageRef) => return None,
-                            _ => {}
+                            _ => return None,
                         }
                     }
                     b"fldChar"
@@ -486,6 +490,9 @@ fn try_fast_non_main_page_context(xml: &str) -> Option<PageRefContext> {
             _ => {}
         }
     }
+    if current_instr.is_some() {
+        return None;
+    }
     Some(PageRefContext {
         page_field_positions,
         ..PageRefContext::default()
@@ -509,27 +516,30 @@ fn fast_non_main_fld_char(
         }
         Some("separate") => {
             *in_instr = false;
-            true
+            let Some(instr) = current_instr.as_deref() else {
+                return false;
+            };
+            matches!(FieldKind::from_instruction(instr), FieldKind::Page)
         }
         Some("end") => {
             *in_instr = false;
-            if let Some(instr) = current_instr.take() {
-                match FieldKind::from_instruction(&instr) {
-                    FieldKind::Page => {
-                        page_field_positions.push(Some(PageRefPosition {
-                            physical_page: 1,
-                            display_page: 1,
-                            display_format: PageRefDisplayFormat::default(),
-                            order: 0,
-                        }));
-                    }
-                    FieldKind::PageRef => return false,
-                    _ => {}
+            let Some(instr) = current_instr.take() else {
+                return false;
+            };
+            match FieldKind::from_instruction(&instr) {
+                FieldKind::Page => {
+                    page_field_positions.push(Some(PageRefPosition {
+                        physical_page: 1,
+                        display_page: 1,
+                        display_format: PageRefDisplayFormat::default(),
+                        order: 0,
+                    }));
+                    true
                 }
+                _ => false,
             }
-            true
         }
-        _ => true,
+        _ => false,
     }
 }
 

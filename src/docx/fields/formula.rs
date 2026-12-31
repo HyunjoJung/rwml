@@ -16,7 +16,7 @@ pub(super) fn computed_formula_result(instruction: &str) -> Option<String> {
     computed_formula_result_with_bookmarks(instruction, None)
 }
 
-pub(super) fn computed_formula_result_with_bookmarks(
+pub(crate) fn computed_formula_result_with_bookmarks(
     instruction: &str,
     field_bookmarks: Option<&HashMap<String, String>>,
 ) -> Option<String> {

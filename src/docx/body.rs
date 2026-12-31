@@ -1062,7 +1062,11 @@ pub(crate) fn scan_note_ref_positions_with_inline(
     let can_use_spans = preflight.well_formed
         && preflight.body_block_spans_valid
         && (!preflight.features.has_fields()
-            || (!fk.may_need_section && !fk.may_need_style_ref && !fk.may_need_legacy_form));
+            || (!fk.may_need_section
+                && !fk.may_need_style_ref
+                && !fk.may_need_legacy_form
+                && !fk.may_need_seq
+                && !fk.may_need_toc_inline_source));
     if !can_use_spans {
         return scan_all_note_ref_positions(xml, scan_footnotes, scan_endnotes, ctx);
     }
@@ -3588,7 +3592,10 @@ fn read_ppr_child(
     is_start: bool,
 ) {
     match local(e.name().as_ref()) {
-        b"pPrChange" if is_start => skip_subtree(r),
+        b"pPrChange" if is_start => {
+            pp.had_inline_marker_risk = true;
+            skip_subtree(r);
+        }
         b"AlternateContent" if is_start => {
             pp.had_inline_marker_risk = true;
             read_ppr_alternate_content(r, pp, num_id, ilvl, depth + 1);

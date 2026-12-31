@@ -664,6 +664,9 @@ fn try_fast_scan_leaf_rpr(bytes: &[u8], mut i: usize, open_qname: &[u8]) -> Opti
         if local_start >= i || !is_safe_leaf_rpr_child(&bytes[local_start..i]) {
             return None;
         }
+        if !matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            return None;
+        }
         // Scan attributes through the mandatory `/>` self-closing terminator.
         let mut quote: u8 = 0;
         let mut found_self_close = false;
@@ -1063,7 +1066,21 @@ pub(crate) fn preflight_wml(
                             }
                         }
                     }
-                    b"tab" | b"cr" | b"noBreakHyphen" | b"softHyphen"
+                    b"tab"
+                        if collect_sect_pr
+                            && page_ref_spans_valid
+                            && need_next_visible_block_for_page_ref
+                            && bm_skip_depth.is_none() =>
+                    {
+                        if let Some(block) = active_body_block.as_mut() {
+                            if alt_content_depth == 0 && hf_rev_skip_depth.is_none() {
+                                block.has_confirmed_visible_content = true;
+                            } else {
+                                block.has_maybe_visible_content = true;
+                            }
+                        }
+                    }
+                    b"cr" | b"noBreakHyphen" | b"softHyphen"
                         if collect_sect_pr
                             && page_ref_spans_valid
                             && need_next_visible_block_for_page_ref
@@ -1071,7 +1088,7 @@ pub(crate) fn preflight_wml(
                             && ppr_depth == 0 =>
                     {
                         if let Some(block) = active_body_block.as_mut() {
-                            if alt_content_depth == 0 {
+                            if alt_content_depth == 0 && hf_rev_skip_depth.is_none() {
                                 block.has_confirmed_visible_content = true;
                             } else {
                                 block.has_maybe_visible_content = true;
@@ -1500,8 +1517,21 @@ pub(crate) fn preflight_wml(
                             }
                         }
                     }
-                    b"tab" | b"cr" | b"noBreakHyphen" | b"softHyphen" | b"drawing" | b"pict"
-                    | b"object"
+                    b"tab"
+                        if collect_sect_pr
+                            && page_ref_spans_valid
+                            && need_next_visible_block_for_page_ref
+                            && bm_skip_depth.is_none() =>
+                    {
+                        if let Some(block) = active_body_block.as_mut() {
+                            if alt_content_depth == 0 && hf_rev_skip_depth.is_none() {
+                                block.has_confirmed_visible_content = true;
+                            } else {
+                                block.has_maybe_visible_content = true;
+                            }
+                        }
+                    }
+                    b"cr" | b"noBreakHyphen" | b"softHyphen" | b"drawing" | b"pict" | b"object"
                         if collect_sect_pr
                             && page_ref_spans_valid
                             && need_next_visible_block_for_page_ref
@@ -1509,7 +1539,7 @@ pub(crate) fn preflight_wml(
                             && ppr_depth == 0 =>
                     {
                         if let Some(block) = active_body_block.as_mut() {
-                            if alt_content_depth == 0 {
+                            if alt_content_depth == 0 && hf_rev_skip_depth.is_none() {
                                 block.has_confirmed_visible_content = true;
                             } else {
                                 block.has_maybe_visible_content = true;

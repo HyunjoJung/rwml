@@ -68,7 +68,7 @@ pub(crate) use self::document_info::{
 };
 #[cfg(test)]
 use self::formula::computed_formula_result;
-use self::formula::computed_formula_result_with_bookmarks;
+pub(crate) use self::formula::computed_formula_result_with_bookmarks;
 pub(crate) use self::formula::{
     supports_context_free_formula_field_syntax, supports_formula_field_syntax,
 };

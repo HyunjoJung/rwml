@@ -257,7 +257,8 @@ pub(crate) fn parse_anchors_with_preflight(
                 && !fk.may_need_section
                 && !fk.may_need_style_ref
                 && !fk.may_need_legacy_form
-                && !fk.may_need_seq));
+                && !fk.may_need_seq
+                && !fk.may_need_toc_inline_source));
     let mut anchors: HashMap<String, TextAnchor> = HashMap::new();
     let mut active: Vec<(String, bool)> = Vec::new();
     let mut complex_field = CommentComplexField::default();

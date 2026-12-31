@@ -1938,10 +1938,9 @@ pub(super) fn computed_simple_field_result_inner(
         FieldKind::Unknown(token) => {
             if token.starts_with('=') {
                 let field_bookmarks = ctx.field_bookmarks.borrow();
-                return crate::docx::fields::computed_formula_result_with_bookmark_context(
+                return crate::docx::fields::computed_formula_result_with_bookmarks(
                     instruction,
-                    ctx.ref_targets,
-                    &field_bookmarks,
+                    Some(&field_bookmarks),
                 );
             }
             let (position, note_ref_position) =
