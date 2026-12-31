@@ -1,0 +1,288 @@
+# Benchmarks
+
+[Back to README](../README.md) · [Validation](validation.md) · [Preservation](preservation.md) · [Compatibility](compatibility.md)
+
+This document reports reproducible, head-to-head benchmarks comparing **`rwml`**
+against widely used Rust Word crates on a pinned 416-document public Word corpus
+from Apache POI and Pandoc. All numbers below come directly from single-binary
+LTO measurements on the same machine and corpus — no synthetic micro-benchmarks,
+no extrapolated figures, and no private documents.
+
+## Summary
+
+- **Reliability (416 public Word files):** `rwml` opens **389 / 416 (93.5%)**
+  files overall — **232 / 248 (93.5%)** `.docx` (tied with `office_oxide`),
+  **149 / 160 (93.1%)** legacy `.doc` (including 14 / 14 Word 6.0/95 files), and
+  100% of `.docm` (4/4) and `.dotx` (4/4) — with **0 read panics** and
+  **0 save panics**.
+- **Lossless preservation editing (239 valid OOXML ZIPs):** `rwml` is the only
+  tested crate that preserves **100% of untouched ZIP part payloads
+  byte-for-byte** on no-op `open → save` (**238 / 238** saved; 0% for
+  `office_oxide`, `docx-rs`, and `docx-rust`; `docx-rs` panics on 63 valid ZIPs
+  during `pack`).
+- **Speed (full model and streaming extraction):**
+  - `rwml::extract_text` (streaming fast path with 100% byte-identical output to
+    `Document::open` on all 366 documents with indexable text) is the fastest
+    path across all five arms: **0.39 ms** median on common OOXML (`N = 209`,
+    **1.94×–3.48×** faster by geometric mean than `docx-rust`, `docx-rs`, and
+    `office_oxide`) and **6.42 ms** median on large OOXML files
+    (`office_oxide ≥ 5 ms`, `N = 14`, **1.76×** faster than `office_oxide` and
+    **3.62×** faster than `docx-rs`).
+  - `rwml::Document::open` (full editable model with package preservation) runs
+    in **0.61 ms** median across all 388 common Word files (**2.31×** faster
+    than `office_oxide` overall, **3.38×** on `.doc`, **1.83×** on `.docx`), and
+    on large files (`office_oxide ≥ 5 ms`) achieves **1.03×** on `.docx`
+    (`N = 14`), **4.79×** on `.doc` (`N = 9`), and **1.20×** across common large
+    OOXML (`N = 14`, 5-way).
+
+## Environment and methodology
+
+### Hardware, toolchain, and build profile
+
+| Parameter | Value |
+|---|---|
+| CPU | Intel Core i7-6700 @ 3.40 GHz (4 cores / 8 logical processors) |
+| OS | Windows 10 Pro (10.0.19045, x86_64) |
+| Rust toolchain | `rustc 1.95.0 (59807616e 2026-04-14)` |
+| Cargo release profile | `opt-level = 3`, `lto = true` (fat LTO), `codegen-units = 1`, single-threaded |
+| Harness isolation | Single standalone external benchmark binary linking all compared crates; run sequentially with no concurrent load |
+
+### Crates and APIs compared
+
+| Arm | Crate & revision | Features | Measured operation (file I/O + parse + text extraction) |
+|---|---|---|---|
+| `rwml (Document::open)` | `rwml` `main` (`1c74178d`) | default (`docx`) | `fs::read(path)` + `Document::open(&bytes)` + `doc.text()` |
+| `rwml (extract_text)` | `rwml` `main` (`1c74178d`) | default (`docx`) | `fs::read(path)` + `rwml::extract_text(&bytes)` |
+| `office_oxide` | `office_oxide` `0.1.17` | default (`[]`, single-threaded) | `office_oxide::Document::open(path)` + `doc.plain_text()` |
+| `docx-rs` | `docx-rs` `0.4.22` | default (`image`) | `fs::read(path)` + `docx_rs::read_docx(&bytes)` + full model text walk |
+| `docx-rust` | `docx-rust` `0.1.11` | default | `fs::read(path)` + `DocxFile::from_reader()` + `parse()` + full model text walk |
+
+> **Notes on compared APIs:**
+> - Neither `docx-rs` nor `docx-rust` provides a single built-in full-document
+>   `text()` method covering tables, headers, footers, footnotes, and SDTs
+>   (`docx-rust`'s `Body::text()` skips tables). The harness walks their parsed
+>   structures (body paragraphs, tables, SDTs, hyperlinks, headers, footers, and
+>   notes) to measure full text extraction fairly.
+> - `docx-rs` enables its `image` feature by default, which decodes embedded
+>   raster images into preview buffers during `read_docx`. Both `docx-rs` and
+>   `docx-rust` are benchmarked with their out-of-the-box default features.
+> - Every read and save invocation is wrapped in `std::panic::catch_unwind` to
+>   record panics without aborting the run.
+
+### Pinned public Word corpus (416 files, 34.39 MB)
+
+All 416 files are collected directly from pinned upstream commits (top-level
+files per directory, 12 MiB cap):
+
+| Upstream repository | Pinned commit | Directory | `.doc` | `.docx` | `.docm` | `.dotx` | Total |
+|---|---|---|---:|---:|---:|---:|---:|
+| `apache/poi` | `03550aa1` | `test-data/document` | 160 | 131 | 4 | 4 | 299 |
+| `apache/poi` | `03550aa1` | `test-data/integration` | — | 21 | — | — | 21 |
+| `jgm/pandoc` | `8df700c4` | `test/docx` | — | 96 | — | — | 96 |
+| **Total** | | **34,394,084 bytes (34.39 MB)** | **160** | **248** | **4** | **4** | **416** |
+
+### Timing protocol and Windows thread-spawn fairness note
+
+- **Interleaved protocol:** 1 full warmup pass over all target files
+  (discarded), followed by **7 interleaved repeats** per file with cyclic
+  arm-order rotation (`(repeat + file_index) % arms`). Per-file time is the
+  median of the 7 repeats (`median_ms`). Two independent suites are measured
+  twice each (`run 1` reported as primary, `run 2` as reproducibility
+  cross-check):
+  1. **5-way OOXML suite** (`.docx`, `.docm`, `.dotx` — 256 files): all 5 arms.
+  2. **3-way Word suite** (`.doc`, `.docx`, `.docm`, `.dotx` — 416 files):
+     `rwml (Document::open)`, `rwml (extract_text)`, and `office_oxide`.
+- **Platform fairness caveat (`office_oxide` thread spawn):** On non-WASM
+  targets, `office_oxide::Document::open()` spawns and joins a 16 MiB OS stack
+  thread per top-level call (`with_parse_stack`). On Windows, `CreateThread`
+  adds roughly **0.5–0.9 ms** of fixed per-call overhead regardless of file
+  size (versus ~0.05–0.1 ms for Linux `clone`). On sub-millisecond files this
+  overhead penalizes `office_oxide` on Windows. To keep the comparison fair and
+  transparent, **Section 4 separates out the large-file subset
+  (`office_oxide ≥ 5 ms`)** — where fixed thread-spawn overhead is negligible —
+  alongside individual large-file timings.
+
+---
+
+## 1. Format and capability comparison
+
+| Capability | `rwml` (`1c74178d`) | `office_oxide` `0.1.17` | `docx-rs` `0.4.22` | `docx-rust` `0.1.11` |
+|---|:---:|:---:|:---:|:---:|
+| `.docx` / `.docm` / `.dotx` read & write | Yes | Yes | Yes (read + rebuild) | Yes (read + rebuild) |
+| Legacy `.doc` (Word 97–2003) | Yes | Yes | No | No |
+| Legacy `.doc` (Word 6.0 / Word 95) | Yes | Yes | No | No |
+| Rich Text Format (`.rtf`) | Yes | No | No | No |
+| Lossless preservation editing (100% untouched ZIP part bytes) | **Yes** | No | No | No |
+| Built-in native PDF preview renderer | **Yes** (`render` / `bundled-fonts`) | No | No | No |
+| WebAssembly (browser / Node) | Yes (`rwml::wasm`, `rwml-wasm`, live viewer) | Yes (`wasm` feature) | Yes (`wasm` feature, `docx-wasm`) | No built-in bindings |
+| `unsafe` code policy | `#![forbid(unsafe_code)]` | Uses `unsafe` (`ffi.rs`, optional `mmap`) | 0 `unsafe` in `src/` (not forbidden) | 0 `unsafe` in `src/` (not forbidden) |
+
+---
+
+## 2. Open rate, non-empty text, and panics (416 files)
+
+| Extension | Files | `rwml` (`Document::open`) open / non-empty / panics | `rwml` (`extract_text`) ok / panics | `office_oxide` open / non-empty / panics | `docx-rs` open / non-empty / panics | `docx-rust` open / non-empty / panics |
+|---|---:|---|---|---|---|---|
+| `.docx` | 248 | **232 (93.5%)** / 220[^ann] / **0** | 218[^notext] / **0** | **232 (93.5%)** / 222 / **0** | 225 (90.7%) / 210 / **1**[^rs-panic] | 222 (89.5%) / 204 / **0** |
+| `.doc` | 160 | **149 (93.1%)** / 142[^ws] / **0** | 140[^notext] / **0** | **154 (96.2%)** / 154[^ws] / **0** | — | — |
+| `.docm` | 4 | **4 (100%)** / 4 / **0** | 4 / **0** | **4 (100%)** / 4 / **0** | 3 (75.0%) / 3 / **0** | 3 (75.0%) / 3 / **0** |
+| `.dotx` | 4 | **4 (100%)** / 4 / **0** | 4 / **0** | **4 (100%)** / 4 / **0** | **4 (100%)** / 4 / **0** | **4 (100%)** / 4 / **0** |
+| **OOXML subtotal** | **256** | **240 (93.8%)** / 228[^ann] / **0** | 226[^notext] / **0** | **240 (93.8%)** / 230 / **0** | 232 (90.6%) / 217 / **1** | 229 (89.5%) / 211 / **0** |
+| **All Word total** | **416** | **389 (93.5%)** / 370[^ann] / **0** | 366[^notext] / **0** | **394 (94.7%)** / 384[^ws] / **0** | — | — |
+
+[^ann]: **Comments separation (`comment.docx`):** By design, `rwml` separates review comments from body text via `Document::annotation_text()` so body round-trips do not mix annotations into body paragraphs. On `comment.docx`, `doc.text()` returns 0 chars while `doc.annotation_text()` extracts 46 chars (`office_oxide` merges comments into `plain_text()`). Including `annotation_text()` brings `rwml` non-empty counts to **221 / 248 (89.1%)** for `.docx` and **371 / 416 (89.2%)** overall.
+[^notext]: **`extract_text` parity and `Error::NoText`:** `rwml::extract_text(&bytes)` intentionally returns `Err(Error::NoText)` when a valid document has no non-whitespace indexable text (`trim().is_empty()`), which covers 23 opened corpus files (empty, image-only, whitespace-only, or comment-only documents). Across all **366** documents with indexable text, `rwml::extract_text(&bytes)` produces **100% byte-identical text** (`0` hash mismatches) to `Document::open(&bytes)?.text()`.
+[^ws]: **Whitespace-only `.doc` output:** Counting non-whitespace text (`trim().chars().count() > 0`), `.doc` non-empty extraction is **140 / 160 (87.5%)** for `rwml` versus **145 / 160 (90.6%)** for `office_oxide` (9 empty/image-only `.doc` fixtures return whitespace-only text in `office_oxide`).
+[^rs-panic]: **`docx-rs` read panic:** Panics on `clusterfuzz-testcase-minimized-POIXWPFFuzzer-6733884933668864.docx` inside `read_zip.rs:20` (`called Result::unwrap() on an Err value: InvalidData("Invalid checksum")`).
+
+### `rwml` rejections breakdown (27 / 416 files)
+
+All 27 rejections in `rwml` are typed `Err(...)` returns with 0 panics:
+
+- **`.docx` (16 / 248 rejected):** 13 corrupt/truncated ZIP archives, 2
+  CFB-encrypted OOXML files (`bug53475-password-*.docx`), and **1 intentional
+  security limit rejection** (`deep-table-cell.docx`, rejected by the bounded
+  `MAX_WML_XML_DEPTH = 512` nesting cap; `office_oxide` opens it). Conversely,
+  `rwml` opens `stress025.docx` where `office_oxide` fails, leaving `.docx`
+  open counts tied at **232 / 248 (93.5%)**.
+- **`.doc` (11 / 160 rejected):** 7 corrupt CFB directory/header ClusterFuzz
+  inputs, 3 encrypted `.doc` files (`Error::Encrypted`), and 1 non-OLE Word 2.0
+  file (`word2.doc`). All 14 Word 6.0 / Word 95 `.doc` fixtures open cleanly.
+
+---
+
+## 3. Preservation editing (no-op `open → save` ZIP part byte identity)
+
+Across the 256 OOXML Word files (`.docx` 248, `.docm` 4, `.dotx` 4), **239**
+are valid readable ZIP packages (`orig_zip_ok`; the other 17 are corrupt ZIPs,
+truncated archives, or encrypted CFB containers). Each crate opens every file
+and immediately saves it without edits; the harness then extracts every
+non-directory ZIP entry from the original and saved archives and requires
+**100% byte-for-byte payload equality across every part** (0 missing, 0 extra,
+0 modified parts).
+
+| Crate | Save API tested | Valid ZIPs saved | **100% part-payload byte match** | Panics (all 256 / valid 239) | Files with missing / extra / modified parts |
+|---|---|---:|---:|---:|---|
+| **`rwml`** | `Document::open` → `doc.save()` | 238 / 239[^deep] | **238 / 238 (100%)** | **0 / 0** | **0 / 0 / 0** |
+| `office_oxide` `0.1.17` | `EditableDocument::open` → `write_to()` | 239 / 239 | 0 / 239 (0%) | 0 / 0 | 13 / 0 / 239[^oo-pres] |
+| `docx-rs` `0.4.22` | `read_docx` → `docx.build().pack()` | 169 / 239 | 0 / 169 (0%) | **64 / 63**[^rs-save-panic] | 121 / 169 / 169 |
+| `docx-rust` `0.1.11` | `DocxFile::from_reader` → `parse` → `write()` | 228 / 239 | 0 / 228 (0%) | 0 / 0 | 80 / 14 / 228 |
+
+[^deep]: `deep-table-cell.docx` is intentionally refused at open time by the 512 XML nesting limit; every valid package `rwml` opens round-trips with 100% byte-identical part payloads.
+[^oo-pres]: `office_oxide`'s `EditablePackage` retains untouched body/media parts but always reserializes `[Content_Types].xml`, `_rels/.rels`, and part `.rels` files on save, and drops empty part-level `.rels` files (13 files).
+[^rs-save-panic]: `docx-rs` `pack()` panics on 63 valid ZIPs (64 across all 256 files): `unreachable!()` (38× in `run.rs`), `unimplemented!("Support shape writer.")` (12×), `unimplemented!()` (8× in `drawing.rs`), `unimplemented!("TODO: Support textBox writer")` (5×), plus 1 read panic on corrupt ZIP.
+
+---
+
+## 4. Speed benchmarks
+
+All times are in **milliseconds (ms)**, measuring **file I/O + parsing + text
+extraction** as the per-file median of 7 interleaved repeats after 1 warmup pass
+(primary `run 1`; `run 2` cross-check ratios noted in parentheses).
+
+### 4.1 Five-way OOXML comparison (common intersection, `N = 209`)
+
+Files opened with indexable text by all five arms (`202 .docx + 3 .docm + 4 .dotx = 209`):
+
+| Arm | Median (p50) | Mean | p95 | Geomean | Geomean vs `rwml (Document::open)` | Geomean vs `rwml (extract_text)` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`rwml (extract_text)`** | **0.39 ms** | **1.55 ms** | **5.54 ms** | **0.56 ms** | **0.48× (2.07× faster)** *(r2: 2.10×)* | **1.00×** |
+| **`rwml (Document::open)`** | **0.99 ms** | **2.79 ms** | **6.56 ms** | **1.15 ms** | **1.00×** | 2.07× |
+| `docx-rust` `0.1.11` | 0.91 ms | 3.70 ms | 6.76 ms | 1.08 ms | 0.94× *(r2: 0.92×)* | 1.94× *(r2: 1.93×)* |
+| `docx-rs` `0.4.22` | 1.42 ms | 6.89 ms | 14.22 ms | 1.66 ms | 1.44× *(r2: 1.42×)* | 2.98× *(r2: 2.99×)* |
+| `office_oxide` `0.1.17` | 1.67 ms | 3.53 ms | 6.86 ms | 1.94 ms | 1.68× *(r2: 1.79×)* | 3.48× *(r2: 3.76×)* |
+
+> **Per-extension breakdown (`N = 209`) and pairwise intersections:**
+> - `.docx` (`N = 202`): `rwml extract_text` **0.39 ms** p50 / **1.54 ms** mean (`0.55 ms` gm) · `rwml Document::open` **0.98 ms** p50 / **2.81 ms** mean (`1.14 ms` gm) · `docx-rust` 0.90 ms p50 / 3.76 ms mean (`1.07 ms` gm) · `docx-rs` 1.42 ms p50 / 6.97 ms mean (`1.64 ms` gm) · `office_oxide` 1.67 ms p50 / 3.54 ms mean (`1.92 ms` gm).
+> - `.docm` (`N = 3`): `rwml extract_text` **0.30 ms** p50 (`0.91 ms` gm) · `rwml Document::open` **0.77 ms** p50 (`1.55 ms` gm) · `docx-rust` 0.96 ms p50 (`1.72 ms` gm) · `docx-rs` 1.15 ms p50 (`2.80 ms` gm) · `office_oxide` 1.51 ms p50 (`2.74 ms` gm).
+> - `.dotx` (`N = 4`): `rwml extract_text` **0.78 ms** p50 (`0.68 ms` gm) · `docx-rust` 1.73 ms p50 (`1.45 ms` gm) · `rwml Document::open` **2.23 ms** p50 (`1.75 ms` gm) · `office_oxide` 2.80 ms p50 (`2.46 ms` gm) · `docx-rs` 3.08 ms p50 (`2.38 ms` gm).
+> - **4-way intersection including empty files (`N = 222`, excluding `extract_text`):** `rwml Document::open` **1.00 ms** p50 / **2.72 ms** mean / `1.16 ms` gm vs `docx-rust` 0.94 ms p50 / 3.58 ms mean / `1.09 ms` gm vs `docx-rs` 1.44 ms p50 / 7.86 ms mean / `1.75 ms` gm vs `office_oxide` 1.68 ms p50 / 3.46 ms mean / `1.95 ms` gm.
+> - **Why `docx-rust` edges `Document::open` on small-file median:** `docx-rust` parses a thinner XML subset (no style-chain resolution, no field evaluation, no package preservation) and fails on 11 more OOXML files (including 3 of the 17 large OOXML files). On mean latency (`2.79 vs 3.70 ms`), large files (Section 4.3), and via `rwml::extract_text` (`0.39 vs 0.91 ms`, **1.94×** geomean), `rwml` is faster.
+
+### 4.2 Full Word comparison: `rwml` vs `office_oxide` (416-file corpus)
+
+Measured in the dedicated 3-way interleaved Word suite (`.doc`, `.docx`,
+`.docm`, `.dotx`).
+
+#### Pairwise `rwml (Document::open)` vs `office_oxide` (all common opened files, `N = 388`)
+
+| Extension | Common `N` | `rwml (Document::open)` p50 / mean / p95 (ms) | `office_oxide` p50 / mean / p95 (ms) | `rwml` wins | Geomean speedup (`oo / rwml`) |
+|---|---:|---|---|---:|---:|
+| `.doc` | 149 | **0.28** / **0.62** / **1.92** | 0.89 / 2.77 / 6.19 | **148 / 149** | **3.38×** *(r2: 3.40×)* |
+| `.docx` | 231 | **0.81** / **2.54** / 5.94 | 1.55 / 3.29 / **5.92** | **214 / 231** | **1.83×** *(r2: 1.85×)* |
+| `.docm` | 4 | **0.63** / **1.57** / **4.13** | 1.42 / 2.14 / 4.19 | **3 / 4** | **2.08×** *(r2: 2.17×)* |
+| `.dotx` | 4 | **2.33** / **2.08** / 3.09 | 2.60 / 2.34 / **2.88** | 2 / 4 | **1.31×** *(r2: 1.54×)* |
+| **All Word** | **388** | **0.61** / **1.79** / **3.68** | 1.39 / 3.07 / 5.96 | **367 / 388** | **2.31×** *(r2: 2.34×)* |
+
+#### Three-way `rwml (Document::open)` vs `rwml (extract_text)` vs `office_oxide` (common indexable-text files, `N = 366`)
+
+| Extension | Common `N` | `rwml (extract_text)` p50 / mean / p95 (ms) | `rwml (Document::open)` p50 / mean / p95 (ms) | `office_oxide` p50 / mean / p95 (ms) | `extract_text` vs `Document::open` (gm) | `extract_text` vs `office_oxide` (gm) |
+|---|---:|---|---|---|---|---|
+| `.doc` | 140 | **0.26** / **0.60** / **1.91** | 0.28 / 0.64 / 1.94 | 0.90 / 2.90 / 6.35 | 1.06× | **3.58×** *(138/140)* |
+| `.docx` | 218 | **0.32** / **1.57** / **4.02** | 0.80 / 2.62 / 6.39 | 1.52 / 3.37 / 5.98 | **2.04×** | **3.72×** *(206/218)* |
+| `.docm` | 4 | **0.27** / 1.58 / 4.80 | 0.63 / **1.57** / **4.13** | 1.42 / 2.14 / 4.19 | 1.60× | **3.32×** *(3/4)* |
+| `.dotx` | 4 | **0.75** / **0.78** / **1.33** | 2.33 / 2.08 / 3.09 | 2.60 / 2.34 / 2.88 | **2.70×** | **3.55×** *(4/4)* |
+| **All Word** | **366** | **0.29** / **1.19** / **3.50** | 0.61 / 1.85 / 4.31 | 1.39 / 3.17 / 6.24 | **1.58×** | **3.66×** *(351/366)* |
+
+### 4.3 Large-file subset (`office_oxide ≥ 5 ms`, thread-spawn overhead negligible)
+
+Filtering to files where `office_oxide` takes at least **5 ms** removes the
+Windows `CreateThread` (~0.5–0.9 ms) effect and isolates pure parsing/extraction
+throughput.
+
+#### Five-way large OOXML (`office_oxide ≥ 5 ms`, all-5 common `N = 14`, 5-way suite)
+
+| Arm | Median (p50) | Mean | p95 | Geomean | Geomean vs `office_oxide` (`oo / arm`) |
+|---|---:|---:|---:|---:|---:|
+| **`rwml (extract_text)`** | **6.42 ms** | **13.70 ms** | **47.95 ms** | **7.35 ms** | **1.76× faster** *(r2: 1.66×)* |
+| **`rwml (Document::open)`** | **7.89 ms** | **25.11 ms** | **93.85 ms** | **10.80 ms** | **1.20× faster** *(r2: 1.14×)* |
+| `office_oxide` `0.1.17` | 8.58 ms | 27.60 ms | 100.47 ms | 12.95 ms | 1.00× |
+| `docx-rust` `0.1.11` | 9.61 ms | 40.10 ms | 161.66 ms | 13.01 ms | 1.00× *(r2: 0.95×; fails 3/17 large files[^rust-fail])* |
+| `docx-rs` `0.4.22` | 18.31 ms | 76.61 ms | 306.78 ms | 26.58 ms | 0.49× *(2.05× slower)* |
+
+[^rust-fail]: Of the 17 OOXML files with `office_oxide ≥ 5 ms` in the 5-way suite, `rwml`, `office_oxide`, and `docx-rs` open all 17 (`rwml extract_text` **6.69 ms** p50 / **16.21 ms** mean / **1.67×** gm vs `office_oxide`; `rwml Document::open` **9.17 ms** p50 / **26.71 ms** mean / **1.11×** gm; `office_oxide` 9.31 ms p50 / 27.06 ms mean; `docx-rs` 19.17 ms p50 / 74.12 ms mean / 0.47× gm). `docx-rust` fails on 3 of the 17 (`stress004.docx`, `stress010.docx`, `stress011.docx`) with an XML enum error on `lowKashida`.
+
+#### Three-way large Word (`office_oxide ≥ 5 ms`, 3-way Word suite)
+
+| Subset | `N` | `rwml (extract_text)` p50 / mean (ms) | `rwml (Document::open)` p50 / mean (ms) | `office_oxide` p50 / mean (ms) | `open` vs `oo` (gm / wins) | `extract_text` vs `oo` (gm / wins) |
+|---|---:|---|---|---|---|---|
+| Large `.doc` | 9 | **2.90** / **4.25** | **3.07** / **4.61** | 9.03 / 27.76 | **4.79×** (9/9) *(r2: 4.96×)* | **5.19×** (9/9) *(r2: 4.80×)* |
+| Large `.docx` | 14 | **5.34** / **15.66** | **9.57** / **26.13** | 11.06 / 28.00 | **1.03×** (6/14) *(r2: 1.07×, N=15)* | **1.65×** (10/14) *(r2: 1.78×, N=15)* |
+| **All large Word** | **23** | **3.79** / **11.20** | **7.52** / **17.71** | 9.03 / 27.91 | **1.88×** (15/23) *(r2: 1.90×, N=24)* | **2.59×** (19/23) *(r2: 2.59×, N=24)* |
+
+### 4.4 Representative large and tail-latency files
+
+Individual per-file medians (ms, 7 interleaved repeats; OOXML files from 5-way
+`run 1`, `.doc` file from 3-way Word `run 1`):
+
+| File | Size | `rwml (extract_text)` | `rwml (Document::open)` | `office_oxide` | `docx-rs` | `docx-rust` | Notes |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `poi-doc__bug65649.docx` | 463.7 KiB | **78.48 ms** | **212.53 ms** | 227.27 ms | 702.55 ms | 392.40 ms | Large dense text; `extract_text` **2.90×** faster than `office_oxide` |
+| `poi-int__stress004.docx` | 517.2 KiB | 64.92 ms | 59.14 ms | **35.59 ms** | 98.15 ms | FAIL | Complex fields/revisions; `extract_text` falls back to full open; `office_oxide` leads |
+| `poi-int__stress010.docx` | 257.4 KiB | **14.82 ms** | 34.88 ms | 29.98 ms | 73.23 ms | FAIL | Large structured document; `extract_text` **2.02×** faster than `office_oxide` |
+| `poi-int__stress008.docx` | 284.5 KiB | 23.64 ms | **20.66 ms** | 20.75 ms | 35.68 ms | 21.43 ms | Complex XML; falls back to full open (~tied with `office_oxide` in 5-way; `office_oxide` leads in 3-way: 14.98 vs 19.33 ms) |
+| `poi-doc__bug59058.docx` | 205.3 KiB | 31.51 ms | **29.95 ms** | 32.20 ms | 93.67 ms | 37.42 ms | Large table/revision doc (~tied in 5-way; `office_oxide` leads in 3-way: 24.03 vs 30.53 ms) |
+| `poi-doc__saut_page.docx` | 2,890.3 KiB | 1.88 ms | 3.37 ms | **1.85 ms** | 3.64 ms | 2.30 ms | Media-heavy (2.9 MiB embedded images); lazy ZIP decompression keeps `rwml` near `office_oxide` |
+| `poi-doc__delins.docx` | 17.3 KiB | 2.60 ms | 2.72 ms | 2.50 ms | 4.48 ms | **1.67 ms** | Tracked changes (`w:ins`/`w:del`); `docx-rust` extracts only 457 of 1,316 chars |
+| `poi-doc__Bug50955.doc` | 589.0 KiB | **8.49 ms** | **10.07 ms** | 123.15 ms | — | — | Word 6.0/95 legacy `.doc` (502K chars); `rwml` **12.2×–14.5×** faster |
+
+---
+
+## Reproducing these benchmarks
+
+1. **Collect the pinned 416-file corpus** (no modifications to `rwml`):
+   - Clone `https://github.com/apache/poi` at commit `03550aa15dccae910fde11a45585cf3112892c58` and copy direct child `.doc`, `.docx`, `.docm`, and `.dotx` files (≤ 12 MiB) from `test-data/document/` (299 files) and `test-data/integration/` (21 files).
+   - Clone `https://github.com/jgm/pandoc` at commit `8df700c457e0b0f9b6c9c6f475bdd58e5fb69d30` and copy direct child `.docx` files from `test/docx/` (96 files).
+2. **Create a standalone benchmark crate outside the repository** with:
+   - `rwml` at `1c74178d` (default `docx` feature),
+   - `office_oxide = "0.1.17"` (`default-features = false`),
+   - `docx-rs = "0.4.22"` (default features),
+   - `docx-rust = "0.1.11"` (default features),
+   - `[profile.release]`: `opt-level = 3`, `lto = true`, `codegen-units = 1`.
+3. **Run sequentially on an idle machine:**
+   - One full inspection pass with `std::panic::catch_unwind` to record open counts, character counts, trimmed character counts, and panics.
+   - One preservation pass running no-op `open → save` on all 256 OOXML files and comparing every non-directory ZIP entry payload byte-for-byte against the original valid ZIPs (239 files).
+   - One warmup pass followed by 7 interleaved repeats per file with cyclic arm rotation, taking per-file medians.
+
+For continuous in-repo performance smoke checks and pinned public-corpus parity
+gates, see [Validation and reproducibility](validation.md).
