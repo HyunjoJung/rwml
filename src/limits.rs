@@ -623,6 +623,11 @@ impl TextBudget {
         self.max_bytes
     }
 
+    #[cfg(feature = "docx")]
+    pub(crate) fn remaining_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.used_non_ws.get())
+    }
+
     pub(crate) fn charge_str(&self, text: &str) -> bool {
         if self.exceeded.get() {
             return false;

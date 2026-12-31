@@ -228,6 +228,8 @@ pub(crate) struct Ctx<'a> {
     pub rels: &'a HashMap<String, (String, bool)>,
     pub media: &'a HashMap<String, Image>,
     pub charts: &'a HashMap<String, Chart>,
+    pub alt_chunks: &'a HashMap<String, Vec<Block>>,
+    pub seen_altchunk_rids: std::cell::RefCell<HashSet<String>>,
     pub ref_targets: &'a HashMap<String, String>,
     pub ref_position_context: &'a super::fields::RefPositionContext,
     pub ref_number_context: &'a super::fields::RefNumberContext,
@@ -2549,6 +2551,17 @@ impl BlockBatch {
         self.column_break_offsets.push(Vec::new());
     }
 
+    fn push_altchunk_block(&mut self, block: Block) {
+        self.leading_keep_next.get_or_insert(false);
+        self.unkept_blank = false;
+        self.blocks.push(block);
+        self.pagination.push(None);
+        self.line_spacing.push(None);
+        self.nested_tables.push(None);
+        self.tab_stops.push(Vec::new());
+        self.column_break_offsets.push(Vec::new());
+    }
+
     fn extend(&mut self, mut other: Self) {
         if other.blocks.is_empty() {
             self.unkept_blank |= other.unkept_blank;
@@ -2602,8 +2615,15 @@ fn read_blocks_with_pagination(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> Bl
                     b"AlternateContent" => batch.extend(
                         read_alternate_content_blocks_with_pagination(r, ctx, depth + 1),
                     ),
+                    b"altChunk" => {
+                        push_altchunk_from_element(&e, ctx, &mut batch);
+                        skip_subtree(r);
+                    }
                     _ => skip_subtree(r),
                 }
+            }
+            Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"altChunk" => {
+                push_altchunk_from_element(&e, ctx, &mut batch);
             }
             Ok(Event::Empty(e)) if matches!(local(e.name().as_ref()), b"p" | b"tbl") => {
                 ctx.capture_empty_source_block();
@@ -2690,8 +2710,15 @@ fn read_content_control_blocks_with_pagination(
                         &mut batch,
                     );
                 }
+                b"altChunk" => {
+                    push_altchunk_from_element(&e, ctx, &mut batch);
+                    skip_subtree(r);
+                }
                 _ => skip_subtree(r),
             },
+            Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"altChunk" => {
+                push_altchunk_from_element(&e, ctx, &mut batch);
+            }
             Ok(Event::Empty(e)) if matches!(local(e.name().as_ref()), b"p" | b"tbl") => {
                 ctx.capture_empty_source_block();
                 if local(e.name().as_ref()) == b"p" {
@@ -2705,6 +2732,57 @@ fn read_content_control_blocks_with_pagination(
     }
     apply_content_control_to_blocks(&mut batch.blocks, control);
     batch
+}
+
+fn push_altchunk_from_element(e: &BytesStart<'_>, ctx: &Ctx<'_>, batch: &mut BlockBatch) {
+    let Some(rid) = attr_local_trimmed(e, b"id") else {
+        return;
+    };
+    let Some(chunk_blocks) = ctx.alt_chunks.get(&rid) else {
+        return;
+    };
+    let repeated = !ctx.seen_altchunk_rids.borrow_mut().insert(rid);
+    for block in chunk_blocks {
+        if repeated {
+            charge_block_text_for_ctx(block, ctx);
+        }
+        if ctx.text_budget_exceeded() {
+            break;
+        }
+        ctx.capture_block_hints(
+            PaginationHint::default(),
+            None,
+            &[],
+            BlockSectionColumnHints::default(),
+            &[],
+        );
+        batch.push_altchunk_block(block.clone());
+    }
+}
+
+fn charge_block_text_for_ctx(block: &Block, ctx: &Ctx<'_>) {
+    match block {
+        Block::Paragraph(p) => {
+            for run in &p.runs {
+                if !ctx.charge_text(&run.text) {
+                    return;
+                }
+            }
+        }
+        Block::Table(t) => {
+            for row in &t.rows {
+                for cell in &row.cells {
+                    for child in &cell.blocks {
+                        charge_block_text_for_ctx(child, ctx);
+                        if ctx.text_budget_exceeded() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        Block::Image(_) | Block::Chart(_) | Block::PageBreak | Block::SectionBreak(_) => {}
+    }
 }
 
 fn read_content_control_blocks_alternate_content(
@@ -8887,6 +8965,7 @@ mod tests {
         let numbering = Numbering::default();
         let rels = HashMap::new();
         let charts = HashMap::new();
+        let alt_chunks = HashMap::new();
         let ref_targets = HashMap::new();
         let ref_position_context = super::super::fields::RefPositionContext::default();
         let ref_number_context = super::super::fields::RefNumberContext::empty();
@@ -8908,6 +8987,8 @@ mod tests {
             rels: &rels,
             media: &media,
             charts: &charts,
+            alt_chunks: &alt_chunks,
+            seen_altchunk_rids: Default::default(),
             ref_targets: &ref_targets,
             ref_position_context: &ref_position_context,
             ref_number_context: &ref_number_context,
@@ -11304,6 +11385,7 @@ mod tests {
         let rels = HashMap::new();
         let media = HashMap::new();
         let charts = HashMap::new();
+        let alt_chunks = HashMap::new();
         let ref_targets = HashMap::new();
         let ref_position_context = super::super::fields::RefPositionContext::default();
         let ref_number_context = super::super::fields::RefNumberContext::empty();
@@ -11325,6 +11407,8 @@ mod tests {
             rels: &rels,
             media: &media,
             charts: &charts,
+            alt_chunks: &alt_chunks,
+            seen_altchunk_rids: Default::default(),
             ref_targets: &ref_targets,
             ref_position_context: &ref_position_context,
             ref_number_context: &ref_number_context,
@@ -11393,6 +11477,7 @@ mod tests {
         let rels = HashMap::new();
         let media = HashMap::new();
         let charts = HashMap::new();
+        let alt_chunks = HashMap::new();
         let ref_targets = HashMap::new();
         let ref_position_context = super::super::fields::RefPositionContext::default();
         let ref_number_context = super::super::fields::RefNumberContext::empty();
@@ -11414,6 +11499,8 @@ mod tests {
             rels: &rels,
             media: &media,
             charts: &charts,
+            alt_chunks: &alt_chunks,
+            seen_altchunk_rids: Default::default(),
             ref_targets: &ref_targets,
             ref_position_context: &ref_position_context,
             ref_number_context: &ref_number_context,
@@ -11495,6 +11582,7 @@ mod tests {
         let rels = HashMap::new();
         let media = HashMap::new();
         let charts = HashMap::new();
+        let alt_chunks = HashMap::new();
         let ref_targets = HashMap::new();
         let ref_position_context = super::super::fields::RefPositionContext::default();
         let ref_number_context = super::super::fields::RefNumberContext::empty();
@@ -11516,6 +11604,8 @@ mod tests {
             rels: &rels,
             media: &media,
             charts: &charts,
+            alt_chunks: &alt_chunks,
+            seen_altchunk_rids: Default::default(),
             ref_targets: &ref_targets,
             ref_position_context: &ref_position_context,
             ref_number_context: &ref_number_context,

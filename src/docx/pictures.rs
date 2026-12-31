@@ -10,10 +10,10 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 
 use super::{
-    chart, entry_index, is_authored_chart_part, mime_for, normalize_part, part_bytes_with_budget,
-    part_with_budget, Rels,
+    chart, entry_index_ci, is_authored_chart_part, mime_for, normalize_part_from,
+    part_bytes_with_budget, part_with_budget_ci, Rels,
 };
-use crate::limits::DecompressionBudget;
+use crate::limits::{DecompressionBudget, TextBudget};
 use crate::model::{for_each_large_mut, Block, Chart, Image, LargeContent};
 
 /// Budget for the picture bytes read from one document, each part counted once.
@@ -51,6 +51,9 @@ pub(super) struct PictureStore {
     checked: u64,
     /// Chart parts by path, `None` for one that is missing or not supported.
     charts_by_path: HashMap<String, Option<usize>>,
+    /// Extracted plain text for each chart part read so far (keyed by lowercased path),
+    /// avoiding a second ZIP decompression when collecting chart text.
+    chart_text_by_path: HashMap<String, String>,
     /// Charts by key, with the size of their data once it is needed.
     charts: Vec<(Chart, OnceCell<usize>)>,
 }
@@ -65,6 +68,7 @@ impl PictureStore {
             total: 0,
             checked: 0,
             charts_by_path: HashMap::new(),
+            chart_text_by_path: HashMap::new(),
             charts: Vec::new(),
         }
     }
@@ -75,6 +79,7 @@ impl PictureStore {
     pub(super) fn read(
         &mut self,
         zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
+        source_part: &str,
         rels: &Rels,
         budget: &mut DecompressionBudget,
     ) -> HashMap<String, Image> {
@@ -85,7 +90,7 @@ impl PictureStore {
                     && (mime_for(target).is_some()
                         || crate::metafile::format_for_part(target).is_some())
             })
-            .map(|(id, (target, _))| (normalize_part(target), id))
+            .map(|(id, (target, _))| (normalize_part_from(source_part, target), id))
             .collect();
         // Which pictures fit the budget must not depend on the map's order.
         targets.sort_unstable();
@@ -112,7 +117,7 @@ impl PictureStore {
         budget: &mut DecompressionBudget,
     ) -> Option<Image> {
         if self.skip_image_bytes {
-            entry_index(zip, path)?;
+            entry_index_ci(zip, path)?;
             let mime = mime_for(path).map(str::to_string).or_else(|| {
                 crate::metafile::format_for_part(path).map(|(kind, _)| match kind {
                     crate::metafile::MetafileKind::Emf => "image/x-emf".to_string(),
@@ -129,7 +134,7 @@ impl PictureStore {
         let (image, bytes) = if let Some(mime) = mime_for(path) {
             let bytes = if full {
                 let mut start = Vec::new();
-                let file = zip.by_index(entry_index(zip, path)?).ok()?;
+                let file = zip.by_index(entry_index_ci(zip, path)?).ok()?;
                 let cap = PICTURE_HEADER_LEN.min(budget.remaining().saturating_add(1));
                 let read_res = file.take(cap).read_to_end(&mut start);
                 if !budget.charge(start.len() as u64) {
@@ -150,7 +155,7 @@ impl PictureStore {
             (image, bytes)
         } else {
             if full && self.checked >= self.max_total_media {
-                return entry_index(zip, path).map(|_| self.keep(Image::default(), None));
+                return entry_index_ci(zip, path).map(|_| self.keep(Image::default(), None));
             }
             let bytes = part_bytes_with_budget(zip, path, budget)?;
             if full {
@@ -188,14 +193,16 @@ impl PictureStore {
     pub(super) fn read_charts(
         &mut self,
         zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
+        source_part: &str,
         rels: &Rels,
         budget: &mut DecompressionBudget,
         max_xml_general_refs: usize,
+        text_budget: &TextBudget,
     ) -> crate::error::Result<HashMap<String, Chart>> {
         let mut targets: Vec<(&String, String)> = rels
             .iter()
             .filter(|(_, (_, external))| !external)
-            .map(|(id, (target, _))| (id, normalize_part(target)))
+            .map(|(id, (target, _))| (id, normalize_part_from(source_part, target)))
             .filter(|(_, path)| is_authored_chart_part(path))
             .collect();
         targets.sort_unstable();
@@ -206,8 +213,14 @@ impl PictureStore {
             let key = match self.charts_by_path.get(&path) {
                 Some(key) => *key,
                 None => {
-                    let chart = part_with_budget(zip, &path, budget, max_xml_general_refs)?
-                        .and_then(|xml| chart::parse(&xml));
+                    let xml = part_with_budget_ci(zip, &path, budget, max_xml_general_refs)?;
+                    if let Some(xml_ref) = xml.as_deref() {
+                        let extracted = chart::extract_text(xml_ref, text_budget);
+                        text_budget.ensure_within_limit()?;
+                        self.chart_text_by_path
+                            .insert(path.to_ascii_lowercase(), extracted);
+                    }
+                    let chart = xml.as_deref().and_then(chart::parse);
                     let key = chart.map(|chart| {
                         self.charts.push((chart, OnceCell::new()));
                         self.charts.len() - 1
@@ -232,6 +245,70 @@ impl PictureStore {
         }
         Ok(charts)
     }
+
+    /// Collect extracted plain text for charts referenced by `story_xml`, reusing
+    /// already-parsed chart parts when possible and reading any non-standard chart
+    /// paths under caller budgets.
+    pub(super) fn read_story_chart_text(
+        &mut self,
+        zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
+        story: StoryChartSource<'_>,
+        budget: &mut DecompressionBudget,
+        max_xml_general_refs: usize,
+        text_budget: &TextBudget,
+    ) -> crate::error::Result<String> {
+        let StoryChartSource {
+            source_part,
+            story_xml,
+            rels,
+        } = story;
+        let rids = chart::scan_chart_rids(story_xml);
+        if rids.is_empty() {
+            return Ok(String::new());
+        }
+        let mut seen = HashSet::new();
+        let mut out = String::new();
+        for rid in rids {
+            if seen.len() >= MAX_CHARTS_PER_STORY {
+                break;
+            }
+            if !seen.insert(rid.clone()) {
+                continue;
+            }
+            let Some((target, false)) = rels.get(&rid) else {
+                continue;
+            };
+            let Some(path) = crate::opc::resolve_rel_target_checked(source_part, target) else {
+                continue;
+            };
+            let key = path.to_ascii_lowercase();
+            let text = if let Some(cached) = self.chart_text_by_path.get(&key) {
+                cached.clone()
+            } else {
+                budget.ensure_within_limit()?;
+                let extracted = part_with_budget_ci(zip, &path, budget, max_xml_general_refs)?
+                    .map(|xml| chart::extract_text(&xml, text_budget))
+                    .unwrap_or_default();
+                text_budget.ensure_within_limit()?;
+                self.chart_text_by_path.insert(key, extracted.clone());
+                extracted
+            };
+            if !text.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&text);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Story part metadata needed to resolve and extract text from referenced charts.
+pub(super) struct StoryChartSource<'a> {
+    pub(super) source_part: &'a str,
+    pub(super) story_xml: &'a str,
+    pub(super) rels: &'a Rels,
 }
 
 /// Copies pictures and chart data into parsed blocks.

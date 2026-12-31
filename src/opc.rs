@@ -46,6 +46,11 @@ const CT_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-type
 const REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const CT_RELS: &str = "application/vnd.openxmlformats-package.relationships+xml";
 const REL_IMAGE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+pub(crate) const REL_OFFICE_DOCUMENT: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+pub(crate) const REL_OFFICE_DOCUMENT_STRICT: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument";
+pub(crate) const DEFAULT_MAIN_DOCUMENT_PATH: &str = "word/document.xml";
 const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
 const CONTENT_TYPES: &str = "[Content_Types].xml";
 
@@ -797,6 +802,40 @@ impl Package {
         self.parts.keys().any(|p| p.eq_ignore_ascii_case(name))
     }
 
+    /// Return the canonical stored part name matching `name` (exact match first,
+    /// then ASCII case-insensitive match).
+    pub(crate) fn canonical_part_name(&self, name: &str) -> Option<String> {
+        if self.parts.contains_key(name) {
+            return Some(name.to_string());
+        }
+        self.parts
+            .keys()
+            .find(|p| p.eq_ignore_ascii_case(name))
+            .cloned()
+    }
+
+    /// Resolve the package's main WordprocessingML document part per ECMA-376 OPC:
+    /// inspect `_rels/.rels` for an internal `officeDocument` relationship
+    /// (Transitional or Strict OOXML), validate against path traversal, and fall
+    /// back to `word/document.xml` when absent.
+    pub(crate) fn main_document_path(&self) -> String {
+        for rel in self.rels_for("") {
+            if rel.external {
+                continue;
+            }
+            if rel.rel_type == REL_OFFICE_DOCUMENT || rel.rel_type == REL_OFFICE_DOCUMENT_STRICT {
+                if let Some(resolved) = resolve_rel_target_checked("", &rel.target) {
+                    if let Some(canonical) = self.canonical_part_name(&resolved) {
+                        return canonical;
+                    }
+                    return resolved;
+                }
+            }
+        }
+        self.canonical_part_name(DEFAULT_MAIN_DOCUMENT_PATH)
+            .unwrap_or_else(|| DEFAULT_MAIN_DOCUMENT_PATH.to_string())
+    }
+
     /// Remove one retained part and any matching content-type override.
     /// The part name remains in `touched` so edit diagnostics include a removed
     /// part, while write validation skips it because it is no longer emitted.
@@ -959,9 +998,14 @@ impl Package {
 
     /// Relationships declared for `content_part` (resolves its sibling `_rels`).
     pub(crate) fn rels_for(&self, content_part: &str) -> &[Rel] {
+        let path = rels_path_of(content_part);
+        if let Some(v) = self.rels.get(&path) {
+            return v.as_slice();
+        }
         self.rels
-            .get(&rels_path_of(content_part))
-            .map(|v| v.as_slice())
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&path))
+            .map(|(_, v)| v.as_slice())
             .unwrap_or(&[])
     }
 
@@ -1316,6 +1360,37 @@ pub(crate) fn resolve_rel_target(src_part: &str, target: &str) -> String {
         }
     }
     segs.join("/")
+}
+
+/// Resolve an internal relationship target against `src_part`'s directory like
+/// [`resolve_rel_target`], rejecting targets that escape the package root via
+/// `..` traversal, contain backslashes, or resolve to an empty path.
+pub(crate) fn resolve_rel_target_checked(src_part: &str, target: &str) -> Option<String> {
+    let path = rel_target_part_path(target).trim();
+    if path.is_empty() || path.contains('\\') {
+        return None;
+    }
+    let mut segs: Vec<&str> = if path.starts_with('/') {
+        Vec::new()
+    } else {
+        src_part
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.split('/').filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    };
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop()?;
+            }
+            s => segs.push(s),
+        }
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    Some(segs.join("/"))
 }
 
 /// Minimal XML attribute-value escape.

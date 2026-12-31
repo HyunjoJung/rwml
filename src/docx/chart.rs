@@ -1,10 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
-use super::xml_text::resolve_reference;
+use super::xml_text::{
+    resolve_reference, skip_alternate_content_branch, skip_subtree, AlternateContentBranchState,
+};
 use super::{attr_local_trimmed, local};
+use crate::limits::TextBudget;
 use crate::model::{Chart, ChartKind, ChartSeries, ChartShape};
 
 const MAX_CHART_DEPTH: usize = 64;
@@ -870,6 +873,214 @@ fn path_ends(path: &[Vec<u8>], suffix: &[&[u8]]) -> bool {
             .iter()
             .zip(suffix)
             .all(|(actual, expected)| actual.as_slice() == *expected)
+}
+
+/// Scan accepted-current `<c:chart r:id="..."/>` and `<cx:chart r:id="..."/>`
+/// relationship IDs in source order.
+pub(crate) fn scan_chart_rids(xml: &str) -> Vec<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut rids = Vec::new();
+    let mut alternate_content_stack = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e))
+                if skip_alternate_content_branch(
+                    &mut alternate_content_stack,
+                    local(e.name().as_ref()),
+                ) =>
+            {
+                skip_subtree(&mut reader);
+            }
+            Ok(Event::Empty(e))
+                if skip_alternate_content_branch(
+                    &mut alternate_content_stack,
+                    local(e.name().as_ref()),
+                ) => {}
+            Ok(Event::Start(e)) => match local(e.name().as_ref()) {
+                b"AlternateContent" => {
+                    alternate_content_stack.push(AlternateContentBranchState::default());
+                }
+                b"del" | b"moveFrom" => skip_subtree(&mut reader),
+                b"chart" => {
+                    if let Some(id) = attr_local_trimmed(&e, b"id") {
+                        rids.push(id);
+                    }
+                    skip_subtree(&mut reader);
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"chart" => {
+                if let Some(id) = attr_local_trimmed(&e, b"id") {
+                    rids.push(id);
+                }
+            }
+            Ok(Event::End(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
+                alternate_content_stack.pop();
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    rids
+}
+
+/// Extract human-readable text (titles, axis/legend/data labels, series names,
+/// category labels, and cached data values) from a DrawingML chart or ChartEx
+/// XML part under caller text budgets.
+///
+/// Formula references (`<c:f>`), number format codes (`<c:formatCode>`), and
+/// untaken `mc:AlternateContent` branches are excluded. Identical category
+/// sequences repeated across series in the same chart are deduplicated.
+pub(crate) fn extract_text(xml: &str, text_budget: &TextBudget) -> String {
+    let mut reader = Reader::from_str(xml);
+    let mut path: Vec<Vec<u8>> = Vec::new();
+    let mut alternate_content_stack: Vec<AlternateContentBranchState> = Vec::new();
+    let mut out = String::new();
+    let mut text_bytes = 0usize;
+    let mut current_a_para = String::new();
+    let mut in_a_para = false;
+    let mut current_value = String::new();
+    let mut capturing_value = false;
+    let mut in_cat = false;
+    let mut current_cat_values: Vec<String> = Vec::new();
+    let mut seen_cat_sequences: HashSet<Vec<String>> = HashSet::new();
+
+    let push_line = |out: &mut String, text_bytes: &mut usize, line: &str| -> bool {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let next = text_bytes.saturating_add(trimmed.len());
+        if next > MAX_CHART_TEXT_BYTES || !text_budget.charge_str(trimmed) {
+            return false;
+        }
+        *text_bytes = next;
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(trimmed);
+        true
+    };
+
+    loop {
+        if text_budget.is_exceeded() || text_bytes >= MAX_CHART_TEXT_BYTES {
+            break;
+        }
+        match reader.read_event() {
+            Ok(Event::Start(start)) => {
+                if path.len() >= MAX_CHART_DEPTH {
+                    skip_subtree(&mut reader);
+                    continue;
+                }
+                let name = local(start.name().as_ref()).to_vec();
+                if skip_alternate_content_branch(&mut alternate_content_stack, &name) {
+                    skip_subtree(&mut reader);
+                    continue;
+                }
+                if name == b"AlternateContent" {
+                    alternate_content_stack.push(AlternateContentBranchState::default());
+                }
+                if name == b"p" {
+                    in_a_para = true;
+                    current_a_para.clear();
+                } else if name == b"cat"
+                    || (name == b"strDim"
+                        && attr_local_trimmed(&start, b"type").as_deref() == Some("cat"))
+                {
+                    in_cat = true;
+                    current_cat_values.clear();
+                } else if name == b"v" && should_capture_chart_value(&path) {
+                    capturing_value = true;
+                    current_value.clear();
+                }
+                path.push(name);
+            }
+            Ok(Event::Empty(empty)) => {
+                let qname = empty.name();
+                let name = local(qname.as_ref());
+                let _ = skip_alternate_content_branch(&mut alternate_content_stack, name);
+            }
+            Ok(Event::Text(text)) => {
+                let Ok(value) = text.decode() else {
+                    continue;
+                };
+                if path.last().map(Vec::as_slice) == Some(b"t") && in_a_para {
+                    current_a_para.push_str(&value);
+                } else if capturing_value {
+                    current_value.push_str(&value);
+                }
+            }
+            Ok(Event::GeneralRef(reference)) => {
+                let Some(value) = resolve_reference(&reference) else {
+                    continue;
+                };
+                if path.last().map(Vec::as_slice) == Some(b"t") && in_a_para {
+                    current_a_para.push_str(&value);
+                } else if capturing_value {
+                    current_value.push_str(&value);
+                }
+            }
+            Ok(Event::End(end)) => {
+                let qname = end.name();
+                let name = local(qname.as_ref());
+                if name == b"AlternateContent" {
+                    alternate_content_stack.pop();
+                } else if name == b"p" && in_a_para {
+                    in_a_para = false;
+                    if !push_line(&mut out, &mut text_bytes, &current_a_para) {
+                        break;
+                    }
+                    current_a_para.clear();
+                } else if name == b"v" && capturing_value {
+                    capturing_value = false;
+                    let val = std::mem::take(&mut current_value);
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        if in_cat {
+                            current_cat_values.push(trimmed.to_string());
+                        } else if !push_line(&mut out, &mut text_bytes, trimmed) {
+                            break;
+                        }
+                    }
+                } else if (name == b"cat" || name == b"strDim") && in_cat {
+                    in_cat = false;
+                    let seq = std::mem::take(&mut current_cat_values);
+                    if !seq.is_empty() && seen_cat_sequences.insert(seq.clone()) {
+                        for item in seq {
+                            if !push_line(&mut out, &mut text_bytes, &item) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                path.pop();
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn should_capture_chart_value(path: &[Vec<u8>]) -> bool {
+    path.iter().any(|segment| {
+        matches!(
+            segment.as_slice(),
+            b"tx"
+                | b"txData"
+                | b"cat"
+                | b"val"
+                | b"xVal"
+                | b"yVal"
+                | b"bubbleSize"
+                | b"strCache"
+                | b"strLit"
+                | b"numCache"
+                | b"numLit"
+                | b"strDim"
+                | b"numDim"
+        )
+    })
 }
 
 fn non_empty(value: String) -> Option<String> {
