@@ -501,14 +501,19 @@ pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
 
 /// Open and decode a `.docx` from its raw bytes under caller-specified resource limits.
 pub(crate) fn open_with_limits(bytes: &[u8], limits: &DocumentLimits) -> Result<DocxState> {
-    open_with_limits_at_depth(bytes, limits, 0)
+    let mut decomp = DecompressionBudget::new(limits.max_part_bytes, limits.max_decompressed_bytes);
+    let text_budget = crate::limits::TextBudget::new(limits.max_text_bytes);
+    open_with_limits_inner(bytes, limits, 0, &mut decomp, &text_budget)
 }
 
-/// Internal `.docx` open supporting bounded recursive `<w:altChunk>` `.docx` nesting.
-pub(super) fn open_with_limits_at_depth(
+/// Internal `.docx` open supporting bounded recursive `<w:altChunk>` `.docx` nesting
+/// while sharing the parent's decompression and text budgets.
+pub(super) fn open_with_limits_inner(
     bytes: &[u8],
     limits: &DocumentLimits,
     altchunk_depth: u8,
+    decomp: &mut DecompressionBudget,
+    text_budget: &crate::limits::TextBudget,
 ) -> Result<DocxState> {
     // Bound the entry count BEFORE `ZipArchive::new` (which eagerly collects the whole
     // central directory) — same authoritative limit the package layer enforces, so a
@@ -525,19 +530,12 @@ pub(super) fn open_with_limits_at_depth(
     }
     crate::opc::validate_zip_compression(&mut zip)?;
 
-    let mut content_parts = ContentParts::new(
-        limits.max_part_bytes,
-        limits.max_decompressed_bytes,
-        limits.max_xml_general_refs,
-    );
+    let mut content_parts = ContentParts::new(decomp, limits.max_xml_general_refs);
 
     // Resolve the main document part per ECMA-376 OPC: prefer `_rels/.rels`
     // `officeDocument` (Transitional or Strict) and fall back to `word/document.xml`.
-    let main_document_path = resolve_main_document_path(
-        &mut zip,
-        &mut content_parts.decomp,
-        limits.max_xml_general_refs,
-    )?;
+    let main_document_path =
+        resolve_main_document_path(&mut zip, content_parts.decomp, limits.max_xml_general_refs)?;
 
     // Supplementary parts are best-effort when absent or malformed, while explicit
     // caller resource limits (`max_decompressed_bytes`, `max_xml_general_refs`)
@@ -546,7 +544,7 @@ pub(super) fn open_with_limits_at_depth(
     let main_rels_xml = part_with_budget_ci(
         &mut zip,
         &main_rels_path,
-        &mut content_parts.decomp,
+        content_parts.decomp,
         limits.max_xml_general_refs,
     )?;
     let rels = main_rels_xml.as_deref().map(parse_rels).unwrap_or_default();
@@ -596,10 +594,28 @@ pub(super) fn open_with_limits_at_depth(
         &["http://schemas.microsoft.com/office/2011/relationships/commentsExtended"],
         "word/commentsExtended.xml",
     );
+    let footnotes_path = resolve_related_part(
+        &main_document_path,
+        &typed_main_rels,
+        &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/footnotes",
+        ],
+        "word/footnotes.xml",
+    );
+    let endnotes_path = resolve_related_part(
+        &main_document_path,
+        &typed_main_rels,
+        &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/endnotes",
+        ],
+        "word/endnotes.xml",
+    );
     let styles = wml_part_with_budget(
         &mut zip,
         &styles_path,
-        &mut content_parts.decomp,
+        content_parts.decomp,
         limits.max_xml_general_refs,
     )?
     .map(|s| styles::parse(&s))
@@ -607,37 +623,35 @@ pub(super) fn open_with_limits_at_depth(
     let numbering = wml_part_with_budget(
         &mut zip,
         &numbering_path,
-        &mut content_parts.decomp,
+        content_parts.decomp,
         limits.max_xml_general_refs,
     )?
     .map(|s| numbering::parse(&s))
     .unwrap_or_default();
-    let text_budget = crate::limits::TextBudget::new(limits.max_text_bytes);
     let mut store =
         pictures::PictureStore::new(limits.max_total_media_bytes, limits.skip_image_bytes);
-    let media = store.read(
-        &mut zip,
-        &main_document_path,
-        &rels,
-        &mut content_parts.decomp,
-    );
+    let media = store.read(&mut zip, &main_document_path, &rels, content_parts.decomp);
     content_parts.decomp.ensure_within_limit()?;
-    let charts = store.read_charts(
-        &mut zip,
-        &main_document_path,
-        &rels,
-        &mut content_parts.decomp,
-        limits.max_xml_general_refs,
-        &text_budget,
-    )?;
 
     // The body is the one required part.
     let doc_xml = content_parts.main(&mut zip, &main_document_path)?;
+    let main_chart_source = pictures::StoryChartSource {
+        source_part: &main_document_path,
+        story_xml: &doc_xml,
+        rels: &rels,
+        max_xml_general_refs: limits.max_xml_general_refs,
+    };
+    let charts = store.read_charts(
+        &mut zip,
+        main_chart_source,
+        content_parts.decomp,
+        text_budget,
+    )?;
     let alt_chunks = if !altchunk::scan_altchunk_rids(&doc_xml).is_empty() {
         let ctypes = part_with_budget_ci(
             &mut zip,
             "[Content_Types].xml",
-            &mut content_parts.decomp,
+            content_parts.decomp,
             limits.max_xml_general_refs,
         )?
         .map(|s| altchunk::PackageContentTypes::parse(&s))
@@ -649,11 +663,12 @@ pub(super) fn open_with_limits_at_depth(
                 source_part: &main_document_path,
                 rels: &rels,
                 ctypes: &ctypes,
-                text_budget: &text_budget,
+                text_budget,
                 limits,
                 nesting_depth: altchunk_depth,
             },
-            &mut content_parts.decomp,
+            content_parts.decomp,
+            &mut store,
             &mut content_parts.warnings,
         )?
     } else {
@@ -661,19 +676,15 @@ pub(super) fn open_with_limits_at_depth(
     };
     let mut chart_text_raw = store.read_story_chart_text(
         &mut zip,
-        pictures::StoryChartSource {
-            source_part: &main_document_path,
-            story_xml: &doc_xml,
-            rels: &rels,
-        },
-        &mut content_parts.decomp,
-        limits.max_xml_general_refs,
-        &text_budget,
+        main_chart_source,
+        content_parts.decomp,
+        text_budget,
+        &mut content_parts.warnings,
     )?;
     let core_properties = part_with_budget(
         &mut zip,
         "docProps/core.xml",
-        &mut content_parts.decomp,
+        content_parts.decomp,
         limits.max_xml_general_refs,
     )?
     .map(|s| parse_core_properties(&s))
@@ -681,7 +692,7 @@ pub(super) fn open_with_limits_at_depth(
     let custom_properties = part_with_budget(
         &mut zip,
         "docProps/custom.xml",
-        &mut content_parts.decomp,
+        content_parts.decomp,
         limits.max_xml_general_refs,
     )?
     .map(|s| parse_custom_properties(&s))
@@ -690,15 +701,12 @@ pub(super) fn open_with_limits_at_depth(
         .iter()
         .map(|(key, value)| (document_property_key(key), value.clone()))
         .collect::<HashMap<_, _>>();
-    let custom_xml_items = read_custom_xml_items(
-        &mut zip,
-        &mut content_parts.decomp,
-        limits.max_xml_general_refs,
-    )?;
+    let custom_xml_items =
+        read_custom_xml_items(&mut zip, content_parts.decomp, limits.max_xml_general_refs)?;
     let extended_properties = part_with_budget(
         &mut zip,
         "docProps/app.xml",
-        &mut content_parts.decomp,
+        content_parts.decomp,
         limits.max_xml_general_refs,
     )?
     .map(|s| parse_extended_properties(&s))
@@ -706,7 +714,7 @@ pub(super) fn open_with_limits_at_depth(
     let settings_xml = wml_part_with_budget(
         &mut zip,
         &settings_path,
-        &mut content_parts.decomp,
+        content_parts.decomp,
         limits.max_xml_general_refs,
     )?;
     let document_variables = settings_xml
@@ -853,7 +861,7 @@ pub(super) fn open_with_limits_at_depth(
         counters: Default::default(),
         paragraph_charts: Default::default(),
         content_too_deep: Default::default(),
-        text_budget: Some(&text_budget),
+        text_budget: Some(text_budget),
         section_column_capture: Default::default(),
         pagination_capture: Default::default(),
         #[cfg(feature = "render")]
@@ -912,8 +920,10 @@ pub(super) fn open_with_limits_at_depth(
         preserve_legacy_form_cache,
         formula_cells: &formula_cells,
         max_xml_general_refs: limits.max_xml_general_refs,
-        text_budget: &text_budget,
+        text_budget,
         main_document_path: &main_document_path,
+        footnotes_path: &footnotes_path,
+        endnotes_path: &endnotes_path,
     };
     let mut note_part = read_notes(
         &mut zip,
@@ -1120,7 +1130,7 @@ pub(super) fn open_with_limits_at_depth(
     let comments_ext_xml = wml_part_with_budget(
         &mut zip,
         &comments_ext_path,
-        &mut content_parts.decomp,
+        content_parts.decomp,
         limits.max_xml_general_refs,
     )?;
     let mut comments = if let Some(xml) = comments_xml.as_deref() {
@@ -1357,9 +1367,14 @@ pub(super) fn open_with_limits_at_depth(
             limits.max_text_bytes
         )));
     }
-    // Retain the whole package verbatim for package-preserving editing/save. The
-    // reader above is unchanged; this is an independent second pass over `bytes`.
-    let package = crate::opc::Package::from_zip_with_limits(bytes, limits)?;
+    // Retain the whole package verbatim for package-preserving editing/save on top-level
+    // opens. Nested `<w:altChunk>` `.docx` opens only supply blocks/warnings to the parent
+    // and never expose their own `Package`, so skip the redundant second ZIP pass.
+    let package = if altchunk_depth == 0 {
+        crate::opc::Package::from_zip_with_limits(bytes, limits)?
+    } else {
+        crate::opc::Package::empty()
+    };
     let final_section_columns = body::scan_final_section_column_hints(&doc_xml);
     Ok(DocxState {
         model,
@@ -1815,12 +1830,14 @@ struct PartParseEnv<'a> {
     max_xml_general_refs: usize,
     text_budget: &'a crate::limits::TextBudget,
     main_document_path: &'a str,
+    footnotes_path: &'a str,
+    endnotes_path: &'a str,
 }
 
 /// Read the header and footer parts referenced by the body's sectPr(s), each one once.
 fn read_headers_footers(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
-    content_parts: &mut ContentParts,
+    content_parts: &mut ContentParts<'_>,
     store: &mut pictures::PictureStore,
     copies: &mut HeaderFooterCopies,
     doc_xml: &str,
@@ -2018,7 +2035,7 @@ fn has_default_header_footer_ref(refs: &[body::HeaderFooterRef]) -> bool {
 /// the part resolve correctly.
 fn read_header_footer_part(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
-    content_parts: &mut ContentParts,
+    content_parts: &mut ContentParts<'_>,
     store: &mut pictures::PictureStore,
     path: &str,
     env: PartParseEnv<'_>,
@@ -2032,6 +2049,8 @@ fn read_header_footer_part(
         max_xml_general_refs,
         text_budget,
         main_document_path: _,
+        footnotes_path: _,
+        endnotes_path: _,
     } = env;
     let Some(xml) = content_parts.referenced(zip, path)? else {
         return Ok(None);
@@ -2041,31 +2060,27 @@ fn read_header_footer_part(
     let part_rels = part_with_budget_ci(
         zip,
         &part_rels_path(path),
-        &mut content_parts.decomp,
+        content_parts.decomp,
         max_xml_general_refs,
     )?
     .map(|s| parse_rels(&s))
     .unwrap_or_default();
-    let part_media = store.read(zip, path, &part_rels, &mut content_parts.decomp);
+    let part_media = store.read(zip, path, &part_rels, content_parts.decomp);
     content_parts.decomp.ensure_within_limit()?;
-    let part_charts = store.read_charts(
-        zip,
-        path,
-        &part_rels,
-        &mut content_parts.decomp,
+    let part_chart_source = pictures::StoryChartSource {
+        source_part: path,
+        story_xml: &xml,
+        rels: &part_rels,
         max_xml_general_refs,
-        text_budget,
-    )?;
+    };
+    let part_charts =
+        store.read_charts(zip, part_chart_source, content_parts.decomp, text_budget)?;
     let part_chart_text = store.read_story_chart_text(
         zip,
-        pictures::StoryChartSource {
-            source_part: path,
-            story_xml: &xml,
-            rels: &part_rels,
-        },
-        &mut content_parts.decomp,
-        max_xml_general_refs,
+        part_chart_source,
+        content_parts.decomp,
         text_budget,
+        &mut content_parts.warnings,
     )?;
     let empty_alt_chunks = HashMap::new();
     let field_properties = fields::FieldDocumentProperties {
@@ -2328,7 +2343,7 @@ struct NoteSourceEntry {
 /// the part's own rels/media so links and images inside notes resolve.
 fn read_notes(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
-    content_parts: &mut ContentParts,
+    content_parts: &mut ContentParts<'_>,
     kind: NoteKind,
     store: &mut pictures::PictureStore,
     placer: &mut pictures::PicturePlacer,
@@ -2344,10 +2359,12 @@ fn read_notes(
         max_xml_general_refs,
         text_budget,
         main_document_path: _,
+        footnotes_path,
+        endnotes_path,
     } = env;
-    let (name, tag): (_, &[u8]) = match kind {
-        NoteKind::Footnote => ("word/footnotes.xml", b"footnote"),
-        NoteKind::Endnote => ("word/endnotes.xml", b"endnote"),
+    let (name, tag): (&str, &[u8]) = match kind {
+        NoteKind::Footnote => (footnotes_path, b"footnote"),
+        NoteKind::Endnote => (endnotes_path, b"endnote"),
     };
     let Some(xml) = content_parts.optional(zip, name)? else {
         return Ok(NotePartRead::default());
@@ -2355,31 +2372,27 @@ fn read_notes(
     let part_rels = part_with_budget_ci(
         zip,
         &part_rels_path(name),
-        &mut content_parts.decomp,
+        content_parts.decomp,
         max_xml_general_refs,
     )?
     .map(|s| parse_rels(&s))
     .unwrap_or_default();
-    let part_media = store.read(zip, name, &part_rels, &mut content_parts.decomp);
+    let part_media = store.read(zip, name, &part_rels, content_parts.decomp);
     content_parts.decomp.ensure_within_limit()?;
-    let part_charts = store.read_charts(
-        zip,
-        name,
-        &part_rels,
-        &mut content_parts.decomp,
+    let part_chart_source = pictures::StoryChartSource {
+        source_part: name,
+        story_xml: &xml,
+        rels: &part_rels,
         max_xml_general_refs,
-        text_budget,
-    )?;
+    };
+    let part_charts =
+        store.read_charts(zip, part_chart_source, content_parts.decomp, text_budget)?;
     let part_chart_text = store.read_story_chart_text(
         zip,
-        pictures::StoryChartSource {
-            source_part: name,
-            story_xml: &xml,
-            rels: &part_rels,
-        },
-        &mut content_parts.decomp,
-        max_xml_general_refs,
+        part_chart_source,
+        content_parts.decomp,
         text_budget,
+        &mut content_parts.warnings,
     )?;
     let empty_alt_chunks = HashMap::new();
     let field_properties = fields::FieldDocumentProperties {
@@ -5494,19 +5507,19 @@ fn content_part_with_budget(
 
 /// Reads the parts that hold document content and collects one set of warnings
 /// per damaged part, however many sections refer to it.
-struct ContentParts {
+struct ContentParts<'a> {
     checked: HashSet<String>,
     warnings: Vec<ContentWarning>,
-    decomp: DecompressionBudget,
+    decomp: &'a mut DecompressionBudget,
     max_xml_general_refs: usize,
 }
 
-impl ContentParts {
-    fn new(max_part_bytes: u64, max_decompressed_bytes: u64, max_xml_general_refs: usize) -> Self {
+impl<'a> ContentParts<'a> {
+    fn new(decomp: &'a mut DecompressionBudget, max_xml_general_refs: usize) -> Self {
         Self {
             checked: HashSet::new(),
             warnings: Vec::new(),
-            decomp: DecompressionBudget::new(max_part_bytes, max_decompressed_bytes),
+            decomp,
             max_xml_general_refs,
         }
     }
@@ -5519,7 +5532,7 @@ impl ContentParts {
     ) -> Result<String> {
         let index =
             entry_index_ci(zip, name).ok_or_else(|| Error::Docx(format!("missing {name}")))?;
-        let xml = content_part_with_budget(zip, index, &mut self.decomp)
+        let xml = content_part_with_budget(zip, index, self.decomp)
             .map_err(|reason| Error::Docx(format!("cannot read {name}: {reason}")))?;
         self.decomp.ensure_within_limit()?;
         check_xml_general_refs(xml.as_bytes(), self.max_xml_general_refs)
@@ -5552,7 +5565,7 @@ impl ContentParts {
     ) -> Result<Option<String>> {
         let raw = entry_index_ci(zip, name)
             .ok_or_else(|| "the part is missing from the file".to_string())
-            .and_then(|index| content_part_with_budget(zip, index, &mut self.decomp));
+            .and_then(|index| content_part_with_budget(zip, index, self.decomp));
         self.decomp.ensure_within_limit()?;
         let read = match raw {
             Ok(xml) => {
@@ -5775,7 +5788,7 @@ fn parse_rels(xml: &str) -> Rels {
                     attr_local_trimmed(&e, b"Target"),
                 ) {
                     let external = attr_local_trimmed(&e, b"TargetMode")
-                        .is_some_and(|value| value == "External");
+                        .is_some_and(|value| value.eq_ignore_ascii_case("External"));
                     map.insert(id, (target, external));
                 }
             }
@@ -5803,7 +5816,7 @@ fn parse_typed_rels(xml: &str) -> Vec<(String, String, String, bool)> {
                     attr_local_trimmed(&e, b"Target"),
                 ) {
                     let external = attr_local_trimmed(&e, b"TargetMode")
-                        .is_some_and(|value| value == "External");
+                        .is_some_and(|value| value.eq_ignore_ascii_case("External"));
                     out.push((id, rel_type, target, external));
                 }
             }
@@ -6056,11 +6069,58 @@ fn package_text_part(package: &crate::opc::Package, name: &str) -> Option<String
     String::from_utf8(package.part(name)?).ok()
 }
 
+fn resolve_package_related_part(
+    package: &crate::opc::Package,
+    source_part: &str,
+    rel_types: &[&str],
+    fallback: &str,
+) -> String {
+    for rel in package.rels_for(source_part) {
+        if rel.external {
+            continue;
+        }
+        if rel_types.iter().any(|ty| rel.rel_type == *ty) {
+            if let Some(resolved) = crate::opc::resolve_rel_target_checked(source_part, &rel.target)
+            {
+                return resolved;
+            }
+        }
+    }
+    fallback.to_string()
+}
+
 pub(crate) fn main_text_with_revision_view(state: &DocxState, view: crate::RevisionView) -> String {
     let Some(doc_xml) = package_text_part(&state.package, &state.main_document_path) else {
         return state.main_text.clone();
     };
-    let numbering = package_text_part(&state.package, "word/numbering.xml")
+    let numbering_path = resolve_package_related_part(
+        &state.package,
+        &state.main_document_path,
+        &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/numbering",
+        ],
+        "word/numbering.xml",
+    );
+    let settings_path = resolve_package_related_part(
+        &state.package,
+        &state.main_document_path,
+        &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/settings",
+        ],
+        "word/settings.xml",
+    );
+    let styles_path = resolve_package_related_part(
+        &state.package,
+        &state.main_document_path,
+        &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/styles",
+        ],
+        "word/styles.xml",
+    );
+    let numbering = package_text_part(&state.package, &numbering_path)
         .map(|xml| numbering::parse(&xml))
         .unwrap_or_default();
     let core_properties = package_text_part(&state.package, "docProps/core.xml")
@@ -6073,7 +6133,7 @@ pub(crate) fn main_text_with_revision_view(state: &DocxState, view: crate::Revis
         .iter()
         .map(|(key, value)| (document_property_key(key), value.clone()))
         .collect::<HashMap<_, _>>();
-    let settings_xml = package_text_part(&state.package, "word/settings.xml");
+    let settings_xml = package_text_part(&state.package, &settings_path);
     let document_variables = settings_xml
         .as_deref()
         .map(parse_document_variables)
@@ -6095,7 +6155,7 @@ pub(crate) fn main_text_with_revision_view(state: &DocxState, view: crate::Revis
         extended: &extended_properties,
         file_size_bytes: Some(state.source_size_bytes),
     };
-    let styles = package_text_part(&state.package, "word/styles.xml")
+    let styles = package_text_part(&state.package, &styles_path)
         .map(|xml| styles::parse(&xml))
         .unwrap_or_default();
     let raw_document_bookmarks =

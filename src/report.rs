@@ -1910,7 +1910,13 @@ fn docx_non_body_story_feature_parts(package: &crate::opc::Package) -> Vec<Strin
         }
         match rel.rel_type.as_str() {
             "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"
-            | "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" => {}
+            | "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer"
+            | "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
+            | "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes"
+            | "http://purl.oclc.org/ooxml/officeDocument/relationships/header"
+            | "http://purl.oclc.org/ooxml/officeDocument/relationships/footer"
+            | "http://purl.oclc.org/ooxml/officeDocument/relationships/footnotes"
+            | "http://purl.oclc.org/ooxml/officeDocument/relationships/endnotes" => {}
             _ => continue,
         }
         let part = crate::opc::resolve_rel_target(&main_part, &rel.target);

@@ -2,9 +2,9 @@
 //!
 //! WordprocessingML `<w:altChunk r:id="..."/>` embeds external-format parts
 //! (HTML/XHTML, plain text, nested `.docx`, RTF, etc.) into a story. This module
-//! decodes supported formats into [`Block`]s while enforcing `DocumentLimits`
-//! decompression/part/text budgets, path-traversal defense, cycle checks, and a
-//! bounded nesting depth. Unsupported formats emit an explicit
+//! decodes supported formats into [`Block`]s while enforcing shared `DocumentLimits`
+//! decompression/part/text/media budgets, path-traversal defense, cycle checks,
+//! and a bounded nesting depth. Unsupported formats emit an explicit
 //! [`ContentWarning::UnreadablePart`] instead of failing silently.
 
 use std::collections::{HashMap, HashSet};
@@ -13,9 +13,10 @@ use std::io::Cursor;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
+use super::pictures::PictureStore;
 use super::xml_text::{skip_alternate_content_branch, skip_subtree, AlternateContentBranchState};
 use super::{
-    attr_local_trimmed, entry_index_ci, local, open_with_limits_at_depth, part_bytes_bounded_exact,
+    attr_local_trimmed, entry_index_ci, local, open_with_limits_inner, part_bytes_bounded_exact,
     Rels,
 };
 use crate::error::{Error, Result};
@@ -31,8 +32,15 @@ pub(crate) const MAX_ALTCHUNK_NESTING_DEPTH: u8 = 4;
 /// Maximum HTML element nesting tracked during `<w:altChunk>` HTML parsing.
 const MAX_HTML_DEPTH: usize = 128;
 
-/// Maximum number of `<w:altChunk>` references resolved per story.
+/// Maximum number of unique `<w:altChunk>` relationship IDs resolved per story.
 const MAX_ALTCHUNKS_PER_STORY: usize = 256;
+
+/// Bounded chunk size for streaming HTML text decoding so hostile text nodes
+/// fail `TextBudget` before decoding or allocating the full string.
+const HTML_TEXT_CHUNK_BYTES: usize = 4096;
+
+/// Maximum entity body length (`&...;`) scanned by `decode_html_entities`.
+const MAX_HTML_ENTITY_NAME_LEN: usize = 16;
 
 /// Lightweight content-type lookup parsed from `[Content_Types].xml`.
 #[derive(Default)]
@@ -204,12 +212,13 @@ pub(crate) struct AltChunkReadContext<'a> {
     pub nesting_depth: u8,
 }
 
-/// Resolve all `<w:altChunk>` parts referenced by `story_xml` under caller budgets.
+/// Resolve all `<w:altChunk>` parts referenced by `story_xml` under shared caller budgets.
 pub(crate) fn read_alt_chunks(
     zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
     story_xml: &str,
     ctx: &AltChunkReadContext<'_>,
     decomp: &mut DecompressionBudget,
+    store: &mut PictureStore,
     warnings: &mut Vec<ContentWarning>,
 ) -> Result<HashMap<String, Vec<Block>>> {
     let AltChunkReadContext {
@@ -226,13 +235,23 @@ pub(crate) fn read_alt_chunks(
     }
     let mut unique_rids = Vec::new();
     let mut seen_rids = HashSet::new();
+    let mut truncated_altchunks = false;
     for rid in rids.drain(..) {
         if seen_rids.insert(rid.clone()) {
-            unique_rids.push(rid);
             if unique_rids.len() >= MAX_ALTCHUNKS_PER_STORY {
+                truncated_altchunks = true;
                 break;
             }
+            unique_rids.push(rid);
         }
+    }
+    if truncated_altchunks {
+        warnings.push(ContentWarning::UnreadablePart {
+            part: source_part.to_string(),
+            reason: format!(
+                "story references more than {MAX_ALTCHUNKS_PER_STORY} altChunk parts; remaining altChunks were skipped"
+            ),
+        });
     }
 
     let mut resolved: HashMap<String, Vec<Block>> = HashMap::new();
@@ -283,6 +302,10 @@ pub(crate) fn read_alt_chunks(
         }
         let path_key = target_path.to_ascii_lowercase();
         if let Some(existing) = by_path.get(&path_key) {
+            // Charge budgets BEFORE cloning so multiple distinct rIds pointing at
+            // the same target cannot pre-allocate unbounded copies before limit rejection.
+            charge_blocks_text(existing, text_budget);
+            text_budget.ensure_within_limit()?;
             resolved.insert(rid, existing.clone());
             continue;
         }
@@ -327,26 +350,20 @@ pub(crate) fn read_alt_chunks(
                     );
                     continue;
                 }
-                let nested_limits = DocumentLimits {
-                    max_decompressed_bytes: decomp.remaining(),
-                    max_part_bytes: limits.max_part_bytes.min(decomp.remaining()),
-                    max_archive_entries: limits.max_archive_entries,
-                    max_text_bytes: text_budget.remaining_bytes(),
-                    max_xml_general_refs: limits.max_xml_general_refs,
-                    skip_image_bytes: limits.skip_image_bytes,
-                    max_total_media_bytes: limits.max_total_media_bytes,
-                    max_repeated_header_footer_bytes: limits.max_repeated_header_footer_bytes,
-                    max_repeated_picture_bytes: limits.max_repeated_picture_bytes,
-                    max_repeated_chart_bytes: limits.max_repeated_chart_bytes,
-                };
-                match open_with_limits_at_depth(&bytes, &nested_limits, nesting_depth + 1) {
-                    Ok(nested) => {
+                // Share the parent's DecompressionBudget and TextBudget directly so
+                // sibling and multi-level nested .docx archives cannot bypass limits.
+                match open_with_limits_inner(&bytes, limits, nesting_depth + 1, decomp, text_budget)
+                {
+                    Ok(mut nested) => {
                         for warning in nested.part_warnings {
                             if !warnings.contains(&warning) {
                                 warnings.push(warning);
                             }
                         }
-                        charge_blocks_text(&nested.model.blocks, text_budget);
+                        // Absorb already-placed nested Image/Chart payloads into the
+                        // parent's PictureStore so the parent's PicturePlacer restores
+                        // them intact and enforces repeat budgets on repeated altChunks.
+                        store.absorb_resolved_blocks(&mut nested.model.blocks);
                         nested.model.blocks
                     }
                     Err(err) if err.is_limit_exceeded() => return Err(err),
@@ -366,13 +383,15 @@ pub(crate) fn read_alt_chunks(
                     ..limits.clone()
                 };
                 match crate::rtf::open_with_limits(&bytes, &nested_limits) {
-                    Ok(nested) => {
+                    Ok(mut nested) => {
                         for warning in nested.content_warnings {
                             if !warnings.contains(&warning) {
                                 warnings.push(warning);
                             }
                         }
                         charge_blocks_text(&nested.model.blocks, text_budget);
+                        text_budget.ensure_within_limit()?;
+                        store.absorb_resolved_blocks(&mut nested.model.blocks);
                         nested.model.blocks
                     }
                     Err(err) if err.is_limit_exceeded() => {
@@ -400,6 +419,7 @@ pub(crate) fn read_alt_chunks(
             }
         };
 
+        decomp.ensure_within_limit()?;
         text_budget.ensure_within_limit()?;
         by_path.insert(path_key, blocks.clone());
         resolved.insert(rid, blocks);
@@ -408,22 +428,42 @@ pub(crate) fn read_alt_chunks(
     Ok(resolved)
 }
 
-fn charge_blocks_text(blocks: &[Block], budget: &TextBudget) {
+pub(crate) fn charge_blocks_text(blocks: &[Block], budget: &TextBudget) {
     for block in blocks {
         if budget.is_exceeded() {
             return;
         }
         match block {
             Block::Paragraph(p) => {
+                if !budget.charge_raw_bytes(32) {
+                    return;
+                }
                 for run in &p.runs {
                     if !budget.charge_str(&run.text) {
+                        return;
+                    }
+                    if let FieldRole::Hyperlink { url } = &run.field {
+                        if !budget.charge_raw_bytes(url.len()) {
+                            return;
+                        }
+                    }
+                    if run.image.is_some() && !budget.charge_raw_bytes(64) {
                         return;
                     }
                 }
             }
             Block::Table(t) => {
+                if !budget.charge_raw_bytes(64) {
+                    return;
+                }
                 for row in &t.rows {
+                    if !budget.charge_raw_bytes(32) {
+                        return;
+                    }
                     for cell in &row.cells {
+                        if !budget.charge_raw_bytes(64) {
+                            return;
+                        }
                         charge_blocks_text(&cell.blocks, budget);
                         if budget.is_exceeded() {
                             return;
@@ -431,7 +471,11 @@ fn charge_blocks_text(blocks: &[Block], budget: &TextBudget) {
                     }
                 }
             }
-            Block::Image(_) | Block::Chart(_) | Block::PageBreak | Block::SectionBreak(_) => {}
+            Block::Image(_) | Block::Chart(_) | Block::PageBreak | Block::SectionBreak(_) => {
+                if !budget.charge_raw_bytes(64) {
+                    return;
+                }
+            }
         }
     }
 }
@@ -477,6 +521,9 @@ fn parse_plain_text_blocks(input: &str, budget: &TextBudget) -> Vec<Block> {
         if line.trim().is_empty() {
             let _ = budget.charge_raw_bytes(1);
             continue;
+        }
+        if !budget.charge_raw_bytes(32) {
+            break;
         }
         blocks.push(Block::Paragraph(Paragraph {
             runs: vec![Run {
@@ -548,7 +595,9 @@ struct HtmlBlockBuilder<'a> {
     current_heading: Option<u8>,
     style_stack: Vec<InlineStyle>,
     tag_stack: Vec<String>,
-    skip_depth: usize,
+    /// Stack of open non-rawtext skipped containers (`head`, `noscript`, `template`),
+    /// matched by tag name so foreign closing tags cannot leak content.
+    skip_stack: Vec<String>,
     pre_depth: usize,
 }
 
@@ -562,7 +611,7 @@ impl<'a> HtmlBlockBuilder<'a> {
             current_heading: None,
             style_stack: vec![InlineStyle::default()],
             tag_stack: Vec::new(),
-            skip_depth: 0,
+            skip_stack: Vec::new(),
             pre_depth: 0,
         }
     }
@@ -580,12 +629,14 @@ impl<'a> HtmlBlockBuilder<'a> {
     fn flush_paragraph(&mut self) {
         let mut runs = std::mem::take(&mut self.current_runs);
         let heading = self.current_heading.take();
-        // Trim leading/trailing pure whitespace unless inside <pre>.
         if self.pre_depth == 0 {
             trim_runs_edges(&mut runs);
         }
         let has_content = runs.iter().any(|r| !r.text.trim().is_empty());
         if !has_content {
+            return;
+        }
+        if !self.budget.charge_raw_bytes(32) {
             return;
         }
         let props = ParaProps {
@@ -596,39 +647,47 @@ impl<'a> HtmlBlockBuilder<'a> {
     }
 
     fn push_text(&mut self, raw: &str) {
-        if self.skip_depth > 0 || self.budget.is_exceeded() {
+        if !self.skip_stack.is_empty() || self.budget.is_exceeded() || raw.is_empty() {
             return;
         }
-        let decoded = decode_html_entities(raw);
-        let text = if self.pre_depth > 0 {
-            decoded
-        } else {
-            collapse_html_whitespace(&decoded)
-        };
-        if text.is_empty() {
-            return;
-        }
-        if !self.budget.charge_str(&text) {
-            return;
-        }
-        // Avoid adding a leading space to an empty paragraph.
-        if self.pre_depth == 0 && self.current_runs.is_empty() && text == " " {
-            return;
-        }
-        // Avoid double spaces across adjacent runs.
-        if self.pre_depth == 0 && text.starts_with(' ') {
-            if let Some(last) = self.current_runs.last() {
-                if last.text.ends_with(' ') || last.text.ends_with('\n') {
-                    let trimmed = text.trim_start_matches(' ');
-                    if trimmed.is_empty() {
-                        return;
+        // Stream in bounded chunks so huge hostile text nodes (e.g., `&` repeated
+        // hundreds of thousands of times under a tight `max_text_bytes`) abort on
+        // the very first chunk without allocating or decoding the entire string.
+        let mut offset = 0usize;
+        while offset < raw.len() && !self.budget.is_exceeded() {
+            let chunk_end = next_html_text_chunk_end(raw, offset);
+            let chunk = &raw[offset..chunk_end];
+            offset = chunk_end;
+
+            let decoded = decode_html_entities(chunk);
+            let text = if self.pre_depth > 0 {
+                decoded
+            } else {
+                collapse_html_whitespace(&decoded)
+            };
+            if text.is_empty() {
+                continue;
+            }
+            if !self.budget.charge_str(&text) {
+                return;
+            }
+            if self.pre_depth == 0 && self.current_runs.is_empty() && text == " " {
+                continue;
+            }
+            if self.pre_depth == 0 && text.starts_with(' ') {
+                if let Some(last) = self.current_runs.last() {
+                    if last.text.ends_with(' ') || last.text.ends_with('\n') {
+                        let trimmed = text.trim_start_matches(' ');
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        self.push_styled_run(trimmed);
+                        continue;
                     }
-                    self.push_styled_run(trimmed);
-                    return;
                 }
             }
+            self.push_styled_run(&text);
         }
-        self.push_styled_run(&text);
     }
 
     fn push_styled_run(&mut self, text: &str) {
@@ -650,6 +709,11 @@ impl<'a> HtmlBlockBuilder<'a> {
                 return;
             }
         }
+        if let FieldRole::Hyperlink { url } = &field {
+            if !self.budget.charge_raw_bytes(url.len()) {
+                return;
+            }
+        }
         self.current_runs.push(Run {
             text: text.to_string(),
             props,
@@ -662,15 +726,18 @@ impl<'a> HtmlBlockBuilder<'a> {
         if self.budget.is_exceeded() {
             return;
         }
-        if self.skip_depth > 0 {
-            if !self_closing && is_skip_container(tag) {
-                self.skip_depth = self.skip_depth.saturating_add(1);
+        if !self.skip_stack.is_empty() {
+            if !self_closing
+                && is_nested_skip_container(tag)
+                && self.skip_stack.len() < MAX_HTML_DEPTH
+            {
+                self.skip_stack.push(tag.to_string());
             }
             return;
         }
-        if is_skip_container(tag) {
+        if is_nested_skip_container(tag) {
             if !self_closing {
-                self.skip_depth = 1;
+                self.skip_stack.push(tag.to_string());
             }
             return;
         }
@@ -699,12 +766,18 @@ impl<'a> HtmlBlockBuilder<'a> {
             }
             "table" => {
                 self.flush_paragraph();
+                if !self.budget.charge_raw_bytes(64) {
+                    return;
+                }
                 if !void && self.tables.len() < MAX_MODEL_TABLE_DEPTH {
                     self.tables.push(TableBuilderState::new());
                 }
             }
             "tr" => {
                 self.flush_paragraph();
+                if !self.budget.charge_raw_bytes(32) {
+                    return;
+                }
                 if let Some(table) = self.tables.last_mut() {
                     table.finish_row();
                     table.current_row = Some(Vec::new());
@@ -712,6 +785,9 @@ impl<'a> HtmlBlockBuilder<'a> {
             }
             "td" | "th" => {
                 self.flush_paragraph();
+                if !self.budget.charge_raw_bytes(64) {
+                    return;
+                }
                 if let Some(table) = self.tables.last_mut() {
                     table.finish_cell();
                     table.current_cell_blocks = Some(Vec::new());
@@ -728,6 +804,9 @@ impl<'a> HtmlBlockBuilder<'a> {
                     "s" | "strike" | "del" => next.strike = true,
                     "a" => {
                         if let Some(href) = extract_html_attr(attrs, "href") {
+                            if !self.budget.charge_raw_bytes(href.len()) {
+                                return;
+                            }
                             let href = decode_html_entities(&href);
                             let trimmed = href.trim();
                             if !trimmed.is_empty() {
@@ -744,9 +823,9 @@ impl<'a> HtmlBlockBuilder<'a> {
     }
 
     fn end_tag(&mut self, tag: &str) {
-        if self.skip_depth > 0 {
-            if is_skip_container(tag) {
-                self.skip_depth = self.skip_depth.saturating_sub(1);
+        if !self.skip_stack.is_empty() {
+            if let Some(pos) = self.skip_stack.iter().rposition(|open| open == tag) {
+                self.skip_stack.truncate(pos);
             }
             return;
         }
@@ -799,11 +878,12 @@ impl<'a> HtmlBlockBuilder<'a> {
     }
 }
 
-fn is_skip_container(tag: &str) -> bool {
-    matches!(
-        tag,
-        "head" | "style" | "script" | "noscript" | "template" | "title"
-    )
+fn is_rawtext_skip_tag(tag: &str) -> bool {
+    matches!(tag, "script" | "style" | "title")
+}
+
+fn is_nested_skip_container(tag: &str) -> bool {
+    matches!(tag, "head" | "noscript" | "template")
 }
 
 fn is_void_html_tag(tag: &str) -> bool {
@@ -824,6 +904,35 @@ fn is_void_html_tag(tag: &str) -> bool {
             | "track"
             | "wbr"
     )
+}
+
+/// Choose a chunk end index at most `HTML_TEXT_CHUNK_BYTES` beyond `offset`,
+/// aligned on a UTF-8 char boundary and avoiding splitting an `&...;` entity.
+fn next_html_text_chunk_end(s: &str, offset: usize) -> usize {
+    let remaining = s.len() - offset;
+    if remaining <= HTML_TEXT_CHUNK_BYTES {
+        return s.len();
+    }
+    let mut end = offset + HTML_TEXT_CHUNK_BYTES;
+    while end > offset && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    // If an `&` starts within the last `MAX_HTML_ENTITY_NAME_LEN + 1` bytes of
+    // this chunk without a `;` before `end`, split just before that `&` so the
+    // entity stays intact in the next chunk.
+    let window_start = end.saturating_sub(MAX_HTML_ENTITY_NAME_LEN + 1).max(offset);
+    let bytes = s.as_bytes();
+    if let Some(rel_amp) = bytes[window_start..end].iter().rposition(|&b| b == b'&') {
+        let amp = window_start + rel_amp;
+        if amp > offset && !bytes[amp..end].contains(&b';') {
+            end = amp;
+        }
+    }
+    if end == offset {
+        // Guaranteed forward progress even on a single long multi-byte char.
+        end = offset + s[offset..].chars().next().map_or(1, char::len_utf8);
+    }
+    end
 }
 
 fn trim_runs_edges(runs: &mut Vec<Run>) {
@@ -866,6 +975,35 @@ fn collapse_html_whitespace(input: &str) -> String {
         }
     }
     out
+}
+
+/// Scan forward linearly from `start` past the matching closing tag `</tag...>`
+/// (ASCII case-insensitive), returning the index immediately after `>` (or
+/// `bytes.len()` if unclosed). Used for HTML rawtext/RCDATA elements (`script`,
+/// `style`, `title`) so embedded `<`, quotes, or foreign closing tags like
+/// `</style>` inside `<script>` neither leak script/CSS text nor swallow the
+/// following document body.
+fn skip_rawtext_element(bytes: &[u8], mut pos: usize, tag: &[u8]) -> usize {
+    let len = bytes.len();
+    while pos + 2 + tag.len() < len {
+        if bytes[pos] == b'<' && bytes[pos + 1] == b'/' {
+            let name_start = pos + 2;
+            let name_end = name_start + tag.len();
+            if bytes[name_start..name_end].eq_ignore_ascii_case(tag) {
+                let next = bytes[name_end];
+                if next == b'>' || next.is_ascii_whitespace() || next == b'/' {
+                    // Advance to closing `>` of the matching end tag.
+                    let mut gt = name_end;
+                    while gt < len && bytes[gt] != b'>' {
+                        gt += 1;
+                    }
+                    return if gt < len { gt + 1 } else { len };
+                }
+            }
+        }
+        pos += 1;
+    }
+    len
 }
 
 /// Parse HTML/XHTML bytes into [`Block`]s linearly without unbounded recursion.
@@ -914,7 +1052,6 @@ pub(crate) fn parse_html_blocks(html: &str, budget: &TextBudget) -> Vec<Block> {
         // Tag: scan until closing '>' respecting quoted attribute values.
         let tag_end = find_tag_end(bytes, i + 1);
         let Some(gt) = tag_end else {
-            // Malformed unclosed '<': treat as literal text and stop.
             builder.push_text(&html[i..]);
             break;
         };
@@ -943,6 +1080,12 @@ pub(crate) fn parse_html_blocks(html: &str, budget: &TextBudget) -> Vec<Block> {
             let name = body[..split].to_ascii_lowercase();
             let attrs = body[split..].trim();
             if !name.is_empty() {
+                if is_rawtext_skip_tag(&name) {
+                    if !self_closing {
+                        i = skip_rawtext_element(bytes, i, name.as_bytes());
+                    }
+                    continue;
+                }
                 builder.start_tag(&name, attrs, self_closing);
             }
         }
@@ -1023,6 +1166,9 @@ fn extract_html_attr(attrs: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Strictly O(N) HTML entity decoder: only inspects at most
+/// `MAX_HTML_ENTITY_NAME_LEN + 1` bytes after each `&` so input lacking `;`
+/// (e.g. `"&".repeat(200_000)`) never degrades to O(N²).
 fn decode_html_entities(input: &str) -> String {
     if !input.contains('&') {
         return input.to_string();
@@ -1032,14 +1178,16 @@ fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp + 1..];
-        if let Some(semi) = rest.find(';') {
+        let search_len = rest.len().min(MAX_HTML_ENTITY_NAME_LEN + 1);
+        if let Some(semi) = rest.as_bytes()[..search_len]
+            .iter()
+            .position(|&b| b == b';')
+        {
             let entity = &rest[..semi];
-            if semi <= 16 {
-                if let Some(decoded) = resolve_html_entity(entity) {
-                    out.push_str(&decoded);
-                    rest = &rest[semi + 1..];
-                    continue;
-                }
+            if let Some(decoded) = resolve_html_entity(entity) {
+                out.push_str(&decoded);
+                rest = &rest[semi + 1..];
+                continue;
             }
         }
         out.push('&');

@@ -2742,6 +2742,12 @@ fn push_altchunk_from_element(e: &BytesStart<'_>, ctx: &Ctx<'_>, batch: &mut Blo
         return;
     };
     let repeated = !ctx.seen_altchunk_rids.borrow_mut().insert(rid);
+    if repeated && chunk_blocks.is_empty() {
+        if let Some(budget) = ctx.text_budget {
+            budget.charge_raw_bytes(32);
+        }
+        return;
+    }
     for block in chunk_blocks {
         if repeated {
             charge_block_text_for_ctx(block, ctx);
@@ -2761,27 +2767,8 @@ fn push_altchunk_from_element(e: &BytesStart<'_>, ctx: &Ctx<'_>, batch: &mut Blo
 }
 
 fn charge_block_text_for_ctx(block: &Block, ctx: &Ctx<'_>) {
-    match block {
-        Block::Paragraph(p) => {
-            for run in &p.runs {
-                if !ctx.charge_text(&run.text) {
-                    return;
-                }
-            }
-        }
-        Block::Table(t) => {
-            for row in &t.rows {
-                for cell in &row.cells {
-                    for child in &cell.blocks {
-                        charge_block_text_for_ctx(child, ctx);
-                        if ctx.text_budget_exceeded() {
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-        Block::Image(_) | Block::Chart(_) | Block::PageBreak | Block::SectionBreak(_) => {}
+    if let Some(budget) = ctx.text_budget {
+        super::altchunk::charge_blocks_text(std::slice::from_ref(block), budget);
     }
 }
 

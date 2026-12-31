@@ -936,7 +936,7 @@ pub(crate) fn extract_text(xml: &str, text_budget: &TextBudget) -> String {
     let mut path: Vec<Vec<u8>> = Vec::new();
     let mut alternate_content_stack: Vec<AlternateContentBranchState> = Vec::new();
     let mut out = String::new();
-    let mut text_bytes = 0usize;
+    let mut buffered_bytes = 0usize;
     let mut current_a_para = String::new();
     let mut in_a_para = false;
     let mut current_value = String::new();
@@ -945,25 +945,32 @@ pub(crate) fn extract_text(xml: &str, text_budget: &TextBudget) -> String {
     let mut current_cat_values: Vec<String> = Vec::new();
     let mut seen_cat_sequences: HashSet<Vec<String>> = HashSet::new();
 
-    let push_line = |out: &mut String, text_bytes: &mut usize, line: &str| -> bool {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return true;
-        }
-        let next = text_bytes.saturating_add(trimmed.len());
-        if next > MAX_CHART_TEXT_BYTES || !text_budget.charge_str(trimmed) {
+    // Charge `text_budget` and `MAX_CHART_TEXT_BYTES` immediately as text arrives
+    // so unclosed `<a:p>` or `<c:cat>` tags cannot buffer unbounded payloads and
+    // bypass `max_text_bytes`.
+    let append_buffered = |buf: &mut String, value: &str, buffered_bytes: &mut usize| -> bool {
+        let next = buffered_bytes.saturating_add(value.len());
+        if next > MAX_CHART_TEXT_BYTES || !text_budget.charge_str(value) {
             return false;
         }
-        *text_bytes = next;
+        *buffered_bytes = next;
+        buf.push_str(value);
+        true
+    };
+
+    let push_line = |out: &mut String, line: &str| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
         if !out.is_empty() {
             out.push('\n');
         }
         out.push_str(trimmed);
-        true
     };
 
     loop {
-        if text_budget.is_exceeded() || text_bytes >= MAX_CHART_TEXT_BYTES {
+        if text_budget.is_exceeded() || buffered_bytes >= MAX_CHART_TEXT_BYTES {
             break;
         }
         match reader.read_event() {
@@ -1005,9 +1012,13 @@ pub(crate) fn extract_text(xml: &str, text_budget: &TextBudget) -> String {
                     continue;
                 };
                 if path.last().map(Vec::as_slice) == Some(b"t") && in_a_para {
-                    current_a_para.push_str(&value);
-                } else if capturing_value {
-                    current_value.push_str(&value);
+                    if !append_buffered(&mut current_a_para, &value, &mut buffered_bytes) {
+                        break;
+                    }
+                } else if capturing_value
+                    && !append_buffered(&mut current_value, &value, &mut buffered_bytes)
+                {
+                    break;
                 }
             }
             Ok(Event::GeneralRef(reference)) => {
@@ -1015,9 +1026,13 @@ pub(crate) fn extract_text(xml: &str, text_budget: &TextBudget) -> String {
                     continue;
                 };
                 if path.last().map(Vec::as_slice) == Some(b"t") && in_a_para {
-                    current_a_para.push_str(&value);
-                } else if capturing_value {
-                    current_value.push_str(&value);
+                    if !append_buffered(&mut current_a_para, &value, &mut buffered_bytes) {
+                        break;
+                    }
+                } else if capturing_value
+                    && !append_buffered(&mut current_value, &value, &mut buffered_bytes)
+                {
+                    break;
                 }
             }
             Ok(Event::End(end)) => {
@@ -1027,9 +1042,7 @@ pub(crate) fn extract_text(xml: &str, text_budget: &TextBudget) -> String {
                     alternate_content_stack.pop();
                 } else if name == b"p" && in_a_para {
                     in_a_para = false;
-                    if !push_line(&mut out, &mut text_bytes, &current_a_para) {
-                        break;
-                    }
+                    push_line(&mut out, &current_a_para);
                     current_a_para.clear();
                 } else if name == b"v" && capturing_value {
                     capturing_value = false;
@@ -1037,20 +1050,22 @@ pub(crate) fn extract_text(xml: &str, text_budget: &TextBudget) -> String {
                     let trimmed = val.trim();
                     if !trimmed.is_empty() {
                         if in_cat {
+                            if !text_budget.charge_raw_bytes(16) {
+                                break;
+                            }
                             current_cat_values.push(trimmed.to_string());
-                        } else if !push_line(&mut out, &mut text_bytes, trimmed) {
-                            break;
+                        } else {
+                            push_line(&mut out, trimmed);
                         }
                     }
                 } else if (name == b"cat" || name == b"strDim") && in_cat {
                     in_cat = false;
                     let seq = std::mem::take(&mut current_cat_values);
-                    if !seq.is_empty() && seen_cat_sequences.insert(seq.clone()) {
-                        for item in seq {
-                            if !push_line(&mut out, &mut text_bytes, &item) {
-                                break;
-                            }
+                    if !seq.is_empty() && !seen_cat_sequences.contains(&seq) {
+                        for item in &seq {
+                            push_line(&mut out, item);
                         }
+                        seen_cat_sequences.insert(seq);
                     }
                 }
                 path.pop();
