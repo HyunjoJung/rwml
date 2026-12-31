@@ -49,14 +49,14 @@ runs `rwml corpus-report`, and verifies exact counts and documentation sync via
 `scripts/verify_public_baseline.py`:
 
 <!-- public-corpus-baseline:start -->
-**External pinned public corpus (2026-12-27).** The pinned fetch recipe
+**External pinned public corpus (2026-12-31).** The pinned fetch recipe
 (`scripts/fetch-public-corpus.py`) downloads 327 redistributable Word
 files (159 `.doc` and 168 `.docx`) at
 immutable upstream commits into gitignored `local/public-corpus/`.
-`rwml corpus-report` opens 286 files (134 `.doc`,
-152 `.docx`); the remaining 41 are
+`rwml corpus-report` opens 300 files (148 `.doc`,
+152 `.docx`); the remaining 27 are
 explicit expected rejections recorded in `tests/oracles/public-corpus-expectations.json`
-(encrypted/obfuscated files, Word 6/95 inputs, non-Word/corrupt containers, or malformed
+(encrypted/obfuscated files, Word 2.0 or non-Word inputs, corrupt containers, or malformed
 streams). Unexpected failures: 0; unexpected accepts: 0.
 
 | Source | Pinned upstream path | License |
@@ -66,9 +66,9 @@ streams). Unexpected failures: 0; unexpected accepts: 0.
 
 | Extension | Total | Opened | Expected rejections |
 |---|---:|---:|---:|
-| `.doc` | 159 | 134 | 25 |
+| `.doc` | 159 | 148 | 11 |
 | `.docx` | 168 | 152 | 16 |
-| **Total** | **327** | **286** | **41** |
+| **Total** | **327** | **300** | **27** |
 <!-- public-corpus-baseline:end -->
 
 Reproduce locally:

@@ -1,10 +1,10 @@
 {
-  "as_of": "2026-12-27",
+  "as_of": "2026-12-31",
   "corpus": {
     "by_ext": {
       ".doc": {
-        "failed": 25,
-        "opened": 134,
+        "failed": 11,
+        "opened": 148,
         "total": 159
       },
       ".docx": {
@@ -13,9 +13,9 @@
         "total": 168
       }
     },
-    "expected_rejections": 41,
-    "failed": 41,
-    "opened": 286,
+    "expected_rejections": 27,
+    "failed": 27,
+    "opened": 300,
     "total": 327,
     "unexpected_accepts": 0,
     "unexpected_failures": 0

@@ -1,8 +1,9 @@
 //! Piece decoding, control-mark handling, and line normalization.
 
 use encoding_rs::{
-    Encoding, BIG5, EUC_KR, GBK, SHIFT_JIS, WINDOWS_1251, WINDOWS_1252, WINDOWS_1253, WINDOWS_1254,
-    WINDOWS_1255, WINDOWS_1256, WINDOWS_1258, WINDOWS_874,
+    Encoding, BIG5, EUC_KR, GBK, MACINTOSH, SHIFT_JIS, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252,
+    WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256, WINDOWS_1257, WINDOWS_1258,
+    WINDOWS_874,
 };
 
 use crate::assemble::LegacySymbols;
@@ -19,13 +20,16 @@ pub(crate) fn encoding_for_codepage(cp: u16) -> &'static Encoding {
         932 => SHIFT_JIS,
         936 => GBK,
         950 => BIG5,
+        1250 => WINDOWS_1250,
         1251 => WINDOWS_1251,
         1253 => WINDOWS_1253,
         1254 => WINDOWS_1254,
         1255 => WINDOWS_1255,
         1256 => WINDOWS_1256,
+        1257 => WINDOWS_1257,
         874 => WINDOWS_874,
         1258 => WINDOWS_1258,
+        10000 => MACINTOSH,
         _ => WINDOWS_1252,
     }
 }

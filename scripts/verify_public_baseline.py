@@ -262,7 +262,7 @@ def validation_block(baseline: dict) -> str:
             f"`rwml corpus-report` opens {corpus['opened']} files ({by_ext['.doc']['opened']} `.doc`,",
             f"{by_ext['.docx']['opened']} `.docx`); the remaining {corpus['expected_rejections']} are",
             "explicit expected rejections recorded in `tests/oracles/public-corpus-expectations.json`",
-            "(encrypted/obfuscated files, Word 6/95 inputs, non-Word/corrupt containers, or malformed",
+            "(encrypted/obfuscated files, Word 2.0 or non-Word inputs, corrupt containers, or malformed",
             f"streams). Unexpected failures: {corpus['unexpected_failures']}; unexpected accepts: {corpus['unexpected_accepts']}.",
             "",
             "| Source | Pinned upstream path | License |",

@@ -8,6 +8,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Read-only Word 6.0 / Word 95 legacy `.doc` support (`wIdent = 0xA5DC` and
+  verified FarEast/Unicode `0xA699` with `fExtChar`, `nFib = 101..=104`) built
+  directly into `rwml` with zero external dependencies and zero Word 97–2003
+  path overhead:
+  - Supports non-complex (`fcMin..fcMac`) and complex (`fComplex`, CLX/piece
+    table inside the `WordDocument` stream without `0Table`/`1Table`) layouts,
+    strict `fEncrypted` refusal (`Error::Encrypted`), `checked_*` bounds
+    validation, overlapping-piece budgets, and incremental
+    `DocumentLimits::max_text_bytes` enforcement via `TextBudget`.
+  - Decodes 8-bit ANSI/DBCS text via FIB `lid`, `\x05SummaryInformation`
+    `PID_CODEPAGE`, and Word 6/95 `Sttbfffn` + `PlcfbteChpx` per-run font
+    charsets (including cp1250, cp1251, cp1252, cp1257, cp949, cp932, cp936,
+    cp950, and Mac Roman), plus 2-byte UTF-16LE when `fExtChar` is set.
+  - Assembles paragraphs, Word 6/95 PAPX tables (`\x07`), page breaks (`\x0C`),
+    CHPX run formatting, cached field results/hyperlinks (`\x13..\x14..\x15`),
+    and FIB subdocument regions into the shared `DocModel` so `extract_text()`,
+    `to_markdown()`, `to_html()`, `to_docx()`, `to_pdf()`, `report()`, and
+    `content_warnings()` all work uniformly.
+  - External pinned public-corpus baseline updated from 286/327 (134/159 `.doc`)
+    to **300/327 (148/159 `.doc`)**, opening all 14 Apache POI Word 6.0/95
+    fixtures while keeping encrypted, Word 2.0, and corrupt ClusterFuzz CFB
+    fixtures strictly rejected.
 - Read-only Rich Text Format (`.rtf`) core parser built directly into `rwml` with
   zero additional external dependencies, automatically detected by magic bytes for
   both `.rtf` files and `.doc`-named RTF files:
