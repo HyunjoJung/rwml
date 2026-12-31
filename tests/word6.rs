@@ -730,3 +730,304 @@ fn word6_renders_to_pdf() {
     assert!(rendered.pdf.starts_with(b"%PDF"));
     assert!(rendered.report.pages >= 1);
 }
+
+#[test]
+fn word6_b1_single_large_8bit_and_utf16_pieces_reject_early_and_preserve_dbcs_chunks() {
+    // 2 MiB single 8-bit CP1251 piece without control chars must reject early under 1 KiB cap.
+    let big_8bit = vec![0xC0u8; 2 << 20];
+    let word_8bit = build_word6_simple(
+        0xA5DC,
+        104,
+        0x0419,
+        0,
+        &big_8bit,
+        [big_8bit.len() as u32, 0, 0, 0, 0, 0],
+    );
+    let err_8bit = OpenOptions::new()
+        .with_max_text_bytes(1024)
+        .open(&wrap_cfb(&word_8bit, &[]))
+        .expect_err("2 MiB 8-bit single piece must exceed 1 KiB text budget");
+    assert!(
+        err_8bit.is_limit_exceeded(),
+        "expected limit error, got {err_8bit}"
+    );
+
+    // 2 MiB single UTF-16LE piece ('가' = 0xAC00) without control chars must reject early.
+    let mut big_u16 = Vec::with_capacity(2 << 20);
+    for _ in 0..(1 << 20) {
+        big_u16.extend_from_slice(&0xAC00u16.to_le_bytes());
+    }
+    let word_u16 = build_word6_simple(
+        0xA699,
+        104,
+        0x0409,
+        0x1000,
+        &big_u16,
+        [(big_u16.len() / 2) as u32, 0, 0, 0, 0, 0],
+    );
+    let err_u16 = OpenOptions::new()
+        .with_max_text_bytes(1024)
+        .open(&wrap_cfb(&word_u16, &[]))
+        .expect_err("2 MiB UTF-16LE single piece must exceed 1 KiB text budget");
+    assert!(
+        err_u16.is_limit_exceeded(),
+        "expected limit error, got {err_u16}"
+    );
+
+    // Streaming 4 KiB chunk boundary with a 2-byte CP949 character (0x81 0xA0 = '걽')
+    // straddling byte 4095..4096 must decode identically in text() and main_text().
+    let mut boundary_bytes = vec![b'A'; 4095];
+    boundary_bytes.extend_from_slice(&[0x81, 0xA0, b'B', b'\r']);
+    let boundary_word = build_word6_simple(
+        0xA5DC,
+        104,
+        0x0412,
+        0,
+        &boundary_bytes,
+        [boundary_bytes.len() as u32, 0, 0, 0, 0, 0],
+    );
+    let boundary_doc = Document::open(&wrap_cfb(&boundary_word, &[])).unwrap();
+    let expected = format!("{}걽B", "A".repeat(4095));
+    assert_eq!(boundary_doc.text(), expected);
+    assert_eq!(boundary_doc.main_text(), expected);
+}
+
+#[test]
+fn word6_b2_duplicate_fkp_pn_in_chpx_and_papx_is_deduplicated() {
+    let body = b"hi\r";
+    let mut word = build_word6_simple(
+        0xA5DC,
+        104,
+        0x0409,
+        0,
+        body,
+        [body.len() as u32, 0, 0, 0, 0, 0],
+    );
+
+    // Pad to 512-byte boundary and write one CHPX FKP (50 runs) and one PAPX FKP (40 runs).
+    let pad = (512 - (word.len() % 512)) % 512;
+    word.resize(word.len() + pad, 0);
+
+    let chpx_pn = (word.len() / 512) as u16;
+    let mut chpx_fkp = vec![0u8; 512];
+    let chpx_crun = 50usize;
+    chpx_fkp[511] = chpx_crun as u8;
+    for i in 0..=chpx_crun {
+        let fc = 0x300u32 + i as u32;
+        chpx_fkp[i * 4..i * 4 + 4].copy_from_slice(&fc.to_le_bytes());
+    }
+    // Single bold CHPX at byte offset 400 (word offset 200)
+    chpx_fkp[400] = 2;
+    chpx_fkp[401] = 85;
+    chpx_fkp[402] = 1;
+    let rgb_base = (chpx_crun + 1) * 4;
+    for i in 0..chpx_crun {
+        chpx_fkp[rgb_base + i] = 200;
+    }
+    word.extend_from_slice(&chpx_fkp);
+
+    let papx_pn = (word.len() / 512) as u16;
+    let mut papx_fkp = vec![0u8; 512];
+    let papx_crun = 40usize;
+    papx_fkp[511] = papx_crun as u8;
+    for i in 0..=papx_crun {
+        let fc = 0x300u32 + i as u32;
+        papx_fkp[i * 4..i * 4 + 4].copy_from_slice(&fc.to_le_bytes());
+    }
+    // Single centered PAPX at byte offset 490 (word offset 245)
+    papx_fkp[490] = 2;
+    papx_fkp[491..495].copy_from_slice(&[0, 0, 5, 1]);
+    let bx_base = (papx_crun + 1) * 4;
+    for i in 0..papx_crun {
+        papx_fkp[bx_base + i * 7] = 245;
+    }
+    word.extend_from_slice(&papx_fkp);
+
+    // Repeat the same pn 10,000 times in both PlcfbteChpx and PlcfbtePapx.
+    let repeats = 10_000usize;
+    let mut chpx_plc = Vec::with_capacity((repeats + 1) * 4 + repeats * 2);
+    for i in 0..=repeats {
+        chpx_plc.extend_from_slice(&(0x300u32 + i as u32).to_le_bytes());
+    }
+    for _ in 0..repeats {
+        chpx_plc.extend_from_slice(&chpx_pn.to_le_bytes());
+    }
+    let chpx_plc_off = word.len();
+    word.extend_from_slice(&chpx_plc);
+    word[0xB8..0xBC].copy_from_slice(&(chpx_plc_off as u32).to_le_bytes());
+    word[0xBC..0xC0].copy_from_slice(&(chpx_plc.len() as u32).to_le_bytes());
+
+    let mut papx_plc = Vec::with_capacity((repeats + 1) * 4 + repeats * 2);
+    for i in 0..=repeats {
+        papx_plc.extend_from_slice(&(0x300u32 + i as u32).to_le_bytes());
+    }
+    for _ in 0..repeats {
+        papx_plc.extend_from_slice(&papx_pn.to_le_bytes());
+    }
+    let papx_plc_off = word.len();
+    word.extend_from_slice(&papx_plc);
+    word[0xC0..0xC4].copy_from_slice(&(papx_plc_off as u32).to_le_bytes());
+    word[0xC4..0xC8].copy_from_slice(&(papx_plc.len() as u32).to_le_bytes());
+
+    let doc = OpenOptions::new()
+        .with_max_text_bytes(1024)
+        .open(&wrap_cfb(&word, &[]))
+        .expect("duplicate pn FKPs must be deduplicated cleanly");
+    assert_eq!(doc.text(), "hi");
+    assert_eq!(doc.main_text(), "hi");
+}
+
+#[test]
+fn word6_b3_dbcs_and_mac_roman_0xa0_matches_main_text() {
+    // 1. Shift-JIS: "あいうえお" where 'あ' = 0x82 0xA0
+    let sjis_bytes = b"\x82\xA0\x82\xA2\x82\xA4\x82\xA6\x82\xA8\r";
+    let sjis_word = build_word6_simple(
+        0xA5DC,
+        104,
+        0x0411,
+        0,
+        sjis_bytes,
+        [sjis_bytes.len() as u32, 0, 0, 0, 0, 0],
+    );
+    let sjis_doc = Document::open(&wrap_cfb(&sjis_word, &[])).unwrap();
+    assert_eq!(sjis_doc.text(), "あいうえお");
+    assert_eq!(sjis_doc.main_text(), "あいうえお");
+
+    // 2. CP949: "걽궇뀪 테스트" where 0x81 0xA0 = '걽', 0x82 0xA0 = '궇', 0x85 0xA0 = '뀪'
+    let cp949_tail = encoding_rs::EUC_KR.encode(" 테스트\r").0;
+    let mut cp949_bytes = vec![0x81, 0xA0, 0x82, 0xA0, 0x85, 0xA0];
+    cp949_bytes.extend_from_slice(&cp949_tail);
+    let cp949_word = build_word6_simple(
+        0xA5DC,
+        104,
+        0x0412,
+        0,
+        &cp949_bytes,
+        [cp949_bytes.len() as u32, 0, 0, 0, 0, 0],
+    );
+    let cp949_doc = Document::open(&wrap_cfb(&cp949_word, &[])).unwrap();
+    assert_eq!(cp949_doc.text(), "걽궇뀪 테스트");
+    assert_eq!(cp949_doc.main_text(), "걽궇뀪 테스트");
+
+    // 3. GBK: "仩A" where 0x81 0xA0 = '仩'
+    let gbk_bytes = b"\x81\xA0A\r";
+    let gbk_word = build_word6_simple(
+        0xA5DC,
+        104,
+        0x0804,
+        0,
+        gbk_bytes,
+        [gbk_bytes.len() as u32, 0, 0, 0, 0, 0],
+    );
+    let gbk_doc = Document::open(&wrap_cfb(&gbk_word, &[])).unwrap();
+    assert_eq!(gbk_doc.text(), "仩A");
+    assert_eq!(gbk_doc.main_text(), "仩A");
+
+    // 4. Mac Roman (chse = 256): 0xA0 is '†' (U+2020), while 0xCA is NBSP (U+00A0 -> ' ')
+    let mac_bytes = b"A\xA0B\xCAC\r";
+    let mut mac_word = build_word6_simple(
+        0xA5DC,
+        101,
+        0x0409,
+        0,
+        mac_bytes,
+        [mac_bytes.len() as u32, 0, 0, 0, 0, 0],
+    );
+    mac_word[0x14..0x16].copy_from_slice(&256u16.to_le_bytes());
+    let mac_doc = Document::open(&wrap_cfb(&mac_word, &[])).unwrap();
+    assert_eq!(mac_doc.text(), "A†B C");
+    assert_eq!(mac_doc.main_text(), "A†B C");
+}
+
+#[test]
+fn word6_b4_nul_and_hidden_field_instruction_floods_hit_text_budget() {
+    // 1. 200,000 NUL bytes must hit TextBudget raw ceiling during open().
+    let nuls = vec![0u8; 200_000];
+    let nul_word = build_word6_simple(
+        0xA5DC,
+        104,
+        0x0409,
+        0,
+        &nuls,
+        [nuls.len() as u32, 0, 0, 0, 0, 0],
+    );
+    let err_nul = OpenOptions::new()
+        .with_max_text_bytes(1024)
+        .open(&wrap_cfb(&nul_word, &[]))
+        .expect_err("200k NUL flood must be rejected by max_text_bytes");
+    assert!(
+        err_nul.is_limit_exceeded(),
+        "expected limit error, got {err_nul}"
+    );
+
+    // 2. 8-bit hidden field instruction flood: \x13 + 200,000 'A'
+    let mut hidden_8bit = Vec::with_capacity(200_001);
+    hidden_8bit.push(0x13);
+    hidden_8bit.resize(200_001, b'A');
+    let hidden_word = build_word6_simple(
+        0xA5DC,
+        104,
+        0x0409,
+        0,
+        &hidden_8bit,
+        [hidden_8bit.len() as u32, 0, 0, 0, 0, 0],
+    );
+    let err_hidden = OpenOptions::new()
+        .with_max_text_bytes(1024)
+        .open(&wrap_cfb(&hidden_word, &[]))
+        .expect_err("200k hidden field instruction must be rejected by max_text_bytes");
+    assert!(
+        err_hidden.is_limit_exceeded(),
+        "expected limit error, got {err_hidden}"
+    );
+
+    // 3. UTF-16LE hidden field instruction flood: \x13 + 200,000 'A'
+    let mut hidden_u16 = Vec::with_capacity(400_002);
+    hidden_u16.extend_from_slice(&0x0013u16.to_le_bytes());
+    for _ in 0..200_000 {
+        hidden_u16.extend_from_slice(&0x0041u16.to_le_bytes());
+    }
+    let hidden_u16_word = build_word6_simple(
+        0xA699,
+        104,
+        0x0409,
+        0x1000,
+        &hidden_u16,
+        [(hidden_u16.len() / 2) as u32, 0, 0, 0, 0, 0],
+    );
+    let err_hidden_u16 = OpenOptions::new()
+        .with_max_text_bytes(1024)
+        .open(&wrap_cfb(&hidden_u16_word, &[]))
+        .expect_err("200k UTF-16LE hidden field instruction must be rejected by max_text_bytes");
+    assert!(
+        err_hidden_u16.is_limit_exceeded(),
+        "expected limit error, got {err_hidden_u16}"
+    );
+}
+
+#[test]
+fn word6_nb4_macro_subdocument_is_excluded_from_flat_text() {
+    let main_body = b"MainBody\r";
+    let macro_code = b"MacroCode\r";
+    let comment = b"CommentText\r";
+    let mut all = Vec::new();
+    all.extend_from_slice(main_body);
+    all.extend_from_slice(macro_code);
+    all.extend_from_slice(comment);
+
+    let mut word = build_word6_simple(
+        0xA5DC,
+        104,
+        0x0409,
+        0,
+        &all,
+        [main_body.len() as u32, 0, 0, comment.len() as u32, 0, 0],
+    );
+    // Set ccpMcr at FIB offset 0x40.
+    word[0x40..0x44].copy_from_slice(&(macro_code.len() as u32).to_le_bytes());
+
+    let doc = Document::open(&wrap_cfb(&word, &[])).expect("open Word 6 with macro subdocument");
+    assert_eq!(doc.text(), "MainBody\nCommentText");
+    assert_eq!(doc.main_text(), "MainBody");
+    assert_eq!(doc.annotation_text(), "CommentText");
+}

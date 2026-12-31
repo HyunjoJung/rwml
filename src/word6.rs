@@ -55,6 +55,11 @@ const MAX_TABLE_COLS: usize = 1024;
 /// Upper bound on total cells across one document's tables.
 const MAX_TABLE_CELLS: usize = 1_000_000;
 
+/// Maximum bytes decoded per streaming chunk in flat 8-bit extraction (bounds peak memory).
+const DECODE_CHUNK_BYTES: usize = 4096;
+/// Maximum UTF-16 code units decoded per chunk in flat `fExtChar` extraction.
+const DECODE_CHUNK_UNITS: usize = 2048;
+
 /// Fast two-byte probe for a Word 6.0 / Word 95 `WordDocument` header.
 pub(crate) fn is_word6_header(word: &[u8]) -> bool {
     matches!(u16le(word, 0), Some(WIDENT_WORD6 | WIDENT_WORD95_UNICODE))
@@ -357,7 +362,10 @@ impl Word6State {
         let default_enc = text::encoding_for_codepage(self.fib.codepage);
 
         for piece in &self.pieces {
-            if piece.cch == 0 || consumed >= source_budget {
+            if consumed >= source_budget {
+                break;
+            }
+            if piece.cch == 0 {
                 continue;
             }
             if self.fib.ext_char {
@@ -624,6 +632,15 @@ fn decode_flat_text(
     let budget = TextBudget::new(max_text_bytes);
     let source_budget = word.len().saturating_add(16);
     let mut consumed = 0usize;
+    let mut cp = 0usize;
+    let mcr_range = if fib.ccp_mcr > 0 {
+        let start = (fib.ccp_text as usize)
+            .saturating_add(fib.ccp_ftn as usize)
+            .saturating_add(fib.ccp_hdd as usize);
+        Some((start, start.saturating_add(fib.ccp_mcr as usize)))
+    } else {
+        None
+    };
     let default_enc = text::encoding_for_codepage(fib.codepage);
     let ctx = FlatDecodeCtx {
         default_enc,
@@ -636,54 +653,49 @@ fn decode_flat_text(
     let mut field_stack: Vec<bool> = Vec::new(); // true = inside instruction (hidden), false = in result
 
     for piece in pieces {
-        if piece.cch == 0 || consumed >= source_budget {
+        if consumed >= source_budget {
+            break;
+        }
+        if piece.cch == 0 {
             continue;
         }
-        if fib.ext_char {
-            let Some(byte_len) = piece.cch.checked_mul(2) else {
-                break;
-            };
-            let end = piece.fc.saturating_add(byte_len).min(word.len());
-            let Some(slice) = word.get(piece.fc..end) else {
+        let unit_size = if fib.ext_char { 2usize } else { 1usize };
+        let Some(byte_len) = piece.cch.checked_mul(unit_size) else {
+            break;
+        };
+        let end = piece.fc.saturating_add(byte_len).min(word.len());
+        let Some(slice) = word.get(piece.fc..end) else {
+            continue;
+        };
+        let piece_chars = slice.len() / unit_size;
+        let piece_cp_start = cp;
+        let piece_cp_end = cp.saturating_add(piece_chars);
+        cp = piece_cp_end;
+        consumed = consumed.saturating_add(slice.len());
+
+        // Split out any overlap with the macro subdocument (`ccpMcr`) so `doc.text()`
+        // stays consistent with `build_region_specs` / `doc.main_text()`.
+        let visible_spans =
+            visible_piece_subranges(piece_cp_start, piece_cp_end, mcr_range, &budget)?;
+        for (rel_start, rel_end) in visible_spans {
+            let sub_byte_start = rel_start.saturating_mul(unit_size);
+            let sub_byte_end = rel_end.saturating_mul(unit_size);
+            let Some(sub_slice) = slice.get(sub_byte_start..sub_byte_end) else {
                 continue;
             };
-            consumed = consumed.saturating_add(slice.len());
-            let mut unit_buf: Vec<u16> = Vec::new();
-            for (i, chunk) in slice.chunks_exact(2).enumerate() {
-                let u = u16::from_le_bytes([chunk[0], chunk[1]]);
-                if u < 0x20 || u == 0xA0 {
-                    if !unit_buf.is_empty() {
-                        if field_is_visible(&field_stack) {
-                            let s = String::from_utf16_lossy(&unit_buf);
-                            if !budget.charge_str(&s) {
-                                return Err(text_limit_error(max_text_bytes));
-                            }
-                            out.push_str(&s);
-                        }
-                        unit_buf.clear();
-                    }
-                    let fc = piece.fc.saturating_add(i.saturating_mul(2)) as u32;
-                    if !handle_flat_control(u, fc, papx, &mut field_stack, &mut out, &budget) {
-                        return Err(text_limit_error(max_text_bytes));
-                    }
-                } else if field_is_visible(&field_stack) {
-                    unit_buf.push(u);
-                }
+            let sub_fc = piece.fc.saturating_add(sub_byte_start);
+            if fib.ext_char {
+                decode_utf16_piece_flat(
+                    sub_slice,
+                    sub_fc,
+                    papx,
+                    &mut field_stack,
+                    &mut out,
+                    &budget,
+                )?;
+            } else {
+                decode_8bit_piece_flat(sub_slice, sub_fc, &ctx, &mut field_stack, &mut out)?;
             }
-            if !unit_buf.is_empty() && field_is_visible(&field_stack) {
-                let s = String::from_utf16_lossy(&unit_buf);
-                if !budget.charge_str(&s) {
-                    return Err(text_limit_error(max_text_bytes));
-                }
-                out.push_str(&s);
-            }
-        } else {
-            let end = piece.fc.saturating_add(piece.cch).min(word.len());
-            let Some(slice) = word.get(piece.fc..end) else {
-                continue;
-            };
-            consumed = consumed.saturating_add(slice.len());
-            decode_8bit_piece_flat(slice, piece.fc, &ctx, &mut field_stack, &mut out)?;
         }
     }
 
@@ -692,6 +704,151 @@ fn decode_flat_text(
         return Err(text_limit_error(max_text_bytes));
     }
     Ok(finalized)
+}
+
+/// Return up to two `(rel_char_start, rel_char_end)` subranges of a piece that lie outside
+/// the optional macro subdocument (`ccpMcr`), charging skipped macro chars to `budget`.
+fn visible_piece_subranges(
+    piece_start: usize,
+    piece_end: usize,
+    mcr_range: Option<(usize, usize)>,
+    budget: &TextBudget,
+) -> Result<Vec<(usize, usize)>> {
+    let len = piece_end.saturating_sub(piece_start);
+    let Some((mcr_start, mcr_end)) = mcr_range else {
+        return Ok(vec![(0, len)]);
+    };
+    if piece_end <= mcr_start || piece_start >= mcr_end {
+        return Ok(vec![(0, len)]);
+    }
+    let overlap_start = piece_start.max(mcr_start);
+    let overlap_end = piece_end.min(mcr_end);
+    let skipped = overlap_end.saturating_sub(overlap_start);
+    if skipped > 0 && !budget.charge_raw_bytes(skipped) {
+        return Err(text_limit_error(budget.max_bytes()));
+    }
+    let mut spans = Vec::with_capacity(2);
+    if piece_start < mcr_start {
+        spans.push((0, mcr_start - piece_start));
+    }
+    if piece_end > mcr_end {
+        spans.push((mcr_end - piece_start, len));
+    }
+    Ok(spans)
+}
+
+/// Stream-decode a UTF-16LE (`fExtChar`) piece in fixed chunks so `TextBudget` aborts
+/// immediately on oversized single pieces or hidden field/control floods.
+fn decode_utf16_piece_flat(
+    slice: &[u8],
+    base_fc: usize,
+    papx: &[Word6PapRun],
+    field_stack: &mut Vec<bool>,
+    out: &mut String,
+    budget: &TextBudget,
+) -> Result<()> {
+    let mut unit_buf: Vec<u16> = Vec::new();
+    for (i, chunk) in slice.chunks_exact(2).enumerate() {
+        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if u < 0x20 {
+            if !unit_buf.is_empty() {
+                flush_utf16_chunk(&mut unit_buf, out, budget, true)?;
+            }
+            let fc = base_fc.saturating_add(i.saturating_mul(2)) as u32;
+            if !handle_flat_control(u, fc, papx, field_stack, out, budget) {
+                return Err(text_limit_error(budget.max_bytes()));
+            }
+        } else if field_is_visible(field_stack) {
+            unit_buf.push(u);
+            if unit_buf.len() >= DECODE_CHUNK_UNITS {
+                flush_utf16_chunk(&mut unit_buf, out, budget, false)?;
+            }
+        } else if !budget.charge_raw_bytes(2) {
+            return Err(text_limit_error(budget.max_bytes()));
+        }
+    }
+    if !unit_buf.is_empty() {
+        flush_utf16_chunk(&mut unit_buf, out, budget, true)?;
+    }
+    Ok(())
+}
+
+fn flush_utf16_chunk(
+    unit_buf: &mut Vec<u16>,
+    out: &mut String,
+    budget: &TextBudget,
+    final_flush: bool,
+) -> Result<()> {
+    // Keep a trailing lone high surrogate for the next chunk so valid surrogate pairs
+    // across chunk boundaries are not replaced with U+FFFD.
+    let carry = if !final_flush {
+        unit_buf
+            .last()
+            .copied()
+            .filter(|&u| (0xD800..=0xDBFF).contains(&u))
+    } else {
+        None
+    };
+    if carry.is_some() {
+        unit_buf.pop();
+    }
+    if !unit_buf.is_empty() {
+        let decoded = String::from_utf16_lossy(unit_buf);
+        append_decoded_flat(&decoded, out, budget)?;
+        unit_buf.clear();
+    }
+    if let Some(hi) = carry {
+        unit_buf.push(hi);
+    }
+    Ok(())
+}
+
+/// Normalize decoded Unicode NBSP (`U+00A0` -> `' '`), enforce `TextBudget`, and append.
+fn append_decoded_flat(decoded: &str, out: &mut String, budget: &TextBudget) -> Result<()> {
+    if decoded.contains('\u{00A0}') {
+        let normalized = decoded.replace('\u{00A0}', " ");
+        if !budget.charge_str(&normalized) {
+            return Err(text_limit_error(budget.max_bytes()));
+        }
+        out.push_str(&normalized);
+    } else {
+        if !budget.charge_str(decoded) {
+            return Err(text_limit_error(budget.max_bytes()));
+        }
+        out.push_str(decoded);
+    }
+    Ok(())
+}
+
+/// Feed one bounded slice into an active `encoding_rs::Decoder`, checking `TextBudget`
+/// before appending so oversized single pieces abort within one chunk.
+fn decode_8bit_chunk_with_decoder(
+    decoder: &mut encoding_rs::Decoder,
+    mut slice: &[u8],
+    last: bool,
+    buf: &mut String,
+    out: &mut String,
+    budget: &TextBudget,
+) -> Result<()> {
+    loop {
+        buf.clear();
+        let needed = decoder
+            .max_utf8_buffer_length(slice.len())
+            .unwrap_or(slice.len().saturating_mul(4).saturating_add(16));
+        if buf.capacity() < needed {
+            buf.reserve(needed - buf.len());
+        }
+        let (res, read, _had_errors) = decoder.decode_to_string(slice, buf, last);
+        if !buf.is_empty() {
+            append_decoded_flat(buf, out, budget)?;
+        }
+        slice = &slice[read..];
+        match res {
+            encoding_rs::CoderResult::InputEmpty => break,
+            encoding_rs::CoderResult::OutputFull => {}
+        }
+    }
+    Ok(())
 }
 
 fn decode_8bit_piece_flat(
@@ -703,13 +860,13 @@ fn decode_8bit_piece_flat(
 ) -> Result<()> {
     let mut off = 0usize;
     let mut chpx_idx = if ctx.has_non_default_cp_runs {
-        find_chpx_run_start(ctx.chpx, base_fc as u32)
+        find_chpx_run_start(ctx.chpx, base_fc)
     } else {
         ctx.chpx.len()
     };
 
     while off < slice.len() {
-        let fc_now = base_fc.saturating_add(off) as u32;
+        let fc_now = base_fc.saturating_add(off);
         let (enc, run_end_off) = if ctx.has_non_default_cp_runs {
             next_encoding_span(
                 ctx.chpx,
@@ -723,29 +880,57 @@ fn decode_8bit_piece_flat(
             (ctx.default_enc, slice.len())
         };
         let sub = &slice[off..run_end_off];
-        let mut text_start = 0usize;
-        for (j, &b) in sub.iter().enumerate() {
-            if b < 0x20 || b == 0xA0 {
-                if j > text_start && field_is_visible(field_stack) {
-                    let decoded = enc.decode(&sub[text_start..j]).0;
-                    if !ctx.budget.charge_str(&decoded) {
+        let mut decoder: Option<encoding_rs::Decoder> = None;
+        let mut chunk_buf = String::new();
+        let mut pos = 0usize;
+        while pos < sub.len() {
+            let scan_end = pos.saturating_add(DECODE_CHUNK_BYTES).min(sub.len());
+            // Only split on C0 control bytes (< 0x20): all DBCS trail bytes are >= 0x40,
+            // and 0xA0 must be decoded by `enc` before normalizing Unicode U+00A0.
+            let ctrl_rel = sub[pos..scan_end].iter().position(|&b| b < 0x20);
+            let seg_end = ctrl_rel.map_or(scan_end, |rel| pos + rel);
+            let seg = &sub[pos..seg_end];
+            let flush_decoder = ctrl_rel.is_some() || seg_end == sub.len();
+
+            if !seg.is_empty() || (flush_decoder && decoder.is_some()) {
+                if field_is_visible(field_stack) {
+                    let dec = decoder.get_or_insert_with(|| enc.new_decoder());
+                    decode_8bit_chunk_with_decoder(
+                        dec,
+                        seg,
+                        flush_decoder,
+                        &mut chunk_buf,
+                        out,
+                        ctx.budget,
+                    )?;
+                    if flush_decoder {
+                        decoder = None;
+                    }
+                } else {
+                    decoder = None;
+                    if !seg.is_empty() && !ctx.budget.charge_raw_bytes(seg.len()) {
                         return Err(text_limit_error(ctx.budget.max_bytes()));
                     }
-                    out.push_str(&decoded);
                 }
-                let fc = base_fc.saturating_add(off).saturating_add(j) as u32;
-                if !handle_flat_control(u16::from(b), fc, ctx.papx, field_stack, out, ctx.budget) {
+            }
+
+            if let Some(rel) = ctrl_rel {
+                let ctrl_idx = pos + rel;
+                let fc = base_fc.saturating_add(off).saturating_add(ctrl_idx) as u32;
+                if !handle_flat_control(
+                    u16::from(sub[ctrl_idx]),
+                    fc,
+                    ctx.papx,
+                    field_stack,
+                    out,
+                    ctx.budget,
+                ) {
                     return Err(text_limit_error(ctx.budget.max_bytes()));
                 }
-                text_start = j + 1;
+                pos = ctrl_idx + 1;
+            } else {
+                pos = seg_end;
             }
-        }
-        if text_start < sub.len() && field_is_visible(field_stack) {
-            let decoded = enc.decode(&sub[text_start..]).0;
-            if !ctx.budget.charge_str(&decoded) {
-                return Err(text_limit_error(ctx.budget.max_bytes()));
-            }
-            out.push_str(&decoded);
         }
         off = run_end_off;
     }
@@ -769,19 +954,19 @@ fn handle_flat_control(
             if field_stack.len() < MAX_FIELD_DEPTH {
                 field_stack.push(true);
             }
-            true
+            budget.charge_raw_bytes(1)
         }
         0x14 => {
             if let Some(top) = field_stack.last_mut() {
                 *top = false;
             }
-            true
+            budget.charge_raw_bytes(1)
         }
         0x15 => {
             field_stack.pop();
-            true
+            budget.charge_raw_bytes(1)
         }
-        _ if !field_is_visible(field_stack) => true,
+        _ if !field_is_visible(field_stack) => budget.charge_raw_bytes(1),
         0x07 => {
             let pap = lookup_pap(papx, fc);
             let ch = if pap.in_table && !pap.row_end {
@@ -804,11 +989,7 @@ fn handle_flat_control(
             out.push('-');
             budget.charge_str("-")
         }
-        0xA0 => {
-            out.push(' ');
-            budget.charge_raw_bytes(1)
-        }
-        _ => true,
+        _ => budget.charge_raw_bytes(1),
     }
 }
 
@@ -829,13 +1010,13 @@ fn decode_8bit_piece_chars(
 ) {
     let mut off = 0usize;
     let mut chpx_idx = if has_non_default_cp_runs {
-        find_chpx_run_start(chpx, base_fc as u32)
+        find_chpx_run_start(chpx, base_fc)
     } else {
         chpx.len()
     };
 
     while off < slice.len() {
-        let fc_now = base_fc.saturating_add(off) as u32;
+        let fc_now = base_fc.saturating_add(off);
         let (enc, run_end_off) = if has_non_default_cp_runs {
             next_encoding_span(
                 chpx,
@@ -875,42 +1056,41 @@ fn decode_8bit_piece_chars(
     }
 }
 
-fn find_chpx_run_start(chpx: &[Word6ChpRun], fc: u32) -> usize {
-    chpx.partition_point(|run| run.fc_end <= fc)
+fn find_chpx_run_start(chpx: &[Word6ChpRun], fc: usize) -> usize {
+    chpx.partition_point(|run| (run.fc_end as usize) <= fc)
 }
 
 fn next_encoding_span(
     chpx: &[Word6ChpRun],
     chpx_idx: &mut usize,
-    fc_now: u32,
+    fc_now: usize,
     base_fc: usize,
     slice_len: usize,
     default_enc: &'static Encoding,
 ) -> (&'static Encoding, usize) {
-    while *chpx_idx < chpx.len() && chpx[*chpx_idx].fc_end <= fc_now {
+    while *chpx_idx < chpx.len() && (chpx[*chpx_idx].fc_end as usize) <= fc_now {
         *chpx_idx += 1;
     }
-    let slice_end_fc = base_fc.saturating_add(slice_len) as u32;
+    let slice_end_fc = base_fc.saturating_add(slice_len);
     let Some(run) = chpx.get(*chpx_idx) else {
         return (default_enc, slice_len);
     };
-    if run.fc_start > fc_now {
-        let end_fc = run.fc_start.min(slice_end_fc);
-        let end_off = (end_fc as usize).saturating_sub(base_fc).min(slice_len);
-        let next_off = end_off
-            .max((fc_now as usize).saturating_sub(base_fc).saturating_add(1))
-            .min(slice_len);
+    let run_start = run.fc_start as usize;
+    let run_end = run.fc_end as usize;
+    let cur_off = fc_now.saturating_sub(base_fc);
+    if run_start > fc_now {
+        let end_fc = run_start.min(slice_end_fc);
+        let end_off = end_fc.saturating_sub(base_fc).min(slice_len);
+        let next_off = end_off.max(cur_off.saturating_add(1)).min(slice_len);
         return (default_enc, next_off);
     }
     let enc = run
         .codepage
         .map(text::encoding_for_codepage)
         .unwrap_or(default_enc);
-    let end_fc = run.fc_end.min(slice_end_fc);
-    let end_off = (end_fc as usize).saturating_sub(base_fc).min(slice_len);
-    let next_off = end_off
-        .max((fc_now as usize).saturating_sub(base_fc).saturating_add(1))
-        .min(slice_len);
+    let end_fc = run_end.min(slice_end_fc);
+    let end_off = end_fc.saturating_sub(base_fc).min(slice_len);
+    let next_off = end_off.max(cur_off.saturating_add(1)).min(slice_len);
     (enc, next_off)
 }
 
@@ -1404,6 +1584,9 @@ fn parse_word6_chpx(word: &[u8], fc: usize, lcb: usize, fonts: &[Word6Font]) -> 
     }
     let n_fkp = (plc.len() - 4) / 6;
     let pn_base = (n_fkp + 1) * 4;
+    // Deduplicate 16-bit FKP page numbers (8 KiB stack bitset for all 65,536 pages) so a
+    // crafted Plcfbte* table repeating one `pn` thousands of times cannot amplify memory.
+    let mut visited = [0u64; 1024];
 
     for k in 0..n_fkp.min(MAX_FKP_ENTRIES) {
         if runs.len() >= MAX_FKP_ENTRIES {
@@ -1412,6 +1595,12 @@ fn parse_word6_chpx(word: &[u8], fc: usize, lcb: usize, fonts: &[Word6Font]) -> 
         let Some(pn) = u16le(plc, pn_base + k * 2) else {
             break;
         };
+        let word_idx = usize::from(pn >> 6);
+        let bit = 1u64 << (pn & 63);
+        if (visited[word_idx] & bit) != 0 {
+            continue;
+        }
+        visited[word_idx] |= bit;
         let fkp_off = usize::from(pn).saturating_mul(FKP_SIZE);
         let Some(fkp) = word.get(fkp_off..fkp_off.saturating_add(FKP_SIZE)) else {
             continue;
@@ -1563,6 +1752,9 @@ fn parse_word6_papx(word: &[u8], fc: usize, lcb: usize) -> Vec<Word6PapRun> {
     }
     let n_fkp = (plc.len() - 4) / 6;
     let pn_base = (n_fkp + 1) * 4;
+    // Deduplicate 16-bit FKP page numbers (8 KiB stack bitset for all 65,536 pages) so a
+    // crafted Plcfbte* table repeating one `pn` thousands of times cannot amplify memory.
+    let mut visited = [0u64; 1024];
 
     for k in 0..n_fkp.min(MAX_FKP_ENTRIES) {
         if runs.len() >= MAX_FKP_ENTRIES {
@@ -1571,6 +1763,12 @@ fn parse_word6_papx(word: &[u8], fc: usize, lcb: usize) -> Vec<Word6PapRun> {
         let Some(pn) = u16le(plc, pn_base + k * 2) else {
             break;
         };
+        let word_idx = usize::from(pn >> 6);
+        let bit = 1u64 << (pn & 63);
+        if (visited[word_idx] & bit) != 0 {
+            continue;
+        }
+        visited[word_idx] |= bit;
         let fkp_off = usize::from(pn).saturating_mul(FKP_SIZE);
         let Some(fkp) = word.get(fkp_off..fkp_off.saturating_add(FKP_SIZE)) else {
             continue;
@@ -1602,6 +1800,10 @@ fn parse_word6_papx(word: &[u8], fc: usize, lcb: usize) -> Vec<Word6PapRun> {
                 continue;
             }
             let cw = usize::from(fkp[off]);
+            // Unlike Word 97+ `PapxInFkp` (where `cb * 2 - 1` excludes the count byte),
+            // Word 6.0 / Word 95 `cw` counts 2-byte words of `istd + grpprl` directly
+            // (verified against Apache POI `Bug60942.doc` and `Bug49933.doc`, where `cw=2`
+            // stores 4 payload bytes `00 00 18 01` followed by a 0x00 alignment pad).
             let (data_start, byte_len) = if cw == 0 {
                 let Some(&cw2) = fkp.get(off + 1) else {
                     continue;
