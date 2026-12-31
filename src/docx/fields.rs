@@ -81,8 +81,8 @@ use self::note_ref::note_ref_context;
 use self::note_ref::note_ref_instruction;
 pub(crate) use self::note_ref::{
     computed_note_ref_result, note_numbering_from_settings, note_ref_context_with_numbering,
-    note_ref_context_with_properties, note_ref_source_field_position, note_ref_target_names,
-    NoteNumbering, NoteRefContext, NoteRefFieldPosition,
+    note_ref_source_field_position, note_ref_target_names, NoteNumbering, NoteRefContext,
+    NoteRefFieldPosition,
 };
 use self::page_ref::{
     accept_page_field_format_switch_for_tail, format_page_number, page_after_section_break,
@@ -132,7 +132,7 @@ use self::table_formula::{table_formula_context, table_formula_context_within};
 use self::toc::toc_entries;
 pub(crate) use self::toc::{
     computed_toc_entry_result, computed_toc_result, supports_toc_entry_field_syntax,
-    toc_entries_with_properties, TocEntry,
+    toc_entries_with_properties, TocEntry, TocResolutionSources,
 };
 #[cfg(test)]
 use self::toc::{seq_identifier_from_instruction, toc_spec, TocEntrySource};
@@ -329,22 +329,24 @@ pub(crate) fn parse_with_note_numbering(
         table_formulas,
     } = resolved;
     let all_bookmark_names = bookmark_names(xml);
+    let legacy_forms = legacy_form_context(xml, preserve_legacy_form_cache);
     let ref_positions = ref_position_context(xml, numbering);
     let ref_numbers = ref_number_context(xml, numbering);
-    let bookmarks = ref_targets_with_properties(xml, properties, preserve_legacy_form_cache);
+    let raw_bookmarks = ref_targets_with_properties(xml, properties, &legacy_forms);
     let note_refs = note_ref_context_with_numbering(
         xml,
-        &bookmarks,
+        &raw_bookmarks,
         properties,
-        preserve_legacy_form_cache,
+        &legacy_forms,
         note_numbering,
     );
-    let bookmarks =
-        ref_targets_with_note_context(xml, properties, preserve_legacy_form_cache, &note_refs);
-    let page_refs =
-        page_ref_context_with_properties(xml, &bookmarks, properties, preserve_legacy_form_cache);
-    let sections =
-        section_context_with_properties(xml, &bookmarks, properties, preserve_legacy_form_cache);
+    let bookmarks = if note_refs.has_targets() {
+        ref_targets_with_note_context(xml, properties, &legacy_forms, &note_refs)
+    } else {
+        raw_bookmarks
+    };
+    let page_refs = page_ref_context_with_properties(xml, &bookmarks, properties, &legacy_forms);
+    let sections = section_context_with_properties(xml, &bookmarks, properties, &legacy_forms);
     let style_refs = style_ref_context_with_properties(
         xml,
         styles,
@@ -355,10 +357,34 @@ pub(crate) fn parse_with_note_numbering(
             sections: &sections,
         },
         properties,
-        preserve_legacy_form_cache,
+        &legacy_forms,
     );
-    let legacy_forms = legacy_form_context(xml, preserve_legacy_form_cache);
     let sequence_headings = sequence_heading_context(xml, styles);
+    parse_with_contexts(
+        xml,
+        ComputedResultContexts {
+            bookmarks: &bookmarks,
+            ref_positions: &ref_positions,
+            ref_numbers: &ref_numbers,
+            page_refs: &page_refs,
+            note_refs: &note_refs,
+            sections: &sections,
+            style_refs: &style_refs,
+            legacy_forms: &legacy_forms,
+            table_formulas,
+            sequence_headings: &sequence_headings,
+            toc_entries,
+            bookmark_names: &all_bookmark_names,
+            core_properties: properties.core,
+            custom_properties: properties.custom,
+            document_variables: properties.variables,
+            extended_properties: properties.extended,
+            file_size_bytes: properties.file_size_bytes,
+        },
+    )
+}
+
+pub(crate) fn parse_with_contexts(xml: &str, contexts: ComputedResultContexts<'_>) -> Vec<Field> {
     let mut r = Reader::from_str(xml);
     let mut fields = Vec::new();
     let mut current = Vec::new();
@@ -477,28 +503,7 @@ pub(crate) fn parse_with_note_numbering(
             _ => {}
         }
     }
-    apply_computed_results(
-        &mut fields,
-        ComputedResultContexts {
-            bookmarks: &bookmarks,
-            ref_positions: &ref_positions,
-            ref_numbers: &ref_numbers,
-            page_refs: &page_refs,
-            note_refs: &note_refs,
-            sections: &sections,
-            style_refs: &style_refs,
-            legacy_forms: &legacy_forms,
-            table_formulas,
-            sequence_headings: &sequence_headings,
-            toc_entries,
-            bookmark_names: &all_bookmark_names,
-            core_properties: properties.core,
-            custom_properties: properties.custom,
-            document_variables: properties.variables,
-            extended_properties: properties.extended,
-            file_size_bytes: properties.file_size_bytes,
-        },
-    );
+    apply_computed_results(&mut fields, contexts);
     fields
 }
 
@@ -1199,24 +1204,24 @@ fn is_sequence_field_instruction(instruction: &str) -> bool {
     )
 }
 
-struct ComputedResultContexts<'a> {
-    bookmarks: &'a HashMap<String, String>,
-    ref_positions: &'a RefPositionContext,
-    ref_numbers: &'a RefNumberContext,
-    page_refs: &'a PageRefContext,
-    note_refs: &'a NoteRefContext,
-    sections: &'a SectionContext,
-    style_refs: &'a StyleRefContext,
-    legacy_forms: &'a LegacyFormContext,
-    table_formulas: &'a TableFormulaContext,
-    sequence_headings: &'a SequenceHeadingContext,
-    toc_entries: &'a [TocEntry],
-    bookmark_names: &'a HashSet<String>,
-    core_properties: &'a CoreProperties,
-    custom_properties: &'a HashMap<String, String>,
-    document_variables: &'a HashMap<String, String>,
-    extended_properties: &'a HashMap<String, String>,
-    file_size_bytes: Option<usize>,
+pub(crate) struct ComputedResultContexts<'a> {
+    pub(crate) bookmarks: &'a HashMap<String, String>,
+    pub(crate) ref_positions: &'a RefPositionContext,
+    pub(crate) ref_numbers: &'a RefNumberContext,
+    pub(crate) page_refs: &'a PageRefContext,
+    pub(crate) note_refs: &'a NoteRefContext,
+    pub(crate) sections: &'a SectionContext,
+    pub(crate) style_refs: &'a StyleRefContext,
+    pub(crate) legacy_forms: &'a LegacyFormContext,
+    pub(crate) table_formulas: &'a TableFormulaContext,
+    pub(crate) sequence_headings: &'a SequenceHeadingContext,
+    pub(crate) toc_entries: &'a [TocEntry],
+    pub(crate) bookmark_names: &'a HashSet<String>,
+    pub(crate) core_properties: &'a CoreProperties,
+    pub(crate) custom_properties: &'a HashMap<String, String>,
+    pub(crate) document_variables: &'a HashMap<String, String>,
+    pub(crate) extended_properties: &'a HashMap<String, String>,
+    pub(crate) file_size_bytes: Option<usize>,
 }
 
 fn apply_computed_results(fields: &mut [Field], ctx: ComputedResultContexts<'_>) {
@@ -1743,10 +1748,16 @@ pub(crate) fn computed_formula_result_with_bookmark_context(
     document_bookmarks: &HashMap<String, String>,
     field_bookmarks: &HashMap<String, String>,
 ) -> Option<String> {
-    let Some(formula_bookmarks) = merged_bookmark_context(document_bookmarks, field_bookmarks)
-    else {
+    if !instruction.trim_start().starts_with('=') {
+        return None;
+    }
+    if document_bookmarks.is_empty() {
         return computed_formula_result_with_bookmarks(instruction, Some(field_bookmarks));
-    };
+    }
+    if field_bookmarks.is_empty() {
+        return computed_formula_result_with_bookmarks(instruction, Some(document_bookmarks));
+    }
+    let formula_bookmarks = merged_bookmark_context(document_bookmarks, field_bookmarks);
     computed_formula_result_with_bookmarks(instruction, Some(&formula_bookmarks))
 }
 
@@ -1755,13 +1766,27 @@ pub(crate) fn computed_if_compare_result_with_bookmark_context(
     document_bookmarks: &HashMap<String, String>,
     field_bookmarks: &HashMap<String, String>,
 ) -> Option<String> {
-    let Some(comparison_bookmarks) = merged_bookmark_context(document_bookmarks, field_bookmarks)
-    else {
-        return computed_if_result_with_bookmarks(instruction, field_bookmarks)
-            .or_else(|| computed_compare_result_with_bookmarks(instruction, field_bookmarks));
+    let first = instruction.split_whitespace().next()?;
+    let is_if = first.eq_ignore_ascii_case("IF");
+    let is_compare = first.eq_ignore_ascii_case("COMPARE");
+    if !is_if && !is_compare {
+        return None;
+    }
+    let eval = |bookmarks: &HashMap<String, String>| {
+        if is_if {
+            computed_if_result_with_bookmarks(instruction, bookmarks)
+        } else {
+            computed_compare_result_with_bookmarks(instruction, bookmarks)
+        }
     };
-    computed_if_result_with_bookmarks(instruction, &comparison_bookmarks)
-        .or_else(|| computed_compare_result_with_bookmarks(instruction, &comparison_bookmarks))
+    if document_bookmarks.is_empty() {
+        return eval(field_bookmarks);
+    }
+    if field_bookmarks.is_empty() {
+        return eval(document_bookmarks);
+    }
+    let comparison_bookmarks = merged_bookmark_context(document_bookmarks, field_bookmarks);
+    eval(&comparison_bookmarks)
 }
 
 pub(crate) fn computed_merge_control_result_with_bookmark_context(
@@ -1769,28 +1794,34 @@ pub(crate) fn computed_merge_control_result_with_bookmark_context(
     document_bookmarks: &HashMap<String, String>,
     field_bookmarks: &HashMap<String, String>,
 ) -> Option<String> {
-    let Some(merge_control_bookmarks) =
-        merged_bookmark_context(document_bookmarks, field_bookmarks)
-    else {
+    let first = instruction.split_whitespace().next()?;
+    if !first.eq_ignore_ascii_case("NEXT")
+        && !first.eq_ignore_ascii_case("NEXTIF")
+        && !first.eq_ignore_ascii_case("SKIPIF")
+    {
+        return None;
+    }
+    if document_bookmarks.is_empty() {
         return computed_merge_control_result_with_bookmarks(instruction, field_bookmarks);
-    };
+    }
+    if field_bookmarks.is_empty() {
+        return computed_merge_control_result_with_bookmarks(instruction, document_bookmarks);
+    }
+    let merge_control_bookmarks = merged_bookmark_context(document_bookmarks, field_bookmarks);
     computed_merge_control_result_with_bookmarks(instruction, &merge_control_bookmarks)
 }
 
 fn merged_bookmark_context(
     document_bookmarks: &HashMap<String, String>,
     field_bookmarks: &HashMap<String, String>,
-) -> Option<HashMap<String, String>> {
-    if document_bookmarks.is_empty() {
-        return None;
-    }
+) -> HashMap<String, String> {
     let mut bookmarks = document_bookmarks.clone();
     bookmarks.extend(
         field_bookmarks
             .iter()
             .map(|(name, value)| (name.clone(), value.clone())),
     );
-    Some(bookmarks)
+    bookmarks
 }
 
 #[cfg(test)]
@@ -4578,6 +4609,122 @@ mod tests {
         assert_eq!(
             computed_action_result(r#"PRINT \p"Bad Group" "0 0 moveto""#),
             None
+        );
+    }
+
+    #[test]
+    fn bookmark_context_evaluators_short_circuit_unrelated_fields_and_preserve_precedence() {
+        let mut doc_bookmarks = HashMap::new();
+        for i in 0..128 {
+            doc_bookmarks.insert(format!("Bm{i}"), format!("{}", i + 1));
+        }
+        let empty = HashMap::new();
+        let mut field_bookmarks = HashMap::new();
+        field_bookmarks.insert("Bm1".to_string(), "100".to_string());
+        field_bookmarks.insert("OnlyField".to_string(), "7".to_string());
+
+        // Unrelated field families must return None immediately without evaluating bookmark maps.
+        for unrelated in [
+            r#"TOC \o "1-3" \h \z \u"#,
+            r#"PAGEREF _Toc12345 \h"#,
+            r#"HYPERLINK "https://example.com""#,
+            "TITLE",
+            "REF Bm1",
+        ] {
+            assert_eq!(
+                super::computed_formula_result_with_bookmark_context(
+                    unrelated,
+                    &doc_bookmarks,
+                    &empty,
+                ),
+                None
+            );
+            assert_eq!(
+                super::computed_if_compare_result_with_bookmark_context(
+                    unrelated,
+                    &doc_bookmarks,
+                    &empty,
+                ),
+                None
+            );
+            assert_eq!(
+                super::computed_merge_control_result_with_bookmark_context(
+                    unrelated,
+                    &doc_bookmarks,
+                    &empty,
+                ),
+                None
+            );
+        }
+
+        // Document-bookmarks-only path (field_bookmarks empty — zero-clone fast path).
+        assert_eq!(
+            super::computed_formula_result_with_bookmark_context(
+                "= Bm0 + Bm1",
+                &doc_bookmarks,
+                &empty,
+            ),
+            Some("3".to_string())
+        );
+        assert_eq!(
+            super::computed_if_compare_result_with_bookmark_context(
+                r#"IF Bm1 = 2 "hit" "miss""#,
+                &doc_bookmarks,
+                &empty,
+            ),
+            Some("hit".to_string())
+        );
+        assert_eq!(
+            super::computed_if_compare_result_with_bookmark_context(
+                "COMPARE Bm1 = 2",
+                &doc_bookmarks,
+                &empty,
+            ),
+            Some("1".to_string())
+        );
+        assert_eq!(
+            super::computed_merge_control_result_with_bookmark_context(
+                "NEXTIF Bm1 = 2",
+                &doc_bookmarks,
+                &empty,
+            ),
+            Some(String::new())
+        );
+
+        // Field-bookmarks-only path (document_bookmarks empty).
+        assert_eq!(
+            super::computed_formula_result_with_bookmark_context(
+                "= OnlyField * 2",
+                &empty,
+                &field_bookmarks,
+            ),
+            Some("14".to_string())
+        );
+
+        // Merged path: field_bookmarks override document_bookmarks while retaining other doc keys.
+        assert_eq!(
+            super::computed_formula_result_with_bookmark_context(
+                "= Bm0 + Bm1 + OnlyField",
+                &doc_bookmarks,
+                &field_bookmarks,
+            ),
+            Some("108".to_string())
+        );
+        assert_eq!(
+            super::computed_if_compare_result_with_bookmark_context(
+                r#"IF Bm1 = 100 "override" "stale""#,
+                &doc_bookmarks,
+                &field_bookmarks,
+            ),
+            Some("override".to_string())
+        );
+        assert_eq!(
+            super::computed_merge_control_result_with_bookmark_context(
+                "SKIPIF Bm1 = 100",
+                &doc_bookmarks,
+                &field_bookmarks,
+            ),
+            Some(String::new())
         );
     }
 }

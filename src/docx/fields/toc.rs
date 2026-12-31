@@ -26,6 +26,15 @@ pub(crate) enum TocEntrySource {
     SequenceField,
 }
 
+/// Read-only field-resolution sources threaded into the TOC entry scan.
+pub(crate) struct TocResolutionSources<'a> {
+    pub(crate) ref_targets: &'a HashMap<String, String>,
+    pub(crate) note_refs: &'a NoteRefContext,
+    pub(crate) sections: &'a SectionContext,
+    pub(crate) legacy_forms: &'a LegacyFormContext,
+    pub(crate) sequence_headings: &'a SequenceHeadingContext,
+}
+
 #[cfg(test)]
 pub(crate) fn toc_entries(
     xml: &str,
@@ -36,12 +45,18 @@ pub(crate) fn toc_entries(
     let empty_properties = HashMap::new();
     let note_refs = NoteRefContext::empty();
     let sections = SectionContext::empty();
+    let legacy_forms = legacy_form_context(xml, false);
+    let sequence_headings = sequence_heading_context(xml, styles);
     toc_entries_with_properties(
         xml,
         styles,
-        ref_targets,
-        &note_refs,
-        &sections,
+        &TocResolutionSources {
+            ref_targets,
+            note_refs: &note_refs,
+            sections: &sections,
+            legacy_forms: &legacy_forms,
+            sequence_headings: &sequence_headings,
+        },
         FieldDocumentProperties {
             core: &core_properties,
             custom: &empty_properties,
@@ -49,25 +64,24 @@ pub(crate) fn toc_entries(
             extended: &empty_properties,
             file_size_bytes: None,
         },
-        false,
     )
 }
 
 pub(crate) fn toc_entries_with_properties(
     xml: &str,
     styles: &Styles,
-    ref_targets: &HashMap<String, String>,
-    note_refs: &NoteRefContext,
-    sections: &SectionContext,
+    sources: &TocResolutionSources<'_>,
     properties: FieldDocumentProperties<'_>,
-    preserve_legacy_form_cache: bool,
 ) -> Vec<TocEntry> {
-    let legacy_forms = legacy_form_context(xml, preserve_legacy_form_cache);
+    let ref_targets = sources.ref_targets;
+    let note_refs = sources.note_refs;
+    let sections = sources.sections;
+    let legacy_forms = sources.legacy_forms;
+    let sequence_headings = sources.sequence_headings;
     let mut r = Reader::from_str(xml);
     let mut entries = Vec::new();
     let mut active_bookmarks = Vec::new();
     let mut sequence_counters = HashMap::new();
-    let sequence_headings = sequence_heading_context(xml, styles);
     let mut sequence_heading_scopes = HashMap::new();
     let mut sequence_field_index = 0usize;
     let mut autonum_counter = 0i64;
@@ -110,13 +124,13 @@ pub(crate) fn toc_entries_with_properties(
                                 sequence_counters: &mut sequence_counters,
                                 sequence_heading_scopes: &mut sequence_heading_scopes,
                                 sequence_field_index: &mut sequence_field_index,
-                                sequence_headings: &sequence_headings,
+                                sequence_headings,
                             },
                             &mut TocSourceCtx {
                                 ref_targets,
                                 note_refs,
                                 sections,
-                                legacy_forms: &legacy_forms,
+                                legacy_forms,
                                 properties,
                                 autonum_counter: &mut autonum_counter,
                                 listnum_counter: &mut listnum_counter,

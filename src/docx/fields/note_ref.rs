@@ -34,6 +34,10 @@ impl NoteRefContext {
         Self::default()
     }
 
+    pub(crate) fn has_targets(&self) -> bool {
+        !self.targets.is_empty()
+    }
+
     pub(super) fn target(&self, name: &str) -> Option<NoteRefTarget> {
         self.targets.get(name).copied()
     }
@@ -293,6 +297,7 @@ pub(crate) fn note_ref_context(
 ) -> NoteRefContext {
     let core_properties = CoreProperties::default();
     let empty_properties = HashMap::new();
+    let legacy_forms = legacy_form_context(xml, false);
     note_ref_context_with_properties(
         xml,
         document_bookmarks,
@@ -303,7 +308,7 @@ pub(crate) fn note_ref_context(
             extended: &empty_properties,
             file_size_bytes: None,
         },
-        false,
+        &legacy_forms,
     )
 }
 
@@ -311,13 +316,13 @@ pub(crate) fn note_ref_context_with_properties(
     xml: &str,
     document_bookmarks: &HashMap<String, String>,
     properties: FieldDocumentProperties<'_>,
-    preserve_legacy_form_cache: bool,
+    legacy_forms: &LegacyFormContext,
 ) -> NoteRefContext {
     note_ref_context_with_numbering(
         xml,
         document_bookmarks,
         properties,
-        preserve_legacy_form_cache,
+        legacy_forms,
         NoteNumbering::default(),
     )
 }
@@ -326,7 +331,7 @@ pub(crate) fn note_ref_context_with_numbering(
     xml: &str,
     document_bookmarks: &HashMap<String, String>,
     properties: FieldDocumentProperties<'_>,
-    preserve_legacy_form_cache: bool,
+    legacy_forms: &LegacyFormContext,
     numbering: NoteNumbering,
 ) -> NoteRefContext {
     let mut r = Reader::from_str(xml);
@@ -354,11 +359,8 @@ pub(crate) fn note_ref_context_with_numbering(
     let mut endnote_number = numbering.endnote_seed();
     let mut comment_number = 0usize;
     let mut current: Option<NoteRefScanField> = None;
-    let mut computed_fields = NoteRefComputedFieldState::new(
-        document_bookmarks,
-        properties,
-        legacy_form_context(xml, preserve_legacy_form_cache),
-    );
+    let mut computed_fields =
+        NoteRefComputedFieldState::new(document_bookmarks, properties, legacy_forms);
     let mut xml_depth = 0usize;
     let mut alternate_content_stack = Vec::new();
     loop {
@@ -905,7 +907,7 @@ fn record_render_note_target(
 struct NoteRefComputedFieldState<'a> {
     document_bookmarks: &'a HashMap<String, String>,
     properties: FieldDocumentProperties<'a>,
-    legacy_forms: LegacyFormContext,
+    legacy_forms: &'a LegacyFormContext,
     field_bookmarks: HashMap<String, String>,
     sequence_counters: HashMap<String, i64>,
     autonum_counter: i64,
@@ -917,7 +919,7 @@ impl<'a> NoteRefComputedFieldState<'a> {
     fn new(
         document_bookmarks: &'a HashMap<String, String>,
         properties: FieldDocumentProperties<'a>,
-        legacy_forms: LegacyFormContext,
+        legacy_forms: &'a LegacyFormContext,
     ) -> Self {
         Self {
             document_bookmarks,
@@ -952,7 +954,7 @@ fn computed_note_ref_scan_field_result(
             let result = computed_legacy_form_result(
                 &instruction,
                 "",
-                &state.legacy_forms,
+                state.legacy_forms,
                 state.form_field_index,
             );
             state.form_field_index += 1;

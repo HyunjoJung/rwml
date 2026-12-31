@@ -47,6 +47,7 @@ pub(crate) fn section_context(
 ) -> SectionContext {
     let core_properties = CoreProperties::default();
     let empty_properties = HashMap::new();
+    let legacy_forms = legacy_form_context(xml, false);
     section_context_with_properties(
         xml,
         document_bookmarks,
@@ -57,7 +58,7 @@ pub(crate) fn section_context(
             extended: &empty_properties,
             file_size_bytes: None,
         },
-        false,
+        &legacy_forms,
     )
 }
 
@@ -65,7 +66,7 @@ pub(crate) fn section_context_with_properties(
     xml: &str,
     document_bookmarks: &HashMap<String, String>,
     properties: FieldDocumentProperties<'_>,
-    preserve_legacy_form_cache: bool,
+    legacy_forms: &LegacyFormContext,
 ) -> SectionContext {
     let mut r = Reader::from_str(xml);
     let mut field_sections = Vec::new();
@@ -80,11 +81,8 @@ pub(crate) fn section_context_with_properties(
     let mut section_type_seen = false;
     let mut section_properties_depth = 0usize;
     let mut current: Option<SectionScanField> = None;
-    let mut computed_fields = SectionComputedFieldState::new(
-        document_bookmarks,
-        properties,
-        legacy_form_context(xml, preserve_legacy_form_cache),
-    );
+    let mut computed_fields =
+        SectionComputedFieldState::new(document_bookmarks, properties, legacy_forms);
     let mut simple_section_field_result_depth: Option<usize> = None;
     let mut xml_depth = 0usize;
     let mut alternate_content_stack = Vec::new();
@@ -411,7 +409,7 @@ fn record_section_field(
 struct SectionComputedFieldState<'a> {
     document_bookmarks: &'a HashMap<String, String>,
     properties: FieldDocumentProperties<'a>,
-    legacy_forms: LegacyFormContext,
+    legacy_forms: &'a LegacyFormContext,
     field_bookmarks: HashMap<String, String>,
     sequence_counters: HashMap<String, i64>,
     autonum_counter: i64,
@@ -423,7 +421,7 @@ impl<'a> SectionComputedFieldState<'a> {
     fn new(
         document_bookmarks: &'a HashMap<String, String>,
         properties: FieldDocumentProperties<'a>,
-        legacy_forms: LegacyFormContext,
+        legacy_forms: &'a LegacyFormContext,
     ) -> Self {
         Self {
             document_bookmarks,
@@ -461,7 +459,7 @@ fn computed_section_scan_field_result(
             let result = computed_legacy_form_result(
                 &instruction,
                 "",
-                &state.legacy_forms,
+                state.legacy_forms,
                 state.form_field_index,
             );
             state.form_field_index += 1;

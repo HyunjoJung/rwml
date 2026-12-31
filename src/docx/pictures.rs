@@ -250,14 +250,14 @@ impl PictureStore {
     ) -> crate::error::Result<HashMap<String, Chart>> {
         let StoryChartSource {
             source_part,
-            story_xml,
+            chart_rids,
             rels,
             max_xml_general_refs,
         } = story;
-        let referenced_paths: HashSet<String> = chart::scan_chart_rids(story_xml)
-            .into_iter()
+        let referenced_paths: HashSet<String> = chart_rids
+            .iter()
             .filter_map(|rid| {
-                let (target, false) = rels.get(&rid)? else {
+                let (target, false) = rels.get(rid)? else {
                     return None;
                 };
                 crate::opc::resolve_rel_target_checked(source_part, target)
@@ -326,27 +326,26 @@ impl PictureStore {
     ) -> crate::error::Result<String> {
         let StoryChartSource {
             source_part,
-            story_xml,
+            chart_rids,
             rels,
             max_xml_general_refs,
         } = story;
-        let rids = chart::scan_chart_rids(story_xml);
-        if rids.is_empty() {
+        if chart_rids.is_empty() {
             return Ok(String::new());
         }
         let mut seen = HashSet::new();
         let mut out = String::new();
         let mut truncated = false;
-        for rid in rids {
-            if seen.contains(&rid) {
+        for rid in chart_rids {
+            if seen.contains(rid.as_str()) {
                 continue;
             }
             if seen.len() >= MAX_CHARTS_PER_STORY {
                 truncated = true;
                 break;
             }
-            seen.insert(rid.clone());
-            let Some((target, false)) = rels.get(&rid) else {
+            seen.insert(rid.as_str());
+            let Some((target, false)) = rels.get(rid) else {
                 continue;
             };
             let Some(path) = crate::opc::resolve_rel_target_checked(source_part, target) else {
@@ -396,7 +395,7 @@ impl PictureStore {
 #[derive(Clone, Copy)]
 pub(super) struct StoryChartSource<'a> {
     pub(super) source_part: &'a str,
-    pub(super) story_xml: &'a str,
+    pub(super) chart_rids: &'a [String],
     pub(super) rels: &'a Rels,
     pub(super) max_xml_general_refs: usize,
 }

@@ -78,6 +78,7 @@ pub(crate) fn style_ref_context(
     let empty_properties = HashMap::new();
     let note_refs = NoteRefContext::empty();
     let sections = SectionContext::empty();
+    let legacy_forms = legacy_form_context(xml, false);
     style_ref_context_with_properties(
         xml,
         styles,
@@ -94,7 +95,7 @@ pub(crate) fn style_ref_context(
             extended: &empty_properties,
             file_size_bytes: None,
         },
-        false,
+        &legacy_forms,
     )
 }
 
@@ -114,12 +115,11 @@ pub(crate) fn style_ref_context_with_properties(
     numbering: &Numbering,
     sources: &StyleRefResolutionSources<'_>,
     properties: FieldDocumentProperties<'_>,
-    preserve_legacy_form_cache: bool,
+    legacy_forms: &LegacyFormContext,
 ) -> StyleRefContext {
     let document_bookmarks = sources.document_bookmarks;
     let note_refs = sources.note_refs;
     let sections = sources.sections;
-    let legacy_forms = legacy_form_context(xml, preserve_legacy_form_cache);
     let mut r = Reader::from_str(xml);
     let mut entries = Vec::new();
     let mut field_positions = Vec::new();
@@ -171,7 +171,7 @@ pub(crate) fn style_ref_context_with_properties(
                                 document_bookmarks,
                                 note_refs,
                                 sections,
-                                legacy_forms: &legacy_forms,
+                                legacy_forms,
                                 properties,
                                 sequence_counters: &mut sequence_counters,
                                 autonum_counter: &mut autonum_counter,

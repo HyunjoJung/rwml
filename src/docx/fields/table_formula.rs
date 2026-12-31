@@ -12,6 +12,8 @@ use super::formula::{
     eval_formula_function, format_formula_general_number, format_formula_number,
     formula_instruction, formula_number_text, formula_truthy, FormulaNumberFormat, FormulaParser,
 };
+#[cfg(test)]
+use super::legacy_form_context;
 use super::page_ref::format_page_number;
 use super::reference::{
     computed_ref_bookmark_text_result, direct_bookmark_ref_instruction,
@@ -27,10 +29,9 @@ use super::{
     computed_reference_index_result, computed_revision_number_result, computed_run_symbol_char,
     computed_section_result, computed_sequence_result, computed_set_result,
     computed_toc_entry_result, inline_marker_text, is_section_field_instruction,
-    legacy_form_context, normalize_instruction, note_ref_source_field_position,
-    should_skip_alternate_branch, skip_element, AlternateContentBranchState, ComplexField,
-    FieldDocumentProperties, FieldPhase, LegacyFormContext, NoteRefContext, NoteRefFieldPosition,
-    SectionContext,
+    normalize_instruction, note_ref_source_field_position, should_skip_alternate_branch,
+    skip_element, AlternateContentBranchState, ComplexField, FieldDocumentProperties, FieldPhase,
+    LegacyFormContext, NoteRefContext, NoteRefFieldPosition, SectionContext,
 };
 
 type Xml<'a> = Reader<&'a [u8]>;
@@ -164,6 +165,7 @@ pub(crate) fn table_formula_context_within(
     let empty_properties = HashMap::new();
     let note_refs = NoteRefContext::empty();
     let sections = SectionContext::empty();
+    let legacy_forms = legacy_form_context(xml, false);
     table_formula_context_with_properties(
         xml,
         document_bookmarks,
@@ -176,7 +178,7 @@ pub(crate) fn table_formula_context_within(
             extended: &empty_properties,
             file_size_bytes: None,
         },
-        false,
+        &legacy_forms,
         cell_budget,
     )
 }
@@ -187,10 +189,9 @@ pub(crate) fn table_formula_context_with_properties(
     note_refs: &NoteRefContext,
     sections: &SectionContext,
     properties: FieldDocumentProperties<'_>,
-    preserve_legacy_form_cache: bool,
+    legacy_forms: &LegacyFormContext,
     cell_budget: &FormulaCellBudget,
 ) -> TableFormulaContext {
-    let legacy_forms = legacy_form_context(xml, preserve_legacy_form_cache);
     let mut r = Reader::from_str(xml);
     let mut results = Vec::new();
     let mut current = Vec::new();
@@ -198,7 +199,7 @@ pub(crate) fn table_formula_context_with_properties(
         document_bookmarks,
         note_refs,
         sections,
-        &legacy_forms,
+        legacy_forms,
         properties,
         cell_budget,
     );

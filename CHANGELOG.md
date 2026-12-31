@@ -89,6 +89,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Eliminated redundant full-document `quick-xml` re-scans and `O(Fields × Bookmarks)`
+  bookmark-map clones in `.docx` opening via a single-pass `preflight_wml` inventory,
+  consolidated `<w:sectPr>` and note-reference scans, shared story field contexts,
+  and conservative feature-flag skipping — accelerating large `.docx` opens by ~4–6×
+  (49–79% fewer heap allocations) while preserving 100% byte-identical `save()`,
+  `DocumentLimits`, and `ContentWarning` semantics.
 - **Breaking (0.3.0):** Marked `DocumentFormat`, `EditReadOnlyReason`, `Error`, and
   `DocumentWarning` as `#[non_exhaustive]`, and added `DocumentFormat::Rtf`,
   `EditReadOnlyReason::Rtf`, and `Error::Rtf(String)`.
@@ -104,6 +110,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   before `Swatinem/rust-cache` saves the cache, and extended post-publish npm
   registry propagation polling from 60 seconds (`12 x 5s`) to 240 seconds
   (`24 x 10s`), covered by workflow policy regression tests.
+
+### Fixed
+
+- Restricted `.docx` comment symbol extraction (`comment_symbol_char`) to `<w:sym>`
+  elements so unrelated elements carrying a hexadecimal `char` attribute are not
+  misinterpreted as symbol characters.
 
 ## [0.2.0] - 2026-12-28
 

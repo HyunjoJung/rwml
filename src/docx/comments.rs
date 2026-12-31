@@ -551,6 +551,9 @@ fn read_comment(
 }
 
 fn comment_symbol_char(e: &BytesStart<'_>) -> Option<char> {
+    if local(e.name().as_ref()) != b"sym" {
+        return None;
+    }
     let value = attr_local_trimmed(e, b"char")?;
     let font = attr_local_trimmed(e, b"font");
     computed_run_symbol_char(font.as_deref(), &value)
