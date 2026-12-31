@@ -7,15 +7,17 @@
 //! [`crate::stsh::heading_from_name`] so both backends recognize the same names.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use quick_xml::events::{BytesDecl, BytesStart, Event};
 use quick_xml::Reader;
 
 use super::xml_text::{
-    resolve_reference, skip_alternate_content_branch, skip_subtree, AlternateContentBranchState,
+    check_xml_depth, resolve_reference, skip_alternate_content_branch, AlternateContentBranchState,
+    MAX_WML_XML_DEPTH,
 };
 use super::{
-    attr_local, attr_local_trimmed, attr_u16, attr_u8, local, parse_rgb_hex_color, toggle_on,
+    attr_local_cow, attr_local_trimmed, attr_toggle, attr_u16, attr_u8, local, parse_rgb_hex_color,
 };
 use crate::model::{
     CharProps, Color, Indent, LineSpacingHint, Spacing, TabAlignment, TabLeader, TabStop,
@@ -61,13 +63,11 @@ impl Styles {
         paragraph_style_id: Option<&str>,
         character_style_id: Option<&str>,
     ) -> RunProps {
-        let mut props = self.doc_defaults_run.clone();
-        let paragraph_style_id = paragraph_style_id.or(self.default_paragraph_style.as_deref());
-        if let Some(style_id) = paragraph_style_id {
-            if let Some(style_props) = self.paragraph_run.get(style_id) {
-                props.overlay(style_props);
-            }
-        }
+        let mut props = paragraph_style_id
+            .or(self.default_paragraph_style.as_deref())
+            .and_then(|style_id| self.paragraph_run.get(style_id))
+            .unwrap_or(&self.doc_defaults_run)
+            .clone();
         if let Some(style_id) = character_style_id {
             if let Some(style_props) = self.character_run.get(style_id) {
                 props.overlay(style_props);
@@ -76,15 +76,16 @@ impl Styles {
         props
     }
 
+    pub(crate) fn paragraph_props_ref(&self, style_id: Option<&str>) -> &ParagraphProps {
+        style_id
+            .or(self.default_paragraph_style.as_deref())
+            .and_then(|style_id| self.paragraph.get(style_id))
+            .unwrap_or(&self.doc_defaults_paragraph)
+    }
+
+    #[cfg(test)]
     pub(crate) fn paragraph_props(&self, style_id: Option<&str>) -> ParagraphProps {
-        let mut props = self.doc_defaults_paragraph.clone();
-        let style_id = style_id.or(self.default_paragraph_style.as_deref());
-        if let Some(style_id) = style_id {
-            if let Some(style_props) = self.paragraph.get(style_id) {
-                props.overlay(style_props);
-            }
-        }
-        props
+        self.paragraph_props_ref(style_id).clone()
     }
 
     #[cfg(test)]
@@ -483,14 +484,16 @@ impl ParagraphProps {
     }
 }
 
-fn twips_attr(e: &BytesStart<'_>, name: &[u8]) -> Option<f32> {
-    attr_local(e, name)
-        .and_then(|value| value.trim().parse::<f32>().ok())
+fn parse_twips_str(value: &str) -> Option<f32> {
+    value
+        .trim()
+        .parse::<f32>()
+        .ok()
         .filter(|value| value.is_finite())
         .map(|value| value / 20.0)
 }
 
-fn nonnegative_twips(value: Option<String>) -> CascadedValue<f32> {
+fn nonnegative_twips_str(value: Option<&str>) -> CascadedValue<f32> {
     let Some(value) = value else {
         return CascadedValue::Inherit;
     };
@@ -504,7 +507,7 @@ fn nonnegative_twips(value: Option<String>) -> CascadedValue<f32> {
         .unwrap_or(CascadedValue::Suppress)
 }
 
-fn positive_integer(value: Option<String>) -> CascadedValue<f32> {
+fn positive_integer_str(value: Option<&str>) -> CascadedValue<f32> {
     let Some(value) = value else {
         return CascadedValue::Inherit;
     };
@@ -519,7 +522,7 @@ fn positive_integer(value: Option<String>) -> CascadedValue<f32> {
         .unwrap_or(CascadedValue::Suppress)
 }
 
-fn relative_unit(value: Option<String>) -> CascadedValue<RelativeUnitValue> {
+fn relative_unit_str(value: Option<&str>) -> CascadedValue<RelativeUnitValue> {
     let Some(value) = value else {
         return CascadedValue::Inherit;
     };
@@ -538,24 +541,24 @@ fn strict_on_off(value: &str) -> Option<bool> {
     }
 }
 
-fn on_off_attribute(value: Option<String>) -> CascadedValue<bool> {
+fn on_off_attribute_str(value: Option<&str>) -> CascadedValue<bool> {
     let Some(value) = value else {
         return CascadedValue::Inherit;
     };
-    strict_on_off(&value)
+    strict_on_off(value)
         .map(CascadedValue::Value)
         .unwrap_or(CascadedValue::Suppress)
 }
 
 fn on_off_element(e: &BytesStart<'_>) -> CascadedValue<bool> {
-    attr_local(e, b"val").map_or(CascadedValue::Value(true), |value| {
+    attr_local_cow(e, b"val").map_or(CascadedValue::Value(true), |value| {
         strict_on_off(&value)
             .map(CascadedValue::Value)
             .unwrap_or(CascadedValue::Suppress)
     })
 }
 
-fn line_rule(value: Option<String>) -> CascadedValue<ParagraphLineRule> {
+fn line_rule_str(value: Option<&str>) -> CascadedValue<ParagraphLineRule> {
     let Some(value) = value else {
         return CascadedValue::Inherit;
     };
@@ -568,29 +571,56 @@ fn line_rule(value: Option<String>) -> CascadedValue<ParagraphLineRule> {
 }
 
 fn paragraph_spacing(props: &mut ParagraphLayoutProps, e: &BytesStart<'_>) {
+    let mut before = None;
+    let mut before_lines = None;
+    let mut before_auto = None;
+    let mut after = None;
+    let mut after_lines = None;
+    let mut after_auto = None;
+    let mut line = None;
+    let mut line_rule_value = None;
+    for attr in e.attributes().with_checks(false).flatten() {
+        let key = local(attr.key.as_ref());
+        let Ok(val) =
+            attr.decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+        else {
+            continue;
+        };
+        match key {
+            b"before" if before.is_none() => before = Some(val),
+            b"beforeLines" if before_lines.is_none() => before_lines = Some(val),
+            b"beforeAutospacing" if before_auto.is_none() => before_auto = Some(val),
+            b"after" if after.is_none() => after = Some(val),
+            b"afterLines" if after_lines.is_none() => after_lines = Some(val),
+            b"afterAutospacing" if after_auto.is_none() => after_auto = Some(val),
+            b"line" if line.is_none() => line = Some(val),
+            b"lineRule" if line_rule_value.is_none() => line_rule_value = Some(val),
+            _ => {}
+        }
+    }
     props
         .before_pt
-        .overlay(nonnegative_twips(attr_local(e, b"before")));
+        .overlay(nonnegative_twips_str(before.as_deref()));
     props
         .before_lines
-        .overlay(relative_unit(attr_local(e, b"beforeLines")));
+        .overlay(relative_unit_str(before_lines.as_deref()));
     props
         .before_auto
-        .overlay(on_off_attribute(attr_local(e, b"beforeAutospacing")));
+        .overlay(on_off_attribute_str(before_auto.as_deref()));
     props
         .after_pt
-        .overlay(nonnegative_twips(attr_local(e, b"after")));
+        .overlay(nonnegative_twips_str(after.as_deref()));
     props
         .after_lines
-        .overlay(relative_unit(attr_local(e, b"afterLines")));
+        .overlay(relative_unit_str(after_lines.as_deref()));
     props
         .after_auto
-        .overlay(on_off_attribute(attr_local(e, b"afterAutospacing")));
-    let line = attr_local(e, b"line");
-    let line_rule_value = attr_local(e, b"lineRule");
-    props.line.overlay(positive_integer(line.clone()));
+        .overlay(on_off_attribute_str(after_auto.as_deref()));
+    props.line.overlay(positive_integer_str(line.as_deref()));
     if line_rule_value.is_some() {
-        props.line_rule.overlay(line_rule(line_rule_value));
+        props
+            .line_rule
+            .overlay(line_rule_str(line_rule_value.as_deref()));
     } else if line.is_some() {
         props
             .line_rule
@@ -598,37 +628,90 @@ fn paragraph_spacing(props: &mut ParagraphLayoutProps, e: &BytesStart<'_>) {
     }
 }
 
-fn paragraph_first_line_indent(props: &mut ParagraphLayoutProps, e: &BytesStart<'_>) {
-    let hanging_chars = attr_local(e, b"hangingChars");
-    let hanging = attr_local(e, b"hanging");
-    let first_line_chars = attr_local(e, b"firstLineChars");
-    let first_line = attr_local(e, b"firstLine");
-
-    props.hanging_chars.overlay(relative_unit(hanging_chars));
+pub(crate) fn apply_paragraph_first_line_indent_values(
+    props: &mut ParagraphLayoutProps,
+    hanging_chars: Option<&str>,
+    hanging: Option<&str>,
+    first_line_chars: Option<&str>,
+    first_line: Option<&str>,
+) {
+    props
+        .hanging_chars
+        .overlay(relative_unit_str(hanging_chars));
     props
         .first_line_chars
-        .overlay(relative_unit(first_line_chars));
+        .overlay(relative_unit_str(first_line_chars));
     if hanging.is_some() {
         props.first_line_pt = CascadedValue::Suppress;
-        props.hanging_pt = nonnegative_twips(hanging);
+        props.hanging_pt = nonnegative_twips_str(hanging);
     } else if first_line.is_some() {
-        props.first_line_pt = nonnegative_twips(first_line);
+        props.first_line_pt = nonnegative_twips_str(first_line);
         props.hanging_pt = CascadedValue::Suppress;
     }
 }
 
+fn paragraph_first_line_indent(props: &mut ParagraphLayoutProps, e: &BytesStart<'_>) {
+    let mut hanging_chars = None;
+    let mut hanging = None;
+    let mut first_line_chars = None;
+    let mut first_line = None;
+    for attr in e.attributes().with_checks(false).flatten() {
+        let key = local(attr.key.as_ref());
+        let Ok(val) =
+            attr.decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+        else {
+            continue;
+        };
+        match key {
+            b"hangingChars" if hanging_chars.is_none() => hanging_chars = Some(val),
+            b"hanging" if hanging.is_none() => hanging = Some(val),
+            b"firstLineChars" if first_line_chars.is_none() => first_line_chars = Some(val),
+            b"firstLine" if first_line.is_none() => first_line = Some(val),
+            _ => {}
+        }
+    }
+    apply_paragraph_first_line_indent_values(
+        props,
+        hanging_chars.as_deref(),
+        hanging.as_deref(),
+        first_line_chars.as_deref(),
+        first_line.as_deref(),
+    );
+}
+
 fn paragraph_shading(e: &BytesStart<'_>) -> CascadedValue<Color> {
-    let unsupported_theme = [b"themeFill".as_slice(), b"themeFillTint", b"themeFillShade"]
-        .into_iter()
-        .any(|name| attr_local(e, name).is_some());
-    let supported_pattern = attr_local(e, b"val")
-        .as_deref()
-        .is_none_or(|value| value.trim() == "clear");
+    let mut unsupported_theme = false;
+    let mut val = None;
+    let mut fill = None;
+    for attr in e.attributes().with_checks(false).flatten() {
+        let key = local(attr.key.as_ref());
+        match key {
+            b"themeFill" | b"themeFillTint" | b"themeFillShade"
+                if attr
+                    .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+                    .is_ok() =>
+            {
+                unsupported_theme = true;
+            }
+            b"val" if val.is_none() => {
+                val = attr
+                    .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+                    .ok();
+            }
+            b"fill" if fill.is_none() => {
+                fill = attr
+                    .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+                    .ok();
+            }
+            _ => {}
+        }
+    }
+    let supported_pattern = val.as_deref().is_none_or(|value| value.trim() == "clear");
     if unsupported_theme || !supported_pattern {
         return CascadedValue::Suppress;
     }
-    attr_local(e, b"fill")
-        .and_then(|value| parse_rgb_hex_color(&value))
+    fill.as_deref()
+        .and_then(parse_rgb_hex_color)
         .map(CascadedValue::Value)
         .unwrap_or(CascadedValue::Suppress)
 }
@@ -646,8 +729,28 @@ pub(crate) fn apply_paragraph_layout_child(props: &mut ParagraphLayoutProps, e: 
 }
 
 pub(super) fn tab_stop(e: &BytesStart<'_>) -> Option<TabStop> {
-    let position_pt = twips_attr(e, b"pos").filter(|position| *position >= 0.0)?;
-    let alignment = match attr_local_trimmed(e, b"val").as_deref() {
+    let mut pos = None;
+    let mut val = None;
+    let mut leader_val = None;
+    for attr in e.attributes().with_checks(false).flatten() {
+        let key = local(attr.key.as_ref());
+        let Ok(v) =
+            attr.decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+        else {
+            continue;
+        };
+        match key {
+            b"pos" if pos.is_none() => pos = Some(v),
+            b"val" if val.is_none() => val = Some(v),
+            b"leader" if leader_val.is_none() => leader_val = Some(v),
+            _ => {}
+        }
+    }
+    let position_pt = pos
+        .as_deref()
+        .and_then(parse_twips_str)
+        .filter(|position| *position >= 0.0)?;
+    let alignment = match val.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None | Some("left") | Some("start") => TabAlignment::Left,
         Some("center") => TabAlignment::Center,
         Some("right") | Some("end") => TabAlignment::Right,
@@ -656,7 +759,11 @@ pub(super) fn tab_stop(e: &BytesStart<'_>) -> Option<TabStop> {
         Some("clear") => TabAlignment::Clear,
         _ => return None,
     };
-    let leader = match attr_local_trimmed(e, b"leader").as_deref() {
+    let leader = match leader_val
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some("dot") => TabLeader::Dot,
         Some("hyphen") => TabLeader::Hyphen,
         Some("underscore") => TabLeader::Underscore,
@@ -672,18 +779,54 @@ pub(super) fn tab_stop(e: &BytesStart<'_>) -> Option<TabStop> {
 }
 
 fn apply_paragraph_props_child(props: &mut ParagraphProps, e: &BytesStart<'_>) {
-    apply_paragraph_layout_child(&mut props.layout, e);
     match local(e.name().as_ref()) {
-        b"bidi" => props.bidi = Some(toggle_on(attr_local(e, b"val"))),
-        b"keepNext" => props.keep_next = Some(toggle_on(attr_local(e, b"val"))),
-        b"keepLines" => props.keep_lines = Some(toggle_on(attr_local(e, b"val"))),
-        b"widowControl" => props.widow_control = Some(toggle_on(attr_local(e, b"val"))),
+        b"spacing" | b"shd" | b"pageBreakBefore" => {
+            apply_paragraph_layout_child(&mut props.layout, e);
+        }
+        b"bidi" => props.bidi = Some(attr_toggle(e, b"val")),
+        b"keepNext" => props.keep_next = Some(attr_toggle(e, b"val")),
+        b"keepLines" => props.keep_lines = Some(attr_toggle(e, b"val")),
+        b"widowControl" => props.widow_control = Some(attr_toggle(e, b"val")),
         b"jc" => props.jc = attr_local_trimmed(e, b"val"),
         b"ind" => {
-            props.indent_left_pt = twips_attr(e, b"left");
-            props.indent_right_pt = twips_attr(e, b"right");
-            props.indent_start_pt = twips_attr(e, b"start");
-            props.indent_end_pt = twips_attr(e, b"end");
+            let mut left = None;
+            let mut right = None;
+            let mut start = None;
+            let mut end = None;
+            let mut hanging_chars = None;
+            let mut hanging = None;
+            let mut first_line_chars = None;
+            let mut first_line = None;
+            for attr in e.attributes().with_checks(false).flatten() {
+                let key = local(attr.key.as_ref());
+                let Ok(val) = attr
+                    .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+                else {
+                    continue;
+                };
+                match key {
+                    b"left" if left.is_none() => left = Some(val),
+                    b"right" if right.is_none() => right = Some(val),
+                    b"start" if start.is_none() => start = Some(val),
+                    b"end" if end.is_none() => end = Some(val),
+                    b"hangingChars" if hanging_chars.is_none() => hanging_chars = Some(val),
+                    b"hanging" if hanging.is_none() => hanging = Some(val),
+                    b"firstLineChars" if first_line_chars.is_none() => first_line_chars = Some(val),
+                    b"firstLine" if first_line.is_none() => first_line = Some(val),
+                    _ => {}
+                }
+            }
+            props.indent_left_pt = left.as_deref().and_then(parse_twips_str);
+            props.indent_right_pt = right.as_deref().and_then(parse_twips_str);
+            props.indent_start_pt = start.as_deref().and_then(parse_twips_str);
+            props.indent_end_pt = end.as_deref().and_then(parse_twips_str);
+            apply_paragraph_first_line_indent_values(
+                &mut props.layout,
+                hanging_chars.as_deref(),
+                hanging.as_deref(),
+                first_line_chars.as_deref(),
+                first_line.as_deref(),
+            );
         }
         b"tab" if props.tab_stops.len() < MAX_TAB_STOPS => {
             if let Some(tab) = tab_stop(e) {
@@ -703,12 +846,12 @@ pub(crate) struct RunProps {
     underline: Option<bool>,
     strike: Option<bool>,
     hidden: Option<bool>,
-    font: Option<String>,
-    font_cs: Option<String>,
+    font: Option<Arc<str>>,
+    font_cs: Option<Arc<str>>,
     size_half_pt: Option<u16>,
     size_half_pt_cs: Option<u16>,
     color: Option<Color>,
-    highlight: Option<String>,
+    highlight: Option<Arc<str>>,
     vert_align: Option<VertAlign>,
     small_caps: Option<bool>,
     caps: Option<bool>,
@@ -733,7 +876,7 @@ impl RunProps {
             props.hidden = value;
         }
         if let Some(value) = &self.font {
-            props.font = Some(value.clone());
+            props.font = Some(value.as_ref().to_owned());
         }
         if let Some(value) = self.size_half_pt {
             props.size_half_pt = Some(value);
@@ -742,7 +885,7 @@ impl RunProps {
             props.color = Some(value);
         }
         if let Some(value) = &self.highlight {
-            props.highlight = Some(value.clone());
+            props.highlight = Some(value.as_ref().to_owned());
         }
         if let Some(value) = self.vert_align {
             props.vert_align = value;
@@ -764,7 +907,7 @@ impl RunProps {
                 props.italic = value;
             }
             if let Some(value) = &self.font_cs {
-                props.font = Some(value.clone());
+                props.font = Some(value.as_ref().to_owned());
             }
             if let Some(value) = self.size_half_pt_cs {
                 props.size_half_pt = Some(value);
@@ -794,11 +937,11 @@ impl RunProps {
         if other.hidden.is_some() {
             self.hidden = other.hidden;
         }
-        if other.font.is_some() {
-            self.font = other.font.clone();
+        if let Some(font) = &other.font {
+            self.font = Some(Arc::clone(font));
         }
-        if other.font_cs.is_some() {
-            self.font_cs = other.font_cs.clone();
+        if let Some(font_cs) = &other.font_cs {
+            self.font_cs = Some(Arc::clone(font_cs));
         }
         if other.size_half_pt.is_some() {
             self.size_half_pt = other.size_half_pt;
@@ -809,8 +952,8 @@ impl RunProps {
         if other.color.is_some() {
             self.color = other.color;
         }
-        if other.highlight.is_some() {
-            self.highlight = other.highlight.clone();
+        if let Some(highlight) = &other.highlight {
+            self.highlight = Some(Arc::clone(highlight));
         }
         if other.vert_align.is_some() {
             self.vert_align = other.vert_align;
@@ -829,37 +972,99 @@ impl RunProps {
 
 pub(crate) fn apply_run_props_child(props: &mut RunProps, e: &BytesStart<'_>) {
     match local(e.name().as_ref()) {
-        b"b" => props.bold = Some(toggle_on(attr_local(e, b"val"))),
-        b"bCs" => props.bold_cs = Some(toggle_on(attr_local(e, b"val"))),
-        b"i" => props.italic = Some(toggle_on(attr_local(e, b"val"))),
-        b"iCs" => props.italic_cs = Some(toggle_on(attr_local(e, b"val"))),
-        b"strike" | b"dstrike" => props.strike = Some(toggle_on(attr_local(e, b"val"))),
-        b"vanish" => props.hidden = Some(toggle_on(attr_local(e, b"val"))),
+        b"b" => props.bold = Some(attr_toggle(e, b"val")),
+        b"bCs" => props.bold_cs = Some(attr_toggle(e, b"val")),
+        b"i" => props.italic = Some(attr_toggle(e, b"val")),
+        b"iCs" => props.italic_cs = Some(attr_toggle(e, b"val")),
+        b"strike" | b"dstrike" => props.strike = Some(attr_toggle(e, b"val")),
+        b"vanish" => props.hidden = Some(attr_toggle(e, b"val")),
         b"u" => {
             props.underline = Some(
-                attr_local(e, b"val")
+                attr_local_cow(e, b"val")
                     .map(|v| v.trim() != "none")
                     .unwrap_or(true),
             )
         }
-        b"smallCaps" => props.small_caps = Some(toggle_on(attr_local(e, b"val"))),
-        b"caps" => props.caps = Some(toggle_on(attr_local(e, b"val"))),
-        b"rtl" => props.rtl = Some(toggle_on(attr_local(e, b"val"))),
+        b"smallCaps" => props.small_caps = Some(attr_toggle(e, b"val")),
+        b"caps" => props.caps = Some(attr_toggle(e, b"val")),
+        b"rtl" => props.rtl = Some(attr_toggle(e, b"val")),
         b"rFonts" => {
-            props.font =
-                attr_local_trimmed(e, b"eastAsia").or_else(|| attr_local_trimmed(e, b"ascii"));
-            props.font_cs = attr_local_trimmed(e, b"cs");
+            let mut east_asia_seen = false;
+            let mut ascii_seen = false;
+            let mut cs_seen = false;
+            let mut east_asia: Option<Arc<str>> = None;
+            let mut ascii: Option<Arc<str>> = None;
+            let mut cs: Option<Arc<str>> = None;
+            for attr in e.attributes().with_checks(false).flatten() {
+                let key = local(attr.key.as_ref());
+                match key {
+                    b"eastAsia" if !east_asia_seen => {
+                        east_asia_seen = true;
+                        if let Ok(v) = attr.decoded_and_normalized_value(
+                            quick_xml::XmlVersion::Implicit1_0,
+                            e.decoder(),
+                        ) {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                east_asia = Some(Arc::from(trimmed));
+                            }
+                        }
+                    }
+                    b"ascii" if !ascii_seen => {
+                        ascii_seen = true;
+                        if let Ok(v) = attr.decoded_and_normalized_value(
+                            quick_xml::XmlVersion::Implicit1_0,
+                            e.decoder(),
+                        ) {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                ascii = Some(Arc::from(trimmed));
+                            }
+                        }
+                    }
+                    b"cs" if !cs_seen => {
+                        cs_seen = true;
+                        if let Ok(v) = attr.decoded_and_normalized_value(
+                            quick_xml::XmlVersion::Implicit1_0,
+                            e.decoder(),
+                        ) {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                cs = Some(Arc::from(trimmed));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            props.font = east_asia.or(ascii);
+            props.font_cs = cs;
         }
         b"sz" => props.size_half_pt = attr_u16(e, b"val"),
         b"szCs" => props.size_half_pt_cs = attr_u16(e, b"val"),
-        b"color" => props.color = attr_local(e, b"val").and_then(|v| parse_rgb_hex_color(&v)),
-        b"highlight" => props.highlight = attr_local_trimmed(e, b"val"),
-        b"vertAlign" => {
-            props.vert_align = Some(match attr_local_trimmed(e, b"val").as_deref() {
-                Some("superscript") => VertAlign::Super,
-                Some("subscript") => VertAlign::Sub,
-                _ => VertAlign::Baseline,
+        b"color" => {
+            props.color = attr_local_cow(e, b"val")
+                .as_deref()
+                .and_then(parse_rgb_hex_color);
+        }
+        b"highlight" => {
+            props.highlight = attr_local_cow(e, b"val").and_then(|v| {
+                let trimmed = v.trim();
+                (!trimmed.is_empty()).then(|| Arc::from(trimmed))
             });
+        }
+        b"vertAlign" => {
+            props.vert_align = Some(
+                match attr_local_cow(e, b"val")
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some("superscript") => VertAlign::Super,
+                    Some("subscript") => VertAlign::Sub,
+                    _ => VertAlign::Baseline,
+                },
+            );
         }
         _ => {}
     }
@@ -871,118 +1076,349 @@ enum ParagraphPropertyTarget {
     Style,
 }
 
-fn well_formed_xml(xml: &str) -> bool {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().check_comments = true;
-    let mut depth = 0usize;
-    let mut root_seen = false;
-    let mut root_closed = false;
-    let mut declaration_seen = false;
-    let mut doctype_seen = false;
-    let mut prolog_content_seen = false;
-    loop {
-        match reader.read_event() {
+/// Single-pass streaming XML reader for `word/styles.xml` that enforces full XML 1.0
+/// well-formedness (and optional [`MAX_WML_XML_DEPTH`]) inline as events are consumed,
+/// eliminating the separate pre-validation pass over the entire stylesheet.
+struct StylesXmlReader<'a> {
+    xml: &'a str,
+    reader: Reader<&'a [u8]>,
+    last_event_start: usize,
+    depth: usize,
+    enforce_depth_limit: bool,
+    depth_exceeded: bool,
+    root_seen: bool,
+    root_closed: bool,
+    declaration_seen: bool,
+    doctype_seen: bool,
+    prolog_content_seen: bool,
+    valid: bool,
+}
+
+impl<'a> StylesXmlReader<'a> {
+    fn new(xml: &'a str, enforce_depth_limit: bool) -> Self {
+        // `quick-xml` strips a leading UTF-8 BOM from its internal slice without
+        // advancing `buffer_position()`, so align `self.xml` to the same origin.
+        let xml = xml.strip_prefix('\u{FEFF}').unwrap_or(xml);
+        let mut reader = Reader::from_str(xml);
+        reader.config_mut().check_comments = true;
+        Self {
+            xml,
+            reader,
+            last_event_start: 0,
+            depth: 0,
+            enforce_depth_limit,
+            depth_exceeded: false,
+            root_seen: false,
+            root_closed: false,
+            declaration_seen: false,
+            doctype_seen: false,
+            prolog_content_seen: false,
+            valid: true,
+        }
+    }
+
+    fn buffer_position(&self) -> usize {
+        usize::try_from(self.reader.buffer_position()).unwrap_or(usize::MAX)
+    }
+
+    fn read_event(&mut self) -> std::result::Result<Event<'a>, quick_xml::Error> {
+        if !self.valid {
+            return Ok(Event::Eof);
+        }
+        self.last_event_start = self.buffer_position();
+        let event = self.reader.read_event();
+        self.validate_event(&event);
+        if !self.valid {
+            return Ok(Event::Eof);
+        }
+        event
+    }
+
+    fn validate_event(&mut self, event: &std::result::Result<Event<'a>, quick_xml::Error>) {
+        match event {
             Ok(Event::Start(e)) => {
-                if !valid_xml_attributes(&e) || (depth == 0 && root_seen) {
-                    return false;
+                if self.enforce_depth_limit && self.depth >= MAX_WML_XML_DEPTH {
+                    self.depth_exceeded = true;
+                    self.valid = false;
+                    return;
                 }
-                if depth == 0 {
-                    root_seen = true;
+                if !valid_xml_attributes(e) || (self.depth == 0 && self.root_seen) {
+                    self.valid = false;
+                    return;
                 }
-                let Some(next) = depth.checked_add(1) else {
-                    return false;
+                if self.depth == 0 {
+                    self.root_seen = true;
+                }
+                let Some(next) = self.depth.checked_add(1) else {
+                    self.valid = false;
+                    return;
                 };
-                depth = next;
+                self.depth = next;
             }
             Ok(Event::Empty(e)) => {
-                if !valid_xml_attributes(&e) || (depth == 0 && root_seen) {
-                    return false;
+                if self.enforce_depth_limit && self.depth >= MAX_WML_XML_DEPTH {
+                    self.depth_exceeded = true;
+                    self.valid = false;
+                    return;
                 }
-                if depth == 0 {
-                    root_seen = true;
-                    root_closed = true;
+                if !valid_xml_attributes(e) || (self.depth == 0 && self.root_seen) {
+                    self.valid = false;
+                    return;
+                }
+                if self.depth == 0 {
+                    self.root_seen = true;
+                    self.root_closed = true;
                 }
             }
             Ok(Event::End(_)) => {
-                let Some(next) = depth.checked_sub(1) else {
-                    return false;
+                let Some(next) = self.depth.checked_sub(1) else {
+                    self.valid = false;
+                    return;
                 };
-                depth = next;
-                if depth == 0 {
-                    root_closed = true;
+                self.depth = next;
+                if self.depth == 0 {
+                    self.root_closed = true;
                 }
             }
             Ok(Event::Text(e)) => {
                 let Ok(value) = e.decode() else {
-                    return false;
+                    self.valid = false;
+                    return;
                 };
                 if !valid_xml_chars(&value) {
-                    return false;
+                    self.valid = false;
+                    return;
                 }
-                if depth == 0 {
+                if self.depth == 0 {
                     if !e.iter().all(u8::is_ascii_whitespace) {
-                        return false;
+                        self.valid = false;
+                        return;
                     }
-                    if !root_seen {
-                        prolog_content_seen = true;
+                    if !self.root_seen {
+                        self.prolog_content_seen = true;
                     }
                 }
             }
             Ok(Event::GeneralRef(reference)) => {
-                let Some(value) = resolve_reference(&reference) else {
-                    return false;
+                let Some(value) = resolve_reference(reference) else {
+                    self.valid = false;
+                    return;
                 };
-                if depth == 0 || !valid_xml_chars(&value) {
-                    return false;
+                if self.depth == 0 || !valid_xml_chars(&value) {
+                    self.valid = false;
                 }
             }
             Ok(Event::CData(e)) => {
                 let Ok(value) = std::str::from_utf8(e.as_ref()) else {
-                    return false;
+                    self.valid = false;
+                    return;
                 };
-                if depth == 0 || !valid_xml_chars(value) {
-                    return false;
+                if self.depth == 0 || !valid_xml_chars(value) {
+                    self.valid = false;
                 }
             }
             Ok(Event::Decl(e)) => {
-                if declaration_seen
-                    || root_seen
-                    || depth != 0
-                    || doctype_seen
-                    || prolog_content_seen
-                    || !valid_xml_declaration(&e)
+                if self.declaration_seen
+                    || self.root_seen
+                    || self.depth != 0
+                    || self.doctype_seen
+                    || self.prolog_content_seen
+                    || !valid_xml_declaration(e)
                 {
-                    return false;
+                    self.valid = false;
+                    return;
                 }
-                declaration_seen = true;
+                self.declaration_seen = true;
             }
             Ok(Event::DocType(_)) => {
-                if doctype_seen || root_seen || depth != 0 {
-                    return false;
+                if self.doctype_seen || self.root_seen || self.depth != 0 {
+                    self.valid = false;
+                    return;
                 }
-                doctype_seen = true;
-                prolog_content_seen = true;
+                self.doctype_seen = true;
+                self.prolog_content_seen = true;
             }
-            Ok(Event::Comment(_) | Event::PI(_)) if depth == 0 && !root_seen => {
-                prolog_content_seen = true;
+            Ok(Event::Comment(_) | Event::PI(_)) if self.depth == 0 && !self.root_seen => {
+                self.prolog_content_seen = true;
             }
-            Ok(Event::Eof) => return root_seen && root_closed && depth == 0,
-            Err(_) => return false,
+            Ok(Event::Eof) if !(self.root_seen && self.root_closed && self.depth == 0) => {
+                self.valid = false;
+            }
+            Err(_) => {
+                self.valid = false;
+            }
             _ => {}
         }
+    }
+
+    fn skip_subtree(&mut self) {
+        let mut depth = 1usize;
+        loop {
+            match self.read_event() {
+                Ok(Event::Start(_)) => depth += 1,
+                Ok(Event::End(_)) => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+    }
+
+    /// Validate a small subtree that was consumed directly from `self.reader` by a
+    /// shared `body.rs` helper (`numPr`, `tblCellMar`, `tcMar`, `tblBorders`), keeping
+    /// `self.depth` and full XML 1.0 well-formedness in lock-step.
+    ///
+    /// `elem_start` is the byte offset of the opening `<...>` tag (before it was
+    /// read), and `elem_end` is the byte offset right after its closing `</...>` tag,
+    /// so `&self.xml[elem_start..elem_end]` is a complete, balanced XML element.
+    fn validate_consumed_subtree(&mut self, elem_start: usize, elem_end: usize) {
+        if !self.valid {
+            return;
+        }
+        let Some(base_depth) = self.depth.checked_sub(1) else {
+            self.valid = false;
+            return;
+        };
+        let Some(slice) = self.xml.get(elem_start..elem_end) else {
+            self.valid = false;
+            return;
+        };
+        let mut sub = Reader::from_str(slice);
+        sub.config_mut().check_comments = true;
+        let mut sub_depth = base_depth;
+        let mut elem_seen = false;
+        let mut elem_closed = false;
+        loop {
+            match sub.read_event() {
+                Ok(Event::Start(e)) => {
+                    if elem_closed {
+                        self.valid = false;
+                        return;
+                    }
+                    if self.enforce_depth_limit && sub_depth >= MAX_WML_XML_DEPTH {
+                        self.depth_exceeded = true;
+                        self.valid = false;
+                        return;
+                    }
+                    if !valid_xml_attributes(&e) {
+                        self.valid = false;
+                        return;
+                    }
+                    let Some(next) = sub_depth.checked_add(1) else {
+                        self.valid = false;
+                        return;
+                    };
+                    elem_seen = true;
+                    sub_depth = next;
+                }
+                Ok(Event::Empty(e)) => {
+                    if elem_closed {
+                        self.valid = false;
+                        return;
+                    }
+                    if self.enforce_depth_limit && sub_depth >= MAX_WML_XML_DEPTH {
+                        self.depth_exceeded = true;
+                        self.valid = false;
+                        return;
+                    }
+                    if !valid_xml_attributes(&e) {
+                        self.valid = false;
+                        return;
+                    }
+                    if !elem_seen {
+                        elem_seen = true;
+                        elem_closed = true;
+                    }
+                }
+                Ok(Event::End(_)) => {
+                    if elem_closed {
+                        self.valid = false;
+                        return;
+                    }
+                    let Some(next) = sub_depth.checked_sub(1) else {
+                        self.valid = false;
+                        return;
+                    };
+                    sub_depth = next;
+                    if sub_depth == base_depth {
+                        elem_closed = true;
+                    }
+                }
+                Ok(Event::Text(e)) => {
+                    if elem_closed || e.decode().ok().is_none_or(|v| !valid_xml_chars(&v)) {
+                        self.valid = false;
+                        return;
+                    }
+                }
+                Ok(Event::GeneralRef(reference)) => {
+                    if elem_closed
+                        || resolve_reference(&reference).is_none_or(|v| !valid_xml_chars(&v))
+                    {
+                        self.valid = false;
+                        return;
+                    }
+                }
+                Ok(Event::CData(e)) => {
+                    if elem_closed
+                        || std::str::from_utf8(e.as_ref())
+                            .ok()
+                            .is_none_or(|v| !valid_xml_chars(v))
+                    {
+                        self.valid = false;
+                        return;
+                    }
+                }
+                Ok(Event::Decl(_) | Event::DocType(_)) | Err(_) => {
+                    self.valid = false;
+                    return;
+                }
+                Ok(Event::Eof) => break,
+                Ok(_) => {}
+            }
+        }
+        if !elem_seen || !elem_closed || sub_depth != base_depth {
+            self.valid = false;
+            return;
+        }
+        self.depth = base_depth;
+    }
+
+    fn is_well_formed(&self) -> bool {
+        self.valid && self.root_seen && self.root_closed && self.depth == 0
     }
 }
 
 fn valid_xml_attributes(e: &BytesStart<'_>) -> bool {
-    e.attributes().all(|attribute| {
+    let mut inline_keys: [&[u8]; 8] = [&[]; 8];
+    let mut inline_len = 0usize;
+    let mut overflow_keys: Vec<&[u8]> = Vec::new();
+    for attribute in e.attributes().with_checks(false) {
         let Ok(attribute) = attribute else {
             return false;
         };
-        attribute
+        let key = attribute.key.into_inner();
+        if inline_keys[..inline_len].contains(&key) || overflow_keys.contains(&key) {
+            return false;
+        }
+        if inline_len < inline_keys.len() {
+            inline_keys[inline_len] = key;
+            inline_len += 1;
+        } else {
+            overflow_keys.push(key);
+        }
+        if !attribute
             .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
             .ok()
             .is_some_and(|value| valid_xml_chars(&value))
-    })
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn valid_xml_chars(value: &str) -> bool {
@@ -1050,7 +1486,7 @@ fn paragraph_property_scope_start(name: &[u8]) -> bool {
     )
 }
 
-fn read_paragraph_tabs(r: &mut Reader<&[u8]>, props: &mut ParagraphProps) {
+fn read_paragraph_tabs(r: &mut StylesXmlReader<'_>, props: &mut ParagraphProps) {
     let mut alternate_content_stack = Vec::new();
     loop {
         match r.read_event() {
@@ -1060,7 +1496,7 @@ fn read_paragraph_tabs(r: &mut Reader<&[u8]>, props: &mut ParagraphProps) {
                     local(e.name().as_ref()),
                 ) =>
             {
-                skip_subtree(r);
+                r.skip_subtree();
             }
             Ok(Event::Empty(e))
                 if skip_alternate_content_branch(
@@ -1069,7 +1505,7 @@ fn read_paragraph_tabs(r: &mut Reader<&[u8]>, props: &mut ParagraphProps) {
                 ) => {}
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
                 if alternate_content_stack.len() >= STYLE_CHAIN_LIMIT {
-                    skip_subtree(r);
+                    r.skip_subtree();
                 } else {
                     alternate_content_stack.push(AlternateContentBranchState::default());
                 }
@@ -1080,7 +1516,7 @@ fn read_paragraph_tabs(r: &mut Reader<&[u8]>, props: &mut ParagraphProps) {
                         props.tab_stops.push(tab);
                     }
                 }
-                skip_subtree(r);
+                r.skip_subtree();
             }
             Ok(Event::Empty(e))
                 if local(e.name().as_ref()) == b"tab" && props.tab_stops.len() < MAX_TAB_STOPS =>
@@ -1090,7 +1526,7 @@ fn read_paragraph_tabs(r: &mut Reader<&[u8]>, props: &mut ParagraphProps) {
                 }
             }
             Ok(Event::Start(e)) if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") => {}
-            Ok(Event::Start(_)) => skip_subtree(r),
+            Ok(Event::Start(_)) => r.skip_subtree(),
             Ok(Event::End(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
                 alternate_content_stack.pop();
             }
@@ -1101,13 +1537,38 @@ fn read_paragraph_tabs(r: &mut Reader<&[u8]>, props: &mut ParagraphProps) {
     }
 }
 
+/// Parse `word/styles.xml` in a single pass while enforcing [`MAX_WML_XML_DEPTH`].
+///
+/// Returns `Err(reason)` when nesting exceeds [`MAX_WML_XML_DEPTH`], and
+/// `Ok(Styles::default())` on malformed XML (preserving the exact semantics of
+/// `check_xml_depth` followed by `styles::parse`).
+pub(crate) fn parse_with_depth_limit(xml: &str) -> std::result::Result<Styles, String> {
+    match parse_inner(xml, true) {
+        Ok(styles) => Ok(styles),
+        Err(ParseFail::DepthExceeded) => {
+            Err(format!("XML nesting exceeds {MAX_WML_XML_DEPTH} elements"))
+        }
+        Err(ParseFail::Malformed) => {
+            // Match `check_xml_depth` even on malformed XML (e.g. deep + mismatched end tags).
+            check_xml_depth(xml)?;
+            Ok(Styles::default())
+        }
+    }
+}
+
 /// Parse `word/styles.xml`. Returns an empty sheet on absence/malformation —
 /// headings then simply aren't detected (lists/body text are unaffected).
 pub(crate) fn parse(xml: &str) -> Styles {
-    if !well_formed_xml(xml) {
-        return Styles::default();
-    }
-    let mut r = Reader::from_str(xml);
+    parse_inner(xml, false).unwrap_or_default()
+}
+
+enum ParseFail {
+    DepthExceeded,
+    Malformed,
+}
+
+fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styles, ParseFail> {
+    let mut r = StylesXmlReader::new(xml, enforce_depth_limit);
     let mut styles = Styles::default();
     let mut raw_styles: HashMap<String, RawStyle> = HashMap::new();
     // State for the style currently being parsed.
@@ -1118,6 +1579,13 @@ pub(crate) fn parse(xml: &str) -> Styles {
     let mut paragraph_property_target = None;
     let mut alternate_content_stack = Vec::new();
     loop {
+        if !r.valid {
+            return Err(if r.depth_exceeded {
+                ParseFail::DepthExceeded
+            } else {
+                ParseFail::Malformed
+            });
+        }
         match r.read_event() {
             Ok(Event::Start(e))
                 if skip_alternate_content_branch(
@@ -1125,7 +1593,7 @@ pub(crate) fn parse(xml: &str) -> Styles {
                     local(e.name().as_ref()),
                 ) =>
             {
-                skip_subtree(&mut r);
+                r.skip_subtree();
             }
             Ok(Event::Empty(e))
                 if skip_alternate_content_branch(
@@ -1147,10 +1615,15 @@ pub(crate) fn parse(xml: &str) -> Styles {
             // A new <w:style> opens; capture its id and reset per-style state.
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"style" => {
                 paragraph_property_target = None;
-                let kind = StyleKind::from_attr(attr_local_trimmed(&e, b"type").as_deref());
+                let kind = StyleKind::from_attr(
+                    attr_local_cow(&e, b"type")
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                );
                 cur_style = attr_local_trimmed(&e, b"styleId").map(|id| {
                     if kind == Some(StyleKind::Paragraph)
-                        && attr_local(&e, b"default")
+                        && attr_local_cow(&e, b"default")
                             .as_deref()
                             .and_then(strict_on_off)
                             == Some(true)
@@ -1166,9 +1639,14 @@ pub(crate) fn parse(xml: &str) -> Styles {
             }
             Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"style" => {
                 if let Some(id) = attr_local_trimmed(&e, b"styleId") {
-                    let kind = StyleKind::from_attr(attr_local_trimmed(&e, b"type").as_deref());
+                    let kind = StyleKind::from_attr(
+                        attr_local_cow(&e, b"type")
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                    );
                     if kind == Some(StyleKind::Paragraph)
-                        && attr_local(&e, b"default")
+                        && attr_local_cow(&e, b"default")
                             .as_deref()
                             .and_then(strict_on_off)
                             == Some(true)
@@ -1186,12 +1664,12 @@ pub(crate) fn parse(xml: &str) -> Styles {
                 }
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"pPrChange" => {
-                skip_subtree(&mut r);
+                r.skip_subtree();
             }
             Ok(Event::Start(e))
                 if local(e.name().as_ref()) == b"pPr" && paragraph_property_target.is_some() =>
             {
-                skip_subtree(&mut r);
+                r.skip_subtree();
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"pPr" => {
                 paragraph_property_target = if in_doc_defaults && in_ppr_default {
@@ -1208,9 +1686,18 @@ pub(crate) fn parse(xml: &str) -> Styles {
             Ok(Event::Start(e))
                 if paragraph_property_target.is_some() && local(e.name().as_ref()) == b"numPr" =>
             {
+                let elem_start = r.last_event_start;
                 let mut num_id = None;
                 let mut ilvl = 0u8;
-                super::body::read_num_pr_content(&mut r, &mut num_id, &mut ilvl, b"numPr", 0);
+                super::body::read_num_pr_content(
+                    &mut r.reader,
+                    &mut num_id,
+                    &mut ilvl,
+                    b"numPr",
+                    0,
+                );
+                let elem_end = r.buffer_position();
+                r.validate_consumed_subtree(elem_start, elem_end);
                 let value = num_id.map(|id| (id, ilvl));
                 match paragraph_property_target {
                     Some(ParagraphPropertyTarget::DocumentDefaults) => {
@@ -1235,7 +1722,7 @@ pub(crate) fn parse(xml: &str) -> Styles {
                         if let Some(style) = &mut cur_style {
                             read_paragraph_tabs(&mut r, &mut style.paragraph_props);
                         } else {
-                            skip_subtree(&mut r);
+                            r.skip_subtree();
                         }
                     }
                     None => {}
@@ -1261,15 +1748,19 @@ pub(crate) fn parse(xml: &str) -> Styles {
                             style.table_cell_props.col_band_size = values.col_band_size;
                         }
                     } else {
-                        skip_subtree(&mut r);
+                        r.skip_subtree();
                     }
                 } else {
-                    skip_subtree(&mut r);
+                    r.skip_subtree();
                 }
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"tblStylePr" => {
-                let region =
-                    TableStyleRegion::from_attr(attr_local_trimmed(&e, b"type").as_deref());
+                let region = TableStyleRegion::from_attr(
+                    attr_local_cow(&e, b"type")
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                );
                 if let (Some(style), Some(region)) = (&mut cur_style, region) {
                     if style.kind == Some(StyleKind::Table) {
                         let values = read_conditional_table_region(&mut r, b"tblStylePr", 0);
@@ -1287,10 +1778,10 @@ pub(crate) fn parse(xml: &str) -> Styles {
                             style.whole_table_geometry.overlay(values.geometry);
                         }
                     } else {
-                        skip_subtree(&mut r);
+                        r.skip_subtree();
                     }
                 } else {
-                    skip_subtree(&mut r);
+                    r.skip_subtree();
                 }
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"trPr" => {
@@ -1301,17 +1792,17 @@ pub(crate) fn parse(xml: &str) -> Styles {
                             .direct
                             .overlay(read_table_row_props(&mut r, b"trPr"));
                     } else {
-                        skip_subtree(&mut r);
+                        r.skip_subtree();
                     }
                 } else {
-                    skip_subtree(&mut r);
+                    r.skip_subtree();
                 }
             }
             Ok(Event::Start(e))
                 if paragraph_property_target.is_some()
                     && !paragraph_property_scope_start(local(e.name().as_ref())) =>
             {
-                skip_subtree(&mut r);
+                r.skip_subtree();
             }
             Ok(event @ (Event::Start(_) | Event::Empty(_))) => {
                 let (e, is_start) = match event {
@@ -1337,7 +1828,7 @@ pub(crate) fn parse(xml: &str) -> Styles {
                                 }
                             }
                             if is_start {
-                                skip_subtree(&mut r);
+                                r.skip_subtree();
                             }
                         }
                         b"outlineLvl"
@@ -1348,7 +1839,7 @@ pub(crate) fn parse(xml: &str) -> Styles {
                                 style.outline = attr_u8(&e, b"val");
                             }
                             if is_start {
-                                skip_subtree(&mut r);
+                                r.skip_subtree();
                             }
                         }
                         b"Choice" | b"Fallback" => {}
@@ -1366,7 +1857,7 @@ pub(crate) fn parse(xml: &str) -> Styles {
                         } else if let Some(style) = &mut cur_style {
                             style.run_props = read_run_props(&mut r, b"rPr");
                         } else {
-                            skip_subtree(&mut r);
+                            r.skip_subtree();
                         }
                     }
                     b"name" => {
@@ -1376,7 +1867,7 @@ pub(crate) fn parse(xml: &str) -> Styles {
                             }
                         }
                         if is_start {
-                            skip_subtree(&mut r);
+                            r.skip_subtree();
                         }
                     }
                     b"basedOn" => {
@@ -1386,11 +1877,11 @@ pub(crate) fn parse(xml: &str) -> Styles {
                             }
                         }
                         if is_start {
-                            skip_subtree(&mut r);
+                            r.skip_subtree();
                         }
                     }
                     b"Choice" | b"Fallback" => {}
-                    _ if is_start && cur_style.is_some() => skip_subtree(&mut r),
+                    _ if is_start && cur_style.is_some() => r.skip_subtree(),
                     _ => {}
                 }
             }
@@ -1419,6 +1910,13 @@ pub(crate) fn parse(xml: &str) -> Styles {
             _ => {}
         }
     }
+    if !r.is_well_formed() {
+        return Err(if r.depth_exceeded {
+            ParseFail::DepthExceeded
+        } else {
+            ParseFail::Malformed
+        });
+    }
     for style in raw_styles.values() {
         let level = heading_from_name(&style.id)
             .or_else(|| heading_from_name(&style.name))
@@ -1430,63 +1928,110 @@ pub(crate) fn parse(xml: &str) -> Styles {
             styles.name.insert(style.id.clone(), style.name.clone());
         }
     }
-    let paragraph_ids = raw_styles
-        .iter()
-        .filter(|(_, style)| style.kind == Some(StyleKind::Paragraph))
-        .map(|(id, _)| id.clone())
-        .collect::<Vec<_>>();
-    let character_ids = raw_styles
-        .iter()
-        .filter(|(_, style)| style.kind == Some(StyleKind::Character))
-        .map(|(id, _)| id.clone())
-        .collect::<Vec<_>>();
-    let mut paragraph_cache = HashMap::new();
-    for id in paragraph_ids {
-        let props = resolve_style_run_props(
-            &id,
-            StyleKind::Paragraph,
-            &raw_styles,
-            &mut paragraph_cache,
-            &mut Vec::new(),
-            0,
-        );
-        styles.paragraph_run.insert(id.clone(), props);
-        let paragraph_props = resolve_style_paragraph_props(&id, &raw_styles, &mut Vec::new(), 0);
-        styles.paragraph.insert(id, paragraph_props);
+    let mut paragraph_run_cache = HashMap::new();
+    let mut paragraph_props_cache = HashMap::new();
+    let mut character_run_cache = HashMap::new();
+    let mut table_row_cache = HashMap::new();
+    let mut table_cell_cache = HashMap::new();
+    let mut table_borders_cache = HashMap::new();
+    let mut table_geometry_cache = HashMap::new();
+    let mut stack = Vec::new();
+    for (id, style) in &raw_styles {
+        match style.kind {
+            Some(StyleKind::Paragraph) => {
+                let mut hit_limit = false;
+                let (style_run, _) = resolve_style_run_props(
+                    id,
+                    StyleKind::Paragraph,
+                    &raw_styles,
+                    &mut paragraph_run_cache,
+                    &mut stack,
+                    0,
+                    &mut hit_limit,
+                );
+                let mut merged_run = styles.doc_defaults_run.clone();
+                merged_run.overlay(&style_run);
+                styles.paragraph_run.insert(id.clone(), merged_run);
+
+                let mut hit_limit = false;
+                let (style_para, _) = resolve_style_paragraph_props(
+                    id,
+                    &raw_styles,
+                    &mut paragraph_props_cache,
+                    &mut stack,
+                    0,
+                    &mut hit_limit,
+                );
+                let mut merged_para = styles.doc_defaults_paragraph.clone();
+                merged_para.overlay(&style_para);
+                styles.paragraph.insert(id.clone(), merged_para);
+            }
+            Some(StyleKind::Character) => {
+                let mut hit_limit = false;
+                let (props, _) = resolve_style_run_props(
+                    id,
+                    StyleKind::Character,
+                    &raw_styles,
+                    &mut character_run_cache,
+                    &mut stack,
+                    0,
+                    &mut hit_limit,
+                );
+                styles.character_run.insert(id.clone(), props);
+            }
+            Some(StyleKind::Table) => {
+                let mut hit_limit = false;
+                let (props, _) = resolve_style_table_row_props(
+                    id,
+                    &raw_styles,
+                    &mut table_row_cache,
+                    &mut stack,
+                    0,
+                    &mut hit_limit,
+                );
+                if props.has_any() {
+                    styles.table_row.insert(id.clone(), props);
+                }
+                let mut hit_limit = false;
+                let (cell_props, _) = resolve_style_table_cell_props(
+                    id,
+                    &raw_styles,
+                    &mut table_cell_cache,
+                    &mut stack,
+                    0,
+                    &mut hit_limit,
+                );
+                if !cell_props.is_empty() {
+                    styles.table_cell.insert(id.clone(), cell_props);
+                }
+                let mut hit_limit = false;
+                if let (Some(borders), _) = resolve_style_table_borders(
+                    id,
+                    &raw_styles,
+                    &mut table_borders_cache,
+                    &mut stack,
+                    0,
+                    &mut hit_limit,
+                ) {
+                    styles.table_borders.insert(id.clone(), borders);
+                }
+                let mut hit_limit = false;
+                let (geometry, _) = resolve_style_table_geometry(
+                    id,
+                    &raw_styles,
+                    &mut table_geometry_cache,
+                    &mut stack,
+                    0,
+                    &mut hit_limit,
+                );
+                if !geometry.is_empty() {
+                    styles.table_geometry.insert(id.clone(), geometry);
+                }
+            }
+            None => {}
+        }
     }
-    let mut character_cache = HashMap::new();
-    for id in character_ids {
-        let props = resolve_style_run_props(
-            &id,
-            StyleKind::Character,
-            &raw_styles,
-            &mut character_cache,
-            &mut Vec::new(),
-            0,
-        );
-        styles.character_run.insert(id, props);
-    }
-    for (id, _) in raw_styles
-        .iter()
-        .filter(|(_, style)| style.kind == Some(StyleKind::Table))
-    {
-        let props = resolve_style_table_row_props(id, &raw_styles, &mut Vec::new(), 0);
-        if props.has_any() {
-            styles.table_row.insert(id.clone(), props);
-        }
-        let cell_props = resolve_style_table_cell_props(id, &raw_styles, &mut Vec::new(), 0);
-        if !cell_props.is_empty() {
-            styles.table_cell.insert(id.clone(), cell_props);
-        }
-        if let Some(borders) = resolve_style_table_borders(id, &raw_styles, &mut Vec::new(), 0) {
-            styles.table_borders.insert(id.clone(), borders);
-        }
-        let geometry = resolve_style_table_geometry(id, &raw_styles, &mut Vec::new(), 0);
-        if !geometry.is_empty() {
-            styles.table_geometry.insert(id.clone(), geometry);
-        }
-    }
-    styles
+    Ok(styles)
 }
 
 #[derive(Debug, Default)]
@@ -1782,134 +2327,251 @@ fn overlay_cant_split(value: &mut Option<bool>, props: TableRowProps) {
     }
 }
 
-fn resolve_style_run_props(
-    id: &str,
+fn resolve_style_run_props<'a>(
+    id: &'a str,
     kind: StyleKind,
-    raw_styles: &HashMap<String, RawStyle>,
-    cache: &mut HashMap<String, RunProps>,
-    stack: &mut Vec<String>,
+    raw_styles: &'a HashMap<String, RawStyle>,
+    cache: &mut HashMap<String, (RunProps, usize)>,
+    stack: &mut Vec<&'a str>,
     depth: usize,
-) -> RunProps {
-    if let Some(props) = cache.get(id) {
-        return props.clone();
+    hit_limit: &mut bool,
+) -> (RunProps, usize) {
+    if let Some((props, chain_len)) = cache.get(id) {
+        if depth + *chain_len <= STYLE_CHAIN_LIMIT {
+            return (props.clone(), *chain_len);
+        }
     }
-    if depth >= STYLE_CHAIN_LIMIT || stack.iter().any(|seen| seen == id) {
-        return RunProps::default();
+    if depth >= STYLE_CHAIN_LIMIT || stack.contains(&id) {
+        *hit_limit = true;
+        return (RunProps::default(), 0);
     }
     let Some(style) = raw_styles.get(id).filter(|style| style.kind == Some(kind)) else {
-        return RunProps::default();
+        return (RunProps::default(), 0);
     };
 
-    stack.push(id.to_string());
-    let mut props = style
+    stack.push(id);
+    let mut sub_hit_limit = false;
+    let (mut props, base_len) = style
         .based_on
         .as_deref()
-        .map(|base| resolve_style_run_props(base, kind, raw_styles, cache, stack, depth + 1))
-        .unwrap_or_default();
+        .map(|base| {
+            resolve_style_run_props(
+                base,
+                kind,
+                raw_styles,
+                cache,
+                stack,
+                depth + 1,
+                &mut sub_hit_limit,
+            )
+        })
+        .unwrap_or_else(|| (RunProps::default(), 0));
     props.overlay(&style.run_props);
     stack.pop();
 
-    cache.insert(id.to_string(), props.clone());
-    props
+    let chain_len = base_len + 1;
+    if sub_hit_limit {
+        *hit_limit = true;
+    } else {
+        cache.insert(id.to_owned(), (props.clone(), chain_len));
+    }
+    (props, chain_len)
 }
 
-fn resolve_style_paragraph_props(
-    id: &str,
-    raw_styles: &HashMap<String, RawStyle>,
-    stack: &mut Vec<String>,
+fn resolve_style_paragraph_props<'a>(
+    id: &'a str,
+    raw_styles: &'a HashMap<String, RawStyle>,
+    cache: &mut HashMap<String, (ParagraphProps, usize)>,
+    stack: &mut Vec<&'a str>,
     depth: usize,
-) -> ParagraphProps {
-    if depth >= STYLE_CHAIN_LIMIT || stack.iter().any(|seen| seen == id) {
-        return ParagraphProps::default();
+    hit_limit: &mut bool,
+) -> (ParagraphProps, usize) {
+    if let Some((props, chain_len)) = cache.get(id) {
+        if depth + *chain_len <= STYLE_CHAIN_LIMIT {
+            return (props.clone(), *chain_len);
+        }
+    }
+    if depth >= STYLE_CHAIN_LIMIT || stack.contains(&id) {
+        *hit_limit = true;
+        return (ParagraphProps::default(), 0);
     }
     let Some(style) = raw_styles
         .get(id)
         .filter(|style| style.kind == Some(StyleKind::Paragraph))
     else {
-        return ParagraphProps::default();
+        return (ParagraphProps::default(), 0);
     };
 
-    stack.push(id.to_string());
-    let mut props = style
+    stack.push(id);
+    let mut sub_hit_limit = false;
+    let (mut props, base_len) = style
         .based_on
         .as_deref()
-        .map(|base| resolve_style_paragraph_props(base, raw_styles, stack, depth + 1))
-        .unwrap_or_default();
+        .map(|base| {
+            resolve_style_paragraph_props(
+                base,
+                raw_styles,
+                cache,
+                stack,
+                depth + 1,
+                &mut sub_hit_limit,
+            )
+        })
+        .unwrap_or_else(|| (ParagraphProps::default(), 0));
     props.overlay(&style.paragraph_props);
     stack.pop();
-    props
+
+    let chain_len = base_len + 1;
+    if sub_hit_limit {
+        *hit_limit = true;
+    } else {
+        cache.insert(id.to_owned(), (props.clone(), chain_len));
+    }
+    (props, chain_len)
 }
 
-fn resolve_style_table_row_props(
-    id: &str,
-    raw_styles: &HashMap<String, RawStyle>,
-    stack: &mut Vec<String>,
+fn resolve_style_table_row_props<'a>(
+    id: &'a str,
+    raw_styles: &'a HashMap<String, RawStyle>,
+    cache: &mut HashMap<String, (TableRowStyleProps, usize)>,
+    stack: &mut Vec<&'a str>,
     depth: usize,
-) -> TableRowStyleProps {
-    if depth >= STYLE_CHAIN_LIMIT || stack.iter().any(|seen| seen == id) {
-        return TableRowStyleProps::default();
+    hit_limit: &mut bool,
+) -> (TableRowStyleProps, usize) {
+    if let Some(&(props, chain_len)) = cache.get(id) {
+        if depth + chain_len <= STYLE_CHAIN_LIMIT {
+            return (props, chain_len);
+        }
+    }
+    if depth >= STYLE_CHAIN_LIMIT || stack.contains(&id) {
+        *hit_limit = true;
+        return (TableRowStyleProps::default(), 0);
     }
     let Some(style) = raw_styles
         .get(id)
         .filter(|style| style.kind == Some(StyleKind::Table))
     else {
-        return TableRowStyleProps::default();
+        return (TableRowStyleProps::default(), 0);
     };
 
-    stack.push(id.to_string());
-    let mut props = style
+    stack.push(id);
+    let mut sub_hit_limit = false;
+    let (mut props, base_len) = style
         .based_on
         .as_deref()
-        .map(|base| resolve_style_table_row_props(base, raw_styles, stack, depth + 1))
-        .unwrap_or_default();
+        .map(|base| {
+            resolve_style_table_row_props(
+                base,
+                raw_styles,
+                cache,
+                stack,
+                depth + 1,
+                &mut sub_hit_limit,
+            )
+        })
+        .unwrap_or_else(|| (TableRowStyleProps::default(), 0));
     props.overlay(style.table_row_props);
     stack.pop();
-    props
+
+    let chain_len = base_len + 1;
+    if sub_hit_limit {
+        *hit_limit = true;
+    } else {
+        cache.insert(id.to_owned(), (props, chain_len));
+    }
+    (props, chain_len)
 }
 
-fn resolve_style_table_cell_props(
-    id: &str,
-    raw_styles: &HashMap<String, RawStyle>,
-    stack: &mut Vec<String>,
+fn resolve_style_table_cell_props<'a>(
+    id: &'a str,
+    raw_styles: &'a HashMap<String, RawStyle>,
+    cache: &mut HashMap<String, (TableStyleCellProps, usize)>,
+    stack: &mut Vec<&'a str>,
     depth: usize,
-) -> TableStyleCellProps {
-    if depth >= STYLE_CHAIN_LIMIT || stack.iter().any(|seen| seen == id) {
-        return TableStyleCellProps::default();
+    hit_limit: &mut bool,
+) -> (TableStyleCellProps, usize) {
+    if let Some(&(props, chain_len)) = cache.get(id) {
+        if depth + chain_len <= STYLE_CHAIN_LIMIT {
+            return (props, chain_len);
+        }
+    }
+    if depth >= STYLE_CHAIN_LIMIT || stack.contains(&id) {
+        *hit_limit = true;
+        return (TableStyleCellProps::default(), 0);
     }
     let Some(style) = raw_styles
         .get(id)
         .filter(|style| style.kind == Some(StyleKind::Table))
     else {
-        return TableStyleCellProps::default();
+        return (TableStyleCellProps::default(), 0);
     };
-    stack.push(id.to_string());
-    let mut props = style
+    stack.push(id);
+    let mut sub_hit_limit = false;
+    let (mut props, base_len) = style
         .based_on
         .as_deref()
-        .map(|base| resolve_style_table_cell_props(base, raw_styles, stack, depth + 1))
-        .unwrap_or_default();
+        .map(|base| {
+            resolve_style_table_cell_props(
+                base,
+                raw_styles,
+                cache,
+                stack,
+                depth + 1,
+                &mut sub_hit_limit,
+            )
+        })
+        .unwrap_or_else(|| (TableStyleCellProps::default(), 0));
     props.overlay(style.table_cell_props);
     stack.pop();
-    props
+
+    let chain_len = base_len + 1;
+    if sub_hit_limit {
+        *hit_limit = true;
+    } else {
+        cache.insert(id.to_owned(), (props, chain_len));
+    }
+    (props, chain_len)
 }
 
-fn resolve_style_table_borders(
-    id: &str,
-    raw_styles: &HashMap<String, RawStyle>,
-    stack: &mut Vec<String>,
+fn resolve_style_table_borders<'a>(
+    id: &'a str,
+    raw_styles: &'a HashMap<String, RawStyle>,
+    cache: &mut HashMap<String, (Option<super::body::TableBorderTuple>, usize)>,
+    stack: &mut Vec<&'a str>,
     depth: usize,
-) -> Option<super::body::TableBorderTuple> {
-    if depth >= STYLE_CHAIN_LIMIT || stack.iter().any(|seen| seen == id) {
-        return None;
+    hit_limit: &mut bool,
+) -> (Option<super::body::TableBorderTuple>, usize) {
+    if let Some(&(borders, chain_len)) = cache.get(id) {
+        if depth + chain_len <= STYLE_CHAIN_LIMIT {
+            return (borders, chain_len);
+        }
     }
-    let style = raw_styles
+    if depth >= STYLE_CHAIN_LIMIT || stack.contains(&id) {
+        *hit_limit = true;
+        return (None, 0);
+    }
+    let Some(style) = raw_styles
         .get(id)
-        .filter(|style| style.kind == Some(StyleKind::Table))?;
-    stack.push(id.to_string());
-    let mut borders = style
+        .filter(|style| style.kind == Some(StyleKind::Table))
+    else {
+        return (None, 0);
+    };
+    stack.push(id);
+    let mut sub_hit_limit = false;
+    let (mut borders, base_len) = style
         .based_on
         .as_deref()
-        .and_then(|base| resolve_style_table_borders(base, raw_styles, stack, depth + 1));
+        .map(|base| {
+            resolve_style_table_borders(
+                base,
+                raw_styles,
+                cache,
+                stack,
+                depth + 1,
+                &mut sub_hit_limit,
+            )
+        })
+        .unwrap_or((None, 0));
     if style.table_borders.is_some() {
         borders = style.table_borders;
     }
@@ -1917,34 +2579,66 @@ fn resolve_style_table_borders(
         borders = style.whole_table_borders;
     }
     stack.pop();
-    borders
+
+    let chain_len = base_len + 1;
+    if sub_hit_limit {
+        *hit_limit = true;
+    } else {
+        cache.insert(id.to_owned(), (borders, chain_len));
+    }
+    (borders, chain_len)
 }
 
-fn resolve_style_table_geometry(
-    id: &str,
-    raw_styles: &HashMap<String, RawStyle>,
-    stack: &mut Vec<String>,
+fn resolve_style_table_geometry<'a>(
+    id: &'a str,
+    raw_styles: &'a HashMap<String, RawStyle>,
+    cache: &mut HashMap<String, (super::body::TableStyleGeometry, usize)>,
+    stack: &mut Vec<&'a str>,
     depth: usize,
-) -> super::body::TableStyleGeometry {
-    if depth >= STYLE_CHAIN_LIMIT || stack.iter().any(|seen| seen == id) {
-        return super::body::TableStyleGeometry::default();
+    hit_limit: &mut bool,
+) -> (super::body::TableStyleGeometry, usize) {
+    if let Some(&(geometry, chain_len)) = cache.get(id) {
+        if depth + chain_len <= STYLE_CHAIN_LIMIT {
+            return (geometry, chain_len);
+        }
+    }
+    if depth >= STYLE_CHAIN_LIMIT || stack.contains(&id) {
+        *hit_limit = true;
+        return (super::body::TableStyleGeometry::default(), 0);
     }
     let Some(style) = raw_styles
         .get(id)
         .filter(|style| style.kind == Some(StyleKind::Table))
     else {
-        return super::body::TableStyleGeometry::default();
+        return (super::body::TableStyleGeometry::default(), 0);
     };
-    stack.push(id.to_string());
-    let mut geometry = style
+    stack.push(id);
+    let mut sub_hit_limit = false;
+    let (mut geometry, base_len) = style
         .based_on
         .as_deref()
-        .map(|base| resolve_style_table_geometry(base, raw_styles, stack, depth + 1))
-        .unwrap_or_default();
+        .map(|base| {
+            resolve_style_table_geometry(
+                base,
+                raw_styles,
+                cache,
+                stack,
+                depth + 1,
+                &mut sub_hit_limit,
+            )
+        })
+        .unwrap_or_else(|| (super::body::TableStyleGeometry::default(), 0));
     geometry.overlay(style.table_geometry);
     geometry.overlay(style.whole_table_geometry);
     stack.pop();
-    geometry
+
+    let chain_len = base_len + 1;
+    if sub_hit_limit {
+        *hit_limit = true;
+    } else {
+        cache.insert(id.to_owned(), (geometry, chain_len));
+    }
+    (geometry, chain_len)
 }
 
 #[derive(Default)]
@@ -1992,19 +2686,19 @@ impl StyleTableProperties {
 }
 
 fn read_style_table_properties(
-    r: &mut Reader<&[u8]>,
+    r: &mut StylesXmlReader<'_>,
     end: &[u8],
     depth: usize,
 ) -> StyleTableProperties {
     if depth >= STYLE_CHAIN_LIMIT {
-        skip_subtree(r);
+        r.skip_subtree();
         return StyleTableProperties::default();
     }
     let mut values = StyleTableProperties::default();
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"tblPrChange" => {
-                skip_subtree(r);
+                r.skip_subtree();
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
                 if let Some(value) = read_style_table_properties_alternate_content(r, depth + 1) {
@@ -2012,14 +2706,23 @@ fn read_style_table_properties(
                 }
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"tblCellMar" => {
+                let elem_start = r.last_event_start;
                 values.margins.overlay(super::body::read_cell_margins(
-                    r,
+                    &mut r.reader,
                     b"tblCellMar",
                     depth as u32 + 1,
                 ));
+                let elem_end = r.buffer_position();
+                r.validate_consumed_subtree(elem_start, elem_end);
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"tblBorders" => {
-                values.borders = Some(super::body::read_tbl_borders(r));
+                let elem_start = r.last_event_start;
+                values.borders = Some(super::body::read_tbl_borders(
+                    &mut r.reader,
+                    depth as u32 + 1,
+                ));
+                let elem_end = r.buffer_position();
+                r.validate_consumed_subtree(elem_start, elem_end);
             }
             Ok(Event::Start(e))
                 if matches!(
@@ -2034,7 +2737,7 @@ fn read_style_table_properties(
                 ) =>
             {
                 values.record_leaf(&e);
-                skip_subtree(r);
+                r.skip_subtree();
             }
             Ok(Event::Empty(e))
                 if matches!(
@@ -2050,7 +2753,7 @@ fn read_style_table_properties(
             {
                 values.record_leaf(&e);
             }
-            Ok(Event::Start(_)) => skip_subtree(r),
+            Ok(Event::Start(_)) => r.skip_subtree(),
             Ok(Event::End(e)) if local(e.name().as_ref()) == end => break,
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -2060,11 +2763,11 @@ fn read_style_table_properties(
 }
 
 fn read_style_table_properties_alternate_content(
-    r: &mut Reader<&[u8]>,
+    r: &mut StylesXmlReader<'_>,
     depth: usize,
 ) -> Option<StyleTableProperties> {
     if depth >= STYLE_CHAIN_LIMIT {
-        skip_subtree(r);
+        r.skip_subtree();
         return None;
     }
     let mut took = false;
@@ -2079,7 +2782,7 @@ fn read_style_table_properties_alternate_content(
                         took = true;
                         values = Some(read_style_table_properties(r, name, depth + 1));
                     }
-                    _ => skip_subtree(r),
+                    _ => r.skip_subtree(),
                 }
             }
             Ok(Event::Empty(e))
@@ -2097,26 +2800,29 @@ fn read_style_table_properties_alternate_content(
 }
 
 fn read_conditional_cell_presentation(
-    r: &mut Reader<&[u8]>,
+    r: &mut StylesXmlReader<'_>,
     end: &[u8],
     depth: usize,
 ) -> TableStyleCellPresentation {
     if depth >= STYLE_CHAIN_LIMIT {
-        skip_subtree(r);
+        r.skip_subtree();
         return TableStyleCellPresentation::default();
     }
     let mut presentation = TableStyleCellPresentation::default();
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"tcPrChange" => {
-                skip_subtree(r);
+                r.skip_subtree();
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"tcMar" => {
+                let elem_start = r.last_event_start;
                 presentation.margins.overlay(super::body::read_cell_margins(
-                    r,
+                    &mut r.reader,
                     b"tcMar",
                     depth as u32 + 1,
                 ));
+                let elem_end = r.buffer_position();
+                r.validate_consumed_subtree(elem_start, elem_end);
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
                 if let Some(value) =
@@ -2129,14 +2835,14 @@ fn read_conditional_cell_presentation(
                 if matches!(local(e.name().as_ref()), b"shd" | b"vAlign" | b"tcW") =>
             {
                 presentation.defaults.record(&e);
-                skip_subtree(r);
+                r.skip_subtree();
             }
             Ok(Event::Empty(e))
                 if matches!(local(e.name().as_ref()), b"shd" | b"vAlign" | b"tcW") =>
             {
                 presentation.defaults.record(&e);
             }
-            Ok(Event::Start(_)) => skip_subtree(r),
+            Ok(Event::Start(_)) => r.skip_subtree(),
             Ok(Event::End(e)) if local(e.name().as_ref()) == end => break,
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -2146,11 +2852,11 @@ fn read_conditional_cell_presentation(
 }
 
 fn read_conditional_cell_presentation_alternate_content(
-    r: &mut Reader<&[u8]>,
+    r: &mut StylesXmlReader<'_>,
     depth: usize,
 ) -> Option<TableStyleCellPresentation> {
     if depth >= STYLE_CHAIN_LIMIT {
-        skip_subtree(r);
+        r.skip_subtree();
         return None;
     }
     let mut took = false;
@@ -2165,7 +2871,7 @@ fn read_conditional_cell_presentation_alternate_content(
                         took = true;
                         presentation = Some(read_conditional_cell_presentation(r, name, depth + 1));
                     }
-                    _ => skip_subtree(r),
+                    _ => r.skip_subtree(),
                 }
             }
             Ok(Event::Empty(e))
@@ -2202,12 +2908,12 @@ impl ConditionalTableRegion {
 }
 
 fn read_conditional_table_region(
-    r: &mut Reader<&[u8]>,
+    r: &mut StylesXmlReader<'_>,
     end: &[u8],
     depth: usize,
 ) -> ConditionalTableRegion {
     if depth >= STYLE_CHAIN_LIMIT {
-        skip_subtree(r);
+        r.skip_subtree();
         return ConditionalTableRegion::default();
     }
     let mut values = ConditionalTableRegion::default();
@@ -2217,17 +2923,26 @@ fn read_conditional_table_region(
                 values.row.overlay(read_table_row_props(r, b"trPr"));
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"tblCellMar" => {
+                let elem_start = r.last_event_start;
                 values
                     .presentation
                     .margins
                     .overlay(super::body::read_cell_margins(
-                        r,
+                        &mut r.reader,
                         b"tblCellMar",
                         depth as u32 + 1,
                     ));
+                let elem_end = r.buffer_position();
+                r.validate_consumed_subtree(elem_start, elem_end);
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"tblBorders" => {
-                values.borders = Some(super::body::read_tbl_borders(r));
+                let elem_start = r.last_event_start;
+                values.borders = Some(super::body::read_tbl_borders(
+                    &mut r.reader,
+                    depth as u32 + 1,
+                ));
+                let elem_end = r.buffer_position();
+                r.validate_consumed_subtree(elem_start, elem_end);
             }
             Ok(Event::Start(e))
                 if matches!(
@@ -2236,7 +2951,7 @@ fn read_conditional_table_region(
                 ) =>
             {
                 values.geometry.record(&e);
-                skip_subtree(r);
+                r.skip_subtree();
             }
             Ok(Event::Empty(e))
                 if matches!(
@@ -2259,7 +2974,7 @@ fn read_conditional_table_region(
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"tblPr" => {
                 values.overlay(read_conditional_table_region(r, b"tblPr", depth + 1));
             }
-            Ok(Event::Start(_)) => skip_subtree(r),
+            Ok(Event::Start(_)) => r.skip_subtree(),
             Ok(Event::End(e)) if local(e.name().as_ref()) == end => break,
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -2269,11 +2984,11 @@ fn read_conditional_table_region(
 }
 
 fn read_conditional_table_region_alternate_content(
-    r: &mut Reader<&[u8]>,
+    r: &mut StylesXmlReader<'_>,
     depth: usize,
 ) -> Option<ConditionalTableRegion> {
     if depth >= STYLE_CHAIN_LIMIT {
-        skip_subtree(r);
+        r.skip_subtree();
         return None;
     }
     let mut took = false;
@@ -2288,7 +3003,7 @@ fn read_conditional_table_region_alternate_content(
                         took = true;
                         values = Some(read_conditional_table_region(r, name, depth + 1));
                     }
-                    _ => skip_subtree(r),
+                    _ => r.skip_subtree(),
                 }
             }
             Ok(Event::Empty(e))
@@ -2305,12 +3020,12 @@ fn read_conditional_table_region_alternate_content(
     values
 }
 
-fn read_table_row_props(r: &mut Reader<&[u8]>, end: &[u8]) -> TableRowProps {
+fn read_table_row_props(r: &mut StylesXmlReader<'_>, end: &[u8]) -> TableRowProps {
     let mut props = TableRowProps::default();
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"trPrChange" => {
-                skip_subtree(r);
+                r.skip_subtree();
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
                 if let Some(value) = read_table_row_props_alternate_content(r) {
@@ -2320,7 +3035,7 @@ fn read_table_row_props(r: &mut Reader<&[u8]>, end: &[u8]) -> TableRowProps {
             Ok(Event::Start(e)) | Ok(Event::Empty(e))
                 if local(e.name().as_ref()) == b"cantSplit" =>
             {
-                props.cant_split = Some(toggle_on(attr_local(&e, b"val")));
+                props.cant_split = Some(attr_toggle(&e, b"val"));
             }
             Ok(Event::End(e)) if local(e.name().as_ref()) == end => break,
             Ok(Event::Eof) | Err(_) => break,
@@ -2330,7 +3045,7 @@ fn read_table_row_props(r: &mut Reader<&[u8]>, end: &[u8]) -> TableRowProps {
     props
 }
 
-fn read_table_row_props_alternate_content(r: &mut Reader<&[u8]>) -> Option<TableRowProps> {
+fn read_table_row_props_alternate_content(r: &mut StylesXmlReader<'_>) -> Option<TableRowProps> {
     let mut took = false;
     let mut props = None;
     loop {
@@ -2343,7 +3058,7 @@ fn read_table_row_props_alternate_content(r: &mut Reader<&[u8]>) -> Option<Table
                         took = true;
                         props = Some(read_table_row_props(r, name));
                     }
-                    _ => skip_subtree(r),
+                    _ => r.skip_subtree(),
                 }
             }
             Ok(Event::End(e)) if local(e.name().as_ref()) == b"AlternateContent" => break,
@@ -2354,12 +3069,12 @@ fn read_table_row_props_alternate_content(r: &mut Reader<&[u8]>) -> Option<Table
     props
 }
 
-fn read_run_props(r: &mut Reader<&[u8]>, end: &[u8]) -> RunProps {
+fn read_run_props(r: &mut StylesXmlReader<'_>, end: &[u8]) -> RunProps {
     let mut props = RunProps::default();
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"rPrChange" => {
-                skip_subtree(r);
+                r.skip_subtree();
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
                 read_run_props_alternate_content(r, &mut props);
@@ -2373,7 +3088,7 @@ fn read_run_props(r: &mut Reader<&[u8]>, end: &[u8]) -> RunProps {
     props
 }
 
-fn read_run_props_alternate_content(r: &mut Reader<&[u8]>, props: &mut RunProps) {
+fn read_run_props_alternate_content(r: &mut StylesXmlReader<'_>, props: &mut RunProps) {
     let mut took = false;
     loop {
         match r.read_event() {
@@ -2385,7 +3100,7 @@ fn read_run_props_alternate_content(r: &mut Reader<&[u8]>, props: &mut RunProps)
                         took = true;
                         read_run_props_alternate_content_branch(r, props, name);
                     }
-                    _ => skip_subtree(r),
+                    _ => r.skip_subtree(),
                 }
             }
             Ok(Event::End(e)) if local(e.name().as_ref()) == b"AlternateContent" => break,
@@ -2396,14 +3111,14 @@ fn read_run_props_alternate_content(r: &mut Reader<&[u8]>, props: &mut RunProps)
 }
 
 fn read_run_props_alternate_content_branch(
-    r: &mut Reader<&[u8]>,
+    r: &mut StylesXmlReader<'_>,
     props: &mut RunProps,
     branch: &[u8],
 ) {
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"rPrChange" => {
-                skip_subtree(r);
+                r.skip_subtree();
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
                 read_run_props_alternate_content(r, props);
@@ -4076,5 +4791,110 @@ mod tests {
         assert_eq!(styles.table_col_band_size(Some("SelectedChoice")), Some(1));
         assert_eq!(styles.table_col_band_size(Some("missing")), None);
         assert_eq!(styles.table_col_band_size(None), None);
+    }
+
+    #[test]
+    fn parse_with_depth_limit_rejects_deep_nesting_and_malformed_subtrees() {
+        // Depth exceeding MAX_WML_XML_DEPTH must return Err even when well-formed.
+        let mut deep_valid = String::from("<w:styles>");
+        for _ in 0..=MAX_WML_XML_DEPTH {
+            deep_valid.push_str("<w:a>");
+        }
+        for _ in 0..=MAX_WML_XML_DEPTH {
+            deep_valid.push_str("</w:a>");
+        }
+        deep_valid.push_str("</w:styles>");
+        let err = parse_with_depth_limit(&deep_valid).expect_err("deep styles.xml must fail");
+        assert!(err.contains("XML nesting exceeds"), "unexpected: {err}");
+
+        // Deep nesting combined with mismatched end tags must still report depth error.
+        let mut deep_malformed = String::from("<w:styles>");
+        for _ in 0..=MAX_WML_XML_DEPTH {
+            deep_malformed.push_str("<w:a>");
+        }
+        deep_malformed.push_str("</w:wrong></w:styles>");
+        let err = parse_with_depth_limit(&deep_malformed)
+            .expect_err("deep malformed styles.xml must still enforce depth limit");
+        assert!(err.contains("XML nesting exceeds"), "unexpected: {err}");
+
+        // Malformed XML inside delegated subtrees (`numPr`, `tblCellMar`, `tblBorders`)
+        // must fail empty (Ok(Styles::default())), matching full well-formedness.
+        for bad in [
+            r#"<w:styles><w:style w:type="paragraph" w:styleId="P"><w:name w:val="P"/><w:pPr><w:numPr><w:numId w:val="1" w:val="2"/></w:numPr></w:pPr></w:style></w:styles>"#,
+            r#"<w:styles><w:style w:type="table" w:styleId="T"><w:name w:val="T"/><w:tblPr><w:tblCellMar><w:top w:w="10"/></w:tblPr></w:style></w:styles>"#,
+            r#"<w:styles><w:style w:type="table" w:styleId="T"><w:name w:val="T"/><w:tblPr><w:tblBorders><w:top w:val="single" w:color="&#1;"/></w:tblBorders></w:tblPr></w:style></w:styles>"#,
+            // > 8 attributes with a duplicate attribute in the overflow region.
+            r#"<w:styles><w:style w:type="paragraph" w:styleId="P" w:a1="1" w:a2="2" w:a3="3" w:a4="4" w:a5="5" w:a6="6" w:a7="7" w:a8="8" w:a9="9" w:a1="dup"><w:name w:val="P"/></w:style></w:styles>"#,
+        ] {
+            let parsed = parse_with_depth_limit(bad).expect("malformed styles returns empty");
+            assert_eq!(parsed.name("P"), None, "should reject: {bad}");
+            assert_eq!(parsed.name("T"), None, "should reject: {bad}");
+        }
+
+        // UTF-8 BOM-prefixed styles.xml with delegated `<w:tblCellMar>` and Heading1
+        // must align slice validation offsets and parse cleanly.
+        let bom_styles = "\u{FEFF}<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>\
+            <w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
+            <w:style w:type=\"table\" w:styleId=\"TableNormal\"><w:tblPr><w:tblCellMar>\
+            <w:top w:w=\"0\" w:type=\"dxa\"/><w:left w:w=\"108\" w:type=\"dxa\"/>\
+            </w:tblCellMar></w:tblPr></w:style>\
+            <w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/></w:style>\
+            </w:styles>";
+        let parsed = parse_with_depth_limit(bom_styles).expect("BOM styles.xml must parse");
+        assert_eq!(parsed.heading_level("Heading1"), Some(1));
+        assert_eq!(parsed.name("Heading1"), Some("heading 1"));
+    }
+
+    #[test]
+    fn tbl_borders_deep_alternate_content_returns_depth_error_without_stack_overflow() {
+        let mut inner = String::new();
+        for _ in 0..8_000 {
+            inner.push_str(r#"<mc:AlternateContent><mc:Choice Requires="w14">"#);
+        }
+        for _ in 0..8_000 {
+            inner.push_str("</mc:Choice></mc:AlternateContent>");
+        }
+        for wrapper in [
+            format!(
+                r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:style w:type="table" w:styleId="T"><w:tblPr><w:tblBorders>{inner}</w:tblBorders></w:tblPr></w:style></w:styles>"#
+            ),
+            format!(
+                r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:style w:type="table" w:styleId="T"><w:tblStylePr w:type="firstRow"><w:tblPr><w:tblBorders>{inner}</w:tblBorders></w:tblPr></w:tblStylePr></w:style></w:styles>"#
+            ),
+        ] {
+            let err = parse_with_depth_limit(&wrapper).expect_err(
+                "8000-nested AlternateContent in tblBorders must fail with depth limit",
+            );
+            assert!(
+                err.contains("XML nesting exceeds 512 elements"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_tbl_borders_inside_custom_child_preserves_following_styles() {
+        let xml = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+            <w:style w:type="table" w:styleId="T">
+                <w:tblPr>
+                    <w:tblBorders>
+                        <w:top w:val="single" w:sz="4" w:color="112233"/>
+                        <w:custom><w:tblBorders></w:tblBorders></w:custom>
+                        <mc:AlternateContent>
+                            <mc:Choice Requires="w14">
+                                <w:custom><w:tblBorders></w:tblBorders></w:custom>
+                            </mc:Choice>
+                        </mc:AlternateContent>
+                    </w:tblBorders>
+                </w:tblPr>
+            </w:style>
+            <w:style w:type="paragraph" w:styleId="Heading1">
+                <w:name w:val="heading 1"/>
+            </w:style>
+        </w:styles>"#;
+        let parsed =
+            parse_with_depth_limit(xml).expect("well-formed nested tblBorders must parse cleanly");
+        assert_eq!(parsed.heading_level("Heading1"), Some(1));
+        assert_eq!(parsed.name("Heading1"), Some("heading 1"));
     }
 }

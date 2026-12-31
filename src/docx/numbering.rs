@@ -15,7 +15,7 @@ use quick_xml::Reader;
 use crate::symbols::{self, SymbolFont};
 
 use super::xml_text::{skip_alternate_content_branch, skip_subtree, AlternateContentBranchState};
-use super::{attr_local, attr_local_trimmed, attr_u32, attr_u8, local};
+use super::{attr_local_cow, attr_local_trimmed, attr_u32, attr_u8, local};
 
 /// One numbering level's resolved formatting.
 #[derive(Debug, Clone)]
@@ -285,10 +285,10 @@ pub(crate) fn parse(xml: &str) -> Numbering {
                 }
                 b"numFmt" => {
                     let apply = |l: &mut Level, e: &BytesStart<'_>| {
-                        if let Some(v) = attr_local(e, b"val") {
+                        if let Some(v) = attr_local_cow(e, b"val") {
                             let value = v.trim();
                             l.ordered = value != "bullet" && value != "none";
-                            l.num_fmt = value.to_string();
+                            l.num_fmt = value.to_owned();
                         }
                     };
                     if in_override_level {
@@ -319,8 +319,40 @@ pub(crate) fn parse(xml: &str) -> Numbering {
                 }
                 b"rFonts" => {
                     let apply = |l: &mut Level, e: &BytesStart<'_>| {
-                        l.font = attr_local_trimmed(e, b"ascii")
-                            .or_else(|| attr_local_trimmed(e, b"hAnsi"));
+                        let mut ascii_seen = false;
+                        let mut h_ansi_seen = false;
+                        let mut ascii: Option<String> = None;
+                        let mut h_ansi: Option<String> = None;
+                        for attr in e.attributes().with_checks(false).flatten() {
+                            match local(attr.key.as_ref()) {
+                                b"ascii" if !ascii_seen => {
+                                    ascii_seen = true;
+                                    if let Ok(v) = attr.decoded_and_normalized_value(
+                                        quick_xml::XmlVersion::Implicit1_0,
+                                        e.decoder(),
+                                    ) {
+                                        let trimmed = v.trim();
+                                        if !trimmed.is_empty() {
+                                            ascii = Some(trimmed.to_owned());
+                                        }
+                                    }
+                                }
+                                b"hAnsi" if !h_ansi_seen => {
+                                    h_ansi_seen = true;
+                                    if let Ok(v) = attr.decoded_and_normalized_value(
+                                        quick_xml::XmlVersion::Implicit1_0,
+                                        e.decoder(),
+                                    ) {
+                                        let trimmed = v.trim();
+                                        if !trimmed.is_empty() {
+                                            h_ansi = Some(trimmed.to_owned());
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        l.font = ascii.or(h_ansi);
                     };
                     if in_override_level {
                         if let Some(l) =

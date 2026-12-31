@@ -877,6 +877,32 @@ pub(crate) fn skip_subtree(r: &mut Reader<&[u8]>) {
     }
 }
 
+/// Append text content through the current element's end directly into `s`.
+///
+/// Resolves numeric and standard XML entities without allocating intermediate
+/// `String`s for borrowed text chunks or known entities. Unknown/custom entities
+/// are preserved verbatim rather than dropped or externally resolved.
+pub(crate) fn read_text_into(r: &mut Reader<&[u8]>, s: &mut String) {
+    loop {
+        match r.read_event() {
+            Ok(Event::Text(t)) => match t.decode() {
+                Ok(c) => s.push_str(&c),
+                Err(_) => s.push_str(&String::from_utf8_lossy(t.into_inner().as_ref())),
+            },
+            Ok(Event::GeneralRef(reference)) if !push_resolved_reference(&reference, s) => {
+                // Preserve unknown general entities exactly as the pre-0.41 text
+                // unescape fallback did; never attempt external entity resolution.
+                s.push('&');
+                s.push_str(&String::from_utf8_lossy(reference.as_ref()));
+                s.push(';');
+            }
+            Ok(Event::CData(t)) => s.push_str(&String::from_utf8_lossy(t.into_inner().as_ref())),
+            Ok(Event::End(_)) | Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+}
+
 /// Read text content through the current element's end.
 ///
 /// `unescape` resolves standard XML entities but errors on unknown/custom
@@ -884,28 +910,24 @@ pub(crate) fn skip_subtree(r: &mut Reader<&[u8]>) {
 /// node or resolving external entities.
 pub(crate) fn read_text(r: &mut Reader<&[u8]>) -> String {
     let mut s = String::new();
-    loop {
-        match r.read_event() {
-            Ok(Event::Text(t)) => match t.decode().ok().map(|c| c.into_owned()) {
-                Some(c) => s.push_str(&c),
-                None => s.push_str(&String::from_utf8_lossy(t.into_inner().as_ref())),
-            },
-            Ok(Event::GeneralRef(reference)) => match resolve_reference(&reference) {
-                Some(value) => s.push_str(&value),
-                None => {
-                    // Preserve unknown general entities exactly as the pre-0.41 text
-                    // unescape fallback did; never attempt external entity resolution.
-                    s.push('&');
-                    s.push_str(&String::from_utf8_lossy(reference.as_ref()));
-                    s.push(';');
-                }
-            },
-            Ok(Event::CData(t)) => s.push_str(&String::from_utf8_lossy(t.into_inner().as_ref())),
-            Ok(Event::End(_)) | Ok(Event::Eof) | Err(_) => break,
-            _ => {}
+    read_text_into(r, &mut s);
+    s
+}
+
+/// Push a numeric or predefined XML entity reference directly into `out`, returning
+/// `false` for unknown general entities.
+pub(crate) fn push_resolved_reference(reference: &BytesRef<'_>, out: &mut String) -> bool {
+    if let Ok(Some(character)) = reference.resolve_char_ref() {
+        out.push(character);
+        return true;
+    }
+    if let Ok(name) = reference.decode() {
+        if let Some(entity) = quick_xml::escape::resolve_predefined_entity(&name) {
+            out.push_str(entity);
+            return true;
         }
     }
-    s
+    false
 }
 
 /// Resolve numeric and the five predefined XML entity references. Unknown general

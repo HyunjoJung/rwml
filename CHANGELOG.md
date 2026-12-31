@@ -95,6 +95,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and conservative feature-flag skipping — accelerating large `.docx` opens by ~4–6×
   (49–79% fewer heap allocations) while preserving 100% byte-identical `save()`,
   `DocumentLimits`, and `ContentWarning` semantics.
+- Further accelerated `.docx` opening via zero-allocation hot-path XML text and
+  attribute helpers (`read_text_into`, `attr_local_cow` with `with_checks(false)`,
+  single-loop multi-attribute parsing), single-pass `word/styles.xml` parsing with
+  full style-chain memoization and `Arc<str>` internal font sharing, single-pass
+  `opc::Package` ZIP loading with zero-copy part borrows on top-level opens, and
+  compressed-size-bounded `Vec::with_capacity` pre-allocation — keeping 100%
+  byte-identical no-op `save()`, `Send`/`Sync` guarantees, `DocumentLimits`, and
+  `ContentWarning` semantics intact.
 - **Breaking (0.3.0):** Marked `DocumentFormat`, `EditReadOnlyReason`, `Error`, and
   `DocumentWarning` as `#[non_exhaustive]`, and added `DocumentFormat::Rtf`,
   `EditReadOnlyReason::Rtf`, and `Error::Rtf(String)`.
