@@ -261,6 +261,7 @@ fn emit_mark(
 ///   * field markers `0x13`/`0x14`/`0x15` removed, field *text* kept (matches
 ///     POI `WordExtractor.getText()`, which keeps HYPERLINK/PAGE field text)
 ///   * NUL and other C0 controls dropped
+#[cfg(test)]
 pub(crate) fn strip_controls(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -305,9 +306,67 @@ pub(crate) fn normalize_lines(text: &str) -> String {
     lines.join("\n")
 }
 
+/// Emit one normalized line (matching [`normalize_lines`]) directly into `out`.
+fn push_normalized_line(out: &mut String, line: &str) {
+    if line.is_empty() {
+        return;
+    }
+    // Trim trailing whitespace (including the spurious last-cell tab) and
+    // leading spaces, but keep a leading tab — it is an empty first table
+    // cell whose column position would otherwise be lost.
+    let trimmed_end = if line.as_bytes().iter().all(|&b| b == b'\t') {
+        line
+    } else {
+        line.trim_end()
+    };
+    let trimmed = trimmed_end.trim_start_matches(' ');
+    if trimmed.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(trimmed);
+}
+
 /// A run of decoded text → final normalized plain text.
+///
+/// Single-pass fused equivalent of `normalize_lines(&strip_controls(raw))` that
+/// avoids intermediate full-text allocations and line-pointer vectors.
 pub(crate) fn finalize(raw: &str) -> String {
-    normalize_lines(&strip_controls(raw))
+    let mut out = String::with_capacity(raw.len());
+    let mut line_buf = String::new();
+    for raw_line in raw.split('\n') {
+        // Fast path: `strip_controls` only modifies C0 controls (except `\t`) and
+        // `\u{A0}` (UTF-8 `0xC2 0xA0`). Any valid UTF-8 line without bytes `< 0x20`
+        // (other than `\t`) and without `0xC2` passes through `strip_controls`
+        // unchanged — including Cyrillic, Hangul, CJK, and typographic punctuation.
+        let bytes = raw_line.as_bytes();
+        if bytes
+            .iter()
+            .all(|&b| (b >= 0x20 && b != 0xC2) || b == b'\t')
+        {
+            push_normalized_line(&mut out, raw_line);
+            continue;
+        }
+        line_buf.clear();
+        for ch in raw_line.chars() {
+            match ch {
+                '\u{13}' | '\u{14}' | '\u{15}' | '\u{00}' => {}
+                '\t' => line_buf.push('\t'),
+                '\r' | '\u{0B}' | '\u{0C}' | '\u{0E}' => {
+                    push_normalized_line(&mut out, &line_buf);
+                    line_buf.clear();
+                }
+                '\u{1E}' => line_buf.push('-'),
+                '\u{A0}' => line_buf.push(' '),
+                c if (c as u32) < 0x20 => {}
+                c => line_buf.push(c),
+            }
+        }
+        push_normalized_line(&mut out, &line_buf);
+    }
+    out
 }
 
 pub(crate) fn has_indexable(text: &str) -> bool {
@@ -318,6 +377,26 @@ pub(crate) fn has_indexable(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finalize_matches_strip_controls_plus_normalize_lines() {
+        let cases = [
+            "",
+            "   \n\t\n  hello world  \n",
+            "A\r\nB\rC\u{0B}D\u{0C}E\u{0E}F",
+            "\t\n\tB\t\n   \u{A0}foo\u{1E}bar\u{00}\u{13}baz\u{14}\u{15}\u{01}\u{1F}  \n",
+            "한국어\u{3000}테스트\u{3000}\n\u{3000}앞공백\n\t\t\n  \t  \n",
+            "Привет мир — “тест” © 2026 °C ±1\n  \u{A0}nbsp\u{A0}  \n\u{7F}del\u{00}nul\n",
+            "line1\n\n\n  line2  \t \n\tcol2\t\n",
+        ];
+        for case in cases {
+            assert_eq!(
+                finalize(case),
+                normalize_lines(&strip_controls(case)),
+                "mismatch on {case:?}"
+            );
+        }
+    }
 
     #[test]
     fn keeps_repeated_lines() {

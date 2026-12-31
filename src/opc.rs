@@ -26,6 +26,8 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use quick_xml::events::Event;
 use quick_xml::name::{Namespace, ResolveResult};
@@ -273,23 +275,179 @@ impl ContentTypes {
     }
 }
 
-/// A part's content: raw bytes by default, or a parsed [`XmlTree`] once it has been
-/// promoted for editing. **Lazy promotion** is the byte-stability win — only a part
-/// actually edited is parsed and re-serialized; every untouched part stays `Raw` and
-/// round-trips byte-for-byte (unlike python-docx/POI, which re-serialize parsed
-/// parts even on a no-op).
+/// Outcome of loading a part's raw bytes from a [`Package`].
+pub(crate) enum PartLoad<'a> {
+    Bytes(&'a [u8]),
+    Missing,
+    ReadError(&'a str),
+    LimitError(&'a str),
+}
+
+#[derive(Clone)]
+enum DeferredLoadError {
+    Read(String),
+    Limit(String),
+}
+
+#[derive(Clone)]
+enum DeferredLoaded {
+    StoredOk,
+    Inflated(Vec<u8>),
+    Err(DeferredLoadError),
+}
+
+#[derive(Clone)]
+struct DeferredZipPart {
+    archive: Arc<[u8]>,
+    name: String,
+    data_start: usize,
+    compressed_size: usize,
+    uncompressed_size: u64,
+    expected_crc32: u32,
+    deflated: bool,
+    max_part_limit: u64,
+    max_total_limit: u64,
+    decompressed_total: Arc<AtomicU64>,
+    had_load_error: Arc<AtomicBool>,
+    loaded: Arc<OnceLock<DeferredLoaded>>,
+}
+
+impl DeferredZipPart {
+    fn load(&self) -> &DeferredLoaded {
+        self.loaded.get_or_init(|| self.load_uncached())
+    }
+
+    fn load_uncached(&self) -> DeferredLoaded {
+        let Some(end) = self.data_start.checked_add(self.compressed_size) else {
+            self.had_load_error.store(true, Ordering::Relaxed);
+            return DeferredLoaded::Err(DeferredLoadError::Read("truncated zip entry".into()));
+        };
+        let Some(raw_slice) = self.archive.get(self.data_start..end) else {
+            self.had_load_error.store(true, Ordering::Relaxed);
+            return DeferredLoaded::Err(DeferredLoadError::Read("truncated zip entry".into()));
+        };
+        if self.uncompressed_size > self.max_part_limit {
+            return DeferredLoaded::Err(DeferredLoadError::Limit(format!(
+                "cannot read {}: too large: {} bytes uncompressed, limit {}",
+                self.name, self.uncompressed_size, self.max_part_limit
+            )));
+        }
+        let used_before = self.decompressed_total.load(Ordering::Relaxed);
+        let remaining = self.max_total_limit.saturating_sub(used_before);
+        if !self.deflated {
+            let len = raw_slice.len() as u64;
+            let next_total = self
+                .decompressed_total
+                .fetch_add(len, Ordering::Relaxed)
+                .saturating_add(len);
+            if len > self.max_part_limit {
+                return DeferredLoaded::Err(DeferredLoadError::Limit(format!(
+                    "cannot read {}: too large: {} bytes uncompressed, limit {}",
+                    self.name, len, self.max_part_limit
+                )));
+            }
+            if next_total > self.max_total_limit {
+                return DeferredLoaded::Err(DeferredLoadError::Limit(format!(
+                    "decompressed package bytes exceed limit ({} bytes)",
+                    self.max_total_limit
+                )));
+            }
+            if len != self.uncompressed_size {
+                self.had_load_error.store(true, Ordering::Relaxed);
+                return DeferredLoaded::Err(DeferredLoadError::Read(
+                    "declared uncompressed size mismatch".into(),
+                ));
+            }
+            let mut crc = flate2::Crc::new();
+            crc.update(raw_slice);
+            if crc.sum() != self.expected_crc32 {
+                self.had_load_error.store(true, Ordering::Relaxed);
+                return DeferredLoaded::Err(DeferredLoadError::Read("invalid checksum".into()));
+            }
+            return DeferredLoaded::StoredOk;
+        }
+
+        let read_cap = self.max_part_limit.min(remaining).saturating_add(1);
+        let mut buf = Vec::with_capacity(safe_zip_capacity_hint(
+            self.uncompressed_size,
+            self.compressed_size as u64,
+            read_cap,
+        ));
+        let mut decoder = flate2::read::DeflateDecoder::new(raw_slice);
+        let read_result = decoder.by_ref().take(read_cap).read_to_end(&mut buf);
+        let inflated_len = buf.len() as u64;
+        let next_total = self
+            .decompressed_total
+            .fetch_add(inflated_len, Ordering::Relaxed)
+            .saturating_add(inflated_len);
+        if inflated_len > self.max_part_limit {
+            return DeferredLoaded::Err(DeferredLoadError::Limit(format!(
+                "cannot read {}: too large: {} bytes uncompressed, limit {}",
+                self.name, inflated_len, self.max_part_limit
+            )));
+        }
+        if next_total > self.max_total_limit {
+            return DeferredLoaded::Err(DeferredLoadError::Limit(format!(
+                "decompressed package bytes exceed limit ({} bytes)",
+                self.max_total_limit
+            )));
+        }
+        if let Err(err) = read_result {
+            self.had_load_error.store(true, Ordering::Relaxed);
+            return DeferredLoaded::Err(DeferredLoadError::Read(err.to_string()));
+        }
+        if inflated_len != self.uncompressed_size {
+            self.had_load_error.store(true, Ordering::Relaxed);
+            return DeferredLoaded::Err(DeferredLoadError::Read(
+                "declared uncompressed size mismatch".into(),
+            ));
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(&buf);
+        if crc.sum() != self.expected_crc32 {
+            self.had_load_error.store(true, Ordering::Relaxed);
+            return DeferredLoaded::Err(DeferredLoadError::Read("invalid checksum".into()));
+        }
+        DeferredLoaded::Inflated(buf)
+    }
+
+    fn bytes_result(&self) -> std::result::Result<&[u8], &DeferredLoadError> {
+        match self.load() {
+            DeferredLoaded::StoredOk => {
+                let end = self.data_start.saturating_add(self.compressed_size);
+                Ok(&self.archive[self.data_start..end])
+            }
+            DeferredLoaded::Inflated(b) => Ok(b.as_slice()),
+            DeferredLoaded::Err(e) => Err(e),
+        }
+    }
+}
+
+/// A part's content: raw bytes by default, deferred ZIP payload until first read,
+/// or a parsed [`XmlTree`] once it has been promoted for editing. **Lazy promotion**
+/// is the byte-stability win — only a part actually edited is parsed and re-serialized;
+/// every untouched part stays raw/deferred and round-trips byte-for-byte.
 #[derive(Clone)]
 enum Part {
     Raw(Vec<u8>),
+    Deferred(DeferredZipPart),
     Xml(XmlTree),
 }
 
 impl Part {
-    /// The part's serialized bytes — borrowed for `Raw`, re-serialized for `Xml`.
-    fn bytes(&self) -> Cow<'_, [u8]> {
+    /// The part's serialized bytes — borrowed for `Raw`, lazily loaded for `Deferred`,
+    /// re-serialized for `Xml`.
+    fn try_bytes(&self) -> Result<Cow<'_, [u8]>> {
         match self {
-            Part::Raw(b) => Cow::Borrowed(b),
-            Part::Xml(t) => Cow::Owned(t.serialize()),
+            Part::Raw(b) => Ok(Cow::Borrowed(b)),
+            Part::Deferred(d) => match d.bytes_result() {
+                Ok(b) => Ok(Cow::Borrowed(b)),
+                Err(DeferredLoadError::Limit(msg)) => Err(Error::Docx(msg.clone())),
+                Err(DeferredLoadError::Read(msg)) => {
+                    Err(Error::Docx(format!("cannot read {}: {msg}", d.name)))
+                }
+            },
+            Part::Xml(t) => Ok(Cow::Owned(t.serialize())),
         }
     }
 }
@@ -341,8 +499,10 @@ pub(crate) struct Package {
     read_errors: HashMap<String, String>,
     /// Lowercased part names intentionally skipped because `skip_image_bytes` was set.
     skipped_parts_ci: HashSet<String>,
-    /// Total decompressed bytes read across all entries in `from_zip_with_limits`.
-    decompressed_bytes: u64,
+    /// Total decompressed bytes read across all entries (eager + lazily loaded).
+    decompressed_total: Arc<AtomicU64>,
+    /// Set if any lazily loaded deferred entry failed decompression or CRC verification.
+    had_load_error: Arc<AtomicBool>,
 }
 
 impl Package {
@@ -362,13 +522,14 @@ impl Package {
             ct_rels_injected: false,
             read_errors: HashMap::new(),
             skipped_parts_ci: HashSet::new(),
-            decompressed_bytes: 0,
+            decompressed_total: Arc::new(AtomicU64::new(0)),
+            had_load_error: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Whether every advertised part was retained on open (see [`Package::complete`]).
     pub(crate) fn is_complete(&self) -> bool {
-        self.complete
+        self.complete && !self.had_load_error.load(Ordering::Relaxed)
     }
 
     /// Whether image parts were intentionally skipped via `skip_image_bytes`.
@@ -547,29 +708,51 @@ impl Package {
                 || is_media_part_path(name)
         };
 
+        let decompressed_total = Arc::new(AtomicU64::new(0));
+        let had_load_error = Arc::new(AtomicBool::new(false));
+        let mut archive_arc: Option<Arc<[u8]>> = None;
+        let mut declared_total: u64 = total;
+        let mut eager_mode = false;
+        let mut deferred_keys: Vec<String> = Vec::new();
+
         for i in 0..zip.len() {
             if failed_preloaded.contains(&i) {
                 continue;
             }
-            let (name, buf) = if let Some((name, buf)) = preloaded.remove(&i) {
-                (name, buf)
-            } else {
-                if limits.skip_image_bytes {
-                    if let Some(Ok(raw_name)) = zip.name_for_index(i) {
-                        if should_skip_image(&raw_name) {
-                            skipped_media = true;
-                            complete = false;
-                            skipped_parts_ci.insert(raw_name.to_ascii_lowercase());
-                            continue;
-                        }
+            if let Some((name, buf)) = preloaded.remove(&i) {
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                if !seen_ci.insert(name.to_ascii_lowercase()) {
+                    meta_lossy = true;
+                }
+                order.push(name.clone());
+                parts.insert(name, Part::Raw(buf));
+                continue;
+            }
+            if limits.skip_image_bytes {
+                if let Some(Ok(raw_name)) = zip.name_for_index(i) {
+                    if should_skip_image(&raw_name) {
+                        skipped_media = true;
+                        complete = false;
+                        skipped_parts_ci.insert(raw_name.to_ascii_lowercase());
+                        continue;
                     }
                 }
-                let mut open_err: Option<String> = None;
-                let entry_read = match zip.by_index(i) {
-                    Ok(mut f) => {
-                        // zip 9 decodes entry names lazily and can fail; an unreadable name
-                        // means the part cannot be retained, so the package is not complete.
-                        let name = match f.name() {
+            }
+
+            // Fast path: defer decompression of non-metadata entries when their
+            // cumulative declared uncompressed size fits within `max_total_limit`.
+            // Metadata (`[Content_Types].xml`, `*.rels`) is always read eagerly because
+            // it is parsed immediately below. If cumulative declared sizes ever exceed
+            // `max_total_limit`, materialize deferred entries and switch to eager mode
+            // so forged-size and bad-CRC budget limits behave identically.
+            let mut deferred_part: Option<(String, Part)> = None;
+            let mut handled = false;
+            if !eager_mode {
+                if let Ok(raw) = zip.by_index_raw(i) {
+                    if !raw.encrypted() {
+                        let name = match raw.name() {
                             Ok(name) => name.into_owned(),
                             Err(_) => {
                                 complete = false;
@@ -579,15 +762,13 @@ impl Package {
                         if name.len() > MAX_NAME_LEN {
                             return Err(Error::Docx("part name too long".into()));
                         }
-                        // Preserve directory entries (names only; they carry no content) so the
-                        // round-trip keeps them. Deduped via the seen-set, not an O(n^2) scan.
                         if name.ends_with('/') {
                             if seen.insert(name.clone()) {
                                 order.push(name);
                             }
                             continue;
                         }
-                        if !f.is_file() {
+                        if !raw.is_file() {
                             continue;
                         }
                         if should_skip_image(&name) {
@@ -596,41 +777,187 @@ impl Package {
                             skipped_parts_ci.insert(name.to_ascii_lowercase());
                             continue;
                         }
-                        match read_zip_entry_bounded(
-                            &mut f,
-                            &name,
-                            max_part_limit,
-                            max_total_limit,
-                            &mut total,
-                        )? {
-                            Ok(buf) => Some((name, buf)),
-                            Err(reason) => {
-                                complete = false; // unreadable entry: skip (lenient read; save() refuses)
-                                read_errors
-                                    .entry(name.to_ascii_lowercase())
-                                    .or_insert(reason);
-                                None
+                        let is_meta = name == CONTENT_TYPES || is_rels(&name);
+                        let uncompressed_size = raw.size();
+                        if uncompressed_size > max_part_limit {
+                            return Err(Error::Docx(format!(
+                                "cannot read {name}: too large: {uncompressed_size} bytes uncompressed, limit {max_part_limit}"
+                            )));
+                        }
+                        let data_start = raw.data_start().and_then(|s| usize::try_from(s).ok());
+                        let compressed_size = usize::try_from(raw.compressed_size()).ok();
+                        let in_bounds = match (data_start, compressed_size) {
+                            (Some(s), Some(c)) => {
+                                s.checked_add(c).is_some_and(|e| e <= bytes.len())
+                            }
+                            _ => false,
+                        };
+                        if !is_meta && in_bounds {
+                            if declared_total.saturating_add(uncompressed_size) <= max_total_limit {
+                                declared_total = declared_total.saturating_add(uncompressed_size);
+                                let Some(s) = data_start else {
+                                    continue;
+                                };
+                                let Some(c) = compressed_size else {
+                                    continue;
+                                };
+                                let expected_crc32 = raw.crc32();
+                                let deflated =
+                                    matches!(raw.compression(), zip::CompressionMethod::Deflated);
+                                drop(raw);
+                                if !seen.insert(name.clone()) {
+                                    continue;
+                                }
+                                if !seen_ci.insert(name.to_ascii_lowercase()) {
+                                    meta_lossy = true;
+                                }
+                                let archive =
+                                    Arc::clone(archive_arc.get_or_insert_with(|| Arc::from(bytes)));
+                                deferred_keys.push(name.clone());
+                                deferred_part = Some((
+                                    name.clone(),
+                                    Part::Deferred(DeferredZipPart {
+                                        archive,
+                                        name,
+                                        data_start: s,
+                                        compressed_size: c,
+                                        uncompressed_size,
+                                        expected_crc32,
+                                        deflated,
+                                        max_part_limit,
+                                        max_total_limit,
+                                        decompressed_total: Arc::clone(&decompressed_total),
+                                        had_load_error: Arc::clone(&had_load_error),
+                                        loaded: Arc::new(OnceLock::new()),
+                                    }),
+                                ));
+                                handled = true;
+                            } else {
+                                // Cumulative declared size exceeds `max_total_limit`: switch
+                                // to eager decompression and charge all deferred parts first
+                                // so actual decompressed bytes (including bad-CRC reads and
+                                // forged headers) are enforced identically.
+                                drop(raw);
+                                eager_mode = true;
+                                decompressed_total.store(total, Ordering::Relaxed);
+                                for key in deferred_keys.drain(..) {
+                                    let Some(part) = parts.remove(&key) else {
+                                        continue;
+                                    };
+                                    match part {
+                                        Part::Deferred(d) => match d.load() {
+                                            DeferredLoaded::StoredOk => {
+                                                let end =
+                                                    d.data_start.saturating_add(d.compressed_size);
+                                                let raw_vec = d.archive[d.data_start..end].to_vec();
+                                                parts.insert(key, Part::Raw(raw_vec));
+                                            }
+                                            DeferredLoaded::Inflated(buf) => {
+                                                parts.insert(key, Part::Raw(buf.clone()));
+                                            }
+                                            DeferredLoaded::Err(DeferredLoadError::Limit(msg)) => {
+                                                return Err(Error::Docx(msg.clone()));
+                                            }
+                                            DeferredLoaded::Err(DeferredLoadError::Read(
+                                                reason,
+                                            )) => {
+                                                complete = false;
+                                                read_errors
+                                                    .entry(key.to_ascii_lowercase())
+                                                    .or_insert_with(|| reason.clone());
+                                            }
+                                        },
+                                        other => {
+                                            parts.insert(key, other);
+                                        }
+                                    }
+                                }
+                                total = decompressed_total.load(Ordering::Relaxed);
                             }
                         }
                     }
-                    Err(err) => {
-                        open_err = Some(err.to_string());
-                        None
-                    }
-                };
-                if let Some(reason) = open_err {
-                    complete = false;
-                    if let Some(Ok(raw_name)) = zip.name_for_index(i) {
-                        read_errors
-                            .entry(raw_name.to_ascii_lowercase())
-                            .or_insert(reason);
-                    }
-                    continue;
                 }
-                let Some((name, buf)) = entry_read else {
-                    continue;
-                };
-                (name, buf)
+            }
+            if handled {
+                if let Some((name, part)) = deferred_part {
+                    order.push(name.clone());
+                    parts.insert(name, part);
+                }
+                continue;
+            }
+
+            let mut open_err: Option<String> = None;
+            let entry_read = match zip.by_index(i) {
+                Ok(mut f) => {
+                    // zip 9 decodes entry names lazily and can fail; an unreadable name
+                    // means the part cannot be retained, so the package is not complete.
+                    let name = match f.name() {
+                        Ok(name) => name.into_owned(),
+                        Err(_) => {
+                            complete = false;
+                            continue;
+                        }
+                    };
+                    if name.len() > MAX_NAME_LEN {
+                        return Err(Error::Docx("part name too long".into()));
+                    }
+                    // Preserve directory entries (names only; they carry no content) so the
+                    // round-trip keeps them. Deduped via the seen-set, not an O(n^2) scan.
+                    if name.ends_with('/') {
+                        if seen.insert(name.clone()) {
+                            order.push(name);
+                        }
+                        continue;
+                    }
+                    if !f.is_file() {
+                        continue;
+                    }
+                    if should_skip_image(&name) {
+                        skipped_media = true;
+                        complete = false;
+                        skipped_parts_ci.insert(name.to_ascii_lowercase());
+                        continue;
+                    }
+                    let before_total = total;
+                    match read_zip_entry_bounded(
+                        &mut f,
+                        &name,
+                        max_part_limit,
+                        max_total_limit,
+                        &mut total,
+                    )? {
+                        Ok(buf) => {
+                            declared_total =
+                                declared_total.saturating_add(total.saturating_sub(before_total));
+                            Some((name, buf))
+                        }
+                        Err(reason) => {
+                            declared_total =
+                                declared_total.saturating_add(total.saturating_sub(before_total));
+                            complete = false; // unreadable entry: skip (lenient read; save() refuses)
+                            read_errors
+                                .entry(name.to_ascii_lowercase())
+                                .or_insert(reason);
+                            None
+                        }
+                    }
+                }
+                Err(err) => {
+                    open_err = Some(err.to_string());
+                    None
+                }
+            };
+            if let Some(reason) = open_err {
+                complete = false;
+                if let Some(Ok(raw_name)) = zip.name_for_index(i) {
+                    read_errors
+                        .entry(raw_name.to_ascii_lowercase())
+                        .or_insert(reason);
+                }
+                continue;
+            }
+            let Some((name, buf)) = entry_read else {
+                continue;
             };
             // Duplicate part names are invalid OPC. The ZIP reader already collapses them
             // to one entry per name; this `seen` guard keeps our `order`/`parts` in lock
@@ -644,6 +971,7 @@ impl Package {
             order.push(name.clone());
             parts.insert(name, Part::Raw(buf));
         }
+        decompressed_total.store(total, Ordering::Relaxed);
 
         // Parse the metadata VIEWS leniently: `Document::open` is also the reader, so a
         // malformed `[Content_Types].xml` / unrelated `.rels` must NOT fail open — the raw
@@ -651,7 +979,7 @@ impl Package {
         // `max_xml_general_refs` IS a caller policy limit and propagates as an error.
         let ctypes = match parts.get(CONTENT_TYPES) {
             Some(p) => {
-                let raw = p.bytes();
+                let raw = p.try_bytes()?;
                 check_xml_general_refs(raw.as_ref(), limits.max_xml_general_refs)
                     .map_err(|reason| Error::Docx(format!("{CONTENT_TYPES}: {reason}")))?;
                 match parse_content_types_with_ref_limit(raw.as_ref(), limits.max_xml_general_refs)
@@ -686,7 +1014,7 @@ impl Package {
         for name in &order {
             if is_rels(name) {
                 if let Some(p) = parts.get(name) {
-                    let raw = p.bytes();
+                    let raw = p.try_bytes()?;
                     check_xml_general_refs(raw.as_ref(), limits.max_xml_general_refs)
                         .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
                     match parse_rels_with_ref_limit(raw.as_ref(), limits.max_xml_general_refs) {
@@ -719,7 +1047,8 @@ impl Package {
             ct_rels_injected,
             read_errors,
             skipped_parts_ci,
-            decompressed_bytes: total,
+            decompressed_total,
+            had_load_error,
         })
     }
 
@@ -853,7 +1182,7 @@ impl Package {
             if name.ends_with('/') {
                 visit(name, None)?;
             } else if let Some(p) = self.parts.get(name) {
-                let bytes = p.bytes();
+                let bytes = p.try_bytes()?;
                 visit(name, Some(bytes.as_ref()))?;
             }
         }
@@ -866,7 +1195,7 @@ impl Package {
         extra.sort();
         for name in extra {
             if let Some(p) = self.parts.get(name) {
-                let bytes = p.bytes();
+                let bytes = p.try_bytes()?;
                 visit(name, Some(bytes.as_ref()))?;
             }
         }
@@ -875,28 +1204,45 @@ impl Package {
 
     /// Serialized bytes of a part, if present (re-serializing a promoted tree).
     pub(crate) fn part(&self, name: &str) -> Option<Vec<u8>> {
-        self.parts.get(name).map(|p| p.bytes().into_owned())
+        self.parts
+            .get(name)
+            .and_then(|p| p.try_bytes().ok().map(Cow::into_owned))
     }
 
-    /// Zero-copy borrow of a still-`Raw` part's bytes (exact name match).
-    pub(crate) fn part_bytes_ref(&self, name: &str) -> Option<&[u8]> {
+    /// Zero-copy borrow of a still-`Raw` or lazily-loaded `Deferred` part's bytes
+    /// (exact name match), distinguishing missing parts from read/limit errors.
+    pub(crate) fn load_part(&self, name: &str) -> PartLoad<'_> {
         match self.parts.get(name) {
-            Some(Part::Raw(b)) => Some(b.as_slice()),
-            _ => None,
+            Some(Part::Raw(b)) => PartLoad::Bytes(b.as_slice()),
+            Some(Part::Deferred(d)) => match d.bytes_result() {
+                Ok(b) => PartLoad::Bytes(b),
+                Err(DeferredLoadError::Read(msg)) => PartLoad::ReadError(msg.as_str()),
+                Err(DeferredLoadError::Limit(msg)) => PartLoad::LimitError(msg.as_str()),
+            },
+            _ => match self.read_error_ci(name) {
+                Some(reason) => PartLoad::ReadError(reason),
+                None => PartLoad::Missing,
+            },
         }
     }
 
-    /// Zero-copy borrow of a still-`Raw` part's bytes (exact match first, then
-    /// deterministic ZIP-order ASCII case-insensitive match).
-    pub(crate) fn part_bytes_ref_ci(&self, name: &str) -> Option<&[u8]> {
-        if let Some(bytes) = self.part_bytes_ref(name) {
-            return Some(bytes);
+    /// Zero-copy borrow of a still-`Raw` or lazily-loaded `Deferred` part's bytes
+    /// (exact match first, then deterministic ZIP-order ASCII case-insensitive match).
+    pub(crate) fn load_part_ci(&self, name: &str) -> PartLoad<'_> {
+        if self.parts.contains_key(name) {
+            return self.load_part(name);
         }
-        let actual = self
+        if let Some(actual) = self
             .order
             .iter()
-            .find(|k| k.eq_ignore_ascii_case(name) && self.parts.contains_key(k.as_str()))?;
-        self.part_bytes_ref(actual)
+            .find(|k| k.eq_ignore_ascii_case(name) && self.parts.contains_key(k.as_str()))
+        {
+            return self.load_part(actual);
+        }
+        match self.read_error_ci(name) {
+            Some(reason) => PartLoad::ReadError(reason),
+            None => PartLoad::Missing,
+        }
     }
 
     /// Read/decompression failure reason recorded for `name` during `from_zip_with_limits`,
@@ -924,9 +1270,9 @@ impl Package {
         self.has_entry_ci(name) || self.read_error_ci(name).is_some()
     }
 
-    /// Total decompressed bytes read across the package during `from_zip_with_limits`.
+    /// Total decompressed bytes read across the package so far (eager + lazily loaded).
     pub(crate) fn decompressed_bytes(&self) -> u64 {
-        self.decompressed_bytes
+        self.decompressed_total.load(Ordering::Relaxed)
     }
 
     /// Whether a part exists (no allocation, unlike [`Package::part`]).
@@ -1035,15 +1381,28 @@ impl Package {
             .parts
             .get_mut(name)
             .ok_or_else(|| Error::Docx(format!("no part {name}")))?;
-        if let Part::Raw(bytes) = entry {
-            // Promote first; only mark the part touched once promotion has succeeded, so
-            // a failed lookup/parse leaves the package's validation state unchanged.
-            *entry = Part::Xml(XmlTree::parse(bytes)?);
+        match entry {
+            Part::Raw(bytes) => {
+                // Promote first; only mark the part touched once promotion has succeeded, so
+                // a failed lookup/parse leaves the package's validation state unchanged.
+                *entry = Part::Xml(XmlTree::parse(bytes)?);
+            }
+            Part::Deferred(deferred) => {
+                let bytes = match deferred.bytes_result() {
+                    Ok(bytes) => bytes,
+                    Err(DeferredLoadError::Limit(msg)) => return Err(Error::Docx(msg.clone())),
+                    Err(DeferredLoadError::Read(msg)) => {
+                        return Err(Error::Docx(format!("cannot read {name}: {msg}")));
+                    }
+                };
+                *entry = Part::Xml(XmlTree::parse(bytes)?);
+            }
+            Part::Xml(_) => {}
         }
         self.touched.insert(name.to_string());
         match entry {
             Part::Xml(t) => Ok(t),
-            Part::Raw(_) => Err(Error::Docx(format!(
+            Part::Raw(_) | Part::Deferred(_) => Err(Error::Docx(format!(
                 "part {name} could not be promoted to XML"
             ))),
         }
@@ -3984,6 +4343,183 @@ mod tests {
                 buf.capacity()
             );
         }
+    }
+
+    #[test]
+    fn deferred_unused_part_is_not_inflated_on_open_and_survives_save() {
+        let big_payload = vec![b'Z'; 256 * 1024];
+        let mut raw = Vec::new();
+        {
+            let mut zw = ZipWriter::new(std::io::Cursor::new(&mut raw));
+            let opt =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("[Content_Types].xml", opt).unwrap();
+            zw.write_all(br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/></Types>"#).unwrap();
+            zw.start_file("_rels/.rels", opt).unwrap();
+            zw.write_all(br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#).unwrap();
+            zw.start_file("word/document.xml", opt).unwrap();
+            zw.write_all(
+                b"<w:document><w:body><w:p><w:r><w:t>hi</w:t></w:r></w:p></w:body></w:document>",
+            )
+            .unwrap();
+            zw.start_file("word/media/big.bin", opt).unwrap();
+            zw.write_all(&big_payload).unwrap();
+            zw.finish().unwrap();
+        }
+        let limits = DocumentLimits::for_default_open();
+        let pkg = Package::from_zip_with_limits(&raw, &limits).unwrap();
+        // Only eager metadata (`[Content_Types].xml` and `_rels/.rels`) is inflated on open.
+        assert!(
+            pkg.decompressed_bytes() < 4096,
+            "unused deferred part must not be inflated on open (got {} B)",
+            pkg.decompressed_bytes()
+        );
+
+        // Saving without ever reading `big.bin` must preserve its exact bytes.
+        let saved = pkg.to_zip().unwrap();
+        let reloaded = Package::from_zip_with_limits(&saved, &limits).unwrap();
+        assert_eq!(
+            reloaded.part("word/media/big.bin"),
+            Some(big_payload.clone())
+        );
+        assert!(reloaded.decompressed_bytes() >= big_payload.len() as u64);
+    }
+
+    #[test]
+    fn deferred_bad_crc_fails_lazy_read_and_refuses_save() {
+        let mut raw = Vec::new();
+        {
+            let mut zw = ZipWriter::new(std::io::Cursor::new(&mut raw));
+            let deflated =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            let stored =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("[Content_Types].xml", deflated).unwrap();
+            zw.write_all(br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#).unwrap();
+            zw.start_file("word/bad_deflated.bin", deflated).unwrap();
+            zw.write_all(b"deflated payload with corrupted crc32")
+                .unwrap();
+            zw.start_file("word/bad_stored.bin", stored).unwrap();
+            zw.write_all(b"stored payload with corrupted crc32")
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        // Corrupt CRC32 in both local headers and central directory headers for the two bad parts.
+        for name in [
+            b"word/bad_deflated.bin".as_slice(),
+            b"word/bad_stored.bin".as_slice(),
+        ] {
+            let mut search = 0usize;
+            while let Some(rel) = raw[search..].windows(name.len()).position(|w| w == name) {
+                let pos = search + rel;
+                if pos >= 30 && &raw[pos - 30..pos - 26] == b"PK\x03\x04" {
+                    raw[pos - 16] ^= 0xFF;
+                } else if pos >= 46 && &raw[pos - 46..pos - 42] == b"PK\x01\x02" {
+                    raw[pos - 30] ^= 0xFF;
+                }
+                search = pos + name.len();
+            }
+        }
+        let limits = DocumentLimits::for_default_open();
+        let pkg = Package::from_zip_with_limits(&raw, &limits).unwrap();
+        assert!(matches!(
+            pkg.load_part("word/bad_deflated.bin"),
+            PartLoad::ReadError(_)
+        ));
+        assert!(matches!(
+            pkg.load_part("word/bad_stored.bin"),
+            PartLoad::ReadError(_)
+        ));
+        assert!(pkg.part("word/bad_deflated.bin").is_none());
+        assert!(
+            pkg.to_zip().is_err(),
+            "save() must fail when a deferred part has a bad CRC"
+        );
+    }
+
+    #[test]
+    fn deferred_forged_small_header_still_enforces_decompression_budget() {
+        // Compress a 16 KiB payload, then forge its declared uncompressed size down to 64 B
+        // so `from_zip_with_limits` defers it under a 4 KiB budget; lazy `load_part` must
+        // still enforce the real decompressed budget and return `LimitError`.
+        let payload = vec![b'A'; 16 * 1024];
+        let mut raw = Vec::new();
+        {
+            let mut zw = ZipWriter::new(std::io::Cursor::new(&mut raw));
+            let opt =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("[Content_Types].xml", opt).unwrap();
+            zw.write_all(br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#).unwrap();
+            zw.start_file("word/document.xml", opt).unwrap();
+            zw.write_all(&payload).unwrap();
+            zw.finish().unwrap();
+        }
+        let name = b"word/document.xml";
+        let forged: u32 = 64;
+        let mut search = 0usize;
+        while let Some(rel) = raw[search..].windows(name.len()).position(|w| w == name) {
+            let pos = search + rel;
+            if pos >= 30 && &raw[pos - 30..pos - 26] == b"PK\x03\x04" {
+                raw[pos - 8..pos - 4].copy_from_slice(&forged.to_le_bytes());
+            } else if pos >= 46 && &raw[pos - 46..pos - 42] == b"PK\x01\x02" {
+                raw[pos - 22..pos - 18].copy_from_slice(&forged.to_le_bytes());
+            }
+            search = pos + name.len();
+        }
+        let mut limits = DocumentLimits::for_default_open();
+        limits.max_part_bytes = 4096;
+        limits.max_decompressed_bytes = 8192;
+        let pkg = Package::from_zip_with_limits(&raw, &limits).unwrap();
+        assert!(matches!(
+            pkg.load_part("word/document.xml"),
+            PartLoad::LimitError(_)
+        ));
+    }
+
+    #[test]
+    fn deferred_forged_uncompressed_size_mismatch_rejects_save() {
+        // 100 KB real payload with a valid CRC32 for the 100 KB bytes, but both local
+        // and central-directory `uncompressed_size` headers forged down to 100 B (under
+        // the default 64 MiB budget). `load_part` must detect the size mismatch as a
+        // `ReadError` and `to_zip()` must reject saving the corrupt package.
+        let payload = vec![b'M'; 100 * 1024];
+        let mut raw = Vec::new();
+        {
+            let mut zw = ZipWriter::new(std::io::Cursor::new(&mut raw));
+            let deflated =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("[Content_Types].xml", deflated).unwrap();
+            zw.write_all(br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#).unwrap();
+            zw.start_file("word/media/forged100k.bin", deflated)
+                .unwrap();
+            zw.write_all(&payload).unwrap();
+            zw.finish().unwrap();
+        }
+        let name = b"word/media/forged100k.bin";
+        let forged: u32 = 100;
+        let mut search = 0usize;
+        while let Some(rel) = raw[search..].windows(name.len()).position(|w| w == name) {
+            let pos = search + rel;
+            if pos >= 30 && &raw[pos - 30..pos - 26] == b"PK\x03\x04" {
+                raw[pos - 8..pos - 4].copy_from_slice(&forged.to_le_bytes());
+            } else if pos >= 46 && &raw[pos - 46..pos - 42] == b"PK\x01\x02" {
+                raw[pos - 22..pos - 18].copy_from_slice(&forged.to_le_bytes());
+            }
+            search = pos + name.len();
+        }
+        let limits = DocumentLimits::for_default_open();
+        let pkg = Package::from_zip_with_limits(&raw, &limits).unwrap();
+        assert!(
+            matches!(
+                pkg.load_part("word/media/forged100k.bin"),
+                PartLoad::ReadError(_)
+            ),
+            "size-mismatched deferred deflated entry must fail with ReadError"
+        );
+        assert!(
+            pkg.to_zip().is_err(),
+            "save() must refuse package with size-mismatched deferred entry"
+        );
     }
 
     // Note: a duplicate-part-name `.docx` (invalid OPC, e.g. the corpus'

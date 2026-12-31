@@ -1095,3 +1095,171 @@ fn docx_comment_ref_and_whitespace_bookmark_ref_amplification_abort_early() {
         .expect_err("1,500 whitespace-bookmark REF expansions must abort under raw ceiling");
     assert!(ws_err.is_limit_exceeded(), "unexpected error: {ws_err}");
 }
+
+#[cfg(feature = "docx")]
+#[test]
+fn docx_failed_edit_does_not_double_charge_deferred_part_budget_on_save() {
+    // Regression for B2: a deferred part inflated during a failed staged edit
+    // (`insert_body_paragraph` exceeding per-part save budget) must share its
+    // `OnceLock` with the original `Package` so subsequent no-op `doc.save()`
+    // does not double-charge `decompressed_total` and fail under a tight budget.
+    let big_media = vec![b'M'; 1_400_000];
+    let doc_xml = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#;
+    let bytes = docx_package(&[
+        ("word/media/big.bin", &big_media),
+        ("word/document.xml", doc_xml),
+    ]);
+    let mut doc = OpenOptions::new()
+        .with_max_part_bytes(2_000_000)
+        .with_max_decompressed_bytes(2_000_000)
+        .open(&bytes)
+        .expect("package under 2 MB budget should open");
+
+    let oversized = "Z".repeat(65 << 20);
+    assert!(
+        doc.insert_body_paragraph(0, &oversized).is_err(),
+        "oversized edit must fail without mutating the document"
+    );
+    let saved = doc
+        .save()
+        .expect("no-op save() after failed edit must succeed without double-charging budget");
+    assert!(!saved.is_empty());
+}
+
+#[cfg(feature = "docx")]
+#[test]
+fn docx_deleted_disguised_and_alternate_content_ref_fields_resolve_and_enforce_budget() {
+    // Regression for B3: `<w:delInstrText>HYPERLINK</w:delInstrText>` before
+    // `<w:instrText>REF</w:instrText>` inside `<w:del>` must resolve the REF
+    // target and still enforce `max_text_bytes`.
+    let del_disguised = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+        <w:p><w:bookmarkStart w:id="0" w:name="BigBm"/><w:r><w:t>SECRET_VAL</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>
+        <w:p><w:del w:id="1" w:author="A">
+            <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+            <w:r><w:delInstrText> HYPERLINK "https://example.com" </w:delInstrText></w:r>
+            <w:r><w:instrText> REF BigBm </w:instrText></w:r>
+            <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+            <w:r><w:delText>stale</w:delText></w:r>
+            <w:r><w:fldChar w:fldCharType="end"/></w:r>
+        </w:del></w:p>
+    </w:body></w:document>"#;
+    let doc = rwml::Document::open(&docx_package(&[(
+        "word/document.xml",
+        del_disguised.as_bytes(),
+    )]))
+    .expect("open disguised deleted REF");
+    assert_eq!(doc.revisions().len(), 1);
+    assert_eq!(doc.revisions()[0].text, "SECRET_VAL");
+
+    let bm120 = "R".repeat(120);
+    let del_budget_xml = format!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+            <w:p><w:bookmarkStart w:id="0" w:name="BigBm"/><w:r><w:t>{bm120}</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>
+            <w:p><w:del w:id="1" w:author="A">
+                <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+                <w:r><w:delInstrText> HYPERLINK "https://example.com" </w:delInstrText></w:r>
+                <w:r><w:instrText> REF BigBm </w:instrText></w:r>
+                <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+                <w:r><w:delText>stale</w:delText></w:r>
+                <w:r><w:fldChar w:fldCharType="end"/></w:r>
+            </w:del></w:p>
+        </w:body></w:document>"#
+    );
+    let err = OpenOptions::new()
+        .with_max_text_bytes(200)
+        .open(&docx_package(&[(
+            "word/document.xml",
+            del_budget_xml.as_bytes(),
+        )]))
+        .expect_err("deleted disguised REF expansion must enforce max_text_bytes = 200");
+    assert!(err.is_limit_exceeded(), "unexpected error: {err}");
+
+    // Regression for B4: `<w:del>` containing `<w:fldChar begin/>` followed by
+    // `<mc:AlternateContent><mc:Choice><w:instrText>REF` must resolve the REF target.
+    let del_ac = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>
+        <w:p><w:bookmarkStart w:id="0" w:name="BmSecret"/><w:r><w:t>SECRET_AC</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>
+        <w:p><w:del w:id="1" w:author="A">
+            <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+            <mc:AlternateContent><mc:Choice Requires="w14">
+                <w:r><w:instrText> REF BmSecret </w:instrText></w:r>
+            </mc:Choice></mc:AlternateContent>
+            <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+            <w:r><w:delText>stale_ac</w:delText></w:r>
+            <w:r><w:fldChar w:fldCharType="end"/></w:r>
+        </w:del></w:p>
+    </w:body></w:document>"#;
+    let doc_ac = rwml::Document::open(&docx_package(&[("word/document.xml", del_ac.as_bytes())]))
+        .expect("open deleted AlternateContent REF");
+    assert_eq!(doc_ac.revisions().len(), 1);
+    assert_eq!(doc_ac.revisions()[0].text, "SECRET_AC");
+}
+
+#[cfg(feature = "docx")]
+#[test]
+fn docx_ppr_tabs_fields_and_anchors_match_full_scanners() {
+    // Regression for B1: `<w:pPr>` must not be skipped in note-anchor,
+    // floating-shape, comment-anchor, or field scans so `<w:pPr><w:tabs><w:tab/>`
+    // and `<w:pPr>`-nested fields/anchors match the full scanners identically.
+    let doc_xml = r#"<w:document
+        xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>
+        <w:p>
+            <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>
+            <w:r><w:t>NoteBody</w:t><w:footnoteReference w:id="1"/></w:r>
+        </w:p>
+        <w:p>
+            <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>
+            <w:r><w:drawing><wp:anchor><wp:docPr id="1" name="ShapeTab"/></wp:anchor></w:drawing></w:r>
+            <w:r><w:t>AnchoredShape</w:t></w:r>
+        </w:p>
+        <w:commentRangeStart w:id="0"/>
+        <w:p>
+            <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>
+            <w:r><w:t>Commented</w:t></w:r>
+            <w:commentRangeEnd w:id="0"/>
+            <w:r><w:commentReference w:id="0"/></w:r>
+        </w:p>
+        <w:p>
+            <w:pPr>
+                <w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>
+                <w:fldChar w:fldCharType="begin"/><w:instrText> PAGE </w:instrText>
+                <w:fldChar w:fldCharType="separate"/><w:r><w:t>1</w:t></w:r>
+                <w:fldChar w:fldCharType="end"/>
+                <w:drawing><wp:anchor><wp:docPr id="2" name="ShapeInPPr"/></wp:anchor></w:drawing>
+            </w:pPr>
+            <w:r><w:t>x</w:t></w:r>
+        </w:p>
+    </w:body></w:document>"#;
+    let footnotes_xml = r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:footnote w:id="1"><w:p><w:r><w:t>Footnote 1</w:t></w:r></w:p></w:footnote>
+    </w:footnotes>"#;
+    let comments_xml = r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:comment w:id="0" w:author="Tester"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:comment>
+    </w:comments>"#;
+    let bytes = docx_package(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/footnotes.xml", footnotes_xml.as_bytes()),
+        ("word/comments.xml", comments_xml.as_bytes()),
+    ]);
+    let doc = rwml::Document::open(&bytes).expect("open pPr regression docx");
+
+    assert_eq!(doc.notes().len(), 1);
+    assert_eq!(
+        doc.notes()[0].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("\tNoteBody")
+    );
+    assert_eq!(doc.comments().len(), 1);
+    assert_eq!(
+        doc.comments()[0].anchor.as_ref().map(|a| a.text.as_str()),
+        Some("\tCommented")
+    );
+    assert_eq!(doc.fields().len(), 2);
+    assert_eq!(doc.floating_shapes().len(), 2);
+    assert_eq!(
+        doc.floating_shapes()[0].anchor_text.as_deref(),
+        Some("\tAnchoredShape")
+    );
+    assert_eq!(doc.floating_shapes()[1].name.as_deref(), Some("ShapeInPPr"));
+}

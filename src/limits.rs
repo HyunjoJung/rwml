@@ -570,15 +570,16 @@ impl RenderOptions {
 /// Pre-parse guard on `&` entity/character references in one XML part.
 #[cfg(feature = "docx")]
 pub(crate) fn check_xml_general_refs(xml: &[u8], limit: usize) -> std::result::Result<(), String> {
-    let mut remaining = limit;
-    for &byte in xml {
-        if byte == b'&' {
-            if remaining == 0 {
-                return Err(format!(
-                    "XML entity/character references exceed limit ({limit})"
-                ));
-            }
-            remaining -= 1;
+    let mut count = 0usize;
+    for chunk in xml.chunks(4096) {
+        let n = chunk
+            .iter()
+            .fold(0usize, |acc, &byte| acc + usize::from(byte == b'&'));
+        count = count.saturating_add(n);
+        if count > limit {
+            return Err(format!(
+                "XML entity/character references exceed limit ({limit})"
+            ));
         }
     }
     Ok(())
@@ -773,5 +774,23 @@ impl DecompressionBudget {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(all(test, feature = "docx"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_xml_general_refs_exact_chunk_boundaries() {
+        let mut buf = vec![b'a'; 10_000];
+        // Place `&` right around the 4096-byte chunk boundary and at the end.
+        for pos in [0, 4095, 4096, 8191, 8192, 9999] {
+            buf[pos] = b'&';
+        }
+        assert!(check_xml_general_refs(&buf, 6).is_ok());
+        assert!(check_xml_general_refs(&buf, 5).is_err());
+        assert!(check_xml_general_refs(&buf, 0).is_err());
+        assert!(check_xml_general_refs(b"no refs here", 0).is_ok());
     }
 }
