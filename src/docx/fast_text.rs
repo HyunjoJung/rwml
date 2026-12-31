@@ -110,8 +110,15 @@ pub(crate) fn try_extract_text_fast(
         return Err(Error::Docx(format!("missing {main_document_path}")));
     };
     read_indices.insert(main_entry.index);
-    let doc_xml = read_content_part_bounded(&mut zip, main_entry.index, &mut decomp)
-        .map_err(|reason| Error::Docx(format!("cannot read {main_document_path}: {reason}")))?;
+    let doc_xml = match read_content_part_bounded(&mut zip, main_entry.index, &mut decomp) {
+        Ok(xml) => xml,
+        Err(PartReadError::Limit(reason)) => {
+            return Err(Error::Docx(format!(
+                "cannot read {main_document_path}: {reason}"
+            )));
+        }
+        Err(PartReadError::StreamOrUtf8) => return Ok(FastExtractOutcome::Fallback),
+    };
     decomp.ensure_within_limit()?;
     check_xml_general_refs(doc_xml.as_bytes(), limits.max_xml_general_refs)
         .map_err(|reason| Error::Docx(format!("{main_document_path}: {reason}")))?;
@@ -233,7 +240,7 @@ pub(crate) fn try_extract_text_fast(
         (footnotes_path.as_str(), b"footnote".as_slice()),
         (endnotes_path.as_str(), b"endnote".as_slice()),
     ] {
-        if let Some(xml) = read_referenced_xml_part(
+        let xml = match read_referenced_xml_part(
             &mut zip,
             &index,
             note_path,
@@ -241,29 +248,32 @@ pub(crate) fn try_extract_text_fast(
             limits.max_xml_general_refs,
             &mut read_indices,
         )? {
-            let note_start = raw.len();
-            match streamer.stream_notes(&xml, note_tag, &mut raw) {
-                Ok(()) => {}
-                Err(StreamStop::Fallback) => return Ok(FastExtractOutcome::Fallback),
-                Err(StreamStop::DepthLimit) => {
-                    // Referenced note part exceeding 512 nesting is skipped (not fatal),
-                    // matching `ContentParts::referenced()`.
-                    raw.truncate(note_start);
-                }
-                Err(StreamStop::TextBudgetExceeded) => {
-                    return handle_text_budget_exceeded(
-                        &mut zip,
-                        &index,
-                        &styles_path,
-                        &mut decomp,
-                        &text_budget,
-                        &streamer,
-                        limits.max_text_bytes,
-                    );
-                }
+            RefXmlPart::Missing => continue,
+            RefXmlPart::Fallback => return Ok(FastExtractOutcome::Fallback),
+            RefXmlPart::Xml(xml) => xml,
+        };
+        let note_start = raw.len();
+        match streamer.stream_notes(&xml, note_tag, &mut raw) {
+            Ok(()) => {}
+            Err(StreamStop::Fallback) => return Ok(FastExtractOutcome::Fallback),
+            Err(StreamStop::DepthLimit) => {
+                // Referenced note part exceeding 512 nesting is skipped (not fatal),
+                // matching `ContentParts::referenced()`.
+                raw.truncate(note_start);
             }
-            text_budget.ensure_within_limit()?;
+            Err(StreamStop::TextBudgetExceeded) => {
+                return handle_text_budget_exceeded(
+                    &mut zip,
+                    &index,
+                    &styles_path,
+                    &mut decomp,
+                    &text_budget,
+                    &streamer,
+                    limits.max_text_bytes,
+                );
+            }
         }
+        text_budget.ensure_within_limit()?;
     }
 
     // 3. Referenced headers and footers in section order.
@@ -298,7 +308,7 @@ pub(crate) fn try_extract_text_fast(
                             limits.max_xml_general_refs,
                             &mut read_indices,
                         )? {
-                            Some(xml) => {
+                            RefXmlPart::Xml(xml) => {
                                 let xml_len = xml.len();
                                 let mut part_raw = String::new();
                                 match streamer.stream_hdrftr(&xml, &mut part_raw) {
@@ -328,7 +338,8 @@ pub(crate) fn try_extract_text_fast(
                                     }
                                 }
                             }
-                            None => None,
+                            RefXmlPart::Missing => None,
+                            RefXmlPart::Fallback => return Ok(FastExtractOutcome::Fallback),
                         };
                         text_budget.ensure_within_limit()?;
                         hf_cache.insert(path.clone(), parsed);
@@ -454,7 +465,7 @@ pub(crate) fn try_extract_text_fast(
         if max_possible > limits.max_text_bytes {
             return Ok(FastExtractOutcome::Fallback);
         }
-        let Some(comments_xml) = read_referenced_xml_part(
+        let RefXmlPart::Xml(comments_xml) = read_referenced_xml_part(
             &mut zip,
             &index,
             &comments_path,
@@ -768,9 +779,8 @@ fn scan_doc_xml_tags(xml: &[u8]) -> DocTagScan {
             continue;
         }
         let mut local_start = start;
-        let scan_end = (start + 16).min(len);
         let mut j = start;
-        while j < scan_end {
+        while j < len {
             match xml[j] {
                 b':' => {
                     local_start = j + 1;
@@ -1036,6 +1046,21 @@ fn read_optional_xml_part(
     Ok(xml)
 }
 
+enum RefXmlPart {
+    Missing,
+    Xml(String),
+    Fallback,
+}
+
+enum PartReadError {
+    /// Definite `max_part_bytes` / `max_decompressed_bytes` limit error.
+    Limit(String),
+    /// Non-limit ZIP stream or UTF-8 decode error; defer to `open_with_limits`
+    /// so `Part::Deferred` yields the exact same error variant and
+    /// `is_limit_exceeded()` flag.
+    StreamOrUtf8,
+}
+
 fn read_referenced_xml_part(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     index: &ZipIndex,
@@ -1043,9 +1068,9 @@ fn read_referenced_xml_part(
     decomp: &mut DecompressionBudget,
     max_xml_general_refs: usize,
     read_indices: &mut HashSet<usize>,
-) -> Result<Option<String>> {
+) -> Result<RefXmlPart> {
     let Some(entry) = index.find_ci(name) else {
-        return Ok(None);
+        return Ok(RefXmlPart::Missing);
     };
     read_indices.insert(entry.index);
     let raw = read_content_part_bounded(zip, entry.index, decomp);
@@ -1054,9 +1079,9 @@ fn read_referenced_xml_part(
         Ok(xml) => {
             check_xml_general_refs(xml.as_bytes(), max_xml_general_refs)
                 .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
-            Ok(Some(xml))
+            Ok(RefXmlPart::Xml(xml))
         }
-        Err(_) => Ok(None),
+        Err(PartReadError::Limit(_)) | Err(PartReadError::StreamOrUtf8) => Ok(RefXmlPart::Fallback),
     }
 }
 
@@ -1093,17 +1118,21 @@ fn read_content_part_bounded(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     index: usize,
     budget: &mut DecompressionBudget,
-) -> std::result::Result<String, String> {
-    let file = zip.by_index(index).map_err(|e| e.to_string())?;
+) -> std::result::Result<String, PartReadError> {
+    let file = zip
+        .by_index(index)
+        .map_err(|_| PartReadError::StreamOrUtf8)?;
     let max_part = budget.max_part();
     if file.size() > max_part {
-        return Err(format!(
+        return Err(PartReadError::Limit(format!(
             "too large: {} bytes uncompressed, limit {max_part}",
             file.size()
-        ));
+        )));
     }
     if !budget.check_declared_total(file.size()) {
-        return Err("decompressed package bytes exceed limit".to_string());
+        return Err(PartReadError::Limit(
+            "decompressed package bytes exceed limit".to_string(),
+        ));
     }
     let take_limit = budget.take_limit();
     let mut bytes = Vec::with_capacity(opc::safe_zip_capacity_hint(
@@ -1113,24 +1142,26 @@ fn read_content_part_bounded(
     ));
     let read_res = file.take(take_limit).read_to_end(&mut bytes);
     if !budget.charge(bytes.len() as u64) {
-        return Err("decompressed package bytes exceed limit".to_string());
+        return Err(PartReadError::Limit(
+            "decompressed package bytes exceed limit".to_string(),
+        ));
     }
-    read_res.map_err(|e| e.to_string())?;
+    read_res.map_err(|_| PartReadError::StreamOrUtf8)?;
     if bytes.len() as u64 > max_part {
-        return Err(format!(
+        return Err(PartReadError::Limit(format!(
             "too large: {} bytes uncompressed, limit {max_part}",
             bytes.len()
-        ));
+        )));
     }
     String::from_utf8(bytes).or_else(|error| {
         let utf8 = error.utf8_error();
         let valid = utf8.valid_up_to();
         if utf8.error_len().is_some() {
-            return Err(format!("invalid UTF-8 at byte {valid}"));
+            return Err(PartReadError::StreamOrUtf8);
         }
         let mut bytes = error.into_bytes();
         bytes.truncate(valid);
-        String::from_utf8(bytes).map_err(|e| e.to_string())
+        String::from_utf8(bytes).map_err(|_| PartReadError::StreamOrUtf8)
     })
 }
 
