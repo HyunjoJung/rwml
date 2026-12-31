@@ -48,7 +48,7 @@ cargo add rwml@0.2.0
 
 | Input | Read into `DocModel` | Write or convert | Preserve and edit | Export and preview |
 |---|:---:|---|:---:|---|
-| `.doc` (Word 97-2003) | Yes | Convert to `.docx` | No | text, Markdown, HTML, PDF preview |
+| `.doc` (Word 6.0 / 95 / 97–2003) | Yes | Convert to `.docx` | No | text, Markdown, HTML, PDF preview |
 | `.docx` | Yes | Create styled `.docx` | Yes | text, Markdown, HTML, PDF preview |
 | `DocModel` built in Rust | Already modeled | Create styled `.docx` | Not applicable | Markdown, HTML, PDF preview |
 
@@ -243,9 +243,9 @@ cargo test --features render --test public_corpus
 ```
 
 <!-- public-corpus-summary:en:start -->
-**External public corpus (2026-12-27):** 327 pinned Word files
+**External public corpus (2026-12-31):** 327 pinned Word files
 (159 `.doc`, 168 `.docx` from Apache POI
-and `python-docx`), 286 opened, 41 explicit
+and `python-docx`), 300 opened, 27 explicit
 expected rejections, 0 unexpected failures, and
 0 unexpected accepts (`rwml corpus-report`).
 <!-- public-corpus-summary:en:end -->

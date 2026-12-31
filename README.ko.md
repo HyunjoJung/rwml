@@ -49,7 +49,7 @@ cargo add rwml@0.2.0
 
 | 입력 | `DocModel` 읽기 | 생성 또는 변환 | 원본 보존 편집 | 내보내기 및 미리보기 |
 |---|:---:|:---:|:---:|---|
-| `.doc` (Word 97–2003) | 지원 | `.docx`로 변환 | 미지원 | 텍스트, Markdown, HTML, PDF 미리보기 |
+| `.doc` (Word 6.0 / 95 / 97–2003) | 지원 | `.docx`로 변환 | 미지원 | 텍스트, Markdown, HTML, PDF 미리보기 |
 | `.docx` | 지원 | 서식 포함 `.docx` 생성 | 지원 | 텍스트, Markdown, HTML, PDF 미리보기 |
 | Rust에서 구성한 `DocModel` | 이미 모델링됨 | 서식 포함 `.docx` 생성 | 해당 없음 | Markdown, HTML, PDF 미리보기 |
 
@@ -249,9 +249,9 @@ cargo test --features render --test public_corpus
 ```
 
 <!-- public-corpus-summary:ko:start -->
-**외부 공개 말뭉치(2026-12-27):** 고정 커밋 공개 Word 파일 327개
+**외부 공개 말뭉치(2026-12-31):** 고정 커밋 공개 Word 파일 327개
 (Apache POI 및 `python-docx` 출처 `.doc` 159개, `.docx` 168개)
-중 286개를 열었고 41개는 예상된 거절입니다.
+중 300개를 열었고 27개는 예상된 거절입니다.
 예상 밖 실패는 0건, 예상 밖 수용은 0건입니다 (`rwml corpus-report`).
 <!-- public-corpus-summary:ko:end -->
 

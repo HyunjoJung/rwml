@@ -10,8 +10,8 @@ preview are separate capabilities with distinct guarantees and limits.
 
 | Input | Read into `DocModel` | Write / convert to `.docx` | Package-preserving edit | Export and preview | Cargo requirement |
 |---|:---:|:---:|:---:|---|---|
-| `.doc` (Word 97–2003 binary, `nFib >= 0x00C1`) | Yes | Convert (`Document::to_docx`, `rwml to-docx`) | No (`EditReadOnlyReason::LegacyDoc`) | text, Markdown, HTML, PDF preview | Always available |
-| `.doc` (Word 6/95, `nFib < 0x00C1`) | Rejected (`Error::UnsupportedVersion`) | No | No | No | Always available |
+| `.doc` (Word 97–2003 binary, `wIdent = 0xA5EC`, `nFib >= 0x00C1`) | Yes | Convert (`Document::to_docx`, `rwml to-docx`) | No (`EditReadOnlyReason::LegacyDoc`) | text, Markdown, HTML, PDF preview | Always available |
+| `.doc` (Word 6.0 / Word 95 binary, `wIdent = 0xA5DC` or Unicode `0xA699` + `fExtChar`, `nFib = 101..=104`) | Yes | Convert (`Document::to_docx`, `rwml to-docx`) | No (`EditReadOnlyReason::LegacyDoc`) | text, Markdown, HTML, PDF preview | Always available |
 | Encrypted or XOR-obfuscated `.doc` | Rejected (`Error::Encrypted`) | No | No | No | Always available |
 | `.docx` (OOXML WordprocessingML) | Yes | Fresh conversion (`to_docx`) or new authoring (`write_docx`) | Yes, when package and OPC metadata are complete | text, Markdown, HTML, PDF preview | `docx` (default) |
 | `.rtf` (Rich Text Format, including `.doc`-named RTF) | Yes | Convert (`Document::to_docx`, `rwml to-docx`) | No (`EditReadOnlyReason::Rtf`) | text, Markdown, HTML, PDF preview | Always available |
@@ -41,8 +41,13 @@ and expose shared text, Markdown, HTML, image, and report APIs:
   `header_footers()`, `fields()`, `fields_in_part()`, `fields_with_context()`,
   `revisions()`, and `main_text_with_revision_view()`.
 - **Legacy `.doc` codepages:** compressed 8-bit pieces decode from the FIB
-  language ID (including Korean cp949 and Western cp1252) in-process via
-  `encoding_rs`; uncompressed pieces decode as UTF-16LE.
+  language ID (including Korean cp949, Cyrillic cp1251, Central European cp1250,
+  and Western cp1252) in-process via `encoding_rs`; uncompressed pieces decode as
+  UTF-16LE. Word 6.0 / Word 95 `.doc` files additionally resolve per-run font
+  charsets (`Sttbfffn` + `PlcfbteChpx`), `SummaryInformation` codepages, non-complex
+  `fcMin..fcMac` text, complex `WordDocument`-embedded CLX piece tables, PAPX table
+  cells/rows, and cached field results (`\x13..\x14..\x15`), while continuing to
+  refuse encrypted documents (`Error::Encrypted`) and malformed bounds.
 - **Rich Text Format (`.rtf`):** decodes multi-codepage text (`\ansicpgN`,
   `\ansi`/`\mac`/`\pc`/`\pca`, `\fonttbl` `\fcharsetN` including CP949 DBCS,
   `\uN`/`\ucN` Unicode escapes and surrogate pairs, Symbol/Wingdings mapping),

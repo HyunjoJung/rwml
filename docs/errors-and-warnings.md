@@ -28,10 +28,10 @@ In `rwml-wasm`, errors are thrown as JavaScript `Error` objects implementing
 | `Error::NotOle2` | `"not_ole2"` | `"container"` | Input is empty or has neither OLE2/CFB, ZIP, nor RTF (`{\rtf`) magic bytes. |
 | `Error::Cfb(io::Error)` | `"cfb"` | `"container"` | OLE2/CFB compound file container could not be opened or read. |
 | `Error::MissingStream(&'static str)` | `"missing_stream"` | `"container"` | Required legacy `.doc` stream (`WordDocument`, `0Table`, or `1Table`) is absent. |
-| `Error::Fib(&'static str)` | `"fib"` | `"document"` | Legacy `.doc` File Information Block has a bad `wIdent` (not `0xA5EC`) or is truncated. |
+| `Error::Fib(&'static str)` | `"fib"` | `"document"` | Legacy `.doc` File Information Block has a bad `wIdent` (not `0xA5EC`, `0xA5DC`, or verified `0xA699` + `fExtChar`), out-of-bounds `fcMin`/`fcMac`, or is truncated. |
 | `Error::PieceTable(String)` | `"piece_table"` | `"document"` | Legacy `.doc` piece table (`CLX` / `PlcPcd`) is malformed or exceeds bounds. |
 | `Error::Encrypted { obfuscated: bool }` | `"encrypted"` | `"document"` | Legacy `.doc` has `fEncrypted` set (`obfuscated = true` for XOR obfuscation, `false` for RC4/CryptoAPI); refused instead of emitting ciphertext. |
-| `Error::UnsupportedVersion(u16)` | `"unsupported_version"` | `"document"` | Pre-Word-97 `.doc` (`nFib < 0x00C1`, Word 6/95). |
+| `Error::UnsupportedVersion(u16)` | `"unsupported_version"` | `"document"` | Unsupported pre-Word-97 `.doc` version (e.g., `nFib` outside supported Word 6.0/95 `101..=104`, or mismatched `0xA5EC` header with `nFib < 0x00C1`). |
 | `Error::NoText` | `"no_text"` | `"document"` | `extract_text` or `rwml extract` parsed the document but found no alphanumeric text. |
 | `Error::Docx(String)` | `"docx"` | `"document"` | Malformed/oversized ZIP, unsupported ZIP compression method, missing `word/document.xml`, XML nesting > 512 in required `.docx` parts, exceeded `DocumentLimits` (decompression, entry count, XML general refs, extracted text), `.docx` feature disabled, invalid edit/save operation (including saving a document opened with `skip_image_bytes`), or `try_write_docx` failure (including > 64 nested tables). |
 | `Error::Rtf(String)` | `"rtf"` | `"document"` | Malformed or unsupported `.rtf` document, or exceeded RTF resource limits (group nesting > 512, table cells > 1,024 per row or 1,000,000 total, pictures > 16,384, or incremental `max_text_bytes`). |

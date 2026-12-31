@@ -35,8 +35,9 @@ pub enum Error {
         obfuscated: bool,
     },
 
-    /// The document is an unsupported pre-Word-97 version (`nFib < 0x00C1`,
-    /// i.e. Word 6/95): all-8-bit text with a different FIB/piece-table layout.
+    /// The document is an unsupported pre-Word-97 version (`nFib` outside the
+    /// supported Word 6.0/95 range `101..=104`, or a Word 97 `0xA5EC` header
+    /// declaring `nFib < 0x00C1`).
     #[error("unsupported Word 6/95 format (nFib=0x{0:04X})")]
     UnsupportedVersion(u16),
 
