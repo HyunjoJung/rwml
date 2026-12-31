@@ -1816,7 +1816,7 @@ pub(crate) fn push_json_string(out: &mut String, value: &str) {
 #[cfg(feature = "docx")]
 pub(crate) fn docx_features(docx: &crate::docx::DocxState) -> FeatureInventory {
     let mut features = FeatureInventory::default();
-    let document_xml = docx.package.part("word/document.xml");
+    let document_xml = docx.package.part(&docx.main_document_path);
     if let Some(xml) = document_xml.as_ref() {
         scan_docx_xml(&String::from_utf8_lossy(xml), &mut features);
     }
@@ -1898,21 +1898,28 @@ pub(crate) fn docx_unmodeled_chart_count(docx: &crate::docx::DocxState) -> usize
 fn docx_non_body_story_feature_parts(package: &crate::opc::Package) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut parts = Vec::new();
+    let main_part = package.main_document_path();
     for part in ["word/footnotes.xml", "word/endnotes.xml"] {
         if package.has_part(part) && seen.insert(part.to_ascii_lowercase()) {
             parts.push(part.to_string());
         }
     }
-    for rel in package.rels_for("word/document.xml") {
+    for rel in package.rels_for(&main_part) {
         if rel.external {
             continue;
         }
         match rel.rel_type.as_str() {
             "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"
-            | "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" => {}
+            | "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer"
+            | "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
+            | "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes"
+            | "http://purl.oclc.org/ooxml/officeDocument/relationships/header"
+            | "http://purl.oclc.org/ooxml/officeDocument/relationships/footer"
+            | "http://purl.oclc.org/ooxml/officeDocument/relationships/footnotes"
+            | "http://purl.oclc.org/ooxml/officeDocument/relationships/endnotes" => {}
             _ => continue,
         }
-        let part = crate::opc::resolve_rel_target("word/document.xml", &rel.target);
+        let part = crate::opc::resolve_rel_target(&main_part, &rel.target);
         if package.has_part(&part) && seen.insert(part.to_ascii_lowercase()) {
             parts.push(part);
         }

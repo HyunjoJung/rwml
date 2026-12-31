@@ -2094,14 +2094,15 @@ impl Document {
         if old == new {
             return Ok(0);
         }
+        let main_part = d.package.main_document_path();
         // Preflight on a throwaway parse (no promotion): confirm a body exists and
         // count matches. WordprocessingML `w:t` only (namespace-resolved), so
         // DrawingML `a:t`/default-ns `<t>` inside shapes is left alone while genuine
         // text-box `w:t` is still editable.
         let raw = d
             .package
-            .part("word/document.xml")
-            .ok_or_else(|| Error::Docx("missing word/document.xml".into()))?;
+            .part(&main_part)
+            .ok_or_else(|| Error::Docx(format!("missing {main_part}")))?;
         let probe = xmltree::XmlTree::parse(&raw)?;
         // Strict: a multi-root / non-`w:document` `document.xml` is malformed → passthrough-only.
         let probe_body = probe.wml_body_strict()?;
@@ -2121,16 +2122,16 @@ impl Document {
         let added = matched
             .len()
             .checked_mul(wml_encoded_run_text_bytes(new))
-            .ok_or_else(|| Error::Docx("part word/document.xml exceeds the size budget".into()))?;
+            .ok_or_else(|| Error::Docx(format!("part {main_part} exceeds the size budget")))?;
         let projected_part_bytes = raw
             .len()
             .saturating_sub(removed)
             .checked_add(added)
-            .ok_or_else(|| Error::Docx("part word/document.xml exceeds the size budget".into()))?;
+            .ok_or_else(|| Error::Docx(format!("part {main_part} exceeds the size budget")))?;
         if exceeds_part_byte_budget(projected_part_bytes) {
-            return Err(Error::Docx(
-                "part word/document.xml exceeds the size budget".into(),
-            ));
+            return Err(Error::Docx(format!(
+                "part {main_part} exceeds the size budget"
+            )));
         }
         // Each match without a reusable text carrier (e.g. an empty `<w:t/>`) allocates a
         // new node; preflight that against the node budget so the commit can't exceed it.
@@ -2139,7 +2140,7 @@ impl Document {
         let new_nodes = wml_single_text_run_replacement_new_nodes(&probe, &matched, new)?;
         let live_count = d
             .package
-            .part_tree_ref("word/document.xml")
+            .part_tree_ref(&main_part)
             .map_or(probe.node_count(), |t| t.node_count());
         if live_count.saturating_add(new_nodes) > xmltree::node_budget() {
             return Err(Error::Docx(
@@ -2164,7 +2165,7 @@ impl Document {
         // `try_reserve`), so a mid-loop out-of-memory could otherwise leave SOME runs
         // rewritten and others not. Building on a clone keeps the edit all-or-nothing.
         let mut pkg = d.package.clone();
-        let tree = pkg.part_tree_mut("word/document.xml")?;
+        let tree = pkg.part_tree_mut(&main_part)?;
         let body = tree.wml_body_strict()?;
         let mut changed = 0;
         for id in tree.wml_text_runs_under(body) {
@@ -2175,9 +2176,9 @@ impl Document {
                 changed += 1;
             }
         }
-        // We've edited (touched) document.xml — guarantee the saved package types it as
+        // We've edited (touched) the main document part — guarantee the saved package types it as
         // the WML main document, so `save()` can't fail on a missing/generic override.
-        pkg.ensure_content_type("word/document.xml", CT_DOCUMENT_MAIN);
+        pkg.ensure_content_type(&main_part, CT_DOCUMENT_MAIN);
         commit_docx_package(d, pkg)?;
         Ok(changed)
     }
@@ -2196,10 +2197,11 @@ impl Document {
         if old == new {
             return Ok(0);
         }
+        let main_part = d.package.main_document_path();
         let raw = d
             .package
-            .part("word/document.xml")
-            .ok_or_else(|| Error::Docx("missing word/document.xml".into()))?;
+            .part(&main_part)
+            .ok_or_else(|| Error::Docx(format!("missing {main_part}")))?;
         let probe = xmltree::XmlTree::parse(&raw)?;
         let probe_body = probe.wml_body_strict()?;
         let new_xml_len = wml_encoded_run_text_bytes(new);
@@ -2212,28 +2214,24 @@ impl Document {
                 continue;
             }
             let removed = occurrences.saturating_mul(old.len());
-            let added = occurrences.checked_mul(new_xml_len).ok_or_else(|| {
-                Error::Docx("part word/document.xml exceeds the size budget".into())
-            })?;
+            let added = occurrences
+                .checked_mul(new_xml_len)
+                .ok_or_else(|| Error::Docx(format!("part {main_part} exceeds the size budget")))?;
             let run_projected = current
                 .len()
                 .saturating_sub(removed)
                 .checked_add(added)
-                .ok_or_else(|| {
-                    Error::Docx("part word/document.xml exceeds the size budget".into())
-                })?;
+                .ok_or_else(|| Error::Docx(format!("part {main_part} exceeds the size budget")))?;
             projected_part_bytes = projected_part_bytes
                 .saturating_sub(removed)
                 .checked_add(added)
-                .ok_or_else(|| {
-                    Error::Docx("part word/document.xml exceeds the size budget".into())
-                })?;
+                .ok_or_else(|| Error::Docx(format!("part {main_part} exceeds the size budget")))?;
             if exceeds_part_byte_budget(run_projected)
                 || exceeds_part_byte_budget(projected_part_bytes)
             {
-                return Err(Error::Docx(
-                    "part word/document.xml exceeds the size budget".into(),
-                ));
+                return Err(Error::Docx(format!(
+                    "part {main_part} exceeds the size budget"
+                )));
             }
             matched_ids.push(id);
         }
@@ -2256,7 +2254,7 @@ impl Document {
         }
         let live_count = d
             .package
-            .part_tree_ref("word/document.xml")
+            .part_tree_ref(&main_part)
             .map_or(probe.node_count(), |t| t.node_count());
         if live_count.saturating_add(new_nodes) > xmltree::node_budget() {
             return Err(Error::Docx(
@@ -2264,7 +2262,7 @@ impl Document {
             ));
         }
         let mut pkg = d.package.clone();
-        let tree = pkg.part_tree_mut("word/document.xml")?;
+        let tree = pkg.part_tree_mut(&main_part)?;
         let body = tree.wml_body_strict()?;
         let mut changed = 0usize;
         for id in tree.wml_text_runs_under(body) {
@@ -2275,7 +2273,7 @@ impl Document {
                 changed += 1;
             }
         }
-        pkg.ensure_content_type("word/document.xml", CT_DOCUMENT_MAIN);
+        pkg.ensure_content_type(&main_part, CT_DOCUMENT_MAIN);
         commit_docx_package(d, pkg)?;
         Ok(changed)
     }
@@ -2283,10 +2281,11 @@ impl Document {
     #[cfg(feature = "docx")]
     pub(crate) fn editable_body_paragraphs(&self) -> Result<Vec<(usize, String)>> {
         let d = self.docx_tree_editable_ref()?;
+        let main_part = d.package.main_document_path();
         let raw = d
             .package
-            .part("word/document.xml")
-            .ok_or_else(|| Error::Docx("missing word/document.xml".into()))?;
+            .part(&main_part)
+            .ok_or_else(|| Error::Docx(format!("missing {main_part}")))?;
         let tree = xmltree::XmlTree::parse(&raw)?;
         let body = tree.wml_body_strict()?;
         Ok(tree.wml_editable_direct_body_paragraphs_under(body))
@@ -2302,10 +2301,11 @@ impl Document {
         text: &str,
     ) -> Result<bool> {
         let d = self.docx_tree_editable()?;
+        let main_part = d.package.main_document_path();
         let raw = d
             .package
-            .part("word/document.xml")
-            .ok_or_else(|| Error::Docx("missing word/document.xml".into()))?;
+            .part(&main_part)
+            .ok_or_else(|| Error::Docx(format!("missing {main_part}")))?;
         let probe = xmltree::XmlTree::parse(&raw)?;
         let probe_body = probe.wml_body_strict()?;
         let probe_runs =
@@ -2321,16 +2321,16 @@ impl Document {
             .len()
             .saturating_sub(current.len())
             .checked_add(wml_encoded_run_text_bytes(text))
-            .ok_or_else(|| Error::Docx("part word/document.xml exceeds the size budget".into()))?;
+            .ok_or_else(|| Error::Docx(format!("part {main_part} exceeds the size budget")))?;
         if exceeds_part_byte_budget(projected_part_bytes) {
-            return Err(Error::Docx(
-                "part word/document.xml exceeds the size budget".into(),
-            ));
+            return Err(Error::Docx(format!(
+                "part {main_part} exceeds the size budget"
+            )));
         }
         let new_nodes = wml_grouped_text_run_replacement_new_nodes(&probe, &probe_runs, text)?;
         let live_count = d
             .package
-            .part_tree_ref("word/document.xml")
+            .part_tree_ref(&main_part)
             .map_or(probe.node_count(), |t| t.node_count());
         if live_count.saturating_add(new_nodes) > xmltree::node_budget() {
             return Err(Error::Docx(
@@ -2346,12 +2346,12 @@ impl Document {
         }
         let mut pkg = d.package.clone();
         {
-            let tree = pkg.part_tree_mut("word/document.xml")?;
+            let tree = pkg.part_tree_mut(&main_part)?;
             let body = tree.wml_body_strict()?;
             let runs = tree.wml_direct_body_paragraph_text_runs_under(body, paragraph_index)?;
             set_wml_text_runs(tree, runs, text)?;
         }
-        pkg.ensure_content_type("word/document.xml", CT_DOCUMENT_MAIN);
+        pkg.ensure_content_type(&main_part, CT_DOCUMENT_MAIN);
         commit_docx_package(d, pkg)?;
         Ok(true)
     }
@@ -2367,10 +2367,11 @@ impl Document {
     #[cfg(feature = "docx")]
     pub fn body_blocks(&self) -> Result<Vec<BodyBlockInfo>> {
         let d = self.docx_tree_editable_ref()?;
+        let main_part = d.package.main_document_path();
         let raw = d
             .package
-            .part("word/document.xml")
-            .ok_or_else(|| Error::Docx("missing word/document.xml".into()))?;
+            .part(&main_part)
+            .ok_or_else(|| Error::Docx(format!("missing {main_part}")))?;
         let tree = xmltree::XmlTree::parse(&raw)?;
         let body = tree.wml_body_strict()?;
         let kinds = tree.wml_atomic_body_block_kinds_under(body)?;
@@ -2516,9 +2517,10 @@ impl Document {
     #[cfg(feature = "docx")]
     pub fn set_field_result(&mut self, field_index: usize, result: &str) -> Result<()> {
         let d = self.docx_tree_editable()?;
+        let target = FieldStoryTarget::body(d.package.main_document_path());
         set_field_result_in_story(
             d,
-            &FieldStoryTarget::body(),
+            &target,
             field_index,
             result,
             "set_field_result",
@@ -2659,10 +2661,11 @@ impl Document {
         }
 
         let d = self.docx_tree_editable()?;
+        let main_part = d.package.main_document_path();
         let raw = d
             .package
-            .part("word/document.xml")
-            .ok_or_else(|| Error::Docx("missing word/document.xml".into()))?;
+            .part(&main_part)
+            .ok_or_else(|| Error::Docx(format!("missing {main_part}")))?;
         let probe = xmltree::XmlTree::parse(&raw)?;
         let probe_body = probe.wml_body_strict()?;
         let mut matched = Vec::new();
@@ -2703,7 +2706,7 @@ impl Document {
             })?;
         let live_count = d
             .package
-            .part_tree_ref("word/document.xml")
+            .part_tree_ref(&main_part)
             .map_or(probe.node_count(), |t| t.node_count());
         if live_count.saturating_add(new_nodes) > xmltree::node_budget() {
             return Err(Error::Docx(format!(
@@ -2726,7 +2729,7 @@ impl Document {
 
         let mut pkg = d.package.clone();
         {
-            let tree = pkg.part_tree_mut("word/document.xml")?;
+            let tree = pkg.part_tree_mut(&main_part)?;
             let body = tree.wml_body_strict()?;
             let mut replacements = Vec::new();
             for (entry_index, (tag, _)) in entries.iter().enumerate() {
@@ -2750,7 +2753,7 @@ impl Document {
                 )?;
             }
         }
-        pkg.ensure_content_type("word/document.xml", CT_DOCUMENT_MAIN);
+        pkg.ensure_content_type(&main_part, CT_DOCUMENT_MAIN);
         let changed = matched.len();
         commit_docx_package(d, pkg)?;
         Ok(changed)
@@ -2781,10 +2784,11 @@ impl Document {
         }
 
         let d = self.docx_tree_editable()?;
+        let main_part = d.package.main_document_path();
         let raw = d
             .package
-            .part("word/document.xml")
-            .ok_or_else(|| Error::Docx("missing word/document.xml".into()))?;
+            .part(&main_part)
+            .ok_or_else(|| Error::Docx(format!("missing {main_part}")))?;
         let probe = xmltree::XmlTree::parse(&raw)?;
         let probe_body = probe.wml_body_strict()?;
         let body_field_instructions = probe.wml_field_instructions_under(probe_body);
@@ -2884,7 +2888,7 @@ impl Document {
                     })?;
             let live_count = d
                 .package
-                .part_tree_ref("word/document.xml")
+                .part_tree_ref(&main_part)
                 .map_or(probe.node_count(), |t| t.node_count());
             if live_count.saturating_add(new_nodes) > xmltree::node_budget() {
                 return Err(Error::Docx(format!(
@@ -2909,7 +2913,7 @@ impl Document {
         let mut pkg = d.package.clone();
         if !matched_runs.is_empty() {
             {
-                let tree = pkg.part_tree_mut("word/document.xml")?;
+                let tree = pkg.part_tree_mut(&main_part)?;
                 let body = tree.wml_body_strict()?;
                 let mut replacements = Vec::new();
                 for (entry_index, (name, _)) in entries.iter().enumerate() {
@@ -2949,7 +2953,7 @@ impl Document {
                     )?;
                 }
             }
-            pkg.ensure_content_type("word/document.xml", CT_DOCUMENT_MAIN);
+            pkg.ensure_content_type(&main_part, CT_DOCUMENT_MAIN);
         }
 
         for target in &matched_story_content_targets {
@@ -3028,18 +3032,14 @@ impl Document {
     #[cfg(feature = "docx")]
     pub fn set_hyperlink_target(&mut self, hyperlink_index: usize, target: &str) -> Result<()> {
         let d = self.docx_tree_editable()?;
+        let main_part = d.package.main_document_path();
         let rids = body_hyperlink_rids(&d.package)?;
         let rid = rids.get(hyperlink_index).ok_or_else(|| {
             Error::Docx(format!("hyperlink index {hyperlink_index} out of range"))
         })?;
 
         let mut pkg = d.package.clone();
-        pkg.set_external_relationship_target(
-            "word/document.xml",
-            REL_HYPERLINK,
-            rid.as_str(),
-            target,
-        )?;
+        pkg.set_external_relationship_target(&main_part, REL_HYPERLINK, rid.as_str(), target)?;
         commit_docx_package(d, pkg)?;
         Ok(())
     }
@@ -3091,6 +3091,7 @@ impl Document {
             ));
         }
         let d = self.docx_tree_editable()?;
+        let main_part = d.package.main_document_path();
         let id = next_comment_id(&d.package)?;
         let mut pkg = d.package.clone();
 
@@ -3103,10 +3104,10 @@ impl Document {
         } else {
             pkg.ensure_content_type("word/comments.xml", CT_COMMENTS);
         }
-        pkg.ensure_relationship("word/document.xml", REL_COMMENTS, "word/comments.xml");
+        pkg.ensure_relationship(&main_part, REL_COMMENTS, "word/comments.xml");
 
         {
-            let tree = pkg.part_tree_mut("word/document.xml")?;
+            let tree = pkg.part_tree_mut(&main_part)?;
             let body = tree.wml_body_strict()?;
             tree.add_wml_comment_anchor_on_text(body, anchor_text, &id)?;
         }
@@ -3115,7 +3116,7 @@ impl Document {
             let root = tree.wml_part_root_strict("word/comments.xml", b"comments")?;
             tree.append_wml_comment(root, &id, comment_text, author)?;
         }
-        pkg.ensure_content_type("word/document.xml", CT_DOCUMENT_MAIN);
+        pkg.ensure_content_type(&main_part, CT_DOCUMENT_MAIN);
         pkg.ensure_content_type("word/comments.xml", CT_COMMENTS);
         commit_docx_package(d, pkg)?;
         Ok(id)
@@ -3143,9 +3144,10 @@ impl Document {
         text: &str,
     ) -> Result<()> {
         let d = self.docx_tree_editable()?;
+        let main_part = d.package.main_document_path();
         let mut pkg = d.package.clone();
         {
-            let tree = pkg.part_tree_mut("word/document.xml")?;
+            let tree = pkg.part_tree_mut(&main_part)?;
             let body = tree.wml_body_strict()?;
             let index_error = || {
                 Error::Docx(format!(
@@ -3178,7 +3180,7 @@ impl Document {
 
             set_wml_text_runs(tree, runs, text)?;
         }
-        pkg.ensure_content_type("word/document.xml", CT_DOCUMENT_MAIN);
+        pkg.ensure_content_type(&main_part, CT_DOCUMENT_MAIN);
         commit_docx_package(d, pkg)?;
         Ok(())
     }
@@ -3202,6 +3204,7 @@ impl Document {
             ));
         }
         let d = self.docx_tree_editable()?;
+        let main_part = d.package.main_document_path();
         let id = next_footnote_id(&d.package)?;
         let mut pkg = d.package.clone();
 
@@ -3214,10 +3217,10 @@ impl Document {
         } else {
             pkg.ensure_content_type("word/footnotes.xml", CT_FOOTNOTES);
         }
-        pkg.ensure_relationship("word/document.xml", REL_FOOTNOTES, "word/footnotes.xml");
+        pkg.ensure_relationship(&main_part, REL_FOOTNOTES, "word/footnotes.xml");
 
         {
-            let tree = pkg.part_tree_mut("word/document.xml")?;
+            let tree = pkg.part_tree_mut(&main_part)?;
             let body = tree.wml_body_strict()?;
             tree.add_wml_footnote_reference_on_text(body, anchor_text, &id)?;
         }
@@ -3226,7 +3229,7 @@ impl Document {
             let root = tree.wml_part_root_strict("word/footnotes.xml", b"footnotes")?;
             tree.append_wml_footnote(root, &id, note_text)?;
         }
-        pkg.ensure_content_type("word/document.xml", CT_DOCUMENT_MAIN);
+        pkg.ensure_content_type(&main_part, CT_DOCUMENT_MAIN);
         pkg.ensure_content_type("word/footnotes.xml", CT_FOOTNOTES);
         commit_docx_package(d, pkg)?;
         Ok(id)
@@ -3251,6 +3254,7 @@ impl Document {
             ));
         }
         let d = self.docx_tree_editable()?;
+        let main_part = d.package.main_document_path();
         let id = next_endnote_id(&d.package)?;
         let mut pkg = d.package.clone();
 
@@ -3263,10 +3267,10 @@ impl Document {
         } else {
             pkg.ensure_content_type("word/endnotes.xml", CT_ENDNOTES);
         }
-        pkg.ensure_relationship("word/document.xml", REL_ENDNOTES, "word/endnotes.xml");
+        pkg.ensure_relationship(&main_part, REL_ENDNOTES, "word/endnotes.xml");
 
         {
-            let tree = pkg.part_tree_mut("word/document.xml")?;
+            let tree = pkg.part_tree_mut(&main_part)?;
             let body = tree.wml_body_strict()?;
             tree.add_wml_endnote_reference_on_text(body, anchor_text, &id)?;
         }
@@ -3275,7 +3279,7 @@ impl Document {
             let root = tree.wml_part_root_strict("word/endnotes.xml", b"endnotes")?;
             tree.append_wml_endnote(root, &id, note_text)?;
         }
-        pkg.ensure_content_type("word/document.xml", CT_DOCUMENT_MAIN);
+        pkg.ensure_content_type(&main_part, CT_DOCUMENT_MAIN);
         pkg.ensure_content_type("word/endnotes.xml", CT_ENDNOTES);
         commit_docx_package(d, pkg)?;
         Ok(id)
@@ -3730,7 +3734,8 @@ impl Document {
         // part untouched on failure (no canonicalizing promotion) — fully transactional.
         // `wml_body_strict` rejects a multi-root / non-`w:document` part before any mutation
         // (transactional preflight), so a malformed `document.xml` stays passthrough-only.
-        let (draw_id, live_count) = match d.package.part_tree_ref("word/document.xml") {
+        let main_part = d.package.main_document_path();
+        let (draw_id, live_count) = match d.package.part_tree_ref(&main_part) {
             Some(t) => {
                 t.wml_body_strict()?;
                 (t.fresh_drawing_id(), t.node_count())
@@ -3738,8 +3743,8 @@ impl Document {
             None => {
                 let raw = d
                     .package
-                    .part("word/document.xml")
-                    .ok_or_else(|| Error::Docx("missing word/document.xml".into()))?;
+                    .part(&main_part)
+                    .ok_or_else(|| Error::Docx(format!("missing {main_part}")))?;
                 let t = xmltree::XmlTree::parse(&raw)?;
                 t.wml_body_strict()?;
                 (t.fresh_drawing_id(), t.node_count())
@@ -3762,18 +3767,18 @@ impl Document {
         // the documented guarantee literally true: on ANY error the document is unchanged.
         let mut pkg = d.package.clone();
         let rid = pkg.add_related_part(
-            "word/document.xml",
+            &main_part,
             REL_IMAGE,
             &part,
             Some(kind.content_type()),
             bytes.to_vec(),
         );
         let frag = image_paragraph_xml(&rid, cx, cy, draw_id);
-        let tree = pkg.part_tree_mut("word/document.xml")?;
+        let tree = pkg.part_tree_mut(&main_part)?;
         let body = tree.wml_body_strict()?;
         tree.insert_fragment_before_ns_local(body, frag.as_bytes(), xmltree::WML_NS, b"sectPr")?;
-        // Guarantee the edited document.xml is typed as the WML main document on save.
-        pkg.ensure_content_type("word/document.xml", CT_DOCUMENT_MAIN);
+        // Guarantee the edited main document part is typed as the WML main document on save.
+        pkg.ensure_content_type(&main_part, CT_DOCUMENT_MAIN);
         commit_docx_package(d, pkg)?;
         Ok(())
     }
@@ -4247,7 +4252,13 @@ impl Document {
     }
 
     /// Normalized plain text of the entire document (all sub-documents), with
-    /// reconstructed list autonumbers (`.doc`) or model-derived text (`.docx`/`.rtf`).
+    /// reconstructed list autonumbers (`.doc`) or model-derived text plus
+    /// referenced chart text (`.docx`/`.rtf`).
+    ///
+    /// For `.docx`, review comments live in the comment side table rather than
+    /// the body model (so `Document::to_docx` preserves `text()` round-trip
+    /// equality); read comment text via [`Document::annotation_text`] or
+    /// [`Document::comments`].
     pub fn text(&self) -> String {
         match &self.backend {
             Backend::Doc(d) => text::finalize(&d.labeled),
@@ -4324,15 +4335,15 @@ impl Document {
     }
 
     /// Normalized annotation/comment subdocument text. `.doc` uses the model's
-    /// `Annotation` source region; `.docx` comments are available through
-    /// [`Document::comments`].
+    /// `Annotation` source region; `.docx` uses parsed comment side-table records
+    /// (also available with metadata and anchors through [`Document::comments`]).
     pub fn annotation_text(&self) -> String {
         match &self.backend {
             Backend::Doc(_) | Backend::Word6(_) => self
                 .model()
                 .source_region_kind_text(SourceRegionKind::Annotation),
             #[cfg(feature = "docx")]
-            Backend::Docx(_) => String::new(),
+            Backend::Docx(d) => comment_records_text(&d.comments),
             Backend::Rtf(_) => String::new(),
         }
     }
@@ -4437,10 +4448,11 @@ fn edit_docx_atomic_body_block(
     d: &mut docx::DocxState,
     edit: AtomicBodyBlockEdit<'_>,
 ) -> Result<()> {
+    let main_part = d.package.main_document_path();
     let raw = d
         .package
-        .part("word/document.xml")
-        .ok_or_else(|| Error::Docx("missing word/document.xml".into()))?;
+        .part(&main_part)
+        .ok_or_else(|| Error::Docx(format!("missing {main_part}")))?;
     let mut probe = xmltree::XmlTree::parse(&raw)?;
     apply_atomic_body_block_edit(&mut probe, edit)?;
     if matches!(
@@ -4455,13 +4467,13 @@ fn edit_docx_atomic_body_block(
 
     let mut pkg = d.package.clone();
     {
-        let tree = pkg.part_tree_mut("word/document.xml")?;
+        let tree = pkg.part_tree_mut(&main_part)?;
         apply_atomic_body_block_edit(tree, edit)?;
     }
     if matches!(edit, AtomicBodyBlockEdit::Remove { .. }) {
-        pkg.prune_unreferenced_media_relationships("word/document.xml")?;
+        pkg.prune_unreferenced_media_relationships(&main_part)?;
     }
-    pkg.ensure_content_type("word/document.xml", CT_DOCUMENT_MAIN);
+    pkg.ensure_content_type(&main_part, CT_DOCUMENT_MAIN);
     commit_docx_package(d, pkg)
 }
 
@@ -4487,6 +4499,18 @@ fn note_kind_text(notes: &[Note], kind: NoteKind) -> String {
     for note in notes.iter().filter(|note| note.kind == kind) {
         raw.push_str(&note.text);
         raw.push('\n');
+    }
+    text::finalize(&raw)
+}
+
+#[cfg(feature = "docx")]
+fn comment_records_text(comments: &[Comment]) -> String {
+    let mut raw = String::new();
+    for comment in comments {
+        if !comment.text.trim().is_empty() {
+            raw.push_str(&comment.text);
+            raw.push('\n');
+        }
     }
     text::finalize(&raw)
 }
@@ -5543,9 +5567,9 @@ struct FieldStoryTarget {
 
 #[cfg(feature = "docx")]
 impl FieldStoryTarget {
-    fn body() -> Self {
+    fn body(part: String) -> Self {
         Self {
-            part: "word/document.xml".to_string(),
+            part,
             root_local: b"document",
             note_local: None,
             content_type: CT_DOCUMENT_MAIN,
@@ -5712,11 +5736,12 @@ fn revision_edit_targets(
     package: &opc::Package,
     mode: RevisionEditMode,
 ) -> Result<Vec<RevisionEditTarget>> {
-    if !package.has_part("word/document.xml") {
-        return Err(Error::Docx("missing word/document.xml".into()));
+    let main_part = package.main_document_path();
+    if !package.has_part(&main_part) {
+        return Err(Error::Docx(format!("missing {main_part}")));
     }
     let mut targets = vec![RevisionEditTarget {
-        part: "word/document.xml".to_string(),
+        part: main_part,
         root_local: None,
         content_type: CT_DOCUMENT_MAIN,
     }];
@@ -5822,12 +5847,13 @@ where
 
 #[cfg(feature = "docx")]
 fn header_footer_targets(package: &opc::Package) -> Vec<HeaderFooterTarget> {
-    let Some(document_xml) = package.part("word/document.xml") else {
+    let main_part = package.main_document_path();
+    let Some(document_xml) = package.part(&main_part) else {
         return Vec::new();
     };
     let document_xml = String::from_utf8_lossy(&document_xml);
     let referenced = docx::header_footer_ref_ids(&document_xml);
-    header_footer_targets_for_ids(package, &referenced)
+    header_footer_targets_for_ids(package, &main_part, &referenced)
 }
 
 #[cfg(feature = "docx")]
@@ -5835,7 +5861,8 @@ fn header_footer_targets_for_revision_edit(
     package: &opc::Package,
     mode: RevisionEditMode,
 ) -> Vec<HeaderFooterTarget> {
-    let Some(document_xml) = package.part("word/document.xml") else {
+    let main_part = package.main_document_path();
+    let Some(document_xml) = package.part(&main_part) else {
         return Vec::new();
     };
     let document_xml = String::from_utf8_lossy(&document_xml);
@@ -5843,17 +5870,18 @@ fn header_footer_targets_for_revision_edit(
         RevisionEditMode::Accept => docx::header_footer_ref_ids(&document_xml),
         RevisionEditMode::Reject => docx::header_footer_ref_ids_for_revision_reject(&document_xml),
     };
-    header_footer_targets_for_ids(package, &referenced)
+    header_footer_targets_for_ids(package, &main_part, &referenced)
 }
 
 #[cfg(feature = "docx")]
 fn header_footer_targets_for_ids(
     package: &opc::Package,
+    main_part: &str,
     referenced: &std::collections::HashSet<String>,
 ) -> Vec<HeaderFooterTarget> {
     let mut seen = std::collections::HashSet::new();
     let mut targets = Vec::new();
-    for rel in package.rels_for("word/document.xml") {
+    for rel in package.rels_for(main_part) {
         if rel.external {
             continue;
         }
@@ -5865,7 +5893,7 @@ fn header_footer_targets_for_ids(
             REL_FOOTER => (b"ftr".as_slice(), CT_FOOTER),
             _ => continue,
         };
-        let part = opc::resolve_rel_target("word/document.xml", &rel.target);
+        let part = opc::resolve_rel_target(main_part, &rel.target);
         if seen.insert(part.to_ascii_lowercase()) {
             targets.push(HeaderFooterTarget {
                 part,
@@ -5954,40 +5982,44 @@ fn explicit_field_story_target(
         )));
     }
 
-    let target = match part_name {
-        "word/document.xml" => FieldStoryTarget::body(),
-        "word/footnotes.xml" => FieldStoryTarget {
-            part: part_name.to_string(),
-            root_local: b"footnotes",
-            note_local: Some(b"footnote"),
-            content_type: CT_FOOTNOTES,
-            body: false,
-        },
-        "word/endnotes.xml" => FieldStoryTarget {
-            part: part_name.to_string(),
-            root_local: b"endnotes",
-            note_local: Some(b"endnote"),
-            content_type: CT_ENDNOTES,
-            body: false,
-        },
-        _ if package.part_resolves_as(part_name, CT_HEADER) => FieldStoryTarget {
-            part: part_name.to_string(),
-            root_local: b"hdr",
-            note_local: None,
-            content_type: CT_HEADER,
-            body: false,
-        },
-        _ if package.part_resolves_as(part_name, CT_FOOTER) => FieldStoryTarget {
-            part: part_name.to_string(),
-            root_local: b"ftr",
-            note_local: None,
-            content_type: CT_FOOTER,
-            body: false,
-        },
-        _ => {
-            return Err(Error::Docx(format!(
-                "{caller}: {part_name:?} is not an editable field story part"
-            )));
+    let main_part = package.main_document_path();
+    let target = if part_name.eq_ignore_ascii_case(&main_part) {
+        FieldStoryTarget::body(main_part)
+    } else {
+        match part_name {
+            "word/footnotes.xml" => FieldStoryTarget {
+                part: part_name.to_string(),
+                root_local: b"footnotes",
+                note_local: Some(b"footnote"),
+                content_type: CT_FOOTNOTES,
+                body: false,
+            },
+            "word/endnotes.xml" => FieldStoryTarget {
+                part: part_name.to_string(),
+                root_local: b"endnotes",
+                note_local: Some(b"endnote"),
+                content_type: CT_ENDNOTES,
+                body: false,
+            },
+            _ if package.part_resolves_as(part_name, CT_HEADER) => FieldStoryTarget {
+                part: part_name.to_string(),
+                root_local: b"hdr",
+                note_local: None,
+                content_type: CT_HEADER,
+                body: false,
+            },
+            _ if package.part_resolves_as(part_name, CT_FOOTER) => FieldStoryTarget {
+                part: part_name.to_string(),
+                root_local: b"ftr",
+                note_local: None,
+                content_type: CT_FOOTER,
+                body: false,
+            },
+            _ => {
+                return Err(Error::Docx(format!(
+                    "{caller}: {part_name:?} is not an editable field story part"
+                )));
+            }
         }
     };
 
@@ -6237,14 +6269,15 @@ fn collect_story_template_match(
 
 #[cfg(feature = "docx")]
 fn body_hyperlink_rids(package: &opc::Package) -> Result<Vec<String>> {
-    if let Some(tree) = package.part_tree_ref("word/document.xml") {
+    let main_part = package.main_document_path();
+    if let Some(tree) = package.part_tree_ref(&main_part) {
         let body = tree.wml_body_strict()?;
         return Ok(tree.wml_hyperlink_rids_under(body));
     }
 
     let raw = package
-        .part("word/document.xml")
-        .ok_or_else(|| Error::Docx("missing word/document.xml".into()))?;
+        .part(&main_part)
+        .ok_or_else(|| Error::Docx(format!("missing {main_part}")))?;
     let tree = xmltree::XmlTree::parse(&raw)?;
     let body = tree.wml_body_strict()?;
     Ok(tree.wml_hyperlink_rids_under(body))
@@ -6409,8 +6442,9 @@ fn core_properties_skeleton() -> &'static [u8] {
 
 #[cfg(feature = "docx")]
 fn next_comment_id(package: &opc::Package) -> Result<String> {
+    let main_part = package.main_document_path();
     let mut max_id = None;
-    for part in ["word/document.xml", "word/comments.xml"] {
+    for part in [main_part.as_str(), "word/comments.xml"] {
         if let Some(bytes) = package.part(part) {
             if let Some(found) = max_comment_id_in_xml(&bytes) {
                 max_id = Some(max_id.map_or(found, |current: u64| current.max(found)));
@@ -6428,8 +6462,9 @@ fn next_comment_id(package: &opc::Package) -> Result<String> {
 
 #[cfg(feature = "docx")]
 fn next_footnote_id(package: &opc::Package) -> Result<String> {
+    let main_part = package.main_document_path();
     let mut max_id = None;
-    for part in ["word/document.xml", "word/footnotes.xml"] {
+    for part in [main_part.as_str(), "word/footnotes.xml"] {
         if let Some(bytes) = package.part(part) {
             if let Some(found) = max_footnote_id_in_xml(&bytes) {
                 max_id = Some(max_id.map_or(found, |current: u64| current.max(found)));
@@ -6447,8 +6482,9 @@ fn next_footnote_id(package: &opc::Package) -> Result<String> {
 
 #[cfg(feature = "docx")]
 fn next_endnote_id(package: &opc::Package) -> Result<String> {
+    let main_part = package.main_document_path();
     let mut max_id = None;
-    for part in ["word/document.xml", "word/endnotes.xml"] {
+    for part in [main_part.as_str(), "word/endnotes.xml"] {
         if let Some(bytes) = package.part(part) {
             if let Some(found) = max_endnote_id_in_xml(&bytes) {
                 max_id = Some(max_id.map_or(found, |current: u64| current.max(found)));
