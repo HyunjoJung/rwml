@@ -7532,4 +7532,128 @@ mod tests {
             .expect_err("save must fail when image bytes were skipped");
         assert!(save_err.to_string().contains("skip_image_bytes"));
     }
+
+    #[test]
+    fn case_collision_zip_entries_deterministically_select_first_entry() {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opt = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("[Content_Types].xml", opt).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+</Types>"#,
+            )
+            .unwrap();
+            zw.start_file("_rels/.rels", opt).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+            zw.start_file("WORD/DOCUMENT.XML", opt).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>FIRST_ENTRY</w:t></w:r></w:p></w:body>
+</w:document>"#,
+            )
+            .unwrap();
+            zw.start_file("Word/Document.xml", opt).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>SECOND_ENTRY</w:t></w:r></w:p></w:body>
+</w:document>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let docx_bytes = cursor.into_inner();
+        for _ in 0..20 {
+            let pkg = crate::opc::Package::from_zip(&docx_bytes).unwrap();
+            assert_eq!(
+                pkg.canonical_part_name_ref("word/document.xml"),
+                Some("WORD/DOCUMENT.XML")
+            );
+            let doc = crate::Document::open(&docx_bytes).unwrap();
+            assert_eq!(doc.text(), "FIRST_ENTRY");
+        }
+    }
+
+    #[test]
+    fn skip_image_bytes_never_skips_main_document_or_xml_targeted_by_rel_image() {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opt = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("[Content_Types].xml", opt).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+</Types>"#,
+            )
+            .unwrap();
+            zw.start_file("_rels/.rels", opt).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+            zw.start_file("word/_rels/document.xml.rels", opt).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rIdBad1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="document.xml"/>
+  <Relationship Id="rIdBad2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="styles.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+            zw.start_file("word/styles.xml", opt).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style>
+</w:styles>"#,
+            )
+            .unwrap();
+            zw.start_file("word/document.xml", opt).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>Hello</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let docx_bytes = cursor.into_inner();
+        let doc = crate::OpenOptions::new()
+            .with_skip_image_bytes(true)
+            .open(&docx_bytes)
+            .expect("skip_image_bytes must never skip document.xml or styles.xml");
+        assert_eq!(doc.text(), "Hello");
+        assert!(doc.to_markdown().contains("# Hello"));
+    }
 }

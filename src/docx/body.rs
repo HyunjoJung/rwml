@@ -7512,7 +7512,7 @@ fn read_tblpr(r: &mut Xml<'_>) -> TableProps {
                     .overlay(read_cell_margins(r, b"tblCellMar", 0));
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"tblBorders" => {
-                let borders = read_tbl_borders(r);
+                let borders = read_tbl_borders(r, 0);
                 props.borders_declared = true;
                 props.border_color = borders.0;
                 props.border_colors = borders.1;
@@ -7589,7 +7589,7 @@ fn read_tblpr_alternate_content_branch(
                     .overlay(read_cell_margins(r, b"tblCellMar", depth + 1));
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"tblBorders" => {
-                let borders = read_tbl_borders(r);
+                let borders = read_tbl_borders(r, depth + 1);
                 props.borders_declared = true;
                 props.border_color = borders.0;
                 props.border_colors = borders.1;
@@ -7743,6 +7743,7 @@ pub(crate) type TableBorderTuple = (
 
 pub(crate) fn read_tbl_borders(
     r: &mut Xml<'_>,
+    depth: u32,
 ) -> (
     Option<Color>,
     TableBorderColors,
@@ -7751,13 +7752,21 @@ pub(crate) fn read_tbl_borders(
     Option<TableBorderStyle>,
     TableBorderStyles,
 ) {
+    if depth > MAX_DEPTH {
+        skip_subtree(r);
+        return TableBorderProps::default().finish();
+    }
     let mut borders = TableBorderProps::default();
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
-                read_tbl_borders_alternate_content(r, &mut borders);
+                read_tbl_borders_alternate_content(r, &mut borders, depth + 1);
             }
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+            Ok(Event::Start(e)) => {
+                borders.record(&e);
+                skip_subtree(r);
+            }
+            Ok(Event::Empty(e)) => {
                 borders.record(&e);
             }
             Ok(Event::End(e)) if local(e.name().as_ref()) == b"tblBorders" => break,
@@ -7911,7 +7920,11 @@ impl TableBorderProps {
     }
 }
 
-fn read_tbl_borders_alternate_content(r: &mut Xml<'_>, borders: &mut TableBorderProps) {
+fn read_tbl_borders_alternate_content(r: &mut Xml<'_>, borders: &mut TableBorderProps, depth: u32) {
+    if depth > MAX_DEPTH {
+        skip_subtree(r);
+        return;
+    }
     let mut took = false;
     loop {
         match r.read_event() {
@@ -7921,10 +7934,15 @@ fn read_tbl_borders_alternate_content(r: &mut Xml<'_>, borders: &mut TableBorder
                 match name {
                     b"Choice" | b"Fallback" if !took => {
                         took = true;
-                        read_tbl_borders_alternate_content_branch(r, borders, name);
+                        read_tbl_borders_alternate_content_branch(r, borders, name, depth + 1);
                     }
                     _ => skip_subtree(r),
                 }
+            }
+            Ok(Event::Empty(e))
+                if matches!(local(e.name().as_ref()), b"Choice" | b"Fallback") && !took =>
+            {
+                took = true;
             }
             Ok(Event::End(e)) if local(e.name().as_ref()) == b"AlternateContent" => break,
             Ok(Event::Eof) | Err(_) => break,
@@ -7937,13 +7955,22 @@ fn read_tbl_borders_alternate_content_branch(
     r: &mut Xml<'_>,
     borders: &mut TableBorderProps,
     branch: &[u8],
+    depth: u32,
 ) {
+    if depth > MAX_DEPTH {
+        skip_subtree(r);
+        return;
+    }
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
-                read_tbl_borders_alternate_content(r, borders);
+                read_tbl_borders_alternate_content(r, borders, depth + 1);
             }
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+            Ok(Event::Start(e)) => {
+                borders.record(&e);
+                skip_subtree(r);
+            }
+            Ok(Event::Empty(e)) => {
                 borders.record(&e);
             }
             Ok(Event::End(e)) if local(e.name().as_ref()) == branch => break,

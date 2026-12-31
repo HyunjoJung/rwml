@@ -430,7 +430,9 @@ impl Package {
         let mut preloaded: HashMap<usize, (String, Vec<u8>)> = HashMap::new();
         let mut pre_ctypes: Option<ContentTypes> = None;
         let mut image_targets_ci: HashSet<String> = HashSet::new();
+        let mut protected_targets_ci: HashSet<String> = HashSet::new();
         if limits.skip_image_bytes {
+            protected_targets_ci.insert(DEFAULT_MAIN_DOCUMENT_PATH.to_string());
             for i in 0..zip.len() {
                 let is_meta = matches!(
                     zip.name_for_index(i),
@@ -508,12 +510,17 @@ impl Package {
                         parse_rels_with_ref_limit(&buf, limits.max_xml_general_refs),
                     ) {
                         for rel in entries {
-                            if !rel.external && rel.rel_type == REL_IMAGE {
+                            if !rel.external {
                                 let target = resolve_rel_target(
                                     &source_part,
                                     rel_target_part_path(&rel.target),
                                 );
-                                image_targets_ci.insert(target.to_ascii_lowercase());
+                                let target_ci = target.to_ascii_lowercase();
+                                if rel.rel_type == REL_IMAGE {
+                                    image_targets_ci.insert(target_ci);
+                                } else {
+                                    protected_targets_ci.insert(target_ci);
+                                }
                             }
                         }
                     }
@@ -523,11 +530,21 @@ impl Package {
         }
 
         let should_skip_image = |name: &str| {
-            limits.skip_image_bytes
-                && !name.ends_with('/')
-                && (image_targets_ci.contains(&name.to_ascii_lowercase())
-                    || pre_ctypes.as_ref().is_some_and(|ct| ct.is_image_part(name))
-                    || is_media_part_path(name))
+            if !limits.skip_image_bytes || name.ends_with('/') {
+                return false;
+            }
+            let lower = name.to_ascii_lowercase();
+            // Never skip XML/relationship parts or any non-image OOXML relationship target
+            // (including the main document part) even if a non-standard REL_IMAGE points at it.
+            if lower.ends_with(".xml")
+                || lower.ends_with(".rels")
+                || protected_targets_ci.contains(&lower)
+            {
+                return false;
+            }
+            image_targets_ci.contains(&lower)
+                || pre_ctypes.as_ref().is_some_and(|ct| ct.is_image_part(name))
+                || is_media_part_path(name)
         };
 
         for i in 0..zip.len() {
@@ -870,18 +887,16 @@ impl Package {
     }
 
     /// Zero-copy borrow of a still-`Raw` part's bytes (exact match first, then
-    /// ASCII case-insensitive match).
+    /// deterministic ZIP-order ASCII case-insensitive match).
     pub(crate) fn part_bytes_ref_ci(&self, name: &str) -> Option<&[u8]> {
         if let Some(bytes) = self.part_bytes_ref(name) {
             return Some(bytes);
         }
-        self.parts
+        let actual = self
+            .order
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .and_then(|(_, p)| match p {
-                Part::Raw(b) => Some(b.as_slice()),
-                Part::Xml(_) => None,
-            })
+            .find(|k| k.eq_ignore_ascii_case(name) && self.parts.contains_key(k.as_str()))?;
+        self.part_bytes_ref(actual)
     }
 
     /// Read/decompression failure reason recorded for `name` during `from_zip_with_limits`,
@@ -920,14 +935,14 @@ impl Package {
     }
 
     /// Return the canonical stored part name matching `name` (exact match first,
-    /// then ASCII case-insensitive match) without allocating when called via borrow.
+    /// then deterministic ZIP-order ASCII case-insensitive match) without allocating.
     pub(crate) fn canonical_part_name_ref(&self, name: &str) -> Option<&str> {
         if let Some((k, _)) = self.parts.get_key_value(name) {
             return Some(k.as_str());
         }
-        self.parts
-            .keys()
-            .find(|p| p.eq_ignore_ascii_case(name))
+        self.order
+            .iter()
+            .find(|p| p.eq_ignore_ascii_case(name) && self.parts.contains_key(p.as_str()))
             .map(String::as_str)
     }
 
@@ -963,12 +978,7 @@ impl Package {
     /// The part name remains in `touched` so edit diagnostics include a removed
     /// part, while write validation skips it because it is no longer emitted.
     fn remove_part(&mut self, name: &str) -> bool {
-        let Some(actual) = self
-            .parts
-            .keys()
-            .find(|part| part.eq_ignore_ascii_case(name))
-            .cloned()
-        else {
+        let Some(actual) = self.canonical_part_name_ref(name).map(str::to_owned) else {
             return false;
         };
         self.parts.remove(&actual);
@@ -1043,12 +1053,7 @@ impl Package {
     /// declares exactly that type for the part (adding it, or correcting a stale/
     /// mismatched one), regenerating `[Content_Types].xml` only when it changes.
     pub(crate) fn set_part(&mut self, name: &str, bytes: Vec<u8>, content_type: Option<&str>) {
-        let store_name = match self
-            .parts
-            .keys()
-            .find(|p| p.eq_ignore_ascii_case(name))
-            .cloned()
-        {
+        let store_name = match self.canonical_part_name_ref(name).map(str::to_owned) {
             Some(existing) => existing,
             None => {
                 self.order.push(name.to_string());
@@ -1124,6 +1129,15 @@ impl Package {
         let path = rels_path_of(content_part);
         if let Some(v) = self.rels.get(&path) {
             return v.as_slice();
+        }
+        if let Some(actual) = self
+            .order
+            .iter()
+            .find(|k| k.eq_ignore_ascii_case(&path) && self.rels.contains_key(k.as_str()))
+        {
+            if let Some(v) = self.rels.get(actual) {
+                return v.as_slice();
+            }
         }
         self.rels
             .iter()

@@ -2717,7 +2717,10 @@ fn read_style_table_properties(
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"tblBorders" => {
                 let elem_start = r.last_event_start;
-                values.borders = Some(super::body::read_tbl_borders(&mut r.reader));
+                values.borders = Some(super::body::read_tbl_borders(
+                    &mut r.reader,
+                    depth as u32 + 1,
+                ));
                 let elem_end = r.buffer_position();
                 r.validate_consumed_subtree(elem_start, elem_end);
             }
@@ -2934,7 +2937,10 @@ fn read_conditional_table_region(
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"tblBorders" => {
                 let elem_start = r.last_event_start;
-                values.borders = Some(super::body::read_tbl_borders(&mut r.reader));
+                values.borders = Some(super::body::read_tbl_borders(
+                    &mut r.reader,
+                    depth as u32 + 1,
+                ));
                 let elem_end = r.buffer_position();
                 r.validate_consumed_subtree(elem_start, elem_end);
             }
@@ -4835,6 +4841,59 @@ mod tests {
             <w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/></w:style>\
             </w:styles>";
         let parsed = parse_with_depth_limit(bom_styles).expect("BOM styles.xml must parse");
+        assert_eq!(parsed.heading_level("Heading1"), Some(1));
+        assert_eq!(parsed.name("Heading1"), Some("heading 1"));
+    }
+
+    #[test]
+    fn tbl_borders_deep_alternate_content_returns_depth_error_without_stack_overflow() {
+        let mut inner = String::new();
+        for _ in 0..8_000 {
+            inner.push_str(r#"<mc:AlternateContent><mc:Choice Requires="w14">"#);
+        }
+        for _ in 0..8_000 {
+            inner.push_str("</mc:Choice></mc:AlternateContent>");
+        }
+        for wrapper in [
+            format!(
+                r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:style w:type="table" w:styleId="T"><w:tblPr><w:tblBorders>{inner}</w:tblBorders></w:tblPr></w:style></w:styles>"#
+            ),
+            format!(
+                r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:style w:type="table" w:styleId="T"><w:tblStylePr w:type="firstRow"><w:tblPr><w:tblBorders>{inner}</w:tblBorders></w:tblPr></w:tblStylePr></w:style></w:styles>"#
+            ),
+        ] {
+            let err = parse_with_depth_limit(&wrapper).expect_err(
+                "8000-nested AlternateContent in tblBorders must fail with depth limit",
+            );
+            assert!(
+                err.contains("XML nesting exceeds 512 elements"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_tbl_borders_inside_custom_child_preserves_following_styles() {
+        let xml = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+            <w:style w:type="table" w:styleId="T">
+                <w:tblPr>
+                    <w:tblBorders>
+                        <w:top w:val="single" w:sz="4" w:color="112233"/>
+                        <w:custom><w:tblBorders></w:tblBorders></w:custom>
+                        <mc:AlternateContent>
+                            <mc:Choice Requires="w14">
+                                <w:custom><w:tblBorders></w:tblBorders></w:custom>
+                            </mc:Choice>
+                        </mc:AlternateContent>
+                    </w:tblBorders>
+                </w:tblPr>
+            </w:style>
+            <w:style w:type="paragraph" w:styleId="Heading1">
+                <w:name w:val="heading 1"/>
+            </w:style>
+        </w:styles>"#;
+        let parsed =
+            parse_with_depth_limit(xml).expect("well-formed nested tblBorders must parse cleanly");
         assert_eq!(parsed.heading_level("Heading1"), Some(1));
         assert_eq!(parsed.name("Heading1"), Some("heading 1"));
     }
