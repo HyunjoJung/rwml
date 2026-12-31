@@ -400,13 +400,7 @@ impl OpenOptions {
     /// Returns [`crate::Error::NoText`] when no indexable text is present, or
     /// any format/limit error returned by [`Self::open`].
     pub fn extract_text(&self, bytes: &[u8]) -> Result<String> {
-        let doc = self.open(bytes)?;
-        let text = doc.text();
-        if crate::text::has_indexable(&text) {
-            Ok(text)
-        } else {
-            Err(crate::Error::NoText)
-        }
+        crate::extract_text_with_limits(bytes, &self.limits)
     }
 }
 

@@ -153,8 +153,18 @@ use fib::Fib;
 /// # }
 /// ```
 pub fn extract_text(bytes: &[u8]) -> Result<String> {
-    let doc = Document::open(bytes)?;
-    let t = doc.text();
+    extract_text_with_limits(bytes, &DocumentLimits::for_default_open())
+}
+
+pub(crate) fn extract_text_with_limits(bytes: &[u8], limits: &DocumentLimits) -> Result<String> {
+    #[cfg(feature = "docx")]
+    let t = if docx::is_zip(bytes) {
+        docx::extract_text_with_limits(bytes, limits)?
+    } else {
+        Document::open_with_limits(bytes, limits)?.text()
+    };
+    #[cfg(not(feature = "docx"))]
+    let t = Document::open_with_limits(bytes, limits)?.text();
     if text::has_indexable(&t) {
         Ok(t)
     } else {
