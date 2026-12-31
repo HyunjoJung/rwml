@@ -16,15 +16,23 @@ use super::fields::{
     TocEntry,
 };
 use super::xml_text::{
-    inline_marker_text, read_text, skip_alternate_content_branch, skip_subtree,
-    AlternateContentBranchState,
+    inline_marker_text, read_text, read_text_into, skip_alternate_content_branch, skip_subtree,
+    xml_reader, AlternateContentBranchState,
 };
 use super::{attr_local_trimmed, field_char_type, local};
 
 type Xml<'a> = Reader<&'a [u8]>;
 
 pub(crate) fn parse(xml: &str, ctx: &FieldResolutionContext<'_>) -> Vec<Revision> {
-    let mut r = Reader::from_str(xml);
+    parse_with_well_formed(xml, ctx, false)
+}
+
+pub(crate) fn parse_with_well_formed(
+    xml: &str,
+    ctx: &FieldResolutionContext<'_>,
+    well_formed: bool,
+) -> Vec<Revision> {
+    let mut r = xml_reader(xml, well_formed);
     let mut revisions = Vec::new();
     let mut alternate_content_stack = Vec::new();
     let mut field_cursor = RevisionFieldCursor::default();
@@ -241,6 +249,15 @@ struct RevisionContext<'a> {
     bookmark_names: &'a HashSet<String>,
 }
 
+fn revision_end_name(kind: RevisionKind) -> &'static [u8] {
+    match kind {
+        RevisionKind::Insertion => b"ins",
+        RevisionKind::Deletion => b"del",
+        RevisionKind::MoveFrom => b"moveFrom",
+        RevisionKind::MoveTo => b"moveTo",
+    }
+}
+
 fn read_revision(
     r: &mut Xml<'_>,
     start: &BytesStart<'_>,
@@ -248,14 +265,14 @@ fn read_revision(
     ctx: &RevisionContext<'_>,
     field_cursor: &mut RevisionFieldCursor,
 ) -> Revision {
-    let end_name = local(start.name().as_ref()).to_vec();
+    let end_name = revision_end_name(kind);
     let use_sections = revision_kind_is_current(kind).then_some(ctx.sections);
     let use_style_refs = revision_kind_is_current(kind).then_some(ctx.style_refs);
     let use_legacy_forms = revision_kind_is_current(kind).then_some(ctx.legacy_forms);
     let (text, next_section_field_index, next_style_ref_field_index, next_form_field_index) =
         read_revision_text(
             r,
-            &end_name,
+            end_name,
             RevisionTextContext {
                 properties: Some(ctx.properties),
                 document_bookmarks: Some(ctx.document_bookmarks),
@@ -413,18 +430,29 @@ fn read_revision_text(
                     text.push_str(&computed);
                 }
             }
+            Ok(Event::Start(e)) if local(e.name().as_ref()) == b"rPr" => {
+                skip_subtree(r);
+            }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"t" => {
-                let value = read_text(r);
-                complex_field.append_result_text(&value);
-                if !complex_field.suppresses_result() {
-                    text.push_str(&value);
+                if !complex_field.is_active() {
+                    read_text_into(r, &mut text);
+                } else {
+                    let value = read_text(r);
+                    complex_field.append_result_text(&value);
+                    if !complex_field.suppresses_result() {
+                        text.push_str(&value);
+                    }
                 }
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"delText" => {
-                let value = read_text(r);
-                complex_field.append_result_text(&value);
-                if !complex_field.suppresses_result() {
-                    text.push_str(&value);
+                if !complex_field.is_active() {
+                    read_text_into(r, &mut text);
+                } else {
+                    let value = read_text(r);
+                    complex_field.append_result_text(&value);
+                    if !complex_field.suppresses_result() {
+                        text.push_str(&value);
+                    }
                 }
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"sym" => {
@@ -694,6 +722,10 @@ enum RevisionComplexFieldPhase {
 }
 
 impl RevisionComplexField {
+    fn is_active(&self) -> bool {
+        self.depth > 0
+    }
+
     fn apply_field_char(
         &mut self,
         e: &BytesStart<'_>,

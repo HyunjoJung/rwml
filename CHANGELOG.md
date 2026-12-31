@@ -103,6 +103,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   compressed-size-bounded `Vec::with_capacity` pre-allocation — keeping 100%
   byte-identical no-op `save()`, `Send`/`Sync` guarantees, `DocumentLimits`, and
   `ContentWarning` semantics intact.
+- Cut large-`.docx` tail latency and peak memory across media-heavy, field-heavy,
+  revision-heavy, and large-table workbooks via lazy per-part ZIP decompression
+  in `opc::Package` (preserving exact CRC, `DecompressionBudget`, and verbatim
+  no-op `save()` passthrough), precise `FieldKindFlags` classification including
+  self-contained deleted fields and preflight-captured body-block / field / text-box
+  spans, single-dispatch `preflight_wml` + chunked `check_xml_general_refs`,
+  lazy table-cell layout hints and zero-intermediate-vector paragraph/run parsing
+  in `body.rs`, boxed table style properties and fast-path XML validation in
+  `styles.rs`, and single-pass UTF-8 text finalization (`text::finalize`) without
+  double-flattening `main_text` / `text`.
 - **Breaking (0.3.0):** Marked `DocumentFormat`, `EditReadOnlyReason`, `Error`, and
   `DocumentWarning` as `#[non_exhaustive]`, and added `DocumentFormat::Rtf`,
   `EditReadOnlyReason::Rtf`, and `Error::Rtf(String)`.

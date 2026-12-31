@@ -886,7 +886,8 @@ fn open_from_source(
     });
     ctx.begin_section_column_capture();
     ctx.begin_pagination_capture();
-    let mut blocks = body::parse_document(&doc_xml, &ctx); // body only
+    let mut blocks =
+        body::parse_document_with_well_formed(&doc_xml, &ctx, doc_preflight.well_formed); // body only
     text_budget.ensure_within_limit()?;
     let body_non_ws_bytes = blocks_non_ws_text_bytes(&blocks);
     if body_non_ws_bytes > limits.max_text_bytes {
@@ -1052,8 +1053,9 @@ fn open_from_source(
     let note_ref_scans = if !note_part.records.is_empty()
         && (doc_preflight.features.has_footnote_ref || doc_preflight.features.has_endnote_ref)
     {
-        let scans = body::scan_all_note_ref_positions(
+        let scans = body::scan_all_note_ref_positions_with_preflight(
             &doc_xml,
+            &doc_preflight,
             doc_preflight.features.has_footnote_ref,
             doc_preflight.features.has_endnote_ref,
             &field_resolution_context,
@@ -1079,8 +1081,9 @@ fn open_from_source(
         sequence_headings: &sequence_heading_context,
     };
     let mut floating_shapes = if doc_preflight.features.has_wp_anchor {
-        read_floating_shapes(
+        read_floating_shapes_with_preflight(
             &doc_xml,
+            &doc_preflight,
             shape_field_context,
             Some(&source_block_anchors),
             #[cfg(feature = "render")]
@@ -1097,7 +1100,12 @@ fn open_from_source(
     {
         let mut text_box_ctx = ctx.clone();
         text_box_ctx.text_budget = None;
-        let boxes = read_text_boxes(&doc_xml, &text_box_ctx, &floating_shapes);
+        let boxes = read_text_boxes_with_preflight(
+            &doc_xml,
+            &doc_preflight,
+            &text_box_ctx,
+            &floating_shapes,
+        );
         if text_box_ctx.content_too_deep.get() {
             ctx.content_too_deep.set(true);
         }
@@ -1168,6 +1176,7 @@ fn open_from_source(
         // If `comments.xml` contains fields referencing body bookmarks/notes/TOC,
         // lazily populate any body contexts skipped because the body had no fields.
         let lazy_body_bookmarks = if comments_has_fields
+            && comments_fk.may_need_ref_targets
             && !body_computed_ref_targets
             && doc_preflight.features.has_bookmark
         {
@@ -1234,7 +1243,10 @@ fn open_from_source(
         };
         let doc_toc_for_comments = lazy_body_toc.as_deref().unwrap_or(&toc_entries);
 
-        if comments_has_fields && !doc_bookmarks_for_comments.is_empty() {
+        if comments_has_fields
+            && comments_fk.may_need_ref_pos_num
+            && !doc_bookmarks_for_comments.is_empty()
+        {
             fields::check_ref_expansion_budget(
                 xml,
                 doc_bookmarks_for_comments,
@@ -1329,8 +1341,9 @@ fn open_from_source(
         }
     }
     let mut fields = if doc_preflight.features.has_fields() {
-        fields::parse_with_contexts(
+        fields::parse_with_contexts_and_preflight(
             &doc_xml,
+            Some(&doc_preflight),
             fields::ComputedResultContexts {
                 bookmarks: &ref_targets,
                 ref_positions: &ref_position_context,
@@ -1355,7 +1368,11 @@ fn open_from_source(
         Vec::new()
     };
     let mut revisions = if doc_preflight.features.has_revision {
-        revisions::parse(&doc_xml, &field_resolution_context)
+        revisions::parse_with_well_formed(
+            &doc_xml,
+            &field_resolution_context,
+            doc_preflight.well_formed,
+        )
     } else {
         Vec::new()
     };
@@ -1396,7 +1413,8 @@ fn open_from_source(
         )?);
         ctx.begin_section_column_capture();
         ctx.begin_pagination_capture();
-        let mut rendered = body::parse_document(&doc_xml, &ctx);
+        let mut rendered =
+            body::parse_document_with_well_formed(&doc_xml, &ctx, doc_preflight.well_formed);
         let body_content = TakenContent::take(&mut blocks);
         let same_content = body_content.matches(&TakenContent::take(&mut rendered));
         body_content.put(&mut blocks);
@@ -1406,8 +1424,9 @@ fn open_from_source(
         }
         let hints = ctx.take_layout_hints();
         let mut rendered_shapes = if body_shape_count > 0 {
-            read_floating_shapes(
+            read_floating_shapes_with_preflight(
                 &doc_xml,
+                &doc_preflight,
                 shape_field_context,
                 Some(&hints.source_block_anchors),
                 ctx.render_notes,
@@ -1474,16 +1493,32 @@ fn open_from_source(
                                        // Full text: body, notes, running headers/footers, and referenced chart text.
                                        // Comments remain separate (`Document::annotation_text` / `Document::comments`)
                                        // so `Document::open(&doc.to_docx()).text() == doc.text()` stays invariant.
+                                       // Because `flatten(&model.blocks)` always terminates on a line boundary,
+                                       // `finalize(body + rest)` equals joining `main_text` with `finalize(rest)`.
     let text = {
-        let mut raw = String::new();
-        flatten(&model.blocks, &mut raw);
-        flatten(&note_part.blocks, &mut raw);
-        raw.push_str(&running_raw);
+        let mut rest_raw = String::new();
+        flatten(&note_part.blocks, &mut rest_raw);
+        rest_raw.push_str(&running_raw);
         if !chart_text_raw.is_empty() {
-            raw.push_str(&chart_text_raw);
-            raw.push('\n');
+            rest_raw.push_str(&chart_text_raw);
+            rest_raw.push('\n');
         }
-        text::finalize(&raw)
+        if rest_raw.is_empty() {
+            main_text.clone()
+        } else {
+            let rest = text::finalize(&rest_raw);
+            if rest.is_empty() {
+                main_text.clone()
+            } else if main_text.is_empty() {
+                rest
+            } else {
+                let mut combined = String::with_capacity(main_text.len() + 1 + rest.len());
+                combined.push_str(&main_text);
+                combined.push('\n');
+                combined.push_str(&rest);
+                combined
+            }
+        }
     };
     let total_extracted_bytes = text
         .len()
@@ -2012,7 +2047,7 @@ impl StoryFieldContexts {
         } else {
             HashMap::new()
         };
-        if has_fields && !raw_ref_targets.is_empty() {
+        if has_fields && fk.may_need_ref_pos_num && !raw_ref_targets.is_empty() {
             fields::check_ref_expansion_budget(xml, &raw_ref_targets, max_text_bytes)?;
         }
 
@@ -2030,7 +2065,10 @@ impl StoryFieldContexts {
         let need_render_notes = is_main
             && cfg!(feature = "render")
             && (features.has_footnote_ref || features.has_endnote_ref);
-        let compute_note_refs = (has_fields && fk.may_need_note_ref) || need_render_notes;
+        let has_note_or_comment_markers =
+            features.has_footnote_ref || features.has_endnote_ref || features.has_comment_range;
+        let compute_note_refs = (has_fields && fk.may_need_note_ref && has_note_or_comment_markers)
+            || need_render_notes;
         let note_ref_context = if compute_note_refs {
             fields::note_ref_context_with_numbering(
                 xml,
@@ -2055,11 +2093,12 @@ impl StoryFieldContexts {
         };
 
         let computed_page_ref = if has_fields && fk.may_need_page {
-            Some(fields::page_ref_context_with_properties(
+            Some(fields::page_ref_context_with_preflight(
                 xml,
                 &ref_targets,
                 properties,
                 &legacy_form_context,
+                Some(&*preflight),
             ))
         } else {
             None
@@ -2115,7 +2154,7 @@ impl StoryFieldContexts {
             fields::TableFormulaContext::default()
         };
 
-        let sequence_heading_context = if has_fields && (fk.may_need_seq || fk.may_need_toc) {
+        let sequence_heading_context = if has_fields && fk.may_need_seq {
             fields::sequence_heading_context(xml, styles)
         } else {
             fields::SequenceHeadingContext::default()
@@ -2123,7 +2162,7 @@ impl StoryFieldContexts {
 
         let compute_toc = has_fields && fk.may_need_toc;
         let toc_entries = if compute_toc {
-            fields::toc_entries_with_properties(
+            fields::toc_entries_with_properties_and_well_formed(
                 xml,
                 styles,
                 &fields::TocResolutionSources {
@@ -2134,6 +2173,7 @@ impl StoryFieldContexts {
                     sequence_headings: &sequence_heading_context,
                 },
                 properties,
+                preflight.well_formed,
             )
         } else {
             Vec::new()
@@ -3123,12 +3163,30 @@ pub(crate) fn note_write_chart_supported(chart: &crate::model::Chart) -> bool {
         })
 }
 
-fn read_text_boxes(
+fn read_text_boxes_with_preflight(
     doc_xml: &str,
+    preflight: &WmlPreflight,
     ctx: &body::Ctx<'_>,
     floating_shapes: &[FloatingShape],
 ) -> Vec<TextBox> {
-    read_text_boxes_with_prefix(doc_xml, ctx, floating_shapes, "docx-text-box")
+    let text_boxes: Vec<_> = body::parse_text_boxes_with_preflight(doc_xml, preflight, ctx)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, text)| !text.is_empty())
+        .collect();
+    let ordered_anchors = ordered_text_box_anchors(&text_boxes, floating_shapes);
+    text_boxes
+        .into_iter()
+        .enumerate()
+        .map(|(text_box_index, (index, text))| TextBox {
+            id: format!("docx-text-box-{index}"),
+            anchor: ordered_anchors
+                .get(text_box_index)
+                .and_then(|anchor| anchor.clone())
+                .or_else(|| text_box_anchor(&text, floating_shapes)),
+            text,
+        })
+        .collect()
 }
 
 fn read_text_boxes_with_prefix(
@@ -3232,6 +3290,182 @@ struct ShapeFieldPositions {
     ref_note_position: Option<fields::NoteRefFieldPosition>,
     section_position: Option<fields::SectionFieldPosition>,
     style_ref_position: Option<fields::StyleRefFieldPosition>,
+}
+
+/// Fast preflight-assisted variant of [`read_floating_shapes`]: when the preflight
+/// captured clean top-level body-block spans, every `<wp:anchor>` lies inside a
+/// body block, and no fields are present, scans only the body blocks containing `<wp:anchor>`.
+fn read_floating_shapes_with_preflight(
+    doc_xml: &str,
+    preflight: &WmlPreflight,
+    cx: ShapeFieldContext<'_>,
+    source_block_anchors: Option<&[Option<usize>]>,
+    #[cfg(feature = "render")] render_notes: Option<body::RenderNotes<'_>>,
+) -> Vec<FloatingShape> {
+    if !preflight.well_formed
+        || !preflight.body_block_spans_valid
+        || preflight.has_anchor_outside_body_block
+        || preflight.features.has_fields()
+    {
+        return read_floating_shapes(
+            doc_xml,
+            cx,
+            source_block_anchors,
+            #[cfg(feature = "render")]
+            render_notes,
+        );
+    }
+    let mut shapes = Vec::new();
+    let mut shape_field_cursor = ShapeFieldCursor::default();
+    let mut current_body_block_text = String::new();
+    let mut current_body_block_shapes = Vec::new();
+    let mut anchor_field_state = fields::ContextlessFieldState::with_document_and_note_context(
+        cx.properties,
+        cx.document_bookmarks,
+        cx.note_refs,
+    )
+    .with_toc_context(cx.toc_entries, cx.bookmark_names)
+    .with_section_context(cx.sections)
+    .with_legacy_form_context_from(cx.legacy_forms, 0);
+    let mut alternate_content_stack = Vec::new();
+
+    for captured in &preflight.anchor_blocks {
+        let Some(slice) = doc_xml.get(captured.range.clone()) else {
+            return read_floating_shapes(
+                doc_xml,
+                cx,
+                source_block_anchors,
+                #[cfg(feature = "render")]
+                render_notes,
+            );
+        };
+        current_body_block_text.clear();
+        current_body_block_shapes.clear();
+        alternate_content_stack.clear();
+        anchor_field_state.clear();
+        let source_index = captured.block_index;
+        let anchor_block_index = source_block_anchors.map_or(Some(source_index), |anchors| {
+            anchors.get(source_index).copied().flatten()
+        });
+        let mut r = Reader::from_str(slice);
+        let mut scan_depth = 0usize;
+        loop {
+            match r.read_event() {
+                Ok(Event::Start(e)) => {
+                    let qname = e.name();
+                    let name = local(qname.as_ref());
+                    if should_skip_redundant_alternate_branch(
+                        &mut alternate_content_stack,
+                        scan_depth,
+                        name,
+                    ) {
+                        skip_subtree(&mut r);
+                        continue;
+                    }
+                    if is_old_revision_content(name) || matches!(name, b"rPr" | b"pPr") {
+                        skip_subtree(&mut r);
+                        continue;
+                    }
+                    if name == b"AlternateContent" {
+                        alternate_content_stack.push(AlternateContentState {
+                            branch_depth: scan_depth + 1,
+                            took_branch: false,
+                        });
+                    }
+                    if name == b"anchor" {
+                        let index = shapes.len();
+                        let shape = read_floating_shape(
+                            &mut r,
+                            &e,
+                            index,
+                            anchor_block_index,
+                            cx,
+                            &mut shape_field_cursor,
+                        );
+                        shapes.push(shape);
+                        current_body_block_shapes.push(FloatingShapeAnchorCandidate {
+                            shape_index: index,
+                            raw_prefix: current_body_block_text.clone(),
+                        });
+                        continue;
+                    }
+                    if name == b"t" {
+                        xml_text::read_text_into(&mut r, &mut current_body_block_text);
+                        continue;
+                    }
+                    #[cfg(feature = "render")]
+                    if let Some(label) = render_notes.and_then(|notes| notes.reference_label(&e)) {
+                        append_floating_anchor_text(&mut current_body_block_text, label);
+                        skip_subtree(&mut r);
+                        continue;
+                    }
+                    if let Some(marker) = inline_marker_text(&e) {
+                        append_floating_anchor_text(&mut current_body_block_text, marker);
+                        skip_subtree(&mut r);
+                        continue;
+                    }
+                    if name == b"sym" {
+                        append_floating_anchor_symbol(&mut current_body_block_text, &e);
+                        skip_subtree(&mut r);
+                        continue;
+                    }
+                    scan_depth += 1;
+                }
+                Ok(Event::Empty(e)) => {
+                    let qname = e.name();
+                    let name = local(qname.as_ref());
+                    if should_skip_redundant_alternate_branch(
+                        &mut alternate_content_stack,
+                        scan_depth,
+                        name,
+                    ) {
+                        continue;
+                    }
+                    if name == b"anchor" {
+                        let index = shapes.len();
+                        shapes.push(floating_shape_shell(index, &e, anchor_block_index));
+                        current_body_block_shapes.push(FloatingShapeAnchorCandidate {
+                            shape_index: index,
+                            raw_prefix: current_body_block_text.clone(),
+                        });
+                    } else {
+                        #[cfg(feature = "render")]
+                        if let Some(label) =
+                            render_notes.and_then(|notes| notes.reference_label(&e))
+                        {
+                            append_floating_anchor_text(&mut current_body_block_text, label);
+                        }
+                        append_floating_anchor_empty(
+                            &mut current_body_block_text,
+                            &e,
+                            name,
+                            &mut anchor_field_state,
+                        );
+                    }
+                }
+                Ok(Event::End(e)) => {
+                    let qname = e.name();
+                    let name = local(qname.as_ref());
+                    if name == b"AlternateContent"
+                        && alternate_content_stack
+                            .last()
+                            .is_some_and(|state| state.branch_depth == scan_depth)
+                    {
+                        alternate_content_stack.pop();
+                    }
+                    scan_depth = scan_depth.saturating_sub(1);
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+        apply_floating_anchor_text_with_offsets(
+            &mut shapes,
+            &current_body_block_shapes,
+            &current_body_block_text,
+        );
+    }
+    shapes
 }
 
 fn read_floating_shapes(
@@ -5667,9 +5901,20 @@ impl<'a> DocxSource<'a> {
     ) -> Result<Option<std::borrow::Cow<'a, str>>> {
         match self {
             Self::Package(pkg) => {
-                let Some(bytes) = pkg.part_bytes_ref_ci(name) else {
-                    return Ok(None);
+                let before = pkg.decompressed_bytes();
+                let loaded = pkg.load_part_ci(name);
+                charge_pkg_delta(pkg, before, budget);
+                let bytes = match loaded {
+                    crate::opc::PartLoad::Bytes(b) => b,
+                    crate::opc::PartLoad::LimitError(msg) => {
+                        return Err(Error::Docx(msg.to_owned()));
+                    }
+                    crate::opc::PartLoad::Missing | crate::opc::PartLoad::ReadError(_) => {
+                        budget.ensure_within_limit()?;
+                        return Ok(None);
+                    }
                 };
+                budget.ensure_within_limit()?;
                 let Ok(s) = std::str::from_utf8(bytes) else {
                     return Ok(None);
                 };
@@ -5690,9 +5935,20 @@ impl<'a> DocxSource<'a> {
     ) -> Result<Option<std::borrow::Cow<'a, str>>> {
         match self {
             Self::Package(pkg) => {
-                let Some(bytes) = pkg.part_bytes_ref(name) else {
-                    return Ok(None);
+                let before = pkg.decompressed_bytes();
+                let loaded = pkg.load_part(name);
+                charge_pkg_delta(pkg, before, budget);
+                let bytes = match loaded {
+                    crate::opc::PartLoad::Bytes(b) => b,
+                    crate::opc::PartLoad::LimitError(msg) => {
+                        return Err(Error::Docx(msg.to_owned()));
+                    }
+                    crate::opc::PartLoad::Missing | crate::opc::PartLoad::ReadError(_) => {
+                        budget.ensure_within_limit()?;
+                        return Ok(None);
+                    }
                 };
+                budget.ensure_within_limit()?;
                 let Ok(s) = std::str::from_utf8(bytes) else {
                     return Ok(None);
                 };
@@ -5725,8 +5981,11 @@ impl<'a> DocxSource<'a> {
     ) -> std::result::Result<std::borrow::Cow<'a, str>, String> {
         match self {
             Self::Package(pkg) => {
-                if let Some(bytes) = pkg.part_bytes_ref_ci(name) {
-                    match std::str::from_utf8(bytes) {
+                let before = pkg.decompressed_bytes();
+                let loaded = pkg.load_part_ci(name);
+                charge_pkg_delta(pkg, before, budget);
+                match loaded {
+                    crate::opc::PartLoad::Bytes(bytes) => match std::str::from_utf8(bytes) {
                         Ok(s) => Ok(std::borrow::Cow::Borrowed(s)),
                         Err(utf8) => {
                             let valid = utf8.valid_up_to();
@@ -5737,11 +5996,15 @@ impl<'a> DocxSource<'a> {
                                 .map(std::borrow::Cow::Borrowed)
                                 .map_err(|error| error.to_string())
                         }
+                    },
+                    crate::opc::PartLoad::LimitError(reason) => {
+                        budget.charge(u64::MAX);
+                        Err(reason.to_owned())
                     }
-                } else if let Some(reason) = pkg.read_error_ci(name) {
-                    Err(reason.to_owned())
-                } else {
-                    Err("the part is missing from the file".to_string())
+                    crate::opc::PartLoad::ReadError(reason) => Err(reason.to_owned()),
+                    crate::opc::PartLoad::Missing => {
+                        Err("the part is missing from the file".to_string())
+                    }
                 }
             }
             Self::Zip(zip) => {
@@ -5758,7 +6021,19 @@ impl<'a> DocxSource<'a> {
         budget: &mut DecompressionBudget,
     ) -> Option<std::borrow::Cow<'a, [u8]>> {
         match self {
-            Self::Package(pkg) => pkg.part_bytes_ref_ci(name).map(std::borrow::Cow::Borrowed),
+            Self::Package(pkg) => {
+                let before = pkg.decompressed_bytes();
+                let loaded = pkg.load_part_ci(name);
+                charge_pkg_delta(pkg, before, budget);
+                match loaded {
+                    crate::opc::PartLoad::Bytes(b) => Some(std::borrow::Cow::Borrowed(b)),
+                    crate::opc::PartLoad::LimitError(_) => {
+                        budget.charge(u64::MAX);
+                        None
+                    }
+                    crate::opc::PartLoad::Missing | crate::opc::PartLoad::ReadError(_) => None,
+                }
+            }
             Self::Zip(zip) => {
                 part_bytes_with_budget(zip, name, budget).map(std::borrow::Cow::Owned)
             }
@@ -5773,7 +6048,19 @@ impl<'a> DocxSource<'a> {
     ) -> Option<std::borrow::Cow<'a, [u8]>> {
         match self {
             Self::Package(pkg) => {
-                let bytes = pkg.part_bytes_ref_ci(name)?;
+                let before = pkg.decompressed_bytes();
+                let loaded = pkg.load_part_ci(name);
+                charge_pkg_delta(pkg, before, budget);
+                let bytes = match loaded {
+                    crate::opc::PartLoad::Bytes(b) => b,
+                    crate::opc::PartLoad::LimitError(_) => {
+                        budget.charge(u64::MAX);
+                        return None;
+                    }
+                    crate::opc::PartLoad::Missing | crate::opc::PartLoad::ReadError(_) => {
+                        return None;
+                    }
+                };
                 let cap = usize::try_from(max_len).unwrap_or(bytes.len());
                 Some(std::borrow::Cow::Borrowed(&bytes[..bytes.len().min(cap)]))
             }
@@ -5802,12 +6089,23 @@ impl<'a> DocxSource<'a> {
     ) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
         match self {
             Self::Package(pkg) => {
-                if let Some(bytes) = pkg.part_bytes_ref_ci(name) {
-                    Ok(Some(std::borrow::Cow::Borrowed(bytes)))
-                } else if let Some(reason) = pkg.read_error_ci(name) {
-                    Err(Error::Docx(format!("cannot read {name}: {reason}")))
-                } else {
-                    Ok(None)
+                let before = pkg.decompressed_bytes();
+                let loaded = pkg.load_part_ci(name);
+                charge_pkg_delta(pkg, before, budget);
+                match loaded {
+                    crate::opc::PartLoad::Bytes(bytes) => {
+                        budget.ensure_within_limit()?;
+                        Ok(Some(std::borrow::Cow::Borrowed(bytes)))
+                    }
+                    crate::opc::PartLoad::LimitError(msg) => Err(Error::Docx(msg.to_owned())),
+                    crate::opc::PartLoad::ReadError(reason) => {
+                        budget.ensure_within_limit()?;
+                        Err(Error::Docx(format!("cannot read {name}: {reason}")))
+                    }
+                    crate::opc::PartLoad::Missing => {
+                        budget.ensure_within_limit()?;
+                        Ok(None)
+                    }
                 }
             }
             Self::Zip(zip) => {
@@ -5841,6 +6139,13 @@ impl<'a> DocxSource<'a> {
             }
         }
         names
+    }
+}
+
+fn charge_pkg_delta(pkg: &crate::opc::Package, before: u64, budget: &mut DecompressionBudget) {
+    let delta = pkg.decompressed_bytes().saturating_sub(before);
+    if delta > 0 {
+        budget.charge(delta);
     }
 }
 
@@ -6784,7 +7089,9 @@ fn flatten(blocks: &[Block], out: &mut String) {
     for b in blocks {
         match b {
             Block::Paragraph(p) => {
-                out.push_str(&p.text());
+                for r in &p.runs {
+                    out.push_str(&r.text);
+                }
                 out.push('\n');
             }
             Block::PageBreak | Block::SectionBreak(_) => out.push('\n'),
@@ -6811,12 +7118,13 @@ fn flatten_inline(blocks: &[Block], out: &mut String) {
     for b in blocks {
         match b {
             Block::Paragraph(p) => {
-                let t = p.text();
-                if !t.is_empty() {
+                if p.runs.iter().any(|r| !r.text.is_empty()) {
                     if !first {
                         out.push(' ');
                     }
-                    out.push_str(&t);
+                    for r in &p.runs {
+                        out.push_str(&r.text);
+                    }
                     first = false;
                 }
             }

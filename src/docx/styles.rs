@@ -58,22 +58,155 @@ impl Styles {
             .filter(|s| !s.is_empty())
     }
 
+    pub(crate) fn resolved_run_props_ref(&self, paragraph_style_id: Option<&str>) -> &RunProps {
+        paragraph_style_id
+            .or(self.default_paragraph_style.as_deref())
+            .and_then(|style_id| self.paragraph_run.get(style_id))
+            .unwrap_or(&self.doc_defaults_run)
+    }
+
+    pub(crate) fn character_run_props_ref(&self, character_style_id: &str) -> Option<&RunProps> {
+        self.character_run.get(character_style_id)
+    }
+
+    #[cfg(test)]
     pub(crate) fn resolved_run_props(
         &self,
         paragraph_style_id: Option<&str>,
         character_style_id: Option<&str>,
     ) -> RunProps {
-        let mut props = paragraph_style_id
-            .or(self.default_paragraph_style.as_deref())
-            .and_then(|style_id| self.paragraph_run.get(style_id))
-            .unwrap_or(&self.doc_defaults_run)
-            .clone();
+        let mut props = self.resolved_run_props_ref(paragraph_style_id).clone();
         if let Some(style_id) = character_style_id {
             if let Some(style_props) = self.character_run.get(style_id) {
                 props.overlay(style_props);
             }
         }
         props
+    }
+
+    /// Resolve inherited paragraph + character style run properties merged with
+    /// direct run overrides straight into `CharProps`, without cloning intermediate
+    /// `RunProps` or wrapping direct strings in `Arc<str>`.
+    pub(crate) fn apply_resolved_run_props_direct(
+        &self,
+        paragraph_style_id: Option<&str>,
+        character_style_id: Option<&str>,
+        direct: DirectRunPropsValues,
+        props: &mut CharProps,
+    ) {
+        let p = self.resolved_run_props_ref(paragraph_style_id);
+        let c = character_style_id.and_then(|id| self.character_run_props_ref(id));
+        if let Some(v) = direct.bold.or_else(|| c.and_then(|x| x.bold)).or(p.bold) {
+            props.bold = v;
+        }
+        if let Some(v) = direct
+            .italic
+            .or_else(|| c.and_then(|x| x.italic))
+            .or(p.italic)
+        {
+            props.italic = v;
+        }
+        if let Some(v) = direct
+            .underline
+            .or_else(|| c.and_then(|x| x.underline))
+            .or(p.underline)
+        {
+            props.underline = v;
+        }
+        if let Some(v) = direct
+            .strike
+            .or_else(|| c.and_then(|x| x.strike))
+            .or(p.strike)
+        {
+            props.strike = v;
+        }
+        if let Some(v) = direct
+            .hidden
+            .or_else(|| c.and_then(|x| x.hidden))
+            .or(p.hidden)
+        {
+            props.hidden = v;
+        }
+        if let Some(v) = direct
+            .size_half_pt
+            .or_else(|| c.and_then(|x| x.size_half_pt))
+            .or(p.size_half_pt)
+        {
+            props.size_half_pt = Some(v);
+        }
+        if let Some(v) = direct.color.or_else(|| c.and_then(|x| x.color)).or(p.color) {
+            props.color = Some(v);
+        }
+        if let Some(v) = direct.highlight.or_else(|| {
+            c.and_then(|x| x.highlight.as_ref())
+                .or(p.highlight.as_ref())
+                .map(|s| s.as_ref().to_owned())
+        }) {
+            props.highlight = Some(v);
+        }
+        if let Some(v) = direct
+            .vert_align
+            .or_else(|| c.and_then(|x| x.vert_align))
+            .or(p.vert_align)
+        {
+            props.vert_align = v;
+        }
+        if let Some(v) = direct
+            .small_caps
+            .or_else(|| c.and_then(|x| x.small_caps))
+            .or(p.small_caps)
+        {
+            props.small_caps = v;
+        }
+        if let Some(v) = direct.caps.or_else(|| c.and_then(|x| x.caps)).or(p.caps) {
+            props.caps = v;
+        }
+        if let Some(v) = direct.rtl.or_else(|| c.and_then(|x| x.rtl)).or(p.rtl) {
+            props.rtl = v;
+        }
+        if props.rtl {
+            if let Some(v) = direct
+                .bold_cs
+                .or_else(|| c.and_then(|x| x.bold_cs))
+                .or(p.bold_cs)
+            {
+                props.bold = v;
+            }
+            if let Some(v) = direct
+                .italic_cs
+                .or_else(|| c.and_then(|x| x.italic_cs))
+                .or(p.italic_cs)
+            {
+                props.italic = v;
+            }
+            if let Some(v) = direct
+                .size_half_pt_cs
+                .or_else(|| c.and_then(|x| x.size_half_pt_cs))
+                .or(p.size_half_pt_cs)
+            {
+                props.size_half_pt = Some(v);
+            }
+            let font_cs = direct.font_cs.or_else(|| {
+                c.and_then(|x| x.font_cs.as_ref())
+                    .or(p.font_cs.as_ref())
+                    .map(|s| s.as_ref().to_owned())
+            });
+            if let Some(v) = font_cs {
+                props.font = Some(v);
+            } else if let Some(v) = direct.font.or_else(|| {
+                c.and_then(|x| x.font.as_ref())
+                    .or(p.font.as_ref())
+                    .map(|s| s.as_ref().to_owned())
+            }) {
+                props.font = Some(v);
+            }
+        } else if let Some(v) = direct.font.or_else(|| {
+            c.and_then(|x| x.font.as_ref())
+                .or(p.font.as_ref())
+                .map(|s| s.as_ref().to_owned())
+        }) {
+            props.font = Some(v);
+        }
     }
 
     pub(crate) fn paragraph_props_ref(&self, style_id: Option<&str>) -> &ParagraphProps {
@@ -428,13 +561,74 @@ fn relative_unit_allows_twips(value: CascadedValue<RelativeUnitValue>) -> bool {
     )
 }
 
+/// Parsed `<w:jc w:val="..."/>` alignment keyword (zero-allocation `Copy` enum).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Jc {
+    Left,
+    Center,
+    Right,
+    Start,
+    End,
+    Both,
+    Distribute,
+    Other,
+}
+
+impl Jc {
+    pub(crate) fn from_attr(value: &str) -> Self {
+        match value.trim() {
+            "left" => Self::Left,
+            "center" => Self::Center,
+            "right" => Self::Right,
+            "start" => Self::Start,
+            "end" => Self::End,
+            "both" => Self::Both,
+            "distribute" => Self::Distribute,
+            _ => Self::Other,
+        }
+    }
+
+    pub(crate) fn from_element(e: &BytesStart<'_>) -> Option<Self> {
+        attr_local_cow(e, b"val").and_then(|v| {
+            let trimmed = v.trim();
+            (!trimmed.is_empty()).then(|| Self::from_attr(trimmed))
+        })
+    }
+
+    pub(crate) fn resolve_align(jc: Option<Self>, bidi: bool) -> crate::model::Align {
+        use crate::model::Align;
+        match jc {
+            Some(Self::Center) => Align::Center,
+            Some(Self::Left) => Align::Left,
+            Some(Self::Right) => Align::Right,
+            Some(Self::Start) => {
+                if bidi {
+                    Align::Right
+                } else {
+                    Align::Left
+                }
+            }
+            Some(Self::End) => {
+                if bidi {
+                    Align::Left
+                } else {
+                    Align::Right
+                }
+            }
+            Some(Self::Both | Self::Distribute) => Align::Justify,
+            _ if bidi => Align::Right,
+            _ => Align::Left,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ParagraphProps {
     pub(crate) bidi: Option<bool>,
     pub(crate) keep_next: Option<bool>,
     pub(crate) keep_lines: Option<bool>,
     pub(crate) widow_control: Option<bool>,
-    pub(crate) jc: Option<String>,
+    pub(crate) jc: Option<Jc>,
     pub(crate) indent_left_pt: Option<f32>,
     pub(crate) indent_right_pt: Option<f32>,
     pub(crate) indent_start_pt: Option<f32>,
@@ -463,7 +657,7 @@ impl ParagraphProps {
             self.widow_control = other.widow_control;
         }
         if other.jc.is_some() {
-            self.jc = other.jc.clone();
+            self.jc = other.jc;
         }
         if other.indent_left_pt.is_some() {
             self.indent_left_pt = other.indent_left_pt;
@@ -787,7 +981,7 @@ fn apply_paragraph_props_child(props: &mut ParagraphProps, e: &BytesStart<'_>) {
         b"keepNext" => props.keep_next = Some(attr_toggle(e, b"val")),
         b"keepLines" => props.keep_lines = Some(attr_toggle(e, b"val")),
         b"widowControl" => props.widow_control = Some(attr_toggle(e, b"val")),
-        b"jc" => props.jc = attr_local_trimmed(e, b"val"),
+        b"jc" => props.jc = Jc::from_element(e),
         b"ind" => {
             let mut left = None;
             let mut right = None;
@@ -859,6 +1053,7 @@ pub(crate) struct RunProps {
 }
 
 impl RunProps {
+    #[cfg(test)]
     pub(crate) fn apply_to(&self, props: &mut CharProps) {
         if let Some(value) = self.bold {
             props.bold = value;
@@ -970,6 +1165,128 @@ impl RunProps {
     }
 }
 
+/// Owned direct `<w:rPr>` overrides for one body run, holding `String`s directly
+/// so they move into [`CharProps`] without intermediate `Arc<str>` allocation.
+#[derive(Default)]
+pub(crate) struct DirectRunPropsValues {
+    pub(crate) bold: Option<bool>,
+    pub(crate) bold_cs: Option<bool>,
+    pub(crate) italic: Option<bool>,
+    pub(crate) italic_cs: Option<bool>,
+    pub(crate) underline: Option<bool>,
+    pub(crate) strike: Option<bool>,
+    pub(crate) hidden: Option<bool>,
+    pub(crate) font: Option<String>,
+    pub(crate) font_cs: Option<String>,
+    pub(crate) size_half_pt: Option<u16>,
+    pub(crate) size_half_pt_cs: Option<u16>,
+    pub(crate) color: Option<Color>,
+    pub(crate) highlight: Option<String>,
+    pub(crate) vert_align: Option<VertAlign>,
+    pub(crate) small_caps: Option<bool>,
+    pub(crate) caps: Option<bool>,
+    pub(crate) rtl: Option<bool>,
+}
+
+pub(crate) fn apply_direct_run_props_child(props: &mut DirectRunPropsValues, e: &BytesStart<'_>) {
+    match local(e.name().as_ref()) {
+        b"b" => props.bold = Some(attr_toggle(e, b"val")),
+        b"bCs" => props.bold_cs = Some(attr_toggle(e, b"val")),
+        b"i" => props.italic = Some(attr_toggle(e, b"val")),
+        b"iCs" => props.italic_cs = Some(attr_toggle(e, b"val")),
+        b"strike" | b"dstrike" => props.strike = Some(attr_toggle(e, b"val")),
+        b"vanish" => props.hidden = Some(attr_toggle(e, b"val")),
+        b"u" => {
+            props.underline = Some(
+                attr_local_cow(e, b"val")
+                    .map(|v| v.trim() != "none")
+                    .unwrap_or(true),
+            )
+        }
+        b"smallCaps" => props.small_caps = Some(attr_toggle(e, b"val")),
+        b"caps" => props.caps = Some(attr_toggle(e, b"val")),
+        b"rtl" => props.rtl = Some(attr_toggle(e, b"val")),
+        b"rFonts" => {
+            let mut east_asia_seen = false;
+            let mut ascii_seen = false;
+            let mut cs_seen = false;
+            let mut east_asia = None;
+            let mut ascii = None;
+            let mut cs = None;
+            for attr in e.attributes().with_checks(false).flatten() {
+                let key = local(attr.key.as_ref());
+                match key {
+                    b"eastAsia" if !east_asia_seen => {
+                        east_asia_seen = true;
+                        if let Ok(v) = attr.decoded_and_normalized_value(
+                            quick_xml::XmlVersion::Implicit1_0,
+                            e.decoder(),
+                        ) {
+                            if !v.trim().is_empty() {
+                                east_asia = Some(v);
+                            }
+                        }
+                    }
+                    b"ascii" if !ascii_seen => {
+                        ascii_seen = true;
+                        if east_asia.is_none() {
+                            if let Ok(v) = attr.decoded_and_normalized_value(
+                                quick_xml::XmlVersion::Implicit1_0,
+                                e.decoder(),
+                            ) {
+                                if !v.trim().is_empty() {
+                                    ascii = Some(v);
+                                }
+                            }
+                        }
+                    }
+                    b"cs" if !cs_seen => {
+                        cs_seen = true;
+                        if let Ok(v) = attr.decoded_and_normalized_value(
+                            quick_xml::XmlVersion::Implicit1_0,
+                            e.decoder(),
+                        ) {
+                            if !v.trim().is_empty() {
+                                cs = Some(v);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            props.font = east_asia.or(ascii).map(|v| v.trim().to_owned());
+            props.font_cs = cs.map(|v| v.trim().to_owned());
+        }
+        b"sz" => props.size_half_pt = attr_u16(e, b"val"),
+        b"szCs" => props.size_half_pt_cs = attr_u16(e, b"val"),
+        b"color" => {
+            props.color = attr_local_cow(e, b"val")
+                .as_deref()
+                .and_then(parse_rgb_hex_color);
+        }
+        b"highlight" => {
+            props.highlight = attr_local_cow(e, b"val").and_then(|v| {
+                let trimmed = v.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            });
+        }
+        b"vertAlign" => {
+            props.vert_align = Some(
+                match attr_local_cow(e, b"val")
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some("superscript") => VertAlign::Super,
+                    Some("subscript") => VertAlign::Sub,
+                    _ => VertAlign::Baseline,
+                },
+            );
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn apply_run_props_child(props: &mut RunProps, e: &BytesStart<'_>) {
     match local(e.name().as_ref()) {
         b"b" => props.bold = Some(attr_toggle(e, b"val")),
@@ -992,9 +1309,9 @@ pub(crate) fn apply_run_props_child(props: &mut RunProps, e: &BytesStart<'_>) {
             let mut east_asia_seen = false;
             let mut ascii_seen = false;
             let mut cs_seen = false;
-            let mut east_asia: Option<Arc<str>> = None;
-            let mut ascii: Option<Arc<str>> = None;
-            let mut cs: Option<Arc<str>> = None;
+            let mut east_asia = None;
+            let mut ascii = None;
+            let mut cs = None;
             for attr in e.attributes().with_checks(false).flatten() {
                 let key = local(attr.key.as_ref());
                 match key {
@@ -1004,21 +1321,21 @@ pub(crate) fn apply_run_props_child(props: &mut RunProps, e: &BytesStart<'_>) {
                             quick_xml::XmlVersion::Implicit1_0,
                             e.decoder(),
                         ) {
-                            let trimmed = v.trim();
-                            if !trimmed.is_empty() {
-                                east_asia = Some(Arc::from(trimmed));
+                            if !v.trim().is_empty() {
+                                east_asia = Some(v);
                             }
                         }
                     }
                     b"ascii" if !ascii_seen => {
                         ascii_seen = true;
-                        if let Ok(v) = attr.decoded_and_normalized_value(
-                            quick_xml::XmlVersion::Implicit1_0,
-                            e.decoder(),
-                        ) {
-                            let trimmed = v.trim();
-                            if !trimmed.is_empty() {
-                                ascii = Some(Arc::from(trimmed));
+                        if east_asia.is_none() {
+                            if let Ok(v) = attr.decoded_and_normalized_value(
+                                quick_xml::XmlVersion::Implicit1_0,
+                                e.decoder(),
+                            ) {
+                                if !v.trim().is_empty() {
+                                    ascii = Some(v);
+                                }
                             }
                         }
                     }
@@ -1028,17 +1345,16 @@ pub(crate) fn apply_run_props_child(props: &mut RunProps, e: &BytesStart<'_>) {
                             quick_xml::XmlVersion::Implicit1_0,
                             e.decoder(),
                         ) {
-                            let trimmed = v.trim();
-                            if !trimmed.is_empty() {
-                                cs = Some(Arc::from(trimmed));
+                            if !v.trim().is_empty() {
+                                cs = Some(v);
                             }
                         }
                     }
                     _ => {}
                 }
             }
-            props.font = east_asia.or(ascii);
-            props.font_cs = cs;
+            props.font = east_asia.or(ascii).map(|v| Arc::from(v.trim()));
+            props.font_cs = cs.map(|v| Arc::from(v.trim()));
         }
         b"sz" => props.size_half_pt = attr_u16(e, b"val"),
         b"szCs" => props.size_half_pt_cs = attr_u16(e, b"val"),
@@ -1181,16 +1497,22 @@ impl<'a> StylesXmlReader<'a> {
                 }
             }
             Ok(Event::Text(e)) => {
-                let Ok(value) = e.decode() else {
-                    self.valid = false;
-                    return;
-                };
-                if !valid_xml_chars(&value) {
-                    self.valid = false;
-                    return;
+                let raw: &[u8] = e.as_ref();
+                if !raw
+                    .iter()
+                    .all(|&b| (0x20..0x7F).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'))
+                {
+                    let Ok(value) = e.decode() else {
+                        self.valid = false;
+                        return;
+                    };
+                    if !valid_xml_chars(&value) {
+                        self.valid = false;
+                        return;
+                    }
                 }
                 if self.depth == 0 {
-                    if !e.iter().all(u8::is_ascii_whitespace) {
+                    if !raw.iter().all(u8::is_ascii_whitespace) {
                         self.valid = false;
                         return;
                     }
@@ -1349,7 +1671,16 @@ impl<'a> StylesXmlReader<'a> {
                     }
                 }
                 Ok(Event::Text(e)) => {
-                    if elem_closed || e.decode().ok().is_none_or(|v| !valid_xml_chars(&v)) {
+                    if elem_closed {
+                        self.valid = false;
+                        return;
+                    }
+                    let raw: &[u8] = e.as_ref();
+                    if !raw
+                        .iter()
+                        .all(|&b| (0x20..0x7F).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'))
+                        && e.decode().ok().is_none_or(|v| !valid_xml_chars(&v))
+                    {
                         self.valid = false;
                         return;
                     }
@@ -1393,6 +1724,9 @@ impl<'a> StylesXmlReader<'a> {
 }
 
 fn valid_xml_attributes(e: &BytesStart<'_>) -> bool {
+    if e.attributes_raw().is_empty() {
+        return true;
+    }
     let mut inline_keys: [&[u8]; 8] = [&[]; 8];
     let mut inline_len = 0usize;
     let mut overflow_keys: Vec<&[u8]> = Vec::new();
@@ -1409,6 +1743,15 @@ fn valid_xml_attributes(e: &BytesStart<'_>) -> bool {
             inline_len += 1;
         } else {
             overflow_keys.push(key);
+        }
+        // Fast path: printable ASCII without `&` is guaranteed valid XML 1.0 text
+        // with no entity references or invalid control scalars.
+        let raw_val = attribute.value.as_ref();
+        if raw_val
+            .iter()
+            .all(|&b| (0x20..0x7F).contains(&b) && b != b'&')
+        {
+            continue;
         }
         if !attribute
             .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
@@ -1732,20 +2075,24 @@ fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styl
                 if let Some(style) = &mut cur_style {
                     if style.kind == Some(StyleKind::Table) {
                         let values = read_style_table_properties(&mut r, b"tblPr", 0);
-                        style
-                            .table_cell_props
-                            .direct
-                            .margins
-                            .overlay(values.margins);
+                        if !values.margins.is_empty() || values.col_band_size.is_some() {
+                            let tcp = style
+                                .table_cell_props
+                                .get_or_insert_with(|| Box::new(TableStyleCellProps::default()));
+                            tcp.direct.margins.overlay(values.margins);
+                            if values.col_band_size.is_some() {
+                                tcp.col_band_size = values.col_band_size;
+                            }
+                        }
                         if values.borders.is_some() {
                             style.table_borders = values.borders;
                         }
                         style.table_geometry.overlay(values.geometry);
                         if values.row_band_size.is_some() {
-                            style.table_row_props.row_band_size = values.row_band_size;
-                        }
-                        if values.col_band_size.is_some() {
-                            style.table_cell_props.col_band_size = values.col_band_size;
+                            let trp = style
+                                .table_row_props
+                                .get_or_insert_with(|| Box::new(TableRowStyleProps::default()));
+                            trp.row_band_size = values.row_band_size;
                         }
                     } else {
                         r.skip_subtree();
@@ -1764,13 +2111,20 @@ fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styl
                 if let (Some(style), Some(region)) = (&mut cur_style, region) {
                     if style.kind == Some(StyleKind::Table) {
                         let values = read_conditional_table_region(&mut r, b"tblStylePr", 0);
-                        if let Some(row) = style.table_row_props.region_mut(region) {
-                            row.overlay(values.row);
+                        if values.row.cant_split.is_some() {
+                            let trp = style
+                                .table_row_props
+                                .get_or_insert_with(|| Box::new(TableRowStyleProps::default()));
+                            if let Some(row) = trp.region_mut(region) {
+                                row.overlay(values.row);
+                            }
                         }
-                        style
-                            .table_cell_props
-                            .region_mut(region)
-                            .overlay(values.presentation);
+                        if !values.presentation.is_empty() {
+                            let tcp = style
+                                .table_cell_props
+                                .get_or_insert_with(|| Box::new(TableStyleCellProps::default()));
+                            tcp.region_mut(region).overlay(values.presentation);
+                        }
                         if matches!(region, TableStyleRegion::WholeTable) {
                             if values.borders.is_some() {
                                 style.whole_table_borders = values.borders;
@@ -1787,10 +2141,13 @@ fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styl
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"trPr" => {
                 if let Some(style) = &mut cur_style {
                     if style.kind == Some(StyleKind::Table) {
-                        style
-                            .table_row_props
-                            .direct
-                            .overlay(read_table_row_props(&mut r, b"trPr"));
+                        let row = read_table_row_props(&mut r, b"trPr");
+                        if row.cant_split.is_some() {
+                            let trp = style
+                                .table_row_props
+                                .get_or_insert_with(|| Box::new(TableRowStyleProps::default()));
+                            trp.direct.overlay(row);
+                        }
                     } else {
                         r.skip_subtree();
                     }
@@ -1917,7 +2274,8 @@ fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styl
             ParseFail::Malformed
         });
     }
-    for style in raw_styles.values() {
+    styles.name.reserve(raw_styles.len());
+    for style in raw_styles.values_mut() {
         let level = heading_from_name(&style.id)
             .or_else(|| heading_from_name(&style.name))
             .or_else(|| style.outline.filter(|&o| o <= 8).map(|o| o + 1));
@@ -1925,23 +2283,27 @@ fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styl
             styles.heading.insert(style.id.clone(), level);
         }
         if !style.name.is_empty() {
-            styles.name.insert(style.id.clone(), style.name.clone());
+            styles
+                .name
+                .insert(style.id.clone(), std::mem::take(&mut style.name));
         }
     }
-    let mut paragraph_run_cache = HashMap::new();
-    let mut paragraph_props_cache = HashMap::new();
-    let mut character_run_cache = HashMap::new();
-    let mut table_row_cache = HashMap::new();
-    let mut table_cell_cache = HashMap::new();
-    let mut table_borders_cache = HashMap::new();
-    let mut table_geometry_cache = HashMap::new();
+    let mut paragraph_run_cache: HashMap<&str, (RunProps, usize)> = HashMap::new();
+    let mut paragraph_props_cache: HashMap<&str, (ParagraphProps, usize)> = HashMap::new();
+    let mut character_run_cache: HashMap<&str, (RunProps, usize)> = HashMap::new();
+    let mut table_row_cache: HashMap<&str, (TableRowStyleProps, usize)> = HashMap::new();
+    let mut table_cell_cache: HashMap<&str, (TableStyleCellProps, usize)> = HashMap::new();
+    let mut table_borders_cache: HashMap<&str, (Option<super::body::TableBorderTuple>, usize)> =
+        HashMap::new();
+    let mut table_geometry_cache: HashMap<&str, (super::body::TableStyleGeometry, usize)> =
+        HashMap::new();
     let mut stack = Vec::new();
     for (id, style) in &raw_styles {
         match style.kind {
             Some(StyleKind::Paragraph) => {
                 let mut hit_limit = false;
                 let (style_run, _) = resolve_style_run_props(
-                    id,
+                    id.as_str(),
                     StyleKind::Paragraph,
                     &raw_styles,
                     &mut paragraph_run_cache,
@@ -1951,11 +2313,13 @@ fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styl
                 );
                 let mut merged_run = styles.doc_defaults_run.clone();
                 merged_run.overlay(&style_run);
-                styles.paragraph_run.insert(id.clone(), merged_run);
+                if merged_run != styles.doc_defaults_run {
+                    styles.paragraph_run.insert(id.clone(), merged_run);
+                }
 
                 let mut hit_limit = false;
                 let (style_para, _) = resolve_style_paragraph_props(
-                    id,
+                    id.as_str(),
                     &raw_styles,
                     &mut paragraph_props_cache,
                     &mut stack,
@@ -1964,12 +2328,14 @@ fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styl
                 );
                 let mut merged_para = styles.doc_defaults_paragraph.clone();
                 merged_para.overlay(&style_para);
-                styles.paragraph.insert(id.clone(), merged_para);
+                if merged_para != styles.doc_defaults_paragraph {
+                    styles.paragraph.insert(id.clone(), merged_para);
+                }
             }
             Some(StyleKind::Character) => {
                 let mut hit_limit = false;
                 let (props, _) = resolve_style_run_props(
-                    id,
+                    id.as_str(),
                     StyleKind::Character,
                     &raw_styles,
                     &mut character_run_cache,
@@ -1977,12 +2343,14 @@ fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styl
                     0,
                     &mut hit_limit,
                 );
-                styles.character_run.insert(id.clone(), props);
+                if props != RunProps::default() {
+                    styles.character_run.insert(id.clone(), props);
+                }
             }
             Some(StyleKind::Table) => {
                 let mut hit_limit = false;
                 let (props, _) = resolve_style_table_row_props(
-                    id,
+                    id.as_str(),
                     &raw_styles,
                     &mut table_row_cache,
                     &mut stack,
@@ -1994,7 +2362,7 @@ fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styl
                 }
                 let mut hit_limit = false;
                 let (cell_props, _) = resolve_style_table_cell_props(
-                    id,
+                    id.as_str(),
                     &raw_styles,
                     &mut table_cell_cache,
                     &mut stack,
@@ -2006,7 +2374,7 @@ fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styl
                 }
                 let mut hit_limit = false;
                 if let (Some(borders), _) = resolve_style_table_borders(
-                    id,
+                    id.as_str(),
                     &raw_styles,
                     &mut table_borders_cache,
                     &mut stack,
@@ -2017,7 +2385,7 @@ fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styl
                 }
                 let mut hit_limit = false;
                 let (geometry, _) = resolve_style_table_geometry(
-                    id,
+                    id.as_str(),
                     &raw_styles,
                     &mut table_geometry_cache,
                     &mut stack,
@@ -2040,7 +2408,7 @@ struct RawStyle {
     kind: Option<StyleKind>,
     name: String,
     based_on: Option<String>,
-    table_cell_props: TableStyleCellProps,
+    table_cell_props: Option<Box<TableStyleCellProps>>,
     table_borders: Option<super::body::TableBorderTuple>,
     whole_table_borders: Option<super::body::TableBorderTuple>,
     table_geometry: super::body::TableStyleGeometry,
@@ -2048,7 +2416,7 @@ struct RawStyle {
     outline: Option<u8>,
     run_props: RunProps,
     paragraph_props: ParagraphProps,
-    table_row_props: TableRowStyleProps,
+    table_row_props: Option<Box<TableRowStyleProps>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2331,7 +2699,7 @@ fn resolve_style_run_props<'a>(
     id: &'a str,
     kind: StyleKind,
     raw_styles: &'a HashMap<String, RawStyle>,
-    cache: &mut HashMap<String, (RunProps, usize)>,
+    cache: &mut HashMap<&'a str, (RunProps, usize)>,
     stack: &mut Vec<&'a str>,
     depth: usize,
     hit_limit: &mut bool,
@@ -2373,7 +2741,7 @@ fn resolve_style_run_props<'a>(
     if sub_hit_limit {
         *hit_limit = true;
     } else {
-        cache.insert(id.to_owned(), (props.clone(), chain_len));
+        cache.insert(style.id.as_str(), (props.clone(), chain_len));
     }
     (props, chain_len)
 }
@@ -2381,7 +2749,7 @@ fn resolve_style_run_props<'a>(
 fn resolve_style_paragraph_props<'a>(
     id: &'a str,
     raw_styles: &'a HashMap<String, RawStyle>,
-    cache: &mut HashMap<String, (ParagraphProps, usize)>,
+    cache: &mut HashMap<&'a str, (ParagraphProps, usize)>,
     stack: &mut Vec<&'a str>,
     depth: usize,
     hit_limit: &mut bool,
@@ -2425,7 +2793,7 @@ fn resolve_style_paragraph_props<'a>(
     if sub_hit_limit {
         *hit_limit = true;
     } else {
-        cache.insert(id.to_owned(), (props.clone(), chain_len));
+        cache.insert(style.id.as_str(), (props.clone(), chain_len));
     }
     (props, chain_len)
 }
@@ -2433,7 +2801,7 @@ fn resolve_style_paragraph_props<'a>(
 fn resolve_style_table_row_props<'a>(
     id: &'a str,
     raw_styles: &'a HashMap<String, RawStyle>,
-    cache: &mut HashMap<String, (TableRowStyleProps, usize)>,
+    cache: &mut HashMap<&'a str, (TableRowStyleProps, usize)>,
     stack: &mut Vec<&'a str>,
     depth: usize,
     hit_limit: &mut bool,
@@ -2470,14 +2838,16 @@ fn resolve_style_table_row_props<'a>(
             )
         })
         .unwrap_or_else(|| (TableRowStyleProps::default(), 0));
-    props.overlay(style.table_row_props);
+    if let Some(trp) = style.table_row_props.as_deref() {
+        props.overlay(*trp);
+    }
     stack.pop();
 
     let chain_len = base_len + 1;
     if sub_hit_limit {
         *hit_limit = true;
     } else {
-        cache.insert(id.to_owned(), (props, chain_len));
+        cache.insert(style.id.as_str(), (props, chain_len));
     }
     (props, chain_len)
 }
@@ -2485,7 +2855,7 @@ fn resolve_style_table_row_props<'a>(
 fn resolve_style_table_cell_props<'a>(
     id: &'a str,
     raw_styles: &'a HashMap<String, RawStyle>,
-    cache: &mut HashMap<String, (TableStyleCellProps, usize)>,
+    cache: &mut HashMap<&'a str, (TableStyleCellProps, usize)>,
     stack: &mut Vec<&'a str>,
     depth: usize,
     hit_limit: &mut bool,
@@ -2521,14 +2891,16 @@ fn resolve_style_table_cell_props<'a>(
             )
         })
         .unwrap_or_else(|| (TableStyleCellProps::default(), 0));
-    props.overlay(style.table_cell_props);
+    if let Some(tcp) = style.table_cell_props.as_deref() {
+        props.overlay(*tcp);
+    }
     stack.pop();
 
     let chain_len = base_len + 1;
     if sub_hit_limit {
         *hit_limit = true;
     } else {
-        cache.insert(id.to_owned(), (props, chain_len));
+        cache.insert(style.id.as_str(), (props, chain_len));
     }
     (props, chain_len)
 }
@@ -2536,7 +2908,7 @@ fn resolve_style_table_cell_props<'a>(
 fn resolve_style_table_borders<'a>(
     id: &'a str,
     raw_styles: &'a HashMap<String, RawStyle>,
-    cache: &mut HashMap<String, (Option<super::body::TableBorderTuple>, usize)>,
+    cache: &mut HashMap<&'a str, (Option<super::body::TableBorderTuple>, usize)>,
     stack: &mut Vec<&'a str>,
     depth: usize,
     hit_limit: &mut bool,
@@ -2584,7 +2956,7 @@ fn resolve_style_table_borders<'a>(
     if sub_hit_limit {
         *hit_limit = true;
     } else {
-        cache.insert(id.to_owned(), (borders, chain_len));
+        cache.insert(style.id.as_str(), (borders, chain_len));
     }
     (borders, chain_len)
 }
@@ -2592,7 +2964,7 @@ fn resolve_style_table_borders<'a>(
 fn resolve_style_table_geometry<'a>(
     id: &'a str,
     raw_styles: &'a HashMap<String, RawStyle>,
-    cache: &mut HashMap<String, (super::body::TableStyleGeometry, usize)>,
+    cache: &mut HashMap<&'a str, (super::body::TableStyleGeometry, usize)>,
     stack: &mut Vec<&'a str>,
     depth: usize,
     hit_limit: &mut bool,
@@ -2636,7 +3008,7 @@ fn resolve_style_table_geometry<'a>(
     if sub_hit_limit {
         *hit_limit = true;
     } else {
-        cache.insert(id.to_owned(), (geometry, chain_len));
+        cache.insert(style.id.as_str(), (geometry, chain_len));
     }
     (geometry, chain_len)
 }
@@ -3189,13 +3561,13 @@ mod tests {
         let inherited = styles.paragraph_props(Some("RtlDerived"));
         let overridden = styles.paragraph_props(Some("LtrOverride"));
 
-        assert_eq!(defaults.jc.as_deref(), Some("left"));
+        assert_eq!(defaults.jc, Some(Jc::Left));
         assert_eq!(inherited.bidi, Some(true));
-        assert_eq!(inherited.jc.as_deref(), Some("start"));
+        assert_eq!(inherited.jc, Some(Jc::Start));
         assert_eq!(inherited.indent_start_pt, Some(36.0));
         assert_eq!(inherited.indent_end_pt, Some(72.0));
         assert_eq!(overridden.bidi, Some(false));
-        assert_eq!(overridden.jc.as_deref(), Some("end"));
+        assert_eq!(overridden.jc, Some(Jc::End));
     }
 
     #[test]

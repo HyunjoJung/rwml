@@ -274,10 +274,15 @@ pub(crate) fn parse_anchors(
                     push_anchor_text(&active, &mut anchors, &text);
                 }
             }
+            Ok(Event::Start(e)) if matches!(local(e.name().as_ref()), b"rPr" | b"pPr") => {
+                skip_subtree(&mut r);
+            }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"instrText" => {
-                let text = read_text(&mut r);
                 if old_content_depth == 0 && (!active.is_empty() || complex_field.is_active()) {
+                    let text = read_text(&mut r);
                     complex_field.append_instruction_text(&text);
+                } else {
+                    skip_subtree(&mut r);
                 }
             }
             Ok(Event::Start(e))
@@ -326,21 +331,25 @@ pub(crate) fn parse_anchors(
                 }
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"t" => {
-                let text = read_text(&mut r);
-                if old_content_depth == 0 {
+                if old_content_depth == 0 && (!active.is_empty() || complex_field.is_active()) {
+                    let text = read_text(&mut r);
                     complex_field.append_result_text(&text);
                     if !complex_field.suppresses_result() {
                         push_anchor_text(&active, &mut anchors, &text);
                     }
+                } else {
+                    skip_subtree(&mut r);
                 }
             }
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"delText" => {
-                let text = read_text(&mut r);
-                if old_content_depth == 0 {
+                if old_content_depth == 0 && (!active.is_empty() || complex_field.is_active()) {
+                    let text = read_text(&mut r);
                     complex_field.append_result_text(&text);
                     if !complex_field.suppresses_result() {
                         push_anchor_text(&active, &mut anchors, &text);
                     }
+                } else {
+                    skip_subtree(&mut r);
                 }
             }
             Ok(Event::Start(e)) | Ok(Event::Empty(e))

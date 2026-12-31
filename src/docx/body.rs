@@ -21,8 +21,8 @@ use super::fields::{
 use super::numbering::Numbering;
 use super::parse_rgb_hex_color;
 use super::styles::{
-    apply_paragraph_layout_child, ParagraphLayoutProps, RunProps, Styles, TableCellStyleRegions,
-    TableRowStyleRegions, TableStyleCellProps,
+    apply_direct_run_props_child, apply_paragraph_layout_child, DirectRunPropsValues, Jc,
+    ParagraphLayoutProps, Styles, TableCellStyleRegions, TableRowStyleRegions, TableStyleCellProps,
 };
 use super::xml_text::{
     inline_marker_text, read_i64_text, read_text, read_text_into, skip_subtree, WmlPreflight,
@@ -405,7 +405,10 @@ impl Ctx<'_> {
         }
     }
 
-    fn capture_table_block_hints(&self, table: &TablePaginationHints) {
+    fn capture_table_block_hints(
+        &self,
+        table: TablePaginationHints,
+    ) -> Option<TablePaginationHints> {
         if let Some(capture) = self.section_column_capture.borrow_mut().as_mut() {
             if capture.suspended == 0 {
                 capture.gaps.push(None);
@@ -422,20 +425,56 @@ impl Ctx<'_> {
                     ..PaginationHint::default()
                 });
                 capture.line_spacing.push(None);
-                capture.table_row_pagination.push(table.rows.clone());
-                capture.table_cell_pagination.push(table.cells.clone());
+                capture.table_row_pagination.push(table.rows);
+                capture.table_cell_pagination.push(table.cells);
                 capture
                     .table_cell_line_spacing
-                    .push(table.cell_line_spacing.clone());
+                    .push(table.cell_line_spacing);
                 capture
                     .table_cell_column_breaks
-                    .push(table.cell_column_breaks.clone());
+                    .push(table.cell_column_breaks);
                 capture.tab_stops.push(Vec::new());
-                capture.table_cell_tab_stops.push(table.cell_tabs.clone());
+                capture.table_cell_tab_stops.push(table.cell_tabs);
                 capture.column_break_offsets.push(Vec::new());
-                capture.table_nested_pagination.push(table.nested.clone());
+                capture.table_nested_pagination.push(table.nested);
+                return None;
             }
         }
+        Some(table)
+    }
+
+    fn capture_single_paragraph_block(
+        &self,
+        has_paragraph: bool,
+        pagination: PaginationHint,
+        line_spacing: Option<LineSpacingHint>,
+        tab_stops: &[TabStop],
+    ) {
+        if let Some(capture) = self.pagination_capture.borrow_mut().as_mut() {
+            if capture.suspended == 0 {
+                if has_paragraph {
+                    let index = capture.hints.len();
+                    capture.source_block_anchors.push(Some(index));
+                } else {
+                    capture.source_block_anchors.push(None);
+                    if !pagination.keep_next {
+                        capture.unkept_blank = true;
+                    }
+                    return;
+                }
+            } else {
+                return;
+            }
+        } else {
+            return;
+        }
+        self.capture_block_hints(
+            pagination,
+            line_spacing,
+            tab_stops,
+            BlockSectionColumnHints::default(),
+            &[],
+        );
     }
 
     fn capture_empty_source_block(&self) {
@@ -518,8 +557,20 @@ impl Ctx<'_> {
 }
 
 /// Parse `word/document.xml` into block-level nodes.
+#[cfg(test)]
 pub(crate) fn parse_document(xml: &str, ctx: &Ctx<'_>) -> Vec<Block> {
-    let mut r = Reader::from_str(xml);
+    parse_document_with_well_formed(xml, ctx, false)
+}
+
+/// Parse `word/document.xml` into block-level nodes, optionally skipping
+/// redundant end-tag name verification when `preflight_wml` already verified
+/// well-formedness.
+pub(crate) fn parse_document_with_well_formed(
+    xml: &str,
+    ctx: &Ctx<'_>,
+    well_formed: bool,
+) -> Vec<Block> {
+    let mut r = super::xml_text::xml_reader(xml, well_formed);
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"body" => {
@@ -1846,6 +1897,222 @@ impl PendingNoteRefPair {
     }
 }
 
+/// Fast preflight-assisted variant of [`scan_all_note_ref_positions`]: when the
+/// preflight captured clean top-level body-block byte spans and no cross-block
+/// field cursor (`SECTION`, `STYLEREF`, or legacy form) can advance across blocks,
+/// scans only the blocks that actually contain `footnoteReference` / `endnoteReference`.
+pub(crate) fn scan_all_note_ref_positions_with_preflight(
+    xml: &str,
+    preflight: &WmlPreflight,
+    scan_footnotes: bool,
+    scan_endnotes: bool,
+    ctx: &super::fields::FieldResolutionContext<'_>,
+) -> (NoteRefPositionScan, NoteRefPositionScan) {
+    if !scan_footnotes && !scan_endnotes {
+        return (
+            NoteRefPositionScan::default(),
+            NoteRefPositionScan::default(),
+        );
+    }
+    let fk = preflight.features.field_kinds;
+    let can_use_spans = preflight.well_formed
+        && preflight.body_block_spans_valid
+        && (!preflight.features.has_fields()
+            || (!fk.may_need_section && !fk.may_need_style_ref && !fk.may_need_legacy_form));
+    if !can_use_spans {
+        return scan_all_note_ref_positions(xml, scan_footnotes, scan_endnotes, ctx);
+    }
+    let mut footnote_refs = Vec::new();
+    let mut endnote_refs = Vec::new();
+    let mut current_block_text = String::new();
+    let mut current_block_refs = PendingNoteRefPair::new(scan_footnotes, scan_endnotes);
+    let mut field_state = ContextlessFieldState::with_document_and_note_context(
+        ctx.properties,
+        ctx.document_bookmarks,
+        ctx.note_refs,
+    )
+    .with_toc_context(ctx.toc_entries, ctx.bookmark_names)
+    .with_section_context(ctx.sections)
+    .with_style_ref_context_from(ctx.style_refs, 0)
+    .with_legacy_form_context_from(ctx.legacy_forms, 0);
+
+    for captured in &preflight.note_ref_blocks {
+        let Some(slice) = xml.get(captured.range.clone()) else {
+            return scan_all_note_ref_positions(xml, scan_footnotes, scan_endnotes, ctx);
+        };
+        current_block_text.clear();
+        current_block_refs.clear();
+        field_state.clear();
+        let mut r = super::xml_text::xml_reader(slice, true);
+        let mut current_block_is_paragraph = false;
+        let mut depth = 0usize;
+        let mut complex_field = NoteAnchorComplexField::default();
+        loop {
+            match r.read_event() {
+                Ok(Event::Start(e)) => {
+                    let qname = e.name();
+                    let name = local(qname.as_ref());
+                    if depth == 0 {
+                        current_block_is_paragraph = name == b"p";
+                        depth = 1;
+                        continue;
+                    }
+                    depth += 1;
+                    if matches!(
+                        name,
+                        b"del"
+                            | b"moveFrom"
+                            | b"rPr"
+                            | b"pPr"
+                            | b"tcPr"
+                            | b"tblPr"
+                            | b"trPr"
+                            | b"tblGrid"
+                    ) || current_block_refs.matches_and_record(name, &e, &current_block_text)
+                    {
+                        skip_subtree(&mut r);
+                        depth = depth.saturating_sub(1);
+                    } else if name == b"fldChar" {
+                        if let Some(text) = complex_field.apply_field_char(&e, &mut field_state) {
+                            current_block_text.push_str(&text);
+                        }
+                        skip_subtree(&mut r);
+                        depth = depth.saturating_sub(1);
+                    } else if name == b"instrText" {
+                        let instruction = read_text(&mut r);
+                        complex_field.append_instruction_text(&instruction);
+                        depth = depth.saturating_sub(1);
+                    } else if name == b"fldSimple" {
+                        if complex_field.suppresses_result() {
+                            skip_subtree(&mut r);
+                            depth = depth.saturating_sub(1);
+                        } else if let Some(instruction) = attr_local_trimmed(&e, b"instr") {
+                            if is_note_anchor_text_form_field_instruction(&instruction) {
+                                if let Some(text) = computed_note_anchor_simple_text_form_field_text(
+                                    &mut r,
+                                    &instruction,
+                                    &mut field_state,
+                                ) {
+                                    current_block_text.push_str(&text);
+                                }
+                                depth = depth.saturating_sub(1);
+                            } else if let Some(text) =
+                                computed_note_anchor_field_text(&instruction, &mut field_state)
+                            {
+                                current_block_text.push_str(&text);
+                                skip_subtree(&mut r);
+                                depth = depth.saturating_sub(1);
+                            }
+                        }
+                    } else if name == b"t" {
+                        if !complex_field.collects_result_text()
+                            && !complex_field.suppresses_result()
+                        {
+                            read_text_into(&mut r, &mut current_block_text);
+                        } else {
+                            let text = read_text(&mut r);
+                            complex_field.append_result_text(&text);
+                            if !complex_field.suppresses_result() {
+                                current_block_text.push_str(&text);
+                            }
+                        }
+                        depth = depth.saturating_sub(1);
+                    } else if let Some(marker) = inline_marker_text(&e) {
+                        complex_field.append_result_text(marker);
+                        if !complex_field.suppresses_result() {
+                            current_block_text.push_str(marker);
+                        }
+                        skip_subtree(&mut r);
+                        depth = depth.saturating_sub(1);
+                    } else if name == b"sym" {
+                        complex_field.append_result_symbol(&e);
+                        if !complex_field.suppresses_result() {
+                            append_run_symbol(&mut current_block_text, &e);
+                        }
+                        skip_subtree(&mut r);
+                        depth = depth.saturating_sub(1);
+                    } else if name == b"AlternateContent" {
+                        append_note_anchor_alternate_content(
+                            &mut r,
+                            &mut current_block_text,
+                            &mut current_block_refs,
+                            &mut complex_field,
+                            &mut field_state,
+                            0,
+                        );
+                        depth = depth.saturating_sub(1);
+                    } else if is_note_anchor_embedded_body(name) {
+                        skip_subtree(&mut r);
+                        depth = depth.saturating_sub(1);
+                    }
+                }
+                Ok(Event::Empty(e)) => {
+                    let qname = e.name();
+                    let name = local(qname.as_ref());
+                    if depth > 0 {
+                        if current_block_refs.matches_and_record(name, &e, &current_block_text) {
+                        } else if name == b"fldChar" {
+                            if let Some(text) = complex_field.apply_field_char(&e, &mut field_state)
+                            {
+                                current_block_text.push_str(&text);
+                            }
+                        } else if name == b"fldSimple" {
+                            if !complex_field.suppresses_result() {
+                                if let Some(text) =
+                                    computed_note_anchor_simple_field_text(&e, &mut field_state)
+                                {
+                                    current_block_text.push_str(&text);
+                                }
+                            }
+                        } else {
+                            complex_field.append_result_empty(&e, name);
+                            if !complex_field.suppresses_result() {
+                                append_note_anchor_empty(&mut current_block_text, &e, name);
+                            }
+                        }
+                    }
+                }
+                Ok(Event::End(_)) => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+        if !current_block_refs.footnotes.is_empty() {
+            insert_note_anchor_block(
+                &mut footnote_refs,
+                &current_block_refs.footnotes,
+                &current_block_text,
+                captured.block_index,
+                current_block_is_paragraph,
+            );
+        }
+        if !current_block_refs.endnotes.is_empty() {
+            insert_note_anchor_block(
+                &mut endnote_refs,
+                &current_block_refs.endnotes,
+                &current_block_text,
+                captured.block_index,
+                current_block_is_paragraph,
+            );
+        }
+    }
+    (
+        NoteRefPositionScan {
+            block_count: preflight.body_block_count,
+            references: footnote_refs,
+        },
+        NoteRefPositionScan {
+            block_count: preflight.body_block_count,
+            references: endnote_refs,
+        },
+    )
+}
+
 /// Scan `word/document.xml` once for both `footnoteReference` and `endnoteReference`
 /// positions (only recording whichever kinds are requested).
 pub(crate) fn scan_all_note_ref_positions(
@@ -2569,6 +2836,31 @@ fn is_property_element(name: &[u8]) -> bool {
     )
 }
 
+/// Fast preflight-assisted variant of [`parse_text_boxes`]: when the preflight
+/// captured clean outermost text-box container spans, no fields are present, and
+/// nesting stays below `MAX_BODY_DEPTH`, parses only those spans.
+pub(crate) fn parse_text_boxes_with_preflight(
+    xml: &str,
+    preflight: &WmlPreflight,
+    ctx: &Ctx<'_>,
+) -> Vec<String> {
+    if preflight.well_formed
+        && preflight.txbx_spans_valid
+        && preflight.max_depth < MAX_BODY_DEPTH
+        && !preflight.features.has_fields()
+    {
+        let mut out = Vec::new();
+        for range in &preflight.txbx_spans {
+            let Some(slice) = xml.get(range.clone()) else {
+                return parse_text_boxes(xml, ctx);
+            };
+            out.extend(parse_text_boxes(slice, ctx));
+        }
+        return out;
+    }
+    parse_text_boxes(xml, ctx)
+}
+
 /// Parse visible `w:txbxContent` text boxes from `word/document.xml`, using the
 /// same block parser and `mc:AlternateContent` first-branch policy as the flat
 /// body reader.
@@ -2663,7 +2955,7 @@ fn walk_text_box_alternate_content(
 /// accepted-current revision wrappers (`w:ins`/`w:moveTo`) are transparent
 /// containers — descended into so their paragraphs/tables aren't lost.
 fn read_blocks(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> Vec<Block> {
-    read_blocks_with_pagination(r, ctx, depth).blocks
+    read_blocks_with_mode(r, ctx, depth, false).blocks
 }
 
 #[derive(Default)]
@@ -2681,6 +2973,15 @@ struct BlockBatch {
     unkept_blank: bool,
 }
 
+#[derive(Default)]
+struct BatchBlockHints {
+    pagination: Option<PaginationHint>,
+    line_spacing: Option<LineSpacingHint>,
+    nested_table: Option<TablePaginationHints>,
+    tab_stops: Vec<TabStop>,
+    column_breaks: Vec<usize>,
+}
+
 impl BlockBatch {
     /// Record a source paragraph that leaves no block.
     fn push_empty_paragraph(&mut self) {
@@ -2688,26 +2989,145 @@ impl BlockBatch {
         self.unkept_blank = true;
     }
 
-    fn push_table(&mut self, block: Block, mut pagination: TablePaginationHints) {
-        self.leading_keep_next.get_or_insert(false);
-        pagination.after_blank = std::mem::take(&mut self.unkept_blank);
-        self.blocks.push(block);
-        self.pagination.push(None);
-        self.line_spacing.push(None);
-        self.nested_tables.push(Some(pagination));
-        self.tab_stops.push(Vec::new());
-        self.column_break_offsets.push(Vec::new());
+    fn push_lazy_opt<T: Clone>(vec: &mut Vec<Option<T>>, prior_len: usize, val: Option<T>) {
+        if let Some(v) = val {
+            if vec.len() < prior_len {
+                vec.resize(prior_len, None);
+            }
+            vec.push(Some(v));
+        } else if !vec.is_empty() {
+            vec.push(None);
+        }
     }
 
-    fn push_altchunk_block(&mut self, block: Block) {
+    fn push_lazy_nested(
+        vec: &mut Vec<Option<TablePaginationHints>>,
+        prior_len: usize,
+        val: Option<TablePaginationHints>,
+    ) {
+        if let Some(v) = val {
+            while vec.len() < prior_len {
+                vec.push(None);
+            }
+            vec.push(Some(v));
+        } else if !vec.is_empty() {
+            vec.push(None);
+        }
+    }
+
+    fn push_lazy_vec<T>(vec: &mut Vec<Vec<T>>, prior_len: usize, val: Vec<T>) {
+        if !val.is_empty() {
+            if vec.len() < prior_len {
+                vec.resize_with(prior_len, Vec::new);
+            }
+            vec.push(val);
+        } else if !vec.is_empty() {
+            vec.push(Vec::new());
+        }
+    }
+
+    fn extend_lazy_opt<T: Clone>(
+        dst: &mut Vec<Option<T>>,
+        dst_len: usize,
+        mut src: Vec<Option<T>>,
+        src_len: usize,
+    ) {
+        if dst.is_empty() && src.is_empty() {
+            return;
+        }
+        if dst.len() < dst_len {
+            dst.resize(dst_len, None);
+        }
+        if src.len() < src_len {
+            src.resize(src_len, None);
+        }
+        dst.extend(src);
+    }
+
+    fn extend_lazy_nested(
+        dst: &mut Vec<Option<TablePaginationHints>>,
+        dst_len: usize,
+        mut src: Vec<Option<TablePaginationHints>>,
+        src_len: usize,
+    ) {
+        if dst.is_empty() && src.is_empty() {
+            return;
+        }
+        while dst.len() < dst_len {
+            dst.push(None);
+        }
+        while src.len() < src_len {
+            src.push(None);
+        }
+        dst.extend(src);
+    }
+
+    fn extend_lazy_vec<T>(
+        dst: &mut Vec<Vec<T>>,
+        dst_len: usize,
+        mut src: Vec<Vec<T>>,
+        src_len: usize,
+    ) {
+        if dst.is_empty() && src.is_empty() {
+            return;
+        }
+        if dst.len() < dst_len {
+            dst.resize_with(dst_len, Vec::new);
+        }
+        if src.len() < src_len {
+            src.resize_with(src_len, Vec::new);
+        }
+        dst.extend(src);
+    }
+
+    fn push_block_with_hints(&mut self, block: Block, hints: BatchBlockHints, collect_hints: bool) {
+        let prior_len = self.blocks.len();
+        if prior_len == 0 {
+            self.blocks.reserve_exact(1);
+        }
+        self.blocks.push(block);
+        if collect_hints {
+            if self.pagination.is_empty() {
+                self.pagination.reserve_exact(1);
+            }
+            self.pagination.push(hints.pagination);
+            Self::push_lazy_opt(&mut self.line_spacing, prior_len, hints.line_spacing);
+            Self::push_lazy_nested(&mut self.nested_tables, prior_len, hints.nested_table);
+            Self::push_lazy_vec(&mut self.tab_stops, prior_len, hints.tab_stops);
+            Self::push_lazy_vec(
+                &mut self.column_break_offsets,
+                prior_len,
+                hints.column_breaks,
+            );
+        }
+    }
+
+    fn push_table(
+        &mut self,
+        block: Block,
+        pagination: Option<TablePaginationHints>,
+        collect_hints: bool,
+    ) {
+        self.leading_keep_next.get_or_insert(false);
+        let after_blank = std::mem::take(&mut self.unkept_blank);
+        let nested_table = pagination.map(|mut p| {
+            p.after_blank = after_blank;
+            p
+        });
+        self.push_block_with_hints(
+            block,
+            BatchBlockHints {
+                nested_table,
+                ..BatchBlockHints::default()
+            },
+            collect_hints,
+        );
+    }
+
+    fn push_altchunk_block(&mut self, block: Block, collect_hints: bool) {
         self.leading_keep_next.get_or_insert(false);
         self.unkept_blank = false;
-        self.blocks.push(block);
-        self.pagination.push(None);
-        self.line_spacing.push(None);
-        self.nested_tables.push(None);
-        self.tab_stops.push(Vec::new());
-        self.column_break_offsets.push(Vec::new());
+        self.push_block_with_hints(block, BatchBlockHints::default(), collect_hints);
     }
 
     fn extend(&mut self, mut other: Self) {
@@ -2721,17 +3141,52 @@ impl BlockBatch {
             }
             self.unkept_blank = other.unkept_blank;
         }
-        self.blocks.extend(other.blocks);
-        self.pagination.extend(other.pagination);
-        self.line_spacing.extend(other.line_spacing);
-        self.nested_tables.extend(other.nested_tables);
-        self.tab_stops.extend(other.tab_stops);
-        self.column_break_offsets.extend(other.column_break_offsets);
+        let self_len = self.blocks.len();
+        let other_len = other.blocks.len();
+        if self_len == 0 {
+            self.blocks = other.blocks;
+            self.pagination = other.pagination;
+            self.line_spacing = other.line_spacing;
+            self.nested_tables = other.nested_tables;
+            self.tab_stops = other.tab_stops;
+            self.column_break_offsets = other.column_break_offsets;
+        } else {
+            self.blocks.extend(other.blocks);
+            self.pagination.extend(other.pagination);
+            Self::extend_lazy_opt(
+                &mut self.line_spacing,
+                self_len,
+                other.line_spacing,
+                other_len,
+            );
+            Self::extend_lazy_nested(
+                &mut self.nested_tables,
+                self_len,
+                other.nested_tables,
+                other_len,
+            );
+            Self::extend_lazy_vec(&mut self.tab_stops, self_len, other.tab_stops, other_len);
+            Self::extend_lazy_vec(
+                &mut self.column_break_offsets,
+                self_len,
+                other.column_break_offsets,
+                other_len,
+            );
+        }
         self.leading_keep_next = self.leading_keep_next.or(other.leading_keep_next);
     }
 }
 
 fn read_blocks_with_pagination(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> BlockBatch {
+    read_blocks_with_mode(r, ctx, depth, true)
+}
+
+fn read_blocks_with_mode(
+    r: &mut Xml<'_>,
+    ctx: &Ctx<'_>,
+    depth: u32,
+    collect_hints: bool,
+) -> BlockBatch {
     if depth > MAX_DEPTH {
         skip_over_depth_subtree(r, ctx);
         return BlockBatch::default();
@@ -2742,36 +3197,40 @@ fn read_blocks_with_pagination(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> Bl
             break;
         }
         match r.read_event() {
-            Ok(Event::Start(e)) => {
-                match local(e.name().as_ref()) {
-                    b"p" => batch.extend(read_paragraph_block_batch(r, ctx, depth + 1)),
-                    b"tbl" => {
-                        if let Some((table, pagination)) = read_table_block(r, ctx, depth + 1) {
-                            batch.push_table(table, pagination);
-                        }
+            Ok(Event::Start(e)) => match local(e.name().as_ref()) {
+                b"p" => read_paragraph_into_batch(&mut batch, r, ctx, depth + 1, collect_hints),
+                b"tbl" => {
+                    if let Some((table, pagination)) =
+                        read_table_block(r, ctx, depth + 1, collect_hints)
+                    {
+                        batch.push_table(table, pagination, collect_hints);
                     }
-                    b"sdt" => {
-                        batch.extend(read_content_control_blocks_with_pagination(
-                            r,
-                            ctx,
-                            depth + 1,
-                        ));
-                    }
-                    b"sdtContent" | b"customXml" | b"smartTag" | b"ins" | b"moveTo" => {
-                        batch.extend(read_blocks_with_pagination(r, ctx, depth + 1))
-                    }
-                    b"AlternateContent" => batch.extend(
-                        read_alternate_content_blocks_with_pagination(r, ctx, depth + 1),
-                    ),
-                    b"altChunk" => {
-                        push_altchunk_from_element(&e, ctx, &mut batch);
-                        skip_subtree(r);
-                    }
-                    _ => skip_subtree(r),
                 }
-            }
+                b"sdt" => {
+                    batch.extend(read_content_control_blocks_with_mode(
+                        r,
+                        ctx,
+                        depth + 1,
+                        collect_hints,
+                    ));
+                }
+                b"sdtContent" | b"customXml" | b"smartTag" | b"ins" | b"moveTo" => {
+                    batch.extend(read_blocks_with_mode(r, ctx, depth + 1, collect_hints))
+                }
+                b"AlternateContent" => batch.extend(read_alternate_content_blocks_with_mode(
+                    r,
+                    ctx,
+                    depth + 1,
+                    collect_hints,
+                )),
+                b"altChunk" => {
+                    push_altchunk_from_element(&e, ctx, &mut batch, collect_hints);
+                    skip_subtree(r);
+                }
+                _ => skip_subtree(r),
+            },
             Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"altChunk" => {
-                push_altchunk_from_element(&e, ctx, &mut batch);
+                push_altchunk_from_element(&e, ctx, &mut batch, collect_hints);
             }
             Ok(Event::Empty(e)) if matches!(local(e.name().as_ref()), b"p" | b"tbl") => {
                 ctx.capture_empty_source_block();
@@ -2787,10 +3246,11 @@ fn read_blocks_with_pagination(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> Bl
     batch
 }
 
-fn read_alternate_content_blocks_with_pagination(
+fn read_alternate_content_blocks_with_mode(
     r: &mut Xml<'_>,
     ctx: &Ctx<'_>,
     depth: u32,
+    collect_hints: bool,
 ) -> BlockBatch {
     if depth > MAX_DEPTH {
         skip_over_depth_subtree(r, ctx);
@@ -2803,7 +3263,7 @@ fn read_alternate_content_blocks_with_pagination(
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"Choice" | b"Fallback" if !took => {
                     took = true;
-                    batch.extend(read_blocks_with_pagination(r, ctx, depth + 1));
+                    batch.extend(read_blocks_with_mode(r, ctx, depth + 1, collect_hints));
                 }
                 _ => skip_subtree(r),
             },
@@ -2814,10 +3274,11 @@ fn read_alternate_content_blocks_with_pagination(
     batch
 }
 
-fn read_content_control_blocks_with_pagination(
+fn read_content_control_blocks_with_mode(
     r: &mut Xml<'_>,
     ctx: &Ctx<'_>,
     depth: u32,
+    collect_hints: bool,
 ) -> BlockBatch {
     if depth > MAX_DEPTH {
         skip_over_depth_subtree(r, ctx);
@@ -2832,22 +3293,27 @@ fn read_content_control_blocks_with_pagination(
         match r.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"sdtPr" => control = read_content_control_pr(r),
-                b"sdtContent" => batch.extend(read_blocks_with_pagination(r, ctx, depth + 1)),
-                b"p" => batch.extend(read_paragraph_block_batch(r, ctx, depth + 1)),
+                b"sdtContent" => {
+                    batch.extend(read_blocks_with_mode(r, ctx, depth + 1, collect_hints))
+                }
+                b"p" => read_paragraph_into_batch(&mut batch, r, ctx, depth + 1, collect_hints),
                 b"tbl" => {
-                    if let Some((table, pagination)) = read_table_block(r, ctx, depth + 1) {
-                        batch.push_table(table, pagination);
+                    if let Some((table, pagination)) =
+                        read_table_block(r, ctx, depth + 1, collect_hints)
+                    {
+                        batch.push_table(table, pagination, collect_hints);
                     }
                 }
                 b"sdt" => {
-                    batch.extend(read_content_control_blocks_with_pagination(
+                    batch.extend(read_content_control_blocks_with_mode(
                         r,
                         ctx,
                         depth + 1,
+                        collect_hints,
                     ));
                 }
                 b"customXml" | b"smartTag" | b"ins" | b"moveTo" => {
-                    batch.extend(read_blocks_with_pagination(r, ctx, depth + 1))
+                    batch.extend(read_blocks_with_mode(r, ctx, depth + 1, collect_hints))
                 }
                 b"AlternateContent" => {
                     read_content_control_blocks_alternate_content(
@@ -2856,16 +3322,17 @@ fn read_content_control_blocks_with_pagination(
                         depth + 1,
                         &mut control,
                         &mut batch,
+                        collect_hints,
                     );
                 }
                 b"altChunk" => {
-                    push_altchunk_from_element(&e, ctx, &mut batch);
+                    push_altchunk_from_element(&e, ctx, &mut batch, collect_hints);
                     skip_subtree(r);
                 }
                 _ => skip_subtree(r),
             },
             Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"altChunk" => {
-                push_altchunk_from_element(&e, ctx, &mut batch);
+                push_altchunk_from_element(&e, ctx, &mut batch, collect_hints);
             }
             Ok(Event::Empty(e)) if matches!(local(e.name().as_ref()), b"p" | b"tbl") => {
                 ctx.capture_empty_source_block();
@@ -2882,7 +3349,12 @@ fn read_content_control_blocks_with_pagination(
     batch
 }
 
-fn push_altchunk_from_element(e: &BytesStart<'_>, ctx: &Ctx<'_>, batch: &mut BlockBatch) {
+fn push_altchunk_from_element(
+    e: &BytesStart<'_>,
+    ctx: &Ctx<'_>,
+    batch: &mut BlockBatch,
+    collect_hints: bool,
+) {
     let Some(rid) = attr_local_trimmed(e, b"id") else {
         return;
     };
@@ -2910,7 +3382,7 @@ fn push_altchunk_from_element(e: &BytesStart<'_>, ctx: &Ctx<'_>, batch: &mut Blo
             BlockSectionColumnHints::default(),
             &[],
         );
-        batch.push_altchunk_block(block.clone());
+        batch.push_altchunk_block(block.clone(), collect_hints);
     }
 }
 
@@ -2926,6 +3398,7 @@ fn read_content_control_blocks_alternate_content(
     depth: u32,
     control: &mut Option<AuthoredContentControl>,
     batch: &mut BlockBatch,
+    collect_hints: bool,
 ) {
     if depth > MAX_DEPTH {
         skip_over_depth_subtree(r, ctx);
@@ -2947,6 +3420,7 @@ fn read_content_control_blocks_alternate_content(
                             control,
                             batch,
                             name,
+                            collect_hints,
                         );
                     }
                     _ => skip_subtree(r),
@@ -2966,31 +3440,42 @@ fn read_content_control_blocks_alternate_content_branch(
     control: &mut Option<AuthoredContentControl>,
     batch: &mut BlockBatch,
     branch: &[u8],
+    collect_hints: bool,
 ) {
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"sdtPr" => *control = read_content_control_pr(r),
-                b"sdtContent" => batch.extend(read_blocks_with_pagination(r, ctx, depth + 1)),
-                b"p" => batch.extend(read_paragraph_block_batch(r, ctx, depth + 1)),
+                b"sdtContent" => {
+                    batch.extend(read_blocks_with_mode(r, ctx, depth + 1, collect_hints))
+                }
+                b"p" => read_paragraph_into_batch(batch, r, ctx, depth + 1, collect_hints),
                 b"tbl" => {
-                    if let Some((table, pagination)) = read_table_block(r, ctx, depth + 1) {
-                        batch.push_table(table, pagination);
+                    if let Some((table, pagination)) =
+                        read_table_block(r, ctx, depth + 1, collect_hints)
+                    {
+                        batch.push_table(table, pagination, collect_hints);
                     }
                 }
                 b"sdt" => {
-                    batch.extend(read_content_control_blocks_with_pagination(
+                    batch.extend(read_content_control_blocks_with_mode(
                         r,
                         ctx,
                         depth + 1,
+                        collect_hints,
                     ));
                 }
                 b"customXml" | b"smartTag" | b"ins" | b"moveTo" => {
-                    batch.extend(read_blocks_with_pagination(r, ctx, depth + 1))
+                    batch.extend(read_blocks_with_mode(r, ctx, depth + 1, collect_hints))
                 }
-                b"AlternateContent" => {
-                    read_content_control_blocks_alternate_content(r, ctx, depth + 1, control, batch)
-                }
+                b"AlternateContent" => read_content_control_blocks_alternate_content(
+                    r,
+                    ctx,
+                    depth + 1,
+                    control,
+                    batch,
+                    collect_hints,
+                ),
                 _ => skip_subtree(r),
             },
             Ok(Event::Empty(e)) if matches!(local(e.name().as_ref()), b"p" | b"tbl") => {
@@ -3067,16 +3552,15 @@ fn read_paragraph(
                 }
                 b"r" => {
                     let start = runs.len();
-                    let next = read_run(
+                    read_run_into(
                         r,
                         ctx,
                         pp.style_id.as_deref(),
                         None,
                         depth + 1,
                         Some(&mut complex_field),
-                        runs.len(),
+                        &mut runs,
                     );
-                    runs.extend(next);
                     complex_field.apply_pending(&mut runs);
                     apply_active_bookmark(&mut runs, start, &bookmarks);
                 }
@@ -3232,9 +3716,46 @@ struct ParagraphBlockData {
     column_break_offsets: Vec<Vec<usize>>,
 }
 
-fn read_paragraph_blocks_data(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> ParagraphBlockData {
+fn read_paragraph_into_batch(
+    batch: &mut BlockBatch,
+    r: &mut Xml<'_>,
+    ctx: &Ctx<'_>,
+    depth: u32,
+    collect_hints: bool,
+) {
     let (paragraph, charts, section, pagination, tab_stops, line_spacing) =
         read_paragraph(r, ctx, depth);
+    batch.leading_keep_next.get_or_insert(pagination.keep_next);
+
+    // Fast path: ordinary single paragraph with no charts, no section break, and no
+    // inline page/column breaks (the vast majority of paragraphs). Avoids allocating
+    // any intermediate `ParagraphBlockData` or `BlockBatch` vectors.
+    if charts.is_empty()
+        && section.is_none()
+        && !paragraph.runs.iter().any(|run| {
+            run.text.contains(PAGE_BREAK_MARKER) || run.text.contains(COLUMN_BREAK_MARKER)
+        })
+    {
+        let keep = !paragraph.is_blank() || paragraph_has_field_runs(&paragraph);
+        ctx.capture_single_paragraph_block(keep, pagination, line_spacing, &tab_stops);
+        if keep {
+            batch.unkept_blank = false;
+            batch.push_block_with_hints(
+                Block::Paragraph(paragraph),
+                BatchBlockHints {
+                    pagination: Some(pagination),
+                    line_spacing,
+                    tab_stops,
+                    ..BatchBlockHints::default()
+                },
+                collect_hints,
+            );
+        } else if !pagination.keep_next {
+            batch.unkept_blank = true;
+        }
+        return;
+    }
+
     let mut split = if !charts.is_empty() && paragraph.runs.is_empty() {
         let blocks = charts.into_iter().map(Block::Chart).collect::<Vec<_>>();
         let column_break_offsets = vec![Vec::new(); blocks.len()];
@@ -3259,7 +3780,7 @@ fn read_paragraph_blocks_data(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> Par
         section_column_rtl = section.column_rtl;
         split.push(Block::SectionBreak(section.setup), Vec::new());
     }
-    ParagraphBlockData {
+    let data = ParagraphBlockData {
         blocks: split.blocks,
         pagination,
         line_spacing,
@@ -3269,56 +3790,38 @@ fn read_paragraph_blocks_data(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> Par
         section_column_separator,
         section_column_rtl,
         column_break_offsets: split.column_break_offsets,
-    }
-}
-
-fn read_paragraph_block_batch(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> BlockBatch {
-    let data = read_paragraph_blocks_data(r, ctx, depth);
+    };
     ctx.capture_paragraph_blocks(&data);
     let unkept_blank = data.blocks.is_empty() && !data.pagination.keep_next;
-    let pagination = data
-        .blocks
-        .iter()
-        .map(|block| {
-            if matches!(block, Block::Paragraph(_)) {
-                Some(data.pagination)
-            } else {
-                None
+    if data.blocks.is_empty() {
+        batch.unkept_blank |= unkept_blank;
+    } else {
+        batch.unkept_blank = unkept_blank;
+        if collect_hints {
+            let block_count = data.blocks.len();
+            batch.blocks.reserve(block_count);
+            batch.pagination.reserve(block_count);
+            for (block, col_breaks) in data.blocks.into_iter().zip(data.column_break_offsets) {
+                let is_para = matches!(block, Block::Paragraph(_));
+                batch.push_block_with_hints(
+                    block,
+                    BatchBlockHints {
+                        pagination: is_para.then_some(data.pagination),
+                        line_spacing: if is_para { data.line_spacing } else { None },
+                        nested_table: None,
+                        tab_stops: if is_para {
+                            data.tab_stops.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        column_breaks: col_breaks,
+                    },
+                    true,
+                );
             }
-        })
-        .collect();
-    let nested_tables = vec![None; data.blocks.len()];
-    let line_spacing = data
-        .blocks
-        .iter()
-        .map(|block| {
-            if matches!(block, Block::Paragraph(_)) {
-                data.line_spacing
-            } else {
-                None
-            }
-        })
-        .collect();
-    let tab_stops = data
-        .blocks
-        .iter()
-        .map(|block| {
-            if matches!(block, Block::Paragraph(_)) {
-                data.tab_stops.clone()
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
-    BlockBatch {
-        blocks: data.blocks,
-        pagination,
-        line_spacing,
-        nested_tables,
-        tab_stops,
-        column_break_offsets: data.column_break_offsets,
-        leading_keep_next: Some(data.pagination.keep_next),
-        unkept_blank,
+        } else {
+            batch.blocks.extend(data.blocks);
+        }
     }
 }
 
@@ -3690,7 +4193,7 @@ fn empty_simple_field_run(
 struct PPr {
     style_id: Option<String>,
     num: Option<(String, u8)>,
-    jc: Option<String>,
+    jc: Option<Jc>,
     outline: Option<u8>,
     layout: ParagraphLayoutProps,
     indent: Indent,
@@ -3749,16 +4252,15 @@ fn append_runs_container_with_complex(
         match r.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"r" => {
-                    let next = read_run(
+                    read_run_into(
                         r,
                         ctx,
                         paragraph_style_id,
                         link,
                         depth + 1,
                         Some(complex_field),
-                        runs.len(),
+                        runs,
                     );
-                    runs.extend(next);
                     complex_field.apply_pending(runs);
                 }
                 b"hyperlink" => {
@@ -3841,16 +4343,15 @@ fn append_content_control_runs_with_complex(
                     complex_field,
                 ),
                 b"r" => {
-                    let next = read_run(
+                    read_run_into(
                         r,
                         ctx,
                         paragraph_style_id,
                         link,
                         depth + 1,
                         Some(complex_field),
-                        runs.len(),
+                        runs,
                     );
-                    runs.extend(next);
                     complex_field.apply_pending(runs);
                 }
                 b"hyperlink" => {
@@ -3986,16 +4487,15 @@ fn append_content_control_runs_alternate_content_branch_with_complex(
                     complex_field,
                 ),
                 b"r" => {
-                    let next = read_run(
+                    read_run_into(
                         r,
                         ctx,
                         paragraph_style_id,
                         link,
                         depth + 1,
                         Some(complex_field),
-                        runs.len(),
+                        runs,
                     );
-                    runs.extend(next);
                     complex_field.apply_pending(runs);
                 }
                 b"hyperlink" => {
@@ -4483,7 +4983,7 @@ fn read_ppr_item(pp: &mut PPr, e: &BytesStart<'_>, num_id: &mut Option<String>, 
             }
         }
         b"numId" => *num_id = attr_local_trimmed(e, b"val"),
-        b"jc" => pp.jc = attr_local_trimmed(e, b"val"),
+        b"jc" => pp.jc = Jc::from_element(e),
         b"outlineLvl" => pp.outline = attr_u8(e, b"val"),
         b"bidi" => pp.bidi = Some(attr_toggle(e, b"val")),
         b"keepNext" => pp.keep_next = Some(attr_toggle(e, b"val")),
@@ -4742,22 +5242,23 @@ fn push_drawing_runs(images: &mut Vec<Run>, img: Option<Image>, txbx: String) {
     }
 }
 
-fn read_run(
+fn read_run_into(
     r: &mut Xml<'_>,
     ctx: &Ctx<'_>,
     paragraph_style_id: Option<&str>,
     link: Option<&str>,
     depth: u32,
     mut complex_field: Option<&mut ComplexFieldTracker>,
-    base_index: usize,
-) -> Vec<Run> {
+    runs: &mut Vec<Run>,
+) {
     // A run can recurse back into block content through a drawing's text box
     // (drawing → txbxContent → paragraph → run → drawing …); `depth` threads the
     // structural recursion budget across that boundary so MAX_DEPTH bounds it.
     if depth > MAX_DEPTH {
         skip_over_depth_subtree(r, ctx);
-        return Vec::new();
+        return;
     }
+    let base_index = runs.len();
     let mut direct_props = DirectRunProps::default();
     let mut text = String::new();
     let mut text_is_field_result = false;
@@ -4887,7 +5388,6 @@ fn read_run(
             _ => {}
         }
     }
-    let mut runs = Vec::new();
     let preserve_empty_run = text.is_empty()
         && images.is_empty()
         && !has_field_markup
@@ -4895,14 +5395,17 @@ fn read_run(
             .as_deref()
             .is_some_and(|tracker| tracker.preserve_empty_runs && tracker.phase.is_none());
     if !text.is_empty() || preserve_empty_run {
-        let props = effective_run_props(ctx, paragraph_style_id, &direct_props);
+        let props = effective_run_props(ctx, paragraph_style_id, direct_props);
         if !props.hidden && !text.is_empty() && !text_is_field_result {
             let _ = ctx.charge_text(&text);
         }
         if text_is_field_result {
             if let Some(tracker) = complex_field.as_deref_mut() {
-                tracker.push_result_run(base_index + runs.len(), &text, link.is_some());
+                tracker.push_result_run(runs.len(), &text, link.is_some());
             }
+        }
+        if runs.is_empty() {
+            runs.reserve_exact(1);
         }
         runs.push(Run {
             text,
@@ -4927,7 +5430,7 @@ fn read_run(
                 continue;
             };
             if !run.text.is_empty() {
-                tracker.push_result_run(base_index + image_start + image_index, &run.text, false);
+                tracker.push_result_run(image_start + image_index, &run.text, false);
             }
         }
     }
@@ -4938,8 +5441,9 @@ fn read_run(
             };
         }
     }
-    runs.extend(images);
-    runs
+    if !images.is_empty() {
+        runs.extend(images);
+    }
 }
 
 #[cfg(feature = "render")]
@@ -5087,16 +5591,15 @@ fn append_run_alternate_content_branch(
                 b"r" => {
                     let start = images.len();
                     let mut nested_complex_field = ComplexFieldTracker::default();
-                    let next = read_run(
+                    read_run_into(
                         r,
                         ctx,
                         paragraph_style_id,
                         None,
                         depth + 1,
                         Some(&mut nested_complex_field),
-                        images.len(),
+                        images,
                     );
-                    images.extend(next);
                     nested_complex_field.apply_pending(images);
                     if complex_field
                         .as_deref()
@@ -5292,7 +5795,7 @@ fn apply_complex_field_char(
 #[derive(Default)]
 struct DirectRunProps {
     style_id: Option<String>,
-    props: RunProps,
+    props: DirectRunPropsValues,
 }
 
 /// Read `<w:rPr>` formatting overrides and an optional character style.
@@ -5357,24 +5860,25 @@ fn read_rpr_alternate_content_branch(r: &mut Xml<'_>, props: &mut DirectRunProps
 fn apply_rpr_child(props: &mut DirectRunProps, e: &BytesStart<'_>) {
     match local(e.name().as_ref()) {
         b"rStyle" => props.style_id = attr_local_trimmed(e, b"val"),
-        _ => super::styles::apply_run_props_child(&mut props.props, e),
+        _ => apply_direct_run_props_child(&mut props.props, e),
     }
 }
 
 fn effective_run_props(
     ctx: &Ctx<'_>,
     paragraph_style_id: Option<&str>,
-    direct_props: &DirectRunProps,
+    direct_props: DirectRunProps,
 ) -> CharProps {
-    let mut resolved = ctx
-        .styles
-        .resolved_run_props(paragraph_style_id, direct_props.style_id.as_deref());
+    let mut props = CharProps::default();
     // Intentional ceiling: this uses layered property override. Full ECMA-376
     // toggle XOR semantics and table-style conditional `tblStylePr` are the
     // upgrade path.
-    resolved.overlay(&direct_props.props);
-    let mut props = CharProps::default();
-    resolved.apply_to(&mut props);
+    ctx.styles.apply_resolved_run_props_direct(
+        paragraph_style_id,
+        direct_props.style_id.as_deref(),
+        direct_props.props,
+        &mut props,
+    );
     props
 }
 
@@ -6672,7 +7176,7 @@ fn finalize_paragraph(
     // `w:numPr` wins when it has one.
     let num = num.or_else(|| inherited.num.clone());
     let bidi = bidi.or(inherited.bidi).unwrap_or(false);
-    let jc = jc.as_deref().or(inherited.jc.as_deref());
+    let jc = jc.or(inherited.jc);
     let direct_logical_left = if bidi { indent_end_pt } else { indent_start_pt };
     let direct_logical_right = if bidi { indent_start_pt } else { indent_end_pt };
     let inherited_logical_left = if bidi {
@@ -6707,28 +7211,7 @@ fn finalize_paragraph(
         .and_then(|s| ctx.styles.name(s))
         .map(str::to_string);
     let style_id = style_id.filter(|style_id| !style_id.is_empty());
-    let align = match jc {
-        Some("center") => Align::Center,
-        Some("left") => Align::Left,
-        Some("right") => Align::Right,
-        Some("start") => {
-            if bidi {
-                Align::Right
-            } else {
-                Align::Left
-            }
-        }
-        Some("end") => {
-            if bidi {
-                Align::Left
-            } else {
-                Align::Right
-            }
-        }
-        Some("both") | Some("distribute") => Align::Justify,
-        _ if bidi => Align::Right,
-        _ => Align::Left,
-    };
+    let align = Jc::resolve_align(jc, bidi);
     // A heading takes precedence over list-item rendering. `numId == "0"` is the
     // OOXML "no list" sentinel.
     let list = if heading_level.is_some() {
@@ -7018,7 +7501,8 @@ fn read_table_block(
     r: &mut Xml<'_>,
     ctx: &Ctx<'_>,
     depth: u32,
-) -> Option<(Block, TablePaginationHints)> {
+    need_return_hints: bool,
+) -> Option<(Block, Option<TablePaginationHints>)> {
     ctx.suspend_block_captures();
     let (table, pagination) = read_table(r, ctx, depth);
     ctx.resume_block_captures();
@@ -7026,8 +7510,13 @@ fn read_table_block(
         ctx.capture_empty_source_block();
         None
     } else {
-        ctx.capture_table_block_hints(&pagination);
-        Some((Block::Table(table), pagination))
+        let returned = if need_return_hints {
+            ctx.capture_table_block_hints(pagination)
+        } else {
+            let _ = ctx.capture_table_block_hints(pagination);
+            None
+        };
+        Some((Block::Table(table), returned))
     }
 }
 
@@ -8478,10 +8967,10 @@ fn read_cell(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> CellRaw {
         match r.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"tcPr" => tc = Some(read_tcpr(r)),
-                b"p" => batch.extend(read_paragraph_block_batch(r, ctx, depth + 1)),
+                b"p" => read_paragraph_into_batch(&mut batch, r, ctx, depth + 1, true),
                 b"tbl" => {
-                    if let Some((table, pagination)) = read_table_block(r, ctx, depth + 1) {
-                        batch.push_table(table, pagination);
+                    if let Some((table, pagination)) = read_table_block(r, ctx, depth + 1, true) {
+                        batch.push_table(table, pagination, true);
                     }
                 }
                 b"sdt" | b"sdtContent" | b"customXml" | b"smartTag" | b"ins" | b"moveTo" => {
@@ -8595,17 +9084,18 @@ fn read_cell_alternate_content_branch(
         match r.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"tcPr" => *tc = Some(read_tcpr(r)),
-                b"p" => batch.extend(read_paragraph_block_batch(r, ctx, depth + 1)),
+                b"p" => read_paragraph_into_batch(&mut batch, r, ctx, depth + 1, true),
                 b"tbl" => {
-                    if let Some((table, pagination)) = read_table_block(r, ctx, depth + 1) {
-                        batch.push_table(table, pagination);
+                    if let Some((table, pagination)) = read_table_block(r, ctx, depth + 1, true) {
+                        batch.push_table(table, pagination, true);
                     }
                 }
                 b"sdt" => {
-                    batch.extend(read_content_control_blocks_with_pagination(
+                    batch.extend(read_content_control_blocks_with_mode(
                         r,
                         ctx,
                         depth + 1,
+                        true,
                     ));
                 }
                 b"sdtContent" | b"customXml" | b"smartTag" | b"ins" | b"moveTo" => {
@@ -9111,21 +9601,67 @@ fn build_table(
     }
 
     let row_count = grid.len();
-    let mut rows = Vec::with_capacity(grid.len());
-    let mut table_cell_pagination = Vec::with_capacity(grid.len());
-    let mut table_cell_line_spacing = Vec::with_capacity(grid.len());
-    let mut table_cell_column_breaks = Vec::with_capacity(grid.len());
-    let mut table_nested_pagination = Vec::with_capacity(grid.len());
-    let mut table_cell_tab_stops = Vec::with_capacity(grid.len());
+    let mut any_line_spacing = false;
+    let mut any_column_breaks = false;
+    let mut any_nested = false;
+    let mut any_tab_stops = false;
+    for row in &grid {
+        for p in row.iter().filter(|p| !p.dropped) {
+            any_line_spacing |= !p.line_spacing.is_empty();
+            any_column_breaks |= !p.column_break_offsets.is_empty();
+            any_nested |= !p.nested_tables.is_empty();
+            any_tab_stops |= !p.tab_stops.is_empty();
+        }
+    }
+
+    let mut rows = Vec::with_capacity(row_count);
+    let mut table_cell_pagination = Vec::with_capacity(row_count);
+    let mut table_cell_line_spacing = if any_line_spacing {
+        Vec::with_capacity(row_count)
+    } else {
+        Vec::new()
+    };
+    let mut table_cell_column_breaks = if any_column_breaks {
+        Vec::with_capacity(row_count)
+    } else {
+        Vec::new()
+    };
+    let mut table_nested_pagination = if any_nested {
+        Vec::with_capacity(row_count)
+    } else {
+        Vec::new()
+    };
+    let mut table_cell_tab_stops = if any_tab_stops {
+        Vec::with_capacity(row_count)
+    } else {
+        Vec::new()
+    };
     for (row_index, row) in grid.into_iter().enumerate() {
         let row_regions = row_regions.get(row_index).copied().unwrap_or_default();
-        let mut cells = Vec::with_capacity(row.len());
-        let mut cell_pagination = Vec::with_capacity(row.len());
-        let mut cell_line_spacing = Vec::with_capacity(row.len());
-        let mut cell_column_breaks = Vec::with_capacity(row.len());
-        let mut cell_nested_pagination = Vec::with_capacity(row.len());
-        let mut cell_tab_stops = Vec::with_capacity(row.len());
-        for p in row.into_iter().filter(|p| !p.dropped) {
+        let surviving = row.iter().filter(|p| !p.dropped).count();
+        let mut cells = Vec::with_capacity(surviving);
+        let mut cell_pagination = Vec::with_capacity(surviving);
+        let mut cell_line_spacing = if any_line_spacing {
+            Vec::with_capacity(surviving)
+        } else {
+            Vec::new()
+        };
+        let mut cell_column_breaks = if any_column_breaks {
+            Vec::with_capacity(surviving)
+        } else {
+            Vec::new()
+        };
+        let mut cell_nested_pagination = if any_nested {
+            Vec::with_capacity(surviving)
+        } else {
+            Vec::new()
+        };
+        let mut cell_tab_stops = if any_tab_stops {
+            Vec::with_capacity(surviving)
+        } else {
+            Vec::new()
+        };
+        for mut p in row.into_iter().filter(|p| !p.dropped) {
             let regions = effective_cell_style_regions(
                 p.style_regions,
                 table_look,
@@ -9139,11 +9675,32 @@ fn build_table(
                 props.bidi_visual,
             );
             let style_presentation = style_cell_props.presentation_for_regions(regions);
+            let block_len = p.blocks.len();
             cell_pagination.push(p.pagination);
-            cell_line_spacing.push(p.line_spacing);
-            cell_column_breaks.push(p.column_break_offsets);
-            cell_nested_pagination.push(p.nested_tables);
-            cell_tab_stops.push(p.tab_stops);
+            if any_line_spacing {
+                if p.line_spacing.len() < block_len {
+                    p.line_spacing.resize(block_len, None);
+                }
+                cell_line_spacing.push(p.line_spacing);
+            }
+            if any_column_breaks {
+                if p.column_break_offsets.len() < block_len {
+                    p.column_break_offsets.resize_with(block_len, Vec::new);
+                }
+                cell_column_breaks.push(p.column_break_offsets);
+            }
+            if any_nested {
+                while p.nested_tables.len() < block_len {
+                    p.nested_tables.push(None);
+                }
+                cell_nested_pagination.push(p.nested_tables);
+            }
+            if any_tab_stops {
+                if p.tab_stops.len() < block_len {
+                    p.tab_stops.resize_with(block_len, Vec::new);
+                }
+                cell_tab_stops.push(p.tab_stops);
+            }
             cells.push(Cell {
                 blocks: p.blocks,
                 col_span: p.col_span,
@@ -9176,10 +9733,18 @@ fn build_table(
         }
         rows.push(Row { cells });
         table_cell_pagination.push(cell_pagination);
-        table_cell_line_spacing.push(cell_line_spacing);
-        table_cell_column_breaks.push(cell_column_breaks);
-        table_nested_pagination.push(cell_nested_pagination);
-        table_cell_tab_stops.push(cell_tab_stops);
+        if any_line_spacing {
+            table_cell_line_spacing.push(cell_line_spacing);
+        }
+        if any_column_breaks {
+            table_cell_column_breaks.push(cell_column_breaks);
+        }
+        if any_nested {
+            table_nested_pagination.push(cell_nested_pagination);
+        }
+        if any_tab_stops {
+            table_cell_tab_stops.push(cell_tab_stops);
+        }
     }
     (
         Table {
@@ -10612,7 +11177,7 @@ mod tests {
                 ..PaginationHint::default()
             })]]]
         );
-        assert_eq!(nested.nested, vec![vec![vec![None]]]);
+        assert!(nested.nested.is_empty());
         assert_eq!(blocks.len(), 1);
     }
 
@@ -10684,7 +11249,7 @@ mod tests {
             nested.cell_line_spacing,
             vec![vec![vec![Some(LineSpacingHint::AtLeast(40.0))]]]
         );
-        assert_eq!(nested.nested, vec![vec![vec![None]]]);
+        assert!(nested.nested.is_empty());
     }
 
     #[test]
@@ -10786,7 +11351,7 @@ mod tests {
                 ..PaginationHint::default()
             })]
         );
-        assert_eq!(deep.nested, vec![vec![vec![None]]]);
+        assert!(deep.nested.is_empty());
     }
 
     #[test]

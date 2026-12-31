@@ -32,7 +32,7 @@ use crate::CoreProperties;
 
 use super::numbering::Numbering;
 use super::styles::Styles;
-use super::xml_text::{read_text, skip_subtree};
+use super::xml_text::{read_text, read_text_into, skip_subtree};
 use super::{
     attr_local, attr_local_trimmed, attr_local_trimmed_preserve_empty, attr_u8, attr_usize,
     field_char_type, is_page_break_type, local, toggle_on,
@@ -94,7 +94,8 @@ use self::page_ref::{cardinal_page_number_text, ordinal_page_number_text, page_r
 #[allow(unused_imports)]
 pub(crate) use self::page_ref::{
     computed_page_ref_result, computed_page_result, page_ref_context,
-    page_ref_context_with_properties, supports_page_field_syntax, PageRefContext, PageRefPosition,
+    page_ref_context_with_preflight, page_ref_context_with_properties, supports_page_field_syntax,
+    PageRefContext, PageRefPosition,
 };
 pub(crate) use self::reference::{
     check_ref_expansion_budget, computed_direct_bookmark_ref_result,
@@ -132,7 +133,8 @@ use self::table_formula::{table_formula_context, table_formula_context_within};
 use self::toc::toc_entries;
 pub(crate) use self::toc::{
     computed_toc_entry_result, computed_toc_result, supports_toc_entry_field_syntax,
-    toc_entries_with_properties, TocEntry, TocResolutionSources,
+    toc_entries_with_properties, toc_entries_with_properties_and_well_formed, TocEntry,
+    TocResolutionSources,
 };
 #[cfg(test)]
 use self::toc::{seq_identifier_from_instruction, toc_spec, TocEntrySource};
@@ -385,9 +387,43 @@ pub(crate) fn parse_with_note_numbering(
 }
 
 pub(crate) fn parse_with_contexts(xml: &str, contexts: ComputedResultContexts<'_>) -> Vec<Field> {
-    let mut r = Reader::from_str(xml);
+    parse_with_contexts_and_preflight(xml, None, contexts)
+}
+
+pub(crate) fn parse_with_contexts_and_preflight(
+    xml: &str,
+    preflight: Option<&super::xml_text::WmlPreflight>,
+    contexts: ComputedResultContexts<'_>,
+) -> Vec<Field> {
+    let well_formed = preflight.is_some_and(|p| p.well_formed);
     let mut fields = Vec::new();
-    let mut current = Vec::new();
+    if let Some(pf) = preflight.filter(|p| p.well_formed && p.field_spans_valid) {
+        let mut current = Vec::new();
+        for range in &pf.field_blocks {
+            if let Some(slice) = xml.get(range.clone()) {
+                parse_fields_in_slice(slice, true, &mut current, &mut fields);
+            } else {
+                fields.clear();
+                let mut full_current = Vec::new();
+                parse_fields_in_slice(xml, well_formed, &mut full_current, &mut fields);
+                break;
+            }
+        }
+    } else {
+        let mut current = Vec::new();
+        parse_fields_in_slice(xml, well_formed, &mut current, &mut fields);
+    }
+    apply_computed_results(&mut fields, contexts);
+    fields
+}
+
+fn parse_fields_in_slice(
+    xml: &str,
+    well_formed: bool,
+    current: &mut Vec<ComplexField>,
+    fields: &mut Vec<Field>,
+) {
+    let mut r = super::xml_text::xml_reader(xml, well_formed);
     let mut xml_depth = 0usize;
     let mut run_depth = 0usize;
     let mut alternate_content_stack = Vec::new();
@@ -400,7 +436,7 @@ pub(crate) fn parse_with_contexts(xml: &str, contexts: ComputedResultContexts<'_
                     skip_subtree(&mut r);
                     continue;
                 }
-                if matches!(name, b"del" | b"moveFrom" | b"pPrChange") {
+                if matches!(name, b"del" | b"moveFrom" | b"pPrChange" | b"rPr" | b"pPr") {
                     skip_subtree(&mut r);
                     continue;
                 }
@@ -416,35 +452,35 @@ pub(crate) fn parse_with_contexts(xml: &str, contexts: ComputedResultContexts<'_
                         });
                     }
                     b"fldSimple" => {
-                        record_simple_field(
-                            read_simple_field(&mut r, &e),
-                            &mut current,
-                            &mut fields,
-                        );
+                        record_simple_field(read_simple_field(&mut r, &e), current, fields);
                         consumed_element = true;
                     }
                     b"fldChar" => {
-                        apply_fld_char(&e, &mut current, &mut fields);
+                        apply_fld_char(&e, current, fields);
                     }
                     b"instrText" => {
-                        let text = read_text(&mut r);
                         consumed_element = true;
                         if let Some(field) = current.last_mut() {
                             if field.phase == FieldPhase::Instruction {
-                                field.instruction.push_str(&text);
+                                read_text_into(&mut r, &mut field.instruction);
+                            } else {
+                                skip_subtree(&mut r);
                             }
+                        } else {
+                            skip_subtree(&mut r);
                         }
                     }
                     b"t" => {
-                        let text = read_text(&mut r);
                         consumed_element = true;
                         if run_depth > 0 {
                             if let Some(field) = current.last_mut() {
                                 if field.phase == FieldPhase::Result {
-                                    field.result.push_str(&text);
+                                    read_text_into(&mut r, &mut field.result);
+                                    continue;
                                 }
                             }
                         }
+                        skip_subtree(&mut r);
                     }
                     _ => {
                         if run_depth > 0 {
@@ -470,12 +506,12 @@ pub(crate) fn parse_with_contexts(xml: &str, contexts: ComputedResultContexts<'_
                     b"fldSimple" => {
                         record_simple_field(
                             make_field(attr_local(&e, b"instr").unwrap_or_default(), String::new()),
-                            &mut current,
-                            &mut fields,
+                            current,
+                            fields,
                         );
                     }
                     b"fldChar" => {
-                        apply_fld_char(&e, &mut current, &mut fields);
+                        apply_fld_char(&e, current, fields);
                     }
                     _ => {
                         if run_depth > 0 {
@@ -503,8 +539,6 @@ pub(crate) fn parse_with_contexts(xml: &str, contexts: ComputedResultContexts<'_
             _ => {}
         }
     }
-    apply_computed_results(&mut fields, contexts);
-    fields
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -916,7 +950,14 @@ fn push_unique(names: &mut Vec<String>, name: String) {
 }
 
 fn normalize_toc_text(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 fn append_field_result_inline(result: &mut String, e: &BytesStart<'_>) {

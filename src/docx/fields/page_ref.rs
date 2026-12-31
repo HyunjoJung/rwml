@@ -332,10 +332,20 @@ pub(crate) fn page_ref_context_with_properties(
     properties: FieldDocumentProperties<'_>,
     legacy_forms: &LegacyFormContext,
 ) -> PageRefContext {
-    let mut r = Reader::from_str(xml);
+    page_ref_context_with_preflight(xml, document_bookmarks, properties, legacy_forms, None)
+}
+
+pub(crate) fn page_ref_context_with_preflight(
+    xml: &str,
+    document_bookmarks: &HashMap<String, String>,
+    properties: FieldDocumentProperties<'_>,
+    legacy_forms: &LegacyFormContext,
+    preflight: Option<&crate::docx::xml_text::WmlPreflight>,
+) -> PageRefContext {
+    let mut r = crate::docx::xml_text::xml_reader(xml, preflight.is_some_and(|pf| pf.well_formed));
     let mut targets = HashMap::new();
     let (initial_page_number_start, initial_page_number_format) =
-        single_section_initial_page_numbering(xml);
+        single_section_initial_page_numbering_with_preflight(xml, preflight);
     let mut pages = PageRefPageState::with_initial_page_numbering(
         initial_page_number_start,
         initial_page_number_format,
@@ -380,7 +390,7 @@ pub(crate) fn page_ref_context_with_properties(
                     skip_subtree(&mut r);
                     continue;
                 }
-                if matches!(name, b"del" | b"moveFrom" | b"pPrChange") {
+                if matches!(name, b"del" | b"moveFrom" | b"pPrChange" | b"rPr") {
                     skip_subtree(&mut r);
                     continue;
                 }
@@ -404,7 +414,7 @@ pub(crate) fn page_ref_context_with_properties(
                             },
                         ),
                         b"instrText" | b"t" => {
-                            let _ = read_text(&mut r);
+                            skip_subtree(&mut r);
                             continue;
                         }
                         _ => {}
@@ -501,12 +511,15 @@ pub(crate) fn page_ref_context_with_properties(
                         },
                     ),
                     b"instrText" => {
-                        let text = read_text(&mut r);
                         consumed_element = true;
                         if let Some(field) = current.as_mut() {
                             if field.phase == FieldPhase::Instruction {
-                                field.instruction.push_str(&text);
+                                read_text_into(&mut r, &mut field.instruction);
+                            } else {
+                                skip_subtree(&mut r);
                             }
+                        } else {
+                            skip_subtree(&mut r);
                         }
                     }
                     b"bookmarkStart" => record_page_ref_bookmark_start(
@@ -527,7 +540,7 @@ pub(crate) fn page_ref_context_with_properties(
                         },
                     ),
                     b"t" => {
-                        let visible_text = !read_text(&mut r).is_empty();
+                        let visible_text = crate::docx::xml_text::read_text_has_content(&mut r);
                         consumed_element = true;
                         saw_visible_content |= visible_text;
                         if visible_text {
@@ -845,13 +858,57 @@ pub(crate) fn page_ref_context_with_properties(
     }
 }
 
+fn single_section_initial_page_numbering_with_preflight(
+    xml: &str,
+    preflight: Option<&crate::docx::xml_text::WmlPreflight>,
+) -> (Option<usize>, Option<PageRefDisplayFormat>) {
+    if let Some(pf) = preflight {
+        if pf.well_formed && pf.sect_pr_collected && !pf.features.has_pg_setup_outside_sect_pr {
+            let mut page_number_start = None;
+            let mut page_number_format = None;
+            for sect in &pf.sect_prs {
+                if sect.in_hf_revision_skip {
+                    continue;
+                }
+                if sect.in_ppr {
+                    return (None, None);
+                }
+                let Some(range) = sect.range.as_ref() else {
+                    continue;
+                };
+                let Some(slice) = xml.get(range.clone()) else {
+                    return single_section_initial_page_numbering(xml);
+                };
+                let mut r = Reader::from_str(slice);
+                loop {
+                    match r.read_event() {
+                        Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                            if local(e.name().as_ref()) == b"pgNumType" =>
+                        {
+                            if page_number_start.is_none() {
+                                page_number_start = page_ref_section_page_number_start(&e);
+                            }
+                            if page_number_format.is_none() {
+                                page_number_format = page_ref_section_page_number_format(&e);
+                            }
+                        }
+                        Ok(Event::Eof) | Err(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+            return (page_number_start, page_number_format);
+        }
+    }
+    single_section_initial_page_numbering(xml)
+}
+
 fn single_section_initial_page_numbering(
     xml: &str,
 ) -> (Option<usize>, Option<PageRefDisplayFormat>) {
     let mut r = Reader::from_str(xml);
     let mut paragraph_properties_depth = 0usize;
     let mut body_section_properties_depth = 0usize;
-    let mut has_paragraph_section_properties = false;
     let mut page_number_start = None;
     let mut page_number_format = None;
     let mut xml_depth = 0usize;
@@ -865,7 +922,7 @@ fn single_section_initial_page_numbering(
                     skip_subtree(&mut r);
                     continue;
                 }
-                if matches!(name, b"del" | b"moveFrom" | b"pPrChange") {
+                if matches!(name, b"del" | b"moveFrom" | b"pPrChange" | b"r") {
                     skip_subtree(&mut r);
                     continue;
                 }
@@ -878,9 +935,7 @@ fn single_section_initial_page_numbering(
                     }
                     b"pPr" => paragraph_properties_depth += 1,
                     b"sectPr" if paragraph_properties_depth > 0 => {
-                        has_paragraph_section_properties = true;
-                        skip_subtree(&mut r);
-                        continue;
+                        return (None, None);
                     }
                     b"sectPr" => body_section_properties_depth += 1,
                     b"pgNumType" if body_section_properties_depth > 0 => {
@@ -903,7 +958,7 @@ fn single_section_initial_page_numbering(
                 }
                 match name {
                     b"sectPr" if paragraph_properties_depth > 0 => {
-                        has_paragraph_section_properties = true;
+                        return (None, None);
                     }
                     b"pgNumType" if body_section_properties_depth > 0 => {
                         if page_number_start.is_none() {
@@ -938,11 +993,7 @@ fn single_section_initial_page_numbering(
             _ => {}
         }
     }
-    if has_paragraph_section_properties {
-        (None, None)
-    } else {
-        (page_number_start, page_number_format)
-    }
+    (page_number_start, page_number_format)
 }
 
 pub(super) fn page_ref_on_off_enabled(e: &BytesStart<'_>) -> bool {

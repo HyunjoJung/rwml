@@ -73,12 +73,22 @@ pub(crate) fn toc_entries_with_properties(
     sources: &TocResolutionSources<'_>,
     properties: FieldDocumentProperties<'_>,
 ) -> Vec<TocEntry> {
+    toc_entries_with_properties_and_well_formed(xml, styles, sources, properties, false)
+}
+
+pub(crate) fn toc_entries_with_properties_and_well_formed(
+    xml: &str,
+    styles: &Styles,
+    sources: &TocResolutionSources<'_>,
+    properties: FieldDocumentProperties<'_>,
+    well_formed: bool,
+) -> Vec<TocEntry> {
     let ref_targets = sources.ref_targets;
     let note_refs = sources.note_refs;
     let sections = sources.sections;
     let legacy_forms = sources.legacy_forms;
     let sequence_headings = sources.sequence_headings;
-    let mut r = Reader::from_str(xml);
+    let mut r = crate::docx::xml_text::xml_reader(xml, well_formed);
     let mut entries = Vec::new();
     let mut active_bookmarks = Vec::new();
     let mut sequence_counters = HashMap::new();
@@ -93,6 +103,7 @@ pub(crate) fn toc_entries_with_properties(
     let mut section_field_index = 0usize;
     let mut xml_depth = 0usize;
     let mut alternate_content_stack = Vec::new();
+    let mut para_text_buf = String::new();
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) => {
@@ -115,10 +126,12 @@ pub(crate) fn toc_entries_with_properties(
                         });
                     }
                     b"p" => {
+                        para_text_buf.clear();
                         read_toc_paragraph(
                             &mut r,
                             styles,
                             &mut active_bookmarks,
+                            &mut para_text_buf,
                             TocParagraphScan {
                                 entries: &mut entries,
                                 sequence_counters: &mut sequence_counters,
@@ -227,6 +240,7 @@ fn read_toc_paragraph(
     r: &mut Xml<'_>,
     styles: &Styles,
     active_bookmarks: &mut Vec<(String, String)>,
+    text: &mut String,
     scan: TocParagraphScan<'_>,
     ctx: &mut TocSourceCtx<'_>,
 ) {
@@ -251,7 +265,6 @@ fn read_toc_paragraph(
     let section_field_index = &mut *ctx.section_field_index;
     let mut style_id: Option<String> = None;
     let mut outline: Option<u8> = None;
-    let mut text = String::new();
     let mut bookmarks = active_bookmark_names(active_bookmarks);
     let mut current = Vec::new();
     let mut result_starts: Vec<Option<usize>> = Vec::new();
@@ -267,7 +280,7 @@ fn read_toc_paragraph(
                     skip_subtree(r);
                     continue;
                 }
-                if matches!(name, b"del" | b"moveFrom") {
+                if matches!(name, b"del" | b"moveFrom" | b"rPr") {
                     skip_subtree(r);
                     continue;
                 }
@@ -296,7 +309,7 @@ fn read_toc_paragraph(
                                     sequence_headings,
                                     sequence_identifiers: &mut sequence_identifiers,
                                 },
-                                &mut text,
+                                text,
                             )
                         {
                             skip_element(r, b"fldSimple");
@@ -339,7 +352,7 @@ fn read_toc_paragraph(
                             &mut current,
                             &mut result_starts,
                             &bookmarks,
-                            &mut text,
+                            text,
                             &mut TocEmit {
                                 entries,
                                 sequence_counters,
@@ -365,20 +378,24 @@ fn read_toc_paragraph(
                         );
                     }
                     b"instrText" => {
-                        let field_text = read_text(r);
                         consumed_element = true;
                         if let Some(field) = current.last_mut() {
                             if field.phase == FieldPhase::Instruction {
-                                field.instruction.push_str(&field_text);
+                                read_text_into(r, &mut field.instruction);
+                            } else {
+                                skip_subtree(r);
                             }
+                        } else {
+                            skip_subtree(r);
                         }
                     }
                     b"t" => {
-                        let run_text = read_text(r);
                         consumed_element = true;
                         let hidden_result = toc_source_hidden_field_result(&current);
                         if !hidden_result {
-                            text.push_str(&run_text);
+                            read_text_into(r, text);
+                        } else {
+                            skip_subtree(r);
                         }
                     }
                     b"sym" if !toc_source_hidden_field_result(&current) => {
@@ -387,7 +404,7 @@ fn read_toc_paragraph(
                         }
                     }
                     b"tab" | b"br" | b"cr" | b"noBreakHyphen" | b"softHyphen" => {
-                        push_toc_source_marker_text(&mut text, name, &current);
+                        push_toc_source_marker_text(text, name, &current);
                     }
                     b"bookmarkStart" => {
                         if let Some(name) = push_active_bookmark(active_bookmarks, &e) {
@@ -421,7 +438,7 @@ fn read_toc_paragraph(
                                     sequence_headings,
                                     sequence_identifiers: &mut sequence_identifiers,
                                 },
-                                &mut text,
+                                text,
                             )
                         {
                             if let Some(computed) = computed_toc_source_field_result(
@@ -452,7 +469,7 @@ fn read_toc_paragraph(
                             &mut current,
                             &mut result_starts,
                             &bookmarks,
-                            &mut text,
+                            text,
                             &mut TocEmit {
                                 entries,
                                 sequence_counters,
@@ -483,7 +500,7 @@ fn read_toc_paragraph(
                         }
                     }
                     b"tab" | b"br" | b"cr" | b"noBreakHyphen" | b"softHyphen" => {
-                        push_toc_source_marker_text(&mut text, name, &current);
+                        push_toc_source_marker_text(text, name, &current);
                     }
                     b"bookmarkStart" => {
                         if let Some(name) = push_active_bookmark(active_bookmarks, &e) {
@@ -507,25 +524,25 @@ fn read_toc_paragraph(
             _ => {}
         }
     }
-    let style_name = style_id
-        .as_deref()
-        .and_then(|style_id| styles.name(style_id))
-        .map(str::to_string);
-    let text = normalize_toc_text(&text);
-    if !text.is_empty() {
-        for identifier in sequence_identifiers {
-            entries.push(TocEntry {
-                level: 1,
-                sequence_caption_text: caption_text_without_label(&text, &identifier),
-                text: text.clone(),
-                source: TocEntrySource::SequenceField,
-                tc_type: None,
-                sequence_identifier: Some(identifier),
-                bookmarks: bookmarks.clone(),
-                style_id: None,
-                style_name: None,
-            });
-        }
+    if sequence_identifiers.is_empty() && style_id.is_none() && outline.is_none() {
+        return;
+    }
+    let text = normalize_toc_text(text);
+    if text.is_empty() {
+        return;
+    }
+    for identifier in sequence_identifiers {
+        entries.push(TocEntry {
+            level: 1,
+            sequence_caption_text: caption_text_without_label(&text, &identifier),
+            text: text.clone(),
+            source: TocEntrySource::SequenceField,
+            tc_type: None,
+            sequence_identifier: Some(identifier),
+            bookmarks: bookmarks.clone(),
+            style_id: None,
+            style_name: None,
+        });
     }
     let (level, source) = match outline {
         Some(o) if o <= 8 => (o + 1, TocEntrySource::OutlineLevel),
@@ -535,25 +552,25 @@ fn read_toc_paragraph(
             .and_then(|style_id| styles.heading_level(style_id))
         {
             Some(level) => (level, TocEntrySource::HeadingStyle),
-            None if style_id.is_some() || style_name.is_some() => {
-                (0, TocEntrySource::StyledParagraph)
-            }
+            None if style_id.is_some() => (0, TocEntrySource::StyledParagraph),
             None => return,
         },
     };
-    if !text.is_empty() {
-        entries.push(TocEntry {
-            level,
-            text,
-            source,
-            tc_type: None,
-            sequence_identifier: None,
-            sequence_caption_text: None,
-            bookmarks,
-            style_id,
-            style_name,
-        });
-    }
+    let style_name = style_id
+        .as_deref()
+        .and_then(|style_id| styles.name(style_id))
+        .map(str::to_string);
+    entries.push(TocEntry {
+        level,
+        text,
+        source,
+        tc_type: None,
+        sequence_identifier: None,
+        sequence_caption_text: None,
+        bookmarks,
+        style_id,
+        style_name,
+    });
 }
 
 fn read_toc_simple_field_result(
