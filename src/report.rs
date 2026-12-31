@@ -90,9 +90,11 @@ pub enum EditReadOnlyReason {
     /// The source was a Rich Text Format (`.rtf`) document; rwml can convert it
     /// to `.docx`, but cannot preserve-edit RTF in place.
     Rtf,
-    /// The OPC ZIP contained one or more unreadable entries, or the document
-    /// was opened with [`crate::DocumentLimits::skip_image_bytes`] enabled, so
-    /// saving the retained package would silently drop parts.
+    /// The OPC ZIP contained one or more unreadable entries (including deferred
+    /// entries whose CRC or decompression fails when verified), or the document
+    /// was opened with [`crate::DocumentLimits::skip_image_bytes`] enabled and
+    /// one or more image parts were actually omitted on open, so saving the
+    /// retained package would silently drop parts.
     IncompletePackage,
     /// `[Content_Types].xml`, a `.rels` part, or case-colliding package metadata
     /// parsed lossily; edits that regenerate OPC metadata are therefore refused.
@@ -2021,7 +2023,7 @@ fn report_metafile_format(kind: crate::metafile::MetafileKind) -> MetafileFormat
 #[cfg(feature = "docx")]
 pub(crate) fn docx_edit_capability(docx: &crate::docx::DocxState) -> EditCapability {
     let mut reasons = Vec::new();
-    if !docx.package.is_complete() {
+    if !docx.package.verify_deferred_parts_complete() {
         reasons.push(EditReadOnlyReason::IncompletePackage);
     }
     if docx.package.is_meta_lossy() {

@@ -116,10 +116,21 @@ fn wasm_edit_docx_preserves_untouched_parts_and_reports_edited_parts() {
         inspected.contains(r#""package_preserving":true"#),
         "{inspected}"
     );
-    assert!(inspected.contains("COMMENTED"), "{inspected}");
+    // Paragraph 1 carries `<w:commentRangeStart>/<w:commentRangeEnd>` and is excluded
+    // from plain-text paragraph editing so comment anchors cannot be silently collapsed.
+    assert!(!inspected.contains("COMMENTED"), "{inspected}");
+    assert!(inspected.contains("Footnoted"), "{inspected}");
+    assert!(
+        rwml::wasm::edit_docx(
+            source,
+            r#"[{"op":"set_paragraph_text","index":1,"text":"MUST FAIL"}]"#
+        )
+        .is_err(),
+        "set_paragraph_text must reject paragraphs carrying comment anchors"
+    );
 
     let ops = r#"[
-        {"op":"set_paragraph_text","index":1,"text":"COMMENTED EDITED"},
+        {"op":"set_paragraph_text","index":2,"text":"Footnoted EDITED"},
         {"op":"replace_body_substring","old":"PLAIN OLD","new":"PLAIN UPDATED"},
         {"op":"set_core_property","property":"title","value":"WASM Edited Kitchen Sink"},
         {"op":"set_core_property","property":"creator","value":"WASM Tester"}
@@ -153,7 +164,8 @@ fn wasm_edit_docx_preserves_untouched_parts_and_reports_edited_parts() {
     }
 
     let reopened = Document::open(&edited.bytes).expect("reopen edited docx");
-    assert!(reopened.main_text().contains("COMMENTED EDITED"));
+    assert!(reopened.main_text().contains("Footnoted EDITED"));
+    assert!(reopened.main_text().contains("COMMENTED"));
     assert!(reopened.main_text().contains("PLAIN UPDATED"));
     assert!(!reopened.main_text().contains("PLAIN OLD"));
     assert_eq!(
@@ -305,4 +317,77 @@ fn wasm_edit_docx_preflights_part_size_before_amplifying_replacements() {
         "{exact_err}"
     );
     assert!(exact_err.is_limit_exceeded(), "{exact_err}");
+}
+
+#[test]
+fn wasm_set_paragraph_text_rejects_hyperlinks_comment_anchors_and_ruby() {
+    use std::io::Write;
+    let mut raw = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut raw));
+        let opt = zip::write::SimpleFileOptions::default();
+        for (name, body) in [
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+            ),
+            (
+                "word/document.xml",
+                concat!(
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+                    r#"<w:p><w:r><w:t>Plain</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>Visit </w:t></w:r><w:hyperlink w:anchor="sec1"><w:r><w:t>Link</w:t></w:r></w:hyperlink></w:p>"#,
+                    r#"<w:p><w:r><w:t>Before </w:t></w:r><w:commentRangeStart w:id="0"/><w:r><w:t>Note</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:ruby><w:rt><w:r><w:t>とうきょう</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>東京</w:t></w:r></w:rubyBase></w:ruby></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>Point</w:t></w:r><w:r><w:commentReference w:id="1"/></w:r></w:p>"#,
+                    r#"</w:body></w:document>"#
+                ),
+            ),
+        ] {
+            zw.start_file(name, opt).unwrap();
+            zw.write_all(body.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    let inspected = rwml::wasm::inspect_editable_paragraphs(&raw).unwrap();
+    assert!(
+        inspected.contains(r#""index":0,"text":"Plain""#),
+        "{inspected}"
+    );
+    for excluded in ["Visit", "Link", "Note", "とうきょう", "東京", "Point"] {
+        assert!(
+            !inspected.contains(excluded),
+            "unsafe paragraph containing {excluded:?} must be excluded: {inspected}"
+        );
+    }
+
+    for unsafe_index in 1..=4 {
+        let ops = format!(r#"[{{"op":"set_paragraph_text","index":{unsafe_index},"text":"X"}}]"#);
+        let err = rwml::wasm::edit_docx(&raw, &ops).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be edited as plain text"),
+            "index={unsafe_index}: {err}"
+        );
+    }
+
+    // Editing the safe paragraph still succeeds and preserves the unsafe constructs intact.
+    let edited = rwml::wasm::edit_docx(
+        &raw,
+        r#"[{"op":"set_paragraph_text","index":0,"text":"PlainUpdated"}]"#,
+    )
+    .unwrap();
+    let doc_xml =
+        String::from_utf8(package_parts(&edited.bytes)["word/document.xml"].clone()).unwrap();
+    assert!(doc_xml.contains("<w:t>PlainUpdated</w:t>"), "{doc_xml}");
+    assert!(doc_xml
+        .contains(r#"<w:hyperlink w:anchor="sec1"><w:r><w:t>Link</w:t></w:r></w:hyperlink>"#));
+    assert!(doc_xml.contains(
+        r#"<w:commentRangeStart w:id="0"/><w:r><w:t>Note</w:t></w:r><w:commentRangeEnd w:id="0"/>"#
+    ));
+    assert!(doc_xml.contains("<w:rt><w:r><w:t>とうきょう</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>東京</w:t></w:r></w:rubyBase>"));
 }

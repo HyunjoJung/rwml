@@ -800,10 +800,11 @@ impl Document {
     /// document, with typed read-only reasons when they are not.
     ///
     /// This is the non-mutating counterpart to the edit APIs' own preflight
-    /// checks: `.doc` sources, incomplete retained packages, and lossy OPC
-    /// metadata are reported here before a caller attempts
-    /// [`Document::replace_body_text`], [`Document::add_image_png`], or related
-    /// preservation edits.
+    /// checks: `.doc` sources, incomplete retained packages (verifying any
+    /// lazily retained deferred OPC entries on demand without penalizing
+    /// [`Document::open`]), and lossy OPC metadata are reported here before a
+    /// caller attempts [`Document::replace_body_text`], [`Document::add_image_png`],
+    /// or related preservation edits.
     pub fn edit_capability(&self) -> EditCapability {
         match &self.backend {
             Backend::Doc(_) | Backend::Word6(_) => report::doc_edit_capability(),
@@ -2759,11 +2760,14 @@ impl Document {
     /// zero-based logical column that accounts for horizontal `w:gridSpan`. A
     /// `row_index` inside a vertical `w:vMerge` continuation resolves to the
     /// restart/origin cell. The target cell's visible `w:t` content is replaced by
-    /// `text`; surrounding table structure and other cells are preserved.
+    /// `text` (or, for an empty cell with a `<w:p>` and no visible runs, a new
+    /// `<w:r>` is appended to the first paragraph while preserving `<w:pPr>`);
+    /// surrounding table structure and other cells are preserved.
     ///
-    /// This is intentionally a focused body-table edit surface. When a parent cell
-    /// contains a nested table, only the parent's direct text is replaced; nested
-    /// table content and structure remain untouched. Read views remain stale until
+    /// Cells containing fields, hyperlinks, comment anchors, or ruby annotations
+    /// are rejected rather than silently overwritten. When a parent cell contains a
+    /// nested table, only the parent's direct text is replaced; nested table
+    /// content and structure remain untouched. Read views remain stale until
     /// explicitly refreshed or reopened.
     /// Available with the default `docx` feature.
     #[cfg(feature = "docx")]
@@ -2777,42 +2781,50 @@ impl Document {
         let d = self.docx_tree_editable()?;
         let main_part = d.package.main_document_path();
         let mut pkg = d.package.clone();
+        let mut mutated = false;
         {
             let tree = pkg.part_tree_mut(&main_part)?;
             let body = tree.wml_body_strict()?;
-            let index_error = || {
-                Error::Docx(format!(
-                    "table cell index out of range: table={table_index} row={row_index} cell={cell_index}"
-                ))
-            };
-            let runs = tree
-                .wml_table_cell_text_runs_under(body, table_index, row_index, cell_index)
-                .ok_or_else(index_error)?;
-            if runs.is_empty() {
-                return Err(Error::Docx(format!(
-                    "table={table_index} row={row_index} cell={cell_index} has no visible text"
-                )));
-            }
+            match tree.wml_table_cell_edit_target_under(body, table_index, row_index, cell_index)? {
+                xmltree::WmlTableCellEditTarget::Runs(runs) => {
+                    let new_nodes = wml_grouped_text_run_replacement_new_nodes(tree, &runs, text)?;
+                    if tree.node_count().saturating_add(new_nodes) > xmltree::node_budget() {
+                        return Err(Error::Docx(
+                            "set_table_cell_text: edit would exceed the node budget".into(),
+                        ));
+                    }
 
-            let new_nodes = wml_grouped_text_run_replacement_new_nodes(tree, &runs, text)?;
-            if tree.node_count().saturating_add(new_nodes) > xmltree::node_budget() {
-                return Err(Error::Docx(
-                    "set_table_cell_text: edit would exceed the node budget".into(),
-                ));
-            }
+                    if wml_replacement_needs_space_attr_preflight(text)
+                        && !tree.can_set_attr(runs[0], b"xml:space")
+                    {
+                        return Err(Error::Docx(
+                            "set_table_cell_text: edit would exceed an element's attribute budget"
+                                .into(),
+                        ));
+                    }
 
-            if wml_replacement_needs_space_attr_preflight(text)
-                && !tree.can_set_attr(runs[0], b"xml:space")
-            {
-                return Err(Error::Docx(
-                    "set_table_cell_text: edit would exceed an element's attribute budget".into(),
-                ));
+                    set_wml_text_runs(tree, runs, text)?;
+                    mutated = true;
+                }
+                xmltree::WmlTableCellEditTarget::EmptyParagraph(paragraph) => {
+                    let content_nodes = xmltree::wml_text_run_content_node_count(text)?;
+                    if content_nodes > 0 {
+                        let new_nodes = 1usize.saturating_add(content_nodes);
+                        if tree.node_count().saturating_add(new_nodes) > xmltree::node_budget() {
+                            return Err(Error::Docx(
+                                "set_table_cell_text: edit would exceed the node budget".into(),
+                            ));
+                        }
+                        tree.insert_wml_run_into_paragraph(paragraph, text)?;
+                        mutated = true;
+                    }
+                }
             }
-
-            set_wml_text_runs(tree, runs, text)?;
         }
-        pkg.ensure_content_type(&main_part, CT_DOCUMENT_MAIN);
-        commit_docx_package(d, pkg)?;
+        if mutated {
+            pkg.ensure_content_type(&main_part, CT_DOCUMENT_MAIN);
+            commit_docx_package(d, pkg)?;
+        }
         Ok(())
     }
 
@@ -4026,9 +4038,10 @@ enum AtomicBodyBlockEdit<'a> {
 
 #[cfg(feature = "docx")]
 fn ensure_docx_tree_editable(d: &docx::DocxState) -> Result<()> {
-    // An incomplete package (an unreadable entry was dropped on open) cannot be
+    // An incomplete package (an unreadable entry was dropped on open, or a
+    // deferred entry fails CRC/decompression/budget verification) cannot be
     // package-preserving-saved, so editable must remain equivalent to saveable.
-    if !d.package.is_complete() {
+    if !d.package.verify_deferred_parts_complete() {
         if d.package.skipped_image_bytes() {
             return Err(Error::Docx(
                 "cannot edit: this document was opened with DocumentLimits::skip_image_bytes = \

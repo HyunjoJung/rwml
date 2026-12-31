@@ -868,6 +868,12 @@ pub(crate) enum WmlAtomicBodyBlockKind {
     ContentControl,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WmlTableCellEditTarget {
+    Runs(Vec<NodeId>),
+    EmptyParagraph(NodeId),
+}
+
 #[derive(Default)]
 struct WmlBodyRangeScan {
     paired: HashMap<Vec<u8>, usize>,
@@ -1420,6 +1426,7 @@ impl XmlTree {
             .try_reserve(children.len())
             .map_err(|_| Error::Docx("body block inventory: out of memory".into()))?;
         let mut scan = WmlBodyRangeScan::default();
+        let mut direct_open_bookmarks: HashSet<Vec<u8>> = HashSet::new();
         let mut scope = self.ns_scope_at(body);
         let mut seen_direct_sect_pr = false;
 
@@ -1448,6 +1455,61 @@ impl XmlTree {
 
             let base = scope.len();
             self.push_xmlns(child, &mut scope);
+            if self.resolves_to(child, WML_NS, b"bookmarkStart", &scope)
+                && self.nodes[child.0 as usize].children.is_empty()
+                && !seen_direct_sect_pr
+            {
+                let attrs = match &self.nodes[child.0 as usize].node {
+                    Node::Element { attrs, .. } => attrs.as_slice(),
+                    _ => &[],
+                };
+                let range_id =
+                    attr_value_ns_local(attrs, &scope, WML_NS, b"id").ok_or_else(|| {
+                        Error::Docx("body range marker bookmarkStart is missing its id".into())
+                    })?;
+                let key = body_marker_key(b"bookmark", range_id)?;
+                if scan.paired.contains_key(key.as_slice())
+                    || direct_open_bookmarks.contains(key.as_slice())
+                {
+                    return Err(Error::Docx(
+                        "document body has a duplicate open range".into(),
+                    ));
+                }
+                direct_open_bookmarks
+                    .try_reserve(1)
+                    .map_err(|_| Error::Docx("body range inventory: out of memory".into()))?;
+                direct_open_bookmarks.insert(key);
+                scope.truncate(base);
+                continue;
+            }
+            if self.resolves_to(child, WML_NS, b"bookmarkEnd", &scope)
+                && self.nodes[child.0 as usize].children.is_empty()
+                && !seen_direct_sect_pr
+            {
+                let attrs = match &self.nodes[child.0 as usize].node {
+                    Node::Element { attrs, .. } => attrs.as_slice(),
+                    _ => &[],
+                };
+                let range_id =
+                    attr_value_ns_local(attrs, &scope, WML_NS, b"id").ok_or_else(|| {
+                        Error::Docx("body range marker bookmarkEnd is missing its id".into())
+                    })?;
+                let key = body_marker_key(b"bookmark", range_id)?;
+                if direct_open_bookmarks.remove(key.as_slice()) {
+                    scope.truncate(base);
+                    continue;
+                }
+                return Err(Error::Docx(
+                    "document body range crosses atomic body blocks".into(),
+                ));
+            }
+
+            if !direct_open_bookmarks.is_empty() {
+                return Err(Error::Docx(
+                    "document body range crosses atomic body blocks".into(),
+                ));
+            }
+
             if self.resolves_to(child, WML_NS, b"sectPr", &scope) {
                 if seen_direct_sect_pr {
                     return Err(Error::Docx(
@@ -1495,7 +1557,11 @@ impl XmlTree {
             scope.truncate(base);
         }
 
-        if !scan.paired.is_empty() || !scan.complex_fields.is_empty() || !scan.proofing.is_empty() {
+        if !direct_open_bookmarks.is_empty()
+            || !scan.paired.is_empty()
+            || !scan.complex_fields.is_empty()
+            || !scan.proofing.is_empty()
+        {
             return Err(Error::Docx(
                 "document body has an unclosed range or complex field across body blocks".into(),
             ));
@@ -2196,19 +2262,105 @@ impl XmlTree {
         Ok(())
     }
 
-    /// Cached visible direct-content `w:t` nodes for a physical cell in a top-level
-    /// body table. Descendant nested tables are excluded so a parent-cell edit
-    /// cannot rewrite a nested table's text.
-    pub(crate) fn wml_table_cell_text_runs_under(
+    /// Target for a body table cell plain-text edit: either existing visible
+    /// direct-content `w:t` runs or the first accepted `<w:p>` inside an empty
+    /// cell. Descendant nested tables are excluded so a parent-cell edit cannot
+    /// rewrite a nested table's text, and cells carrying fields, hyperlinks,
+    /// comment anchors, or ruby annotations fail closed.
+    pub(crate) fn wml_table_cell_edit_target_under(
         &self,
         body: NodeId,
         table_index: usize,
         row_index: usize,
         cell_index: usize,
-    ) -> Option<Vec<NodeId>> {
-        let table = self.wml_body_table_at(body, table_index)?;
+    ) -> Result<WmlTableCellEditTarget> {
+        let index_error = || {
+            Error::Docx(format!(
+                "table cell index out of range: table={table_index} row={row_index} cell={cell_index}"
+            ))
+        };
+        let table = self
+            .wml_body_table_at(body, table_index)
+            .ok_or_else(index_error)?;
         let mut scope = self.ns_scope_at(table);
-        self.wml_table_cell_text_runs(table, &mut scope, row_index, cell_index)
+        let cell = self
+            .wml_table_cell_at(table, &mut scope, row_index, cell_index)
+            .ok_or_else(index_error)?;
+        let mut runs = Vec::new();
+        let mut first_paragraph = None;
+        let mut unsafe_construct = false;
+        let mut cell_scope = self.ns_scope_at(cell);
+        for i in 0..self.nodes[cell.0 as usize].children.len() {
+            let c = self.nodes[cell.0 as usize].children[i];
+            self.collect_wml_table_cell_content(
+                c,
+                &mut cell_scope,
+                &mut runs,
+                &mut first_paragraph,
+                &mut unsafe_construct,
+            );
+            if unsafe_construct {
+                return Err(Error::Docx(format!(
+                    "table={table_index} row={row_index} cell={cell_index} contains fields, hyperlinks, comment anchors, or ruby annotations and cannot be edited as plain text"
+                )));
+            }
+        }
+        if !runs.is_empty() {
+            Ok(WmlTableCellEditTarget::Runs(runs))
+        } else if let Some(paragraph) = first_paragraph {
+            Ok(WmlTableCellEditTarget::EmptyParagraph(paragraph))
+        } else {
+            Err(Error::Docx(format!(
+                "table={table_index} row={row_index} cell={cell_index} has no visible text"
+            )))
+        }
+    }
+
+    /// Append a new `<w:r>` containing WML run content (`w:t`, `w:tab`, `w:br`)
+    /// to an empty paragraph while preserving any `<w:pPr>` and existing prefix
+    /// bindings on the paragraph.
+    pub(crate) fn insert_wml_run_into_paragraph(
+        &mut self,
+        paragraph: NodeId,
+        text: &str,
+    ) -> Result<()> {
+        let raw_prefix = match &self.nodes[paragraph.0 as usize].node {
+            Node::Element { name, .. } => name
+                .iter()
+                .position(|&byte| byte == b':')
+                .map_or(&b""[..], |colon| &name[..colon]),
+            _ => {
+                return Err(Error::Docx("table cell paragraph is not an element".into()));
+            }
+        };
+        let parsed_prefix = std::str::from_utf8(raw_prefix).ok();
+        let prefix = parsed_prefix.unwrap_or("w");
+        let para_scope = self.ns_scope_at(paragraph);
+        let para_binds_prefix = parsed_prefix.is_some()
+            && para_scope
+                .iter()
+                .rev()
+                .find(|(candidate, _)| candidate.as_slice() == raw_prefix)
+                .is_some_and(|(_, uri)| uri.as_slice() == WML_NS);
+        let content = wml_text_run_content_xml_with_prefix(text, prefix, false, false);
+        if content.is_empty() {
+            return Ok(());
+        }
+        let run_name = if prefix.is_empty() {
+            "r".to_string()
+        } else {
+            format!("{prefix}:r")
+        };
+        let run_ns = if para_binds_prefix {
+            String::new()
+        } else if prefix.is_empty() {
+            format!(r#" xmlns="{}""#, wml_ns_str())
+        } else {
+            format!(r#" xmlns:{prefix}="{}""#, wml_ns_str())
+        };
+        let run_xml = format!("<{run_name}{run_ns}>{content}</{run_name}>");
+        let end_index = self.nodes[paragraph.0 as usize].children.len();
+        self.insert_fragment_at(paragraph, end_index, run_xml.as_bytes())
     }
 
     /// Enumerate direct `<w:p>` children of `body` that can be safely edited as
@@ -2285,7 +2437,7 @@ impl XmlTree {
                         if unsafe_construct {
                             scope.truncate(base);
                             return Err(Error::Docx(format!(
-                                "paragraph {paragraph_index} contains fields or content controls and cannot be edited as plain text"
+                                "paragraph {paragraph_index} contains fields, content controls, hyperlinks, comment anchors, or ruby annotations and cannot be edited as plain text"
                             )));
                         }
                     }
@@ -2342,12 +2494,18 @@ impl XmlTree {
             scope.truncate(base);
             return;
         }
-        // Fail closed when a paragraph carries fields or inline content controls.
+        // Fail closed when a paragraph carries fields, inline content controls,
+        // hyperlinks, comment anchors, or CJK ruby annotations.
         if [
             b"fldChar".as_slice(),
             b"instrText".as_slice(),
             b"fldSimple".as_slice(),
             b"sdt".as_slice(),
+            b"hyperlink".as_slice(),
+            b"commentRangeStart".as_slice(),
+            b"commentRangeEnd".as_slice(),
+            b"commentReference".as_slice(),
+            b"ruby".as_slice(),
         ]
         .into_iter()
         .any(|local| self.resolves_to(id, WML_NS, local, scope))
@@ -2708,23 +2866,6 @@ impl XmlTree {
         out
     }
 
-    fn wml_table_cell_text_runs(
-        &self,
-        table: NodeId,
-        scope: &mut Vec<(Vec<u8>, Vec<u8>)>,
-        row_index: usize,
-        cell_index: usize,
-    ) -> Option<Vec<NodeId>> {
-        let cell = self.wml_table_cell_at(table, scope, row_index, cell_index)?;
-        let mut runs = Vec::new();
-        let mut cell_scope = self.ns_scope_at(cell);
-        for i in 0..self.nodes[cell.0 as usize].children.len() {
-            let c = self.nodes[cell.0 as usize].children[i];
-            self.collect_wml_t_excluding_tables(c, &mut cell_scope, &mut runs);
-        }
-        Some(runs)
-    }
-
     fn wml_table_cell_at(
         &self,
         table: NodeId,
@@ -2732,23 +2873,76 @@ impl XmlTree {
         row_index: usize,
         cell_index: usize,
     ) -> Option<NodeId> {
-        let mut seen = 0usize;
-        let mut active_vmerges = Vec::new();
+        let mut rows = Vec::new();
         for i in 0..self.nodes[table.0 as usize].children.len() {
             let c = self.nodes[table.0 as usize].children[i];
-            let base = scope.len();
-            self.push_xmlns(c, scope);
-            if self.resolves_to(c, WML_NS, b"tr", scope) {
-                let result = self.wml_row_cell_at(c, scope, cell_index, &mut active_vmerges);
-                if seen == row_index {
-                    scope.truncate(base);
-                    return result;
-                }
-                seen += 1;
+            self.collect_wml_table_rows(c, scope, &mut rows);
+        }
+        let mut active_vmerges = Vec::new();
+        for (seen, row) in rows.into_iter().enumerate() {
+            let mut row_scope = self.ns_scope_at(row);
+            let result = self.wml_row_cell_at(row, &mut row_scope, cell_index, &mut active_vmerges);
+            if seen == row_index {
+                return result;
             }
-            scope.truncate(base);
         }
         None
+    }
+
+    fn collect_wml_table_rows(
+        &self,
+        id: NodeId,
+        scope: &mut Vec<(Vec<u8>, Vec<u8>)>,
+        out: &mut Vec<NodeId>,
+    ) {
+        let base = scope.len();
+        self.push_xmlns(id, scope);
+        if self.wml_revision_edit_action(id, scope, WmlRevisionEditPolicy::Accept)
+            == WmlRevisionEditAction::Remove
+        {
+            scope.truncate(base);
+            return;
+        }
+        if self.resolves_to(id, WML_NS, b"tr", scope) {
+            out.push(id);
+            scope.truncate(base);
+            return;
+        }
+        if self.is_wml_body_table_wrapper(id, scope) {
+            for i in 0..self.nodes[id.0 as usize].children.len() {
+                let c = self.nodes[id.0 as usize].children[i];
+                self.collect_wml_table_rows(c, scope, out);
+            }
+        }
+        scope.truncate(base);
+    }
+
+    fn collect_wml_row_cells(
+        &self,
+        id: NodeId,
+        scope: &mut Vec<(Vec<u8>, Vec<u8>)>,
+        out: &mut Vec<NodeId>,
+    ) {
+        let base = scope.len();
+        self.push_xmlns(id, scope);
+        if self.wml_revision_edit_action(id, scope, WmlRevisionEditPolicy::Accept)
+            == WmlRevisionEditAction::Remove
+        {
+            scope.truncate(base);
+            return;
+        }
+        if self.resolves_to(id, WML_NS, b"tc", scope) {
+            out.push(id);
+            scope.truncate(base);
+            return;
+        }
+        if self.is_wml_body_table_wrapper(id, scope) {
+            for i in 0..self.nodes[id.0 as usize].children.len() {
+                let c = self.nodes[id.0 as usize].children[i];
+                self.collect_wml_row_cells(c, scope, out);
+            }
+        }
+        scope.truncate(base);
     }
 
     fn wml_row_cell_at(
@@ -2758,55 +2952,140 @@ impl XmlTree {
         cell_index: usize,
         active_vmerges: &mut Vec<WmlActiveVMerge>,
     ) -> Option<NodeId> {
+        let mut cells = Vec::new();
+        for i in 0..self.nodes[row.0 as usize].children.len() {
+            let c = self.nodes[row.0 as usize].children[i];
+            self.collect_wml_row_cells(c, scope, &mut cells);
+        }
         let previous_vmerges = active_vmerges.clone();
         let mut next_vmerges = Vec::new();
         let mut found = None;
         let mut logical_col = 0usize;
-        for i in 0..self.nodes[row.0 as usize].children.len() {
-            let c = self.nodes[row.0 as usize].children[i];
-            let base = scope.len();
-            self.push_xmlns(c, scope);
-            if self.resolves_to(c, WML_NS, b"tc", scope) {
-                let vmerge = self.wml_table_cell_vmerge(c, scope);
-                let active = previous_vmerges.iter().find(|m| m.col == logical_col);
-                let span = if vmerge == WmlVMerge::Continue {
-                    active.map_or_else(
-                        || self.wml_table_cell_grid_span(c, scope),
-                        |m| m.span.max(1),
-                    )
-                } else {
-                    self.wml_table_cell_grid_span(c, scope)
-                };
-                let next_col = logical_col.saturating_add(span);
-                if (logical_col..next_col).contains(&cell_index) {
-                    found = Some(match vmerge {
-                        WmlVMerge::Continue => active.map_or(c, |m| m.cell),
-                        WmlVMerge::None | WmlVMerge::Restart => c,
-                    });
-                }
-                match vmerge {
-                    WmlVMerge::Restart => next_vmerges.push(WmlActiveVMerge {
-                        col: logical_col,
-                        span,
-                        cell: c,
-                    }),
-                    WmlVMerge::Continue => {
-                        if let Some(active) = active {
-                            next_vmerges.push(WmlActiveVMerge {
-                                col: logical_col,
-                                span,
-                                cell: active.cell,
-                            });
-                        }
-                    }
-                    WmlVMerge::None => {}
-                }
-                logical_col = next_col;
+        for cell in cells {
+            let mut cell_scope = self.ns_scope_at(cell);
+            let vmerge = self.wml_table_cell_vmerge(cell, &mut cell_scope);
+            let active = previous_vmerges.iter().find(|m| m.col == logical_col);
+            let span = if vmerge == WmlVMerge::Continue {
+                active.map_or_else(
+                    || self.wml_table_cell_grid_span(cell, &mut cell_scope),
+                    |m| m.span.max(1),
+                )
+            } else {
+                self.wml_table_cell_grid_span(cell, &mut cell_scope)
+            };
+            let next_col = logical_col.saturating_add(span);
+            if (logical_col..next_col).contains(&cell_index) {
+                found = Some(match vmerge {
+                    WmlVMerge::Continue => active.map_or(cell, |m| m.cell),
+                    WmlVMerge::None | WmlVMerge::Restart => cell,
+                });
             }
-            scope.truncate(base);
+            match vmerge {
+                WmlVMerge::Restart => next_vmerges.push(WmlActiveVMerge {
+                    col: logical_col,
+                    span,
+                    cell,
+                }),
+                WmlVMerge::Continue => {
+                    if let Some(active) = active {
+                        next_vmerges.push(WmlActiveVMerge {
+                            col: logical_col,
+                            span,
+                            cell: active.cell,
+                        });
+                    }
+                }
+                WmlVMerge::None => {}
+            }
+            logical_col = next_col;
         }
         *active_vmerges = next_vmerges;
         found
+    }
+
+    fn collect_wml_table_cell_content(
+        &self,
+        id: NodeId,
+        scope: &mut Vec<(Vec<u8>, Vec<u8>)>,
+        runs: &mut Vec<NodeId>,
+        first_paragraph: &mut Option<NodeId>,
+        unsafe_construct: &mut bool,
+    ) {
+        if *unsafe_construct {
+            return;
+        }
+        let base = scope.len();
+        self.push_xmlns(id, scope);
+        if self.wml_revision_edit_action(id, scope, WmlRevisionEditPolicy::Accept)
+            == WmlRevisionEditAction::Remove
+        {
+            scope.truncate(base);
+            return;
+        }
+        if [
+            b"tbl".as_slice(),
+            b"drawing".as_slice(),
+            b"pict".as_slice(),
+            b"object".as_slice(),
+            b"txbxContent".as_slice(),
+        ]
+        .into_iter()
+        .any(|local| self.resolves_to(id, WML_NS, local, scope))
+        {
+            scope.truncate(base);
+            return;
+        }
+        match self.selected_alternate_content_branch(id, scope) {
+            AlternateContentBranch::Selected(branch) => {
+                self.collect_wml_table_cell_content(
+                    branch,
+                    scope,
+                    runs,
+                    first_paragraph,
+                    unsafe_construct,
+                );
+                scope.truncate(base);
+                return;
+            }
+            AlternateContentBranch::Missing => {
+                scope.truncate(base);
+                return;
+            }
+            AlternateContentBranch::NotAlternateContent => {}
+        }
+        if [
+            b"fldChar".as_slice(),
+            b"instrText".as_slice(),
+            b"fldSimple".as_slice(),
+            b"hyperlink".as_slice(),
+            b"commentRangeStart".as_slice(),
+            b"commentRangeEnd".as_slice(),
+            b"commentReference".as_slice(),
+            b"ruby".as_slice(),
+        ]
+        .into_iter()
+        .any(|local| self.resolves_to(id, WML_NS, local, scope))
+        {
+            *unsafe_construct = true;
+            scope.truncate(base);
+            return;
+        }
+        if first_paragraph.is_none() && self.resolves_to(id, WML_NS, b"p", scope) {
+            *first_paragraph = Some(id);
+        }
+        if self.resolves_to(id, WML_NS, b"t", scope) {
+            runs.push(id);
+            scope.truncate(base);
+            return;
+        }
+        for i in 0..self.nodes[id.0 as usize].children.len() {
+            let c = self.nodes[id.0 as usize].children[i];
+            self.collect_wml_table_cell_content(c, scope, runs, first_paragraph, unsafe_construct);
+            if *unsafe_construct {
+                break;
+            }
+        }
+        scope.truncate(base);
     }
 
     fn wml_table_cell_grid_span(&self, cell: NodeId, scope: &mut Vec<(Vec<u8>, Vec<u8>)>) -> usize {
@@ -2991,27 +3270,11 @@ impl XmlTree {
         scope: &mut Vec<(Vec<u8>, Vec<u8>)>,
         out: &mut Vec<NodeId>,
     ) {
-        self.collect_wml_t_with_alternate_content_policy(
+        self.collect_wml_t_with_alternate_content(
             id,
             scope,
             out,
             AlternateContentTraversal::Selected,
-            false,
-        );
-    }
-
-    fn collect_wml_t_excluding_tables(
-        &self,
-        id: NodeId,
-        scope: &mut Vec<(Vec<u8>, Vec<u8>)>,
-        out: &mut Vec<NodeId>,
-    ) {
-        self.collect_wml_t_with_alternate_content_policy(
-            id,
-            scope,
-            out,
-            AlternateContentTraversal::Selected,
-            true,
         );
     }
 
@@ -3022,17 +3285,6 @@ impl XmlTree {
         out: &mut Vec<NodeId>,
         alternate_content: AlternateContentTraversal,
     ) {
-        self.collect_wml_t_with_alternate_content_policy(id, scope, out, alternate_content, false);
-    }
-
-    fn collect_wml_t_with_alternate_content_policy(
-        &self,
-        id: NodeId,
-        scope: &mut Vec<(Vec<u8>, Vec<u8>)>,
-        out: &mut Vec<NodeId>,
-        alternate_content: AlternateContentTraversal,
-        exclude_tables: bool,
-    ) {
         let base = scope.len();
         self.push_xmlns(id, scope);
         if self.wml_revision_edit_action(id, scope, WmlRevisionEditPolicy::Accept)
@@ -3041,19 +3293,18 @@ impl XmlTree {
             scope.truncate(base);
             return;
         }
-        if exclude_tables && self.resolves_to(id, WML_NS, b"tbl", scope) {
-            scope.truncate(base);
-            return;
-        }
         if matches!(alternate_content, AlternateContentTraversal::Selected) {
+            if self.resolves_to(id, WML_NS, b"rt", scope) {
+                scope.truncate(base);
+                return;
+            }
             match self.selected_alternate_content_branch(id, scope) {
                 AlternateContentBranch::Selected(branch) => {
-                    self.collect_wml_t_with_alternate_content_policy(
+                    self.collect_wml_t_with_alternate_content(
                         branch,
                         scope,
                         out,
                         alternate_content,
-                        exclude_tables,
                     );
                     scope.truncate(base);
                     return;
@@ -3079,13 +3330,7 @@ impl XmlTree {
         }
         for i in 0..self.nodes[id.0 as usize].children.len() {
             let c = self.nodes[id.0 as usize].children[i];
-            self.collect_wml_t_with_alternate_content_policy(
-                c,
-                scope,
-                out,
-                alternate_content,
-                exclude_tables,
-            );
+            self.collect_wml_t_with_alternate_content(c, scope, out, alternate_content);
         }
         scope.truncate(base);
     }

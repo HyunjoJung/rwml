@@ -149,6 +149,34 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Restricted `.docx` comment symbol extraction (`comment_symbol_char`) to `<w:sym>`
   elements so unrelated elements carrying a hexadecimal `char` attribute are not
   misinterpreted as symbol characters.
+- Preserved existing valid WordprocessingML main-document content types (`.docm`
+  `macroEnabled.main+xml`, `.dotx` `template.main+xml`, `.dotm`
+  `template.macroEnabledTemplate.main+xml` / `template.macroEnabled.main+xml`,
+  and `<Default Extension="xml">` main-document declarations) byte-for-byte
+  during body edits instead of overwriting `[Content_Types].xml` with
+  `document.main+xml`, while still repairing mistyped generic `application/xml`
+  parts.
+- Hardened plain-text paragraph and table-cell editing (`set_body_paragraph_text`,
+  `wasm::inspect_editable_paragraphs`, `set_table_cell_text`) to fail closed on
+  `<w:hyperlink>`, `<w:commentRangeStart>`/`<w:commentRangeEnd>`/`<w:commentReference>`,
+  `<w:ruby>` CJK furigana annotations, and table-cell fields (`<w:fldChar>`/
+  `<w:fldSimple>`/`<w:instrText>`), preventing silent ghost links, collapsed
+  comment ranges, and ruby base-text erasure; excluded `<w:rt>` furigana runs
+  from `replace_body_text` / `replace_body_substring` so replacements target
+  `<w:rubyBase>` base text.
+- Extended `Document::set_table_cell_text` to traverse `<w:sdt>`/`<w:sdtContent>`
+  (and accepted structural wrapper) rows and cells in parity with `DocModel` and
+  to insert a new `<w:r>` into empty cells carrying a `<w:p>` (preserving
+  `<w:pPr>`, edge whitespace, tabs, and line breaks).
+- Made `Document::edit_capability` and edit-session preflights verify lazily
+  retained deferred OPC entries on demand (with zero impact on `Document::open`)
+  so CRC-corrupt deferred parts report `EditReadOnlyReason::IncompletePackage`
+  upfront rather than failing only at `save()`/`commit()`, and clarified
+  `EditReadOnlyReason::IncompletePackage` documentation for `skip_image_bytes`.
+- Allowed adjacent self-contained empty direct `<w:body>` bookmarks (such as
+  Word's `_GoBack` pair) in `body_blocks()`, `insert_body_paragraph()`,
+  `remove_body_block()`, and `move_body_block()` while preserving them in place
+  and continuing to reject any bookmark wrapping or crossing atomic body blocks.
 
 ## [0.2.0] - 2026-12-28
 

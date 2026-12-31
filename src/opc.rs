@@ -47,6 +47,15 @@ type CtRecordIdentity = (String, String);
 const CT_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
 const REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const CT_RELS: &str = "application/vnd.openxmlformats-package.relationships+xml";
+const CT_WML_DOCUMENT_MAIN: &str =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+const WML_MAIN_CONTENT_TYPES: &[&str] = &[
+    CT_WML_DOCUMENT_MAIN,
+    "application/vnd.ms-word.document.macroEnabled.main+xml",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+    "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
+    "application/vnd.ms-word.template.macroEnabled.main+xml",
+];
 const REL_IMAGE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
 pub(crate) const REL_OFFICE_DOCUMENT: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
@@ -233,22 +242,27 @@ impl ContentTypes {
         }
     }
 
-    fn resolves_as(&self, part: &str, content_type: &str) -> bool {
+    fn resolved_content_type(&self, part: &str) -> Option<&str> {
         let pn = format!("/{part}");
         if let Some(o) = self
             .overrides
             .iter()
             .find(|o| o.part_name.eq_ignore_ascii_case(&pn))
         {
-            return o.content_type == content_type;
+            return Some(o.content_type.as_str());
         }
         match part.rsplit_once('.') {
             Some((_, ext)) => self
                 .defaults
                 .iter()
-                .any(|d| d.extension.eq_ignore_ascii_case(ext) && d.content_type == content_type),
-            None => false,
+                .find(|d| d.extension.eq_ignore_ascii_case(ext))
+                .map(|d| d.content_type.as_str()),
+            None => None,
         }
+    }
+
+    fn resolves_as(&self, part: &str, content_type: &str) -> bool {
+        self.resolved_content_type(part) == Some(content_type)
     }
 
     fn is_image_part(&self, part: &str) -> bool {
@@ -530,6 +544,24 @@ impl Package {
     /// Whether every advertised part was retained on open (see [`Package::complete`]).
     pub(crate) fn is_complete(&self) -> bool {
         self.complete && !self.had_load_error.load(Ordering::Relaxed)
+    }
+
+    /// Verify that every retained deferred ZIP entry inflates cleanly with valid
+    /// size, CRC32, and byte budgets. Called by edit capability checks and edit
+    /// preflights so corrupt deferred entries are reported as incomplete before
+    /// staging an edit, while [`crate::Document::open`] stays lazy.
+    pub(crate) fn verify_deferred_parts_complete(&self) -> bool {
+        if !self.is_complete() {
+            return false;
+        }
+        for part in self.parts.values() {
+            if let Part::Deferred(d) = part {
+                if d.bytes_result().is_err() {
+                    return false;
+                }
+            }
+        }
+        self.is_complete()
     }
 
     /// Whether image parts were intentionally skipped via `skip_image_bytes`.
@@ -1448,13 +1480,30 @@ impl Package {
         }
     }
 
-    /// Ensure an existing part has **exactly** the given content type via an `<Override>`
-    /// (adding or correcting it; regenerating `[Content_Types].xml` only when it changes),
-    /// **without** touching the part's bytes. Used so an element-tree edit of a core part
-    /// (`word/document.xml`) guarantees the saved package is correctly typed even if the
-    /// source omitted/mistyped the override — a generic `Default` would resolve but leave
-    /// the part mistyped for Word. No-op (byte-stable) when the override is already correct.
+    /// Ensure an existing part resolves to the expected content type (adding or
+    /// correcting an `<Override>` and regenerating `[Content_Types].xml` only when
+    /// needed), **without** touching the part's bytes.
+    ///
+    /// When the part already resolves (via `<Override>` or `<Default>`) to the
+    /// exact requested type — or, for `CT_WML_DOCUMENT_MAIN`, to any valid
+    /// WordprocessingML main-document type (`.docx`, `.docm`, `.dotx`, `.dotm`) —
+    /// `[Content_Types].xml` is left untouched and byte-stable. A mistyped generic
+    /// type such as `application/xml` is still repaired to an explicit `<Override>`.
     pub(crate) fn ensure_content_type(&mut self, name: &str, content_type: &str) {
+        let satisfied = self
+            .ctypes
+            .resolved_content_type(name)
+            .is_some_and(|resolved| {
+                resolved == content_type
+                    || (content_type == CT_WML_DOCUMENT_MAIN
+                        && WML_MAIN_CONTENT_TYPES
+                            .iter()
+                            .any(|valid| resolved.eq_ignore_ascii_case(valid)))
+            });
+        if satisfied {
+            self.touched.insert(name.to_string());
+            return;
+        }
         let pn = format!("/{name}");
         let mut matched = false;
         let mut changed = false;

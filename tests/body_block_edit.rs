@@ -326,3 +326,69 @@ fn remove_body_block_prunes_only_unreferenced_image_media() {
         .any(|part| part == "[Content_Types].xml"));
     assert_eq!(Document::open(&saved).unwrap().main_text(), "");
 }
+
+#[test]
+fn direct_body_self_contained_empty_bookmarks_allow_block_edits_and_stay_preserved() {
+    let bytes = docx_fixture(&format!(
+        r#"<w:document xmlns:w="{WML_NS}"><w:body><w:bookmarkStart w:id="0" w:name="_GoBack"/><w:bookmarkEnd w:id="0"/><w:p><w:r><w:t>First</w:t></w:r></w:p><w:bookmarkStart w:id="1" w:name="EmptyMid"/><w:bookmarkEnd w:id="1"/><w:p><w:r><w:t>Second</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
+    ));
+    let mut doc = Document::open(&bytes).unwrap();
+    assert_eq!(doc.body_blocks().unwrap().len(), 2);
+
+    doc.insert_body_paragraph(0, "Inserted").unwrap();
+    let saved_ins = doc.save().unwrap();
+    let ins_xml =
+        String::from_utf8(package_parts(&saved_ins)["word/document.xml"].clone()).unwrap();
+    assert!(
+        ins_xml
+            .contains(r#"<w:bookmarkStart w:id="0" w:name="_GoBack"/><w:bookmarkEnd w:id="0"/>"#),
+        "leading _GoBack empty bookmark must remain intact: {ins_xml}"
+    );
+    assert!(
+        ins_xml
+            .contains(r#"<w:bookmarkStart w:id="1" w:name="EmptyMid"/><w:bookmarkEnd w:id="1"/>"#),
+        "middle empty bookmark must remain intact: {ins_xml}"
+    );
+
+    let mut reopened = Document::open(&saved_ins).unwrap();
+    assert_eq!(reopened.body_blocks().unwrap().len(), 3);
+    assert_eq!(reopened.main_text(), "Inserted\nFirst\nSecond");
+
+    reopened.remove_body_block(0).unwrap();
+    let saved_del = reopened.save().unwrap();
+    let mut restored = Document::open(&saved_del).unwrap();
+    assert_eq!(restored.body_blocks().unwrap().len(), 2);
+    assert_eq!(restored.main_text(), "First\nSecond");
+
+    restored.move_body_block(0, 1).unwrap();
+    let saved_moved = restored.save().unwrap();
+    let moved = Document::open(&saved_moved).unwrap();
+    assert_eq!(moved.main_text(), "Second\nFirst");
+    let moved_xml =
+        String::from_utf8(package_parts(&saved_moved)["word/document.xml"].clone()).unwrap();
+    assert!(
+        moved_xml
+            .contains(r#"<w:bookmarkStart w:id="0" w:name="_GoBack"/><w:bookmarkEnd w:id="0"/>"#),
+        "{moved_xml}"
+    );
+}
+
+#[test]
+fn direct_body_bookmarks_wrapping_or_crossing_blocks_remain_rejected() {
+    for body in [
+        r#"<w:bookmarkStart w:id="0" w:name="_GoBack"/><w:p><w:r><w:t>Wrapped</w:t></w:r></w:p><w:bookmarkEnd w:id="0"/>"#,
+        r#"<w:bookmarkStart w:id="0" w:name="Cross"/><w:p><w:r><w:t>Cross</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#,
+        r#"<w:p><w:bookmarkStart w:id="0" w:name="Cross"/><w:r><w:t>Cross</w:t></w:r></w:p><w:bookmarkEnd w:id="0"/>"#,
+        r#"<w:bookmarkStart w:id="0" w:name="Unclosed"/><w:p><w:r><w:t>A</w:t></w:r></w:p>"#,
+    ] {
+        let bytes = docx_fixture(&format!(
+            r#"<w:document xmlns:w="{WML_NS}"><w:body>{body}<w:sectPr/></w:body></w:document>"#
+        ));
+        let before = package_parts(&bytes);
+        let mut doc = Document::open(&bytes).unwrap();
+        assert!(doc.body_blocks().is_err(), "{body}");
+        assert!(doc.insert_body_paragraph(0, "X").is_err(), "{body}");
+        assert!(doc.edited_parts().is_empty(), "{body}");
+        assert_eq!(package_parts(&doc.save().unwrap()), before, "{body}");
+    }
+}
