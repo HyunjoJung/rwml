@@ -86,6 +86,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and for native binary candidates, crates.io / GitHub Release integrity, npm
   SLSA Provenance v1 checks, and post-install local smoke verification
   ([`docs/binary-distribution.md`](docs/binary-distribution.md)).
+- Multi-crate LTO benchmark documentation on the 416-file Apache POI and Pandoc
+  public Word corpus ([`docs/benchmarks.md`](docs/benchmarks.md)), with summary
+  tables in [`README.md`](README.md) and [`README.ko.md`](README.ko.md).
 
 ### Changed
 

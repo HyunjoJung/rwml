@@ -257,6 +257,40 @@ performance, external extraction/render oracles, exact package preflight, and
 manifest verification. See
 [CONTRIBUTING.md](CONTRIBUTING.md#validation-by-change-area) for the commands.
 
+## Benchmarks
+
+Head-to-head LTO measurements on **416 pinned public Word files** (34.39 MB from
+`apache/poi@03550aa1` and `jgm/pandoc@8df700c4`: 248 `.docx`, 160 `.doc`, 4
+`.docm`, 4 `.dotx`), single-threaded (`rustc 1.95.0`, Windows 10 x86_64, Intel
+Core i7-6700). Full methodology, per-extension breakdowns, individual large
+files, and reproducibility instructions live in
+[`docs/benchmarks.md`](docs/benchmarks.md).
+
+### Reliability and lossless preservation
+
+| Crate | Word open (416) | OOXML open (256) | Read / save panics | No-op `open → save` 100% part-byte match (239 valid ZIPs) |
+|---|---:|---:|---:|---:|
+| **`rwml`** (`main`) | **389 (93.5%)** | **240 (93.8%)** | **0 / 0** | **238 / 238 (100%)** |
+| `office_oxide` `0.1.17` | 394 (94.7%) | 240 (93.8%) | 0 / 0 | 0 / 239 (0%) |
+| `docx-rs` `0.4.22` | — *(no `.doc`)* | 232 (90.6%) | 1 / 64 | 0 / 169 (0%) |
+| `docx-rust` `0.1.11` | — *(no `.doc`)* | 229 (89.5%) | 0 / 0 | 0 / 228 (0%) |
+
+### Speed (7-repeat interleaved median, file I/O + parse + text extraction)
+
+| Arm | Common OOXML (`N = 209`) p50 / mean / geomean | Large OOXML (`oo ≥ 5 ms`, `N = 14`) p50 / mean / geomean | Large Word (`oo ≥ 5 ms`, `N = 23`) p50 / mean |
+|---|---:|---:|---:|
+| **`rwml` (`extract_text`)** | **0.39** / **1.55** / **0.56 ms** | **6.42** / **13.70** / **7.35 ms** | **3.79** / **11.20 ms** |
+| **`rwml` (`Document::open`)** | 0.99 / **2.79** / 1.15 ms | **7.89** / **25.11** / **10.80 ms** | **7.52** / **17.71 ms** |
+| `office_oxide` `0.1.17` | 1.67 / 3.53 / 1.94 ms | 8.58 / 27.60 / 12.95 ms | 9.03 / 27.91 ms |
+| `docx-rust` `0.1.11` | **0.91** / 3.70 / **1.08 ms** | 9.61 / 40.10 / 13.01 ms | — *(no `.doc`)* |
+| `docx-rs` `0.4.22` | 1.42 / 6.89 / 1.66 ms | 18.31 / 76.61 / 26.58 ms | — *(no `.doc`)* |
+
+`rwml::extract_text` returns 100% byte-identical text to `Document::open` on all
+366 documents with indexable text. On Windows, `office_oxide` spawns a 16 MiB
+stack thread per call (~0.5–0.9 ms fixed overhead on small files), so the
+`oo ≥ 5 ms` columns isolate pure parsing throughput; see
+[`docs/benchmarks.md`](docs/benchmarks.md) for all details.
+
 ## Architecture
 
 ```text
@@ -291,6 +325,7 @@ from the lossy common model.
 | [Fields](docs/fields.md) | Word field & table formula evaluation, budgets, and `UnsupportedFieldEvaluation` |
 | [Format internals](docs/format-internals.md) | OLE2/CFB (`.doc`) and OPC/OOXML (`.docx`) parsing pipeline and `DocModel` |
 | [Validation](docs/validation.md) | Test matrix, public corpus, Render Oracle, WASM, fuzzing, and release gates |
+| [Benchmarks](docs/benchmarks.md) | Multi-crate LTO benchmarks on 416 public Word files (open rate, panics, preservation, speed) |
 | [Errors and warnings](docs/errors-and-warnings.md) | `Error`, all 9 `ContentWarning` variants, and incomplete-document detection |
 | [WASM response contracts](docs/wasm-response-contracts.md) | `rwml-wasm` exports, size/budget limits, `RwmlErrorObject`, and `reportJson` schema |
 | [Binary distribution](docs/binary-distribution.md) | Native binary candidates, crates.io / GitHub Release checksums, SLSA provenance, and local smoke checks |

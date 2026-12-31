@@ -260,6 +260,40 @@ PR CI는 기능/MSRV 매트릭스, 포맷팅, 엄격한 Clippy, 문서 빌드, �
 자세한 검증 체계는 [Validation(English)](docs/validation.md)과
 [CONTRIBUTING.md](CONTRIBUTING.md#validation-by-change-area)를 참고하세요.
 
+## 벤치마크
+
+**고정 커밋 공개 Word 파일 416건**(`apache/poi@03550aa1`, `jgm/pandoc@8df700c4`,
+34.39 MB — `.docx` 248, `.doc` 160, `.docm` 4, `.dotx` 4)을 대상으로 주요
+Rust Word 크레이트와 정면 LTO 실측을 수행했습니다(`rustc 1.95.0`, Windows 10
+x86_64, Intel Core i7-6700, 단일 스레드). 전체 방법론, 확장자별 세부 수치,
+대표 대형 파일 및 재현 절차는 [Benchmarks(English)](docs/benchmarks.md)에
+정리되어 있습니다.
+
+### 신뢰성 및 무손실 보존 편집
+
+| 크레이트 | Word 오픈 (416건) | OOXML 오픈 (256건) | 읽기 / 저장 패닉 | 무편집 `open → save` ZIP 파트 100% 바이트 일치 (유효 ZIP 239건) |
+|---|---:|---:|---:|---:|
+| **`rwml`** (`main`) | **389 (93.5%)** | **240 (93.8%)** | **0 / 0** | **238 / 238 (100%)** |
+| `office_oxide` `0.1.17` | 394 (94.7%) | 240 (93.8%) | 0 / 0 | 0 / 239 (0%) |
+| `docx-rs` `0.4.22` | — *(`.doc` 미지원)* | 232 (90.6%) | 1 / 64 | 0 / 169 (0%) |
+| `docx-rust` `0.1.11` | — *(`.doc` 미지원)* | 229 (89.5%) | 0 / 0 | 0 / 228 (0%) |
+
+### 속도 (7회 인터리브 중앙값, 파일 I/O + 파싱 + 텍스트 추출)
+
+| 측정 경로 | 공통 OOXML (`N = 209`) 중앙값 / 평균 / 기하평균 | 대형 OOXML (`oo ≥ 5 ms`, `N = 14`) 중앙값 / 평균 / 기하평균 | 대형 Word (`oo ≥ 5 ms`, `N = 23`) 중앙값 / 평균 |
+|---|---:|---:|---:|
+| **`rwml` (`extract_text`)** | **0.39** / **1.55** / **0.56 ms** | **6.42** / **13.70** / **7.35 ms** | **3.79** / **11.20 ms** |
+| **`rwml` (`Document::open`)** | 0.99 / **2.79** / 1.15 ms | **7.89** / **25.11** / **10.80 ms** | **7.52** / **17.71 ms** |
+| `office_oxide` `0.1.17` | 1.67 / 3.53 / 1.94 ms | 8.58 / 27.60 / 12.95 ms | 9.03 / 27.91 ms |
+| `docx-rust` `0.1.11` | **0.91** / 3.70 / **1.08 ms** | 9.61 / 40.10 / 13.01 ms | — *(`.doc` 미지원)* |
+| `docx-rs` `0.4.22` | 1.42 / 6.89 / 1.66 ms | 18.31 / 76.61 / 26.58 ms | — *(`.doc` 미지원)* |
+
+`rwml::extract_text`는 텍스트가 있는 366건 전수에서 `Document::open`과 100%
+바이트 동일한 텍스트를 반환합니다. Windows에서 `office_oxide`는 매 호출 16 MiB
+스택 스레드를 생성해 소형 파일에 약 0.5–0.9 ms 고정 오버헤드가 붙으므로, 순수
+파싱 성능을 공정하게 비교하는 대형 파일 구간(`oo ≥ 5 ms`)을 별도 제시했습니다.
+자세한 내용은 [Benchmarks(English)](docs/benchmarks.md)를 참고하세요.
+
 ## 아키텍처
 
 ```text
@@ -292,6 +326,7 @@ PR CI는 기능/MSRV 매트릭스, 포맷팅, 엄격한 Clippy, 문서 빌드, �
 | [Fields](docs/fields.md) | Word 필드·표 수식 평가 범위, 예산 상한, `UnsupportedFieldEvaluation` 동작 (English) |
 | [Format internals](docs/format-internals.md) | OLE2/CFB(`.doc`) 및 OPC/OOXML(`.docx`) 내부 파이프라인과 `DocModel` 구조 (English) |
 | [Validation](docs/validation.md) | 테스트, 공개 코퍼스, Render Oracle, WASM, 퍼징 및 릴리스 검증 (English) |
+| [Benchmarks](docs/benchmarks.md) | 416건 공개 Word 코퍼스 다중 크레이트 LTO 벤치마크 (오픈률, 패닉, 보존, 속도) (English) |
 | [Errors and warnings](docs/errors-and-warnings.md) | `Error`, `ContentWarning` 9종, 불완전 문서 판별 가이드 (English) |
 | [WASM response contracts](docs/wasm-response-contracts.md) | `rwml-wasm` 공개 API, 크기·예산 상한, `RwmlErrorObject`, `reportJson` 스키마 (English) |
 | [Binary distribution](docs/binary-distribution.md) | 네이티브 바이너리 후보, crates.io·GitHub Release 무결성, npm SLSA provenance, 설치 후 스모크 (English) |
