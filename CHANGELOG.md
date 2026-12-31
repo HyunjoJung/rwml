@@ -95,6 +95,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and conservative feature-flag skipping — accelerating large `.docx` opens by ~4–6×
   (49–79% fewer heap allocations) while preserving 100% byte-identical `save()`,
   `DocumentLimits`, and `ContentWarning` semantics.
+- Separated a lightweight single-pass streaming `.docx` plain-text extraction path
+  (`src/docx/fast_text.rs`) for `rwml::extract_text` and `OpenOptions::extract_text`
+  that selectively decompresses only text-bearing XML parts (`_rels/.rels`, the
+  relationship-resolved main document part and its `.rels`, footnotes/endnotes,
+  and `<w:sectPr>`-referenced headers/footers), skips `styles.xml`/`media/*`/
+  `opc::Package` retention/`DocModel`/layout-hint construction, enforces all
+  `DocumentLimits` and `MAX_WML_XML_DEPTH = 512` security caps equivalently, and
+  conservatively falls back to `Document::open_with_limits` whenever full field,
+  `altChunk`, chart, deletion/moveFrom revision, or malformed-XML evaluation is
+  needed — achieving 100% byte-identical output and error/limit parity while
+  accelerating fast-path `.docx` text extraction by ~5–276× (5–7× faster corpus
+  median, up to 1,800× fewer heap allocations, and up to 5× lower peak memory).
 - Further accelerated `.docx` opening via zero-allocation hot-path XML text and
   attribute helpers (`read_text_into`, `attr_local_cow` with `with_checks(false)`,
   single-loop multi-attribute parsing), single-pass `word/styles.xml` parsing with

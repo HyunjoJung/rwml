@@ -135,12 +135,21 @@ use fib::Fib;
 /// A damaged document may yield only part of its text. Open it with
 /// [`Document::open`] and check [`Document::content_warnings`] to find out.
 ///
+/// For `.docx` inputs, this entry point uses a lightweight streaming path that
+/// skips parsing formatting-only auxiliary parts not used for plain-text output
+/// (such as `word/styles.xml`). Structural or XML nesting-depth validation on
+/// those skipped formatting-only parts may therefore be omitted, while archive
+/// entry counts, decompression budgets, XML entity-reference limits, text
+/// budgets, and body XML nesting limits are enforced equivalently to
+/// [`Document::open`].
+///
 /// # Errors
 ///
 /// Returns [`Error::NotOle2`] if the bytes are neither a legacy `.doc` nor a
 /// `.docx` container, [`Error::NoText`] if the document opens cleanly without
 /// indexable text, or a format/limit [`Error`] for encrypted, malformed, or
-/// over-budget input.
+/// over-budget input (except structural/nesting errors confined to skipped
+/// formatting-only `.docx` auxiliary parts).
 ///
 /// # Examples
 ///
@@ -153,8 +162,18 @@ use fib::Fib;
 /// # }
 /// ```
 pub fn extract_text(bytes: &[u8]) -> Result<String> {
-    let doc = Document::open(bytes)?;
-    let t = doc.text();
+    extract_text_with_limits(bytes, &DocumentLimits::for_default_open())
+}
+
+pub(crate) fn extract_text_with_limits(bytes: &[u8], limits: &DocumentLimits) -> Result<String> {
+    #[cfg(feature = "docx")]
+    let t = if docx::is_zip(bytes) {
+        docx::extract_text_with_limits(bytes, limits)?
+    } else {
+        Document::open_with_limits(bytes, limits)?.text()
+    };
+    #[cfg(not(feature = "docx"))]
+    let t = Document::open_with_limits(bytes, limits)?.text();
     if text::has_indexable(&t) {
         Ok(t)
     } else {

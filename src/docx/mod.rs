@@ -48,6 +48,7 @@ mod altchunk;
 mod body;
 pub(crate) mod chart;
 mod comments;
+mod fast_text;
 pub(crate) mod fields;
 mod numbering;
 mod pictures;
@@ -500,6 +501,12 @@ impl std::fmt::Debug for DocxState {
 /// Open and decode a `.docx` from its raw bytes using crate defaults.
 pub(crate) fn open(bytes: &[u8]) -> Result<DocxState> {
     open_with_limits(bytes, &DocumentLimits::for_default_open())
+}
+
+/// Extract normalized `.docx` plain text under `limits` via the lightweight
+/// streaming fast path (with conservative fallback to [`open_with_limits`]).
+pub(crate) fn extract_text_with_limits(bytes: &[u8], limits: &DocumentLimits) -> Result<String> {
+    fast_text::extract_text_with_limits(bytes, limits)
 }
 
 /// Open and decode a `.docx` from its raw bytes under caller-specified resource limits.
