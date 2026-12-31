@@ -272,6 +272,7 @@ impl WmlPreflight {
 }
 
 const PREFLIGHT_INSTR_PREFIX_CAP: usize = 64;
+const PREFLIGHT_FIELD_STACK_CAP: usize = 64;
 
 struct PreflightField {
     in_instr: bool,
@@ -340,6 +341,125 @@ impl PreflightField {
     }
 }
 
+/// Bounded, O(1)-per-event tracker for complex and simple field classification.
+///
+/// Once `FieldKindFlags::ALL` is reached (or nesting exceeds
+/// `PREFLIGHT_FIELD_STACK_CAP`), the stack is cleared and all further field
+/// classification short-circuits in O(1) time and O(1) memory.
+#[derive(Default)]
+struct PreflightFieldTracker {
+    stack: Vec<PreflightField>,
+    in_instr_count: usize,
+}
+
+impl PreflightFieldTracker {
+    fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    fn saturate_all(&mut self, field_kinds: &mut FieldKindFlags) {
+        *field_kinds = FieldKindFlags::ALL;
+        self.stack.clear();
+        self.in_instr_count = 0;
+    }
+
+    fn on_fld_char(
+        &mut self,
+        e: &BytesStart<'_>,
+        features: &mut XmlFeatureFlags,
+        in_skipped_subtree: bool,
+    ) {
+        features.has_fld_char = true;
+        if features.field_kinds == FieldKindFlags::ALL {
+            return;
+        }
+        // Field markup inside `<w:del>`, `<w:moveFrom>`, or an unselected
+        // `<mc:AlternateContent>` branch must neither mutate outer accepted field
+        // state nor drop contexts needed when `revisions::parse` evaluates deleted
+        // standalone fields. Fall back conservatively to `FieldKindFlags::ALL`.
+        if in_skipped_subtree {
+            self.saturate_all(&mut features.field_kinds);
+            return;
+        }
+        match field_char_type(e).as_deref() {
+            Some("begin") => {
+                if self.in_instr_count > 0 || self.stack.len() >= PREFLIGHT_FIELD_STACK_CAP {
+                    self.saturate_all(&mut features.field_kinds);
+                    return;
+                }
+                self.stack.push(PreflightField::new());
+                self.in_instr_count += 1;
+            }
+            Some("separate") => {
+                if let Some(top) = self.stack.last_mut() {
+                    if top.in_instr {
+                        top.classify_into(&mut features.field_kinds);
+                        top.in_instr = false;
+                        self.in_instr_count = self.in_instr_count.saturating_sub(1);
+                        if features.field_kinds == FieldKindFlags::ALL {
+                            self.saturate_all(&mut features.field_kinds);
+                        }
+                    }
+                }
+            }
+            Some("end") => {
+                if let Some(top) = self.stack.pop() {
+                    if top.in_instr {
+                        self.in_instr_count = self.in_instr_count.saturating_sub(1);
+                        top.classify_into(&mut features.field_kinds);
+                        if features.field_kinds == FieldKindFlags::ALL {
+                            self.saturate_all(&mut features.field_kinds);
+                        }
+                    }
+                }
+            }
+            _ => {
+                self.saturate_all(&mut features.field_kinds);
+            }
+        }
+    }
+
+    fn on_fld_simple(
+        &mut self,
+        e: &BytesStart<'_>,
+        features: &mut XmlFeatureFlags,
+        in_skipped_subtree: bool,
+    ) {
+        features.has_fld_simple = true;
+        if features.field_kinds == FieldKindFlags::ALL {
+            return;
+        }
+        if in_skipped_subtree || self.in_instr_count > 0 {
+            self.saturate_all(&mut features.field_kinds);
+            return;
+        }
+        if let Some(instr) = attr_local(e, b"instr") {
+            features.field_kinds.classify_instruction(&instr);
+            if features.field_kinds == FieldKindFlags::ALL {
+                self.saturate_all(&mut features.field_kinds);
+            }
+        } else {
+            self.saturate_all(&mut features.field_kinds);
+        }
+    }
+
+    fn push_instr_str(&mut self, text: &str) {
+        if let Some(top) = self.stack.last_mut() {
+            if top.in_instr {
+                top.push_str(text);
+            }
+        }
+    }
+
+    fn mark_instr_truncated(&mut self) {
+        if let Some(top) = self.stack.last_mut() {
+            if top.in_instr {
+                top.truncated = true;
+            }
+        }
+    }
+}
+
 struct PreflightBookmarkAlt {
     branch_depth: usize,
     took_branch: bool,
@@ -385,6 +505,9 @@ pub(crate) fn preflight_wml(
     // (because depth/well-formedness checks must still visit skipped subtrees).
     let mut bm_skip_depth: Option<usize> = None;
     let mut bm_alt_stack: Vec<PreflightBookmarkAlt> = Vec::new();
+    // Independent nesting depth of `<mc:AlternateContent>` (including inside `<w:del>`/`<w:moveFrom>`)
+    // so `<w:sectPr>` inside any `AlternateContent` falls back to `scan_page_setup`.
+    let mut alt_content_depth = 0usize;
 
     // Exact tracking matching `body::scan_hf_ref_sections` revision-skip subtrees.
     let mut hf_rev_skip_depth: Option<usize> = None;
@@ -392,7 +515,7 @@ pub(crate) fn preflight_wml(
     let mut active_sect_pr: Option<(usize, usize, bool)> = None;
 
     // Conservative complex-field instruction classification.
-    let mut fld_stack: Vec<PreflightField> = Vec::new();
+    let mut fld_tracker = PreflightFieldTracker::default();
     let mut instr_text_depth: Option<usize> = None;
 
     loop {
@@ -411,6 +534,10 @@ pub(crate) fn preflight_wml(
                     max_depth = depth;
                 }
 
+                if name == b"AlternateContent" {
+                    alt_content_depth += 1;
+                }
+
                 // Track bookmark-name visibility (mirrors `fields::bookmark_names`).
                 if bm_skip_depth.is_none() {
                     let skip_alt = matches!(name, b"Choice" | b"Fallback")
@@ -427,6 +554,9 @@ pub(crate) fn preflight_wml(
                             });
                     if skip_alt || matches!(name, b"del" | b"moveFrom") {
                         bm_skip_depth = Some(depth);
+                        if instr_text_depth.is_some() && !fld_tracker.is_empty() {
+                            fld_tracker.saturate_all(&mut features.field_kinds);
+                        }
                     } else if name == b"AlternateContent" {
                         bm_alt_stack.push(PreflightBookmarkAlt {
                             branch_depth: depth,
@@ -447,7 +577,7 @@ pub(crate) fn preflight_wml(
                 // Capture outermost `<w:sectPr>` byte spans when requested.
                 if collect_sect_pr {
                     if active_sect_pr.is_none() && name == b"sectPr" {
-                        if !bm_alt_stack.is_empty() {
+                        if alt_content_depth > 0 {
                             features.has_pg_setup_outside_sect_pr = true;
                         }
                         let valid_start = xml.as_bytes().get(event_start) == Some(&b'<');
@@ -462,9 +592,21 @@ pub(crate) fn preflight_wml(
                     }
                 }
 
-                record_preflight_tag(&mut features, name, &e, &mut fld_stack);
-                if name == b"instrText" && instr_text_depth.is_none() {
-                    instr_text_depth = Some(depth);
+                record_preflight_tag(
+                    &mut features,
+                    name,
+                    &e,
+                    &mut fld_tracker,
+                    bm_skip_depth.is_some(),
+                );
+                if name == b"instrText" {
+                    if bm_skip_depth.is_some() {
+                        if !fld_tracker.is_empty() {
+                            fld_tracker.saturate_all(&mut features.field_kinds);
+                        }
+                    } else if instr_text_depth.is_none() && !fld_tracker.is_empty() {
+                        instr_text_depth = Some(depth);
+                    }
                 }
             }
             Ok(Event::Empty(e)) => {
@@ -503,6 +645,9 @@ pub(crate) fn preflight_wml(
 
                 if collect_sect_pr {
                     if active_sect_pr.is_none() && name == b"sectPr" {
+                        if alt_content_depth > 0 {
+                            features.has_pg_setup_outside_sect_pr = true;
+                        }
                         sect_prs.push(CapturedSectPr {
                             range: None,
                             in_hf_revision_skip: hf_rev_skip_depth.is_some(),
@@ -512,42 +657,35 @@ pub(crate) fn preflight_wml(
                     }
                 }
 
-                record_preflight_tag(&mut features, name, &e, &mut fld_stack);
+                record_preflight_tag(
+                    &mut features,
+                    name,
+                    &e,
+                    &mut fld_tracker,
+                    bm_skip_depth.is_some(),
+                );
             }
             Ok(Event::Text(t)) => {
-                if instr_text_depth.is_some() {
-                    if let Some(top) = fld_stack.last_mut() {
-                        if top.in_instr {
-                            match t.decode() {
-                                Ok(s) => top.push_str(&s),
-                                Err(_) => {
-                                    top.push_str(&String::from_utf8_lossy(t.into_inner().as_ref()))
-                                }
-                            }
-                        }
+                if instr_text_depth.is_some() && bm_skip_depth.is_none() {
+                    match t.decode() {
+                        Ok(s) => fld_tracker.push_instr_str(&s),
+                        Err(_) => fld_tracker
+                            .push_instr_str(&String::from_utf8_lossy(t.into_inner().as_ref())),
                     }
                 }
             }
             Ok(Event::GeneralRef(reference)) => {
-                if instr_text_depth.is_some() {
-                    if let Some(top) = fld_stack.last_mut() {
-                        if top.in_instr {
-                            if let Some(val) = resolve_reference(&reference) {
-                                top.push_str(&val);
-                            } else {
-                                top.truncated = true;
-                            }
-                        }
+                if instr_text_depth.is_some() && bm_skip_depth.is_none() {
+                    if let Some(val) = resolve_reference(&reference) {
+                        fld_tracker.push_instr_str(&val);
+                    } else {
+                        fld_tracker.mark_instr_truncated();
                     }
                 }
             }
             Ok(Event::CData(t)) => {
-                if instr_text_depth.is_some() {
-                    if let Some(top) = fld_stack.last_mut() {
-                        if top.in_instr {
-                            top.push_str(&String::from_utf8_lossy(t.into_inner().as_ref()));
-                        }
-                    }
+                if instr_text_depth.is_some() && bm_skip_depth.is_none() {
+                    fld_tracker.push_instr_str(&String::from_utf8_lossy(t.into_inner().as_ref()));
                 }
             }
             Ok(Event::End(e)) => {
@@ -589,6 +727,9 @@ pub(crate) fn preflight_wml(
                 {
                     bm_alt_stack.pop();
                 }
+                if name == b"AlternateContent" {
+                    alt_content_depth = alt_content_depth.saturating_sub(1);
+                }
 
                 depth = depth.saturating_sub(1);
                 if depth == 0 || (depth == 1 && name == b"body") {
@@ -601,7 +742,7 @@ pub(crate) fn preflight_wml(
         }
     }
 
-    if !fld_stack.is_empty() {
+    if !fld_tracker.is_empty() {
         features.field_kinds = FieldKindFlags::ALL;
     }
 
@@ -637,48 +778,12 @@ fn record_preflight_tag(
     features: &mut XmlFeatureFlags,
     name: &[u8],
     e: &BytesStart<'_>,
-    fld_stack: &mut Vec<PreflightField>,
+    fld_tracker: &mut PreflightFieldTracker,
+    in_skipped_subtree: bool,
 ) {
     match name {
-        b"fldChar" => {
-            features.has_fld_char = true;
-            match field_char_type(e).as_deref() {
-                Some("begin") => {
-                    if fld_stack.iter().any(|field| field.in_instr) {
-                        features.field_kinds = FieldKindFlags::ALL;
-                    }
-                    fld_stack.push(PreflightField::new());
-                }
-                Some("separate") => {
-                    if let Some(top) = fld_stack.last_mut() {
-                        if top.in_instr {
-                            top.classify_into(&mut features.field_kinds);
-                            top.in_instr = false;
-                        }
-                    }
-                }
-                Some("end") => {
-                    if let Some(top) = fld_stack.pop() {
-                        if top.in_instr {
-                            top.classify_into(&mut features.field_kinds);
-                        }
-                    }
-                }
-                _ => {
-                    features.field_kinds = FieldKindFlags::ALL;
-                }
-            }
-        }
-        b"fldSimple" => {
-            features.has_fld_simple = true;
-            if fld_stack.iter().any(|field| field.in_instr) {
-                features.field_kinds = FieldKindFlags::ALL;
-            } else if let Some(instr) = attr_local(e, b"instr") {
-                features.field_kinds.classify_instruction(&instr);
-            } else {
-                features.field_kinds = FieldKindFlags::ALL;
-            }
-        }
+        b"fldChar" => fld_tracker.on_fld_char(e, features, in_skipped_subtree),
+        b"fldSimple" => fld_tracker.on_fld_simple(e, features, in_skipped_subtree),
         b"bookmarkStart" | b"bookmarkEnd" => features.has_bookmark = true,
         b"footnoteReference" => features.has_footnote_ref = true,
         b"endnoteReference" => features.has_endnote_ref = true,
@@ -1009,5 +1114,103 @@ mod tests {
         assert!(!pf_bad.well_formed);
         assert!(!pf_bad.warnings.is_empty());
         assert_eq!(pf_bad.features.field_kinds, FieldKindFlags::ALL);
+    }
+
+    #[test]
+    fn preflight_isolates_field_state_from_deleted_and_fallback_subtrees() {
+        // Deleted instrText inside an open complex field must fall back to ALL.
+        let del_instr = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>
+            <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+            <w:del w:id="1"><w:r><w:instrText>TITLE </w:instrText></w:r></w:del>
+            <w:r><w:instrText>REF BmSecret</w:instrText></w:r>
+            <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+            <w:r><w:t>cached</w:t></w:r>
+            <w:r><w:fldChar w:fldCharType="end"/></w:r>
+        </w:p></w:body></w:document>"#;
+        let pf_del = preflight_wml("word/document.xml", del_instr, false).unwrap();
+        assert!(pf_del.features.has_fld_char);
+        assert_eq!(pf_del.features.field_kinds, FieldKindFlags::ALL);
+
+        // Unselected mc:Fallback instrText inside an open complex field must fall back to ALL.
+        let fallback_instr = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p>
+            <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+            <mc:AlternateContent>
+                <mc:Choice Requires="w14"/>
+                <mc:Fallback><w:r><w:instrText>TITLE </w:instrText></w:r></mc:Fallback>
+            </mc:AlternateContent>
+            <w:r><w:instrText>REF BmAlt</w:instrText></w:r>
+            <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+            <w:r><w:t>cached</w:t></w:r>
+            <w:r><w:fldChar w:fldCharType="end"/></w:r>
+        </w:p></w:body></w:document>"#;
+        let pf_fb = preflight_wml("word/document.xml", fallback_instr, false).unwrap();
+        assert!(pf_fb.features.has_fld_char);
+        assert_eq!(pf_fb.features.field_kinds, FieldKindFlags::ALL);
+
+        // Deleted fldChar separate inside an open complex field must fall back to ALL.
+        let del_sep = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>
+            <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+            <w:del w:id="1"><w:r><w:instrText>TITLE</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:del>
+            <w:r><w:instrText>REF BmSep</w:instrText></w:r>
+            <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+            <w:r><w:t>cached</w:t></w:r>
+            <w:r><w:fldChar w:fldCharType="end"/></w:r>
+        </w:p></w:body></w:document>"#;
+        let pf_sep = preflight_wml("word/document.xml", del_sep, false).unwrap();
+        assert!(pf_sep.features.has_fld_char);
+        assert_eq!(pf_sep.features.field_kinds, FieldKindFlags::ALL);
+
+        // Standalone field inside `<w:del>` must also set has_fld_char and ALL so
+        // revision extraction still has full field resolution contexts.
+        let del_standalone = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>
+            <w:del w:id="1">
+                <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+                <w:r><w:instrText>REF BmDel</w:instrText></w:r>
+                <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+                <w:r><w:t>cached</w:t></w:r>
+                <w:r><w:fldChar w:fldCharType="end"/></w:r>
+            </w:del>
+        </w:p></w:body></w:document>"#;
+        let pf_standalone = preflight_wml("word/document.xml", del_standalone, false).unwrap();
+        assert!(pf_standalone.features.has_fld_char);
+        assert_eq!(pf_standalone.features.field_kinds, FieldKindFlags::ALL);
+    }
+
+    #[test]
+    fn preflight_tracks_alternate_content_sect_pr_inside_revisions() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>
+            <w:del w:id="1">
+                <mc:AlternateContent>
+                    <mc:Choice Requires="w14"><w:p><w:pPr><w:sectPr><w:pgSz w:w="10000" w:h="10000"/></w:sectPr></w:pPr></w:p></mc:Choice>
+                    <mc:Fallback><w:p><w:pPr><w:sectPr><w:pgSz w:w="20000" w:h="20000"/></w:sectPr></w:pPr></w:p></mc:Fallback>
+                </mc:AlternateContent>
+            </w:del>
+            <w:p><w:r><w:t>ok</w:t></w:r></w:p>
+        </w:body></w:document>"#;
+
+        let pf = preflight_wml("word/document.xml", xml, true).unwrap();
+        assert!(pf.features.has_pg_setup_outside_sect_pr);
+        let bundle = body::parse_sect_pr_bundle(xml, &pf);
+        assert_eq!(bundle.page, body::scan_page_setup(xml));
+    }
+
+    #[test]
+    fn preflight_bounds_repeated_unclosed_field_pairs_linearly() {
+        let mut xml = String::from(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+        );
+        for _ in 0..4_000 {
+            xml.push_str(
+                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            );
+        }
+        xml.push_str("</w:p></w:body></w:document>");
+
+        let pf = preflight_wml("word/document.xml", &xml, false).unwrap();
+        assert!(pf.well_formed);
+        assert!(pf.features.has_fld_char);
+        assert_eq!(pf.features.field_kinds, FieldKindFlags::ALL);
     }
 }

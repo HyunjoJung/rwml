@@ -111,6 +111,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   registry propagation polling from 60 seconds (`12 x 5s`) to 240 seconds
   (`24 x 10s`), covered by workflow policy regression tests.
 
+### Fixed
+
+- Restricted `.docx` comment symbol extraction (`comment_symbol_char`) to `<w:sym>`
+  elements so unrelated elements carrying a hexadecimal `char` attribute are not
+  misinterpreted as symbol characters.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

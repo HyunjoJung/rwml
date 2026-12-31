@@ -637,7 +637,7 @@ pub(super) fn open_with_limits_inner(
     content_parts.decomp.ensure_within_limit()?;
 
     // The body is the one required part.
-    let (doc_xml, doc_preflight) = content_parts.main(&mut zip, &main_document_path)?;
+    let (doc_xml, mut doc_preflight) = content_parts.main(&mut zip, &main_document_path)?;
     let sect_pr_bundle = body::parse_sect_pr_bundle(&doc_xml, &doc_preflight);
     let main_chart_rids = if doc_preflight.features.has_chart {
         chart::scan_chart_rids(&doc_xml)
@@ -766,7 +766,7 @@ pub(super) fn open_with_limits_inner(
     let formula_cells = fields::FormulaCellBudget::default();
     let story_fields = StoryFieldContexts::build(
         &doc_xml,
-        &doc_preflight,
+        &mut doc_preflight,
         StoryFieldBuildEnv {
             styles: &styles,
             numbering: &numbering,
@@ -1962,7 +1962,7 @@ struct StoryFieldContexts {
 }
 
 impl StoryFieldContexts {
-    fn build(xml: &str, preflight: &WmlPreflight, env: StoryFieldBuildEnv<'_>) -> Result<Self> {
+    fn build(xml: &str, preflight: &mut WmlPreflight, env: StoryFieldBuildEnv<'_>) -> Result<Self> {
         let StoryFieldBuildEnv {
             styles,
             numbering,
@@ -2129,7 +2129,7 @@ impl StoryFieldContexts {
             table_formula_context,
             sequence_heading_context,
             toc_entries,
-            bookmark_names: preflight.bookmark_names.clone(),
+            bookmark_names: std::mem::take(&mut preflight.bookmark_names),
             computed_ref_targets: compute_ref_targets || !features.has_bookmark,
             computed_note_refs: compute_note_refs,
             computed_toc: compute_toc,
@@ -2355,7 +2355,7 @@ fn read_header_footer_part(
         footnotes_path: _,
         endnotes_path: _,
     } = env;
-    let Some((xml, part_preflight)) = content_parts.referenced(zip, path)? else {
+    let Some((xml, mut part_preflight)) = content_parts.referenced(zip, path)? else {
         return Ok(None);
     };
     #[cfg(test)]
@@ -2400,7 +2400,7 @@ fn read_header_footer_part(
     };
     let story_fields = StoryFieldContexts::build(
         &xml,
-        &part_preflight,
+        &mut part_preflight,
         StoryFieldBuildEnv {
             styles,
             numbering,
@@ -2683,7 +2683,7 @@ fn read_notes(
         NoteKind::Footnote => (footnotes_path, b"footnote"),
         NoteKind::Endnote => (endnotes_path, b"endnote"),
     };
-    let Some((xml, part_preflight)) = content_parts.optional(zip, name)? else {
+    let Some((xml, mut part_preflight)) = content_parts.optional(zip, name)? else {
         return Ok(NotePartRead::default());
     };
     let part_rels = part_with_budget_ci(
@@ -2726,7 +2726,7 @@ fn read_notes(
     };
     let story_fields = StoryFieldContexts::build(
         &xml,
-        &part_preflight,
+        &mut part_preflight,
         StoryFieldBuildEnv {
             styles,
             numbering,
@@ -6658,11 +6658,13 @@ mod repeat_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        custom_xml_item_id, normalize_part, parse_compatibility_mode, parse_default_tab_stop_pt,
-        parse_document_id, parse_rels, toggle_on, COMPATIBILITY_MODE_URI, MAX_REL_RECORDS,
+        custom_xml_item_id, normalize_part, open, open_with_limits, parse_compatibility_mode,
+        parse_default_tab_stop_pt, parse_document_id, parse_rels, toggle_on,
+        COMPATIBILITY_MODE_URI, MAX_REL_RECORDS,
     };
     use super::{running_surface_distances_by_model_section, SectionHeaderFooter};
     use crate::model::{Block, RunningSurfaceDistanceHints, SectionSetup};
+    use crate::DocumentLimits;
 
     #[test]
     fn part_lookup_matches_decoded_cp437_entry_names() {
@@ -6905,5 +6907,216 @@ mod tests {
             "customXml/item1.xml"
         );
         assert_eq!(normalize_part("header1.xml"), "word/header1.xml");
+    }
+
+    fn minimal_docx_with_document_xml(document_xml: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("[Content_Types].xml", options).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#,
+            )
+            .unwrap();
+            zw.start_file("_rels/.rels", options).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+            zw.start_file("word/document.xml", options).unwrap();
+            zw.write_all(document_xml.as_bytes()).unwrap();
+            zw.start_file("word/styles.xml", options).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="Heading1">
+    <w:name w:val="heading 1"/>
+  </w:style>
+</w:styles>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn open_resolves_fields_with_deleted_and_fallback_markup_and_enforces_text_budget() {
+        // Case 1: Deleted instrText inside active REF and STYLEREF fields.
+        let del_instr_doc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>SecretHeading</w:t></w:r></w:p>
+    <w:p>
+      <w:bookmarkStart w:id="1" w:name="BmSecret"/>
+      <w:r><w:t>SecretBookmarkValue</w:t></w:r>
+      <w:bookmarkEnd w:id="1"/>
+    </w:p>
+    <w:p>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:del w:id="2"><w:r><w:instrText>TITLE </w:instrText></w:r></w:del>
+      <w:r><w:instrText>REF BmSecret</w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>stale_ref</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:del w:id="3"><w:r><w:instrText>HYPERLINK </w:instrText></w:r></w:del>
+      <w:r><w:instrText>STYLEREF "Heading 1"</w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>stale_styleref</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let state = open(&minimal_docx_with_document_xml(del_instr_doc)).unwrap();
+        assert_eq!(
+            state.text,
+            "SecretHeading\nSecretBookmarkValue\nSecretBookmarkValue\nSecretHeading"
+        );
+        assert_eq!(
+            state.fields[0].computed_result.as_deref(),
+            Some("SecretBookmarkValue")
+        );
+        assert_eq!(
+            state.fields[1].computed_result.as_deref(),
+            Some("SecretHeading")
+        );
+
+        // Case 2: Unselected mc:Fallback instrText inside an active REF field.
+        let fallback_instr_doc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <w:body>
+    <w:p>
+      <w:bookmarkStart w:id="1" w:name="BmAlt"/>
+      <w:r><w:t>AltBookmarkValue</w:t></w:r>
+      <w:bookmarkEnd w:id="1"/>
+    </w:p>
+    <w:p>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <mc:AlternateContent>
+        <mc:Choice Requires="w14"/>
+        <mc:Fallback><w:r><w:instrText>TITLE </w:instrText></w:r></mc:Fallback>
+      </mc:AlternateContent>
+      <w:r><w:instrText>REF BmAlt</w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>stale_alt</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let state = open(&minimal_docx_with_document_xml(fallback_instr_doc)).unwrap();
+        assert_eq!(
+            state.fields[0].computed_result.as_deref(),
+            Some("AltBookmarkValue")
+        );
+
+        // Case 3: Deleted fldChar separate inside an active REF field.
+        let del_sep_doc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:bookmarkStart w:id="1" w:name="BmSep"/>
+      <w:r><w:t>SepBookmarkValue</w:t></w:r>
+      <w:bookmarkEnd w:id="1"/>
+    </w:p>
+    <w:p>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:del w:id="2"><w:r><w:instrText>TITLE</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:del>
+      <w:r><w:instrText>REF BmSep</w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>stale_sep</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let state = open(&minimal_docx_with_document_xml(del_sep_doc)).unwrap();
+        assert_eq!(state.text, "SepBookmarkValue\nSepBookmarkValue");
+        assert_eq!(
+            state.fields[0].computed_result.as_deref(),
+            Some("SepBookmarkValue")
+        );
+
+        // Case 4: Standalone REF field inside `<w:del>` still resolves in revisions.
+        let del_standalone_doc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:bookmarkStart w:id="1" w:name="BmRev"/>
+      <w:r><w:t>RevBookmarkValue</w:t></w:r>
+      <w:bookmarkEnd w:id="1"/>
+    </w:p>
+    <w:p>
+      <w:del w:id="2">
+        <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+        <w:r><w:instrText>REF BmRev</w:instrText></w:r>
+        <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+        <w:r><w:t>stale_rev</w:t></w:r>
+        <w:r><w:fldChar w:fldCharType="end"/></w:r>
+      </w:del>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let state = open(&minimal_docx_with_document_xml(del_standalone_doc)).unwrap();
+        assert_eq!(state.revisions.len(), 1);
+        assert_eq!(state.revisions[0].text, "RevBookmarkValue");
+
+        // Case 5: max_text_bytes REF expansion budget remains enforced when `<w:del>`
+        // contains an earlier instrText inside the field.
+        let payload = "X".repeat(80);
+        let mut budget_doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+  <w:p><w:bookmarkStart w:id="1" w:name="HugeBm"/><w:r><w:t>{payload}</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#
+        );
+        for _ in 0..10 {
+            budget_doc.push_str(
+                r#"<w:p>
+  <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+  <w:del w:id="2"><w:r><w:instrText>TITLE </w:instrText></w:r></w:del>
+  <w:r><w:instrText>REF HugeBm</w:instrText></w:r>
+  <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+  <w:r><w:t>a</w:t></w:r>
+  <w:r><w:fldChar w:fldCharType="end"/></w:r>
+</w:p>"#,
+            );
+        }
+        budget_doc.push_str("</w:body></w:document>");
+        let limits = DocumentLimits::for_default_open().with_max_text_bytes(200);
+        let err = open_with_limits(&minimal_docx_with_document_xml(&budget_doc), &limits)
+            .expect_err("REF expansion budget must reject oversized expansion");
+        assert!(err.is_limit_exceeded(), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn open_ignores_deleted_alternate_content_sect_pr_page_size() {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <w:body>
+    <w:del w:id="1">
+      <mc:AlternateContent>
+        <mc:Choice Requires="w14"><w:p><w:pPr><w:sectPr><w:pgSz w:w="10000" w:h="10000"/></w:sectPr></w:pPr></w:p></mc:Choice>
+        <mc:Fallback><w:p><w:pPr><w:sectPr><w:pgSz w:w="20000" w:h="20000"/></w:sectPr></w:pPr></w:p></mc:Fallback>
+      </mc:AlternateContent>
+    </w:del>
+    <w:p><w:r><w:t>Body</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let state = open(&minimal_docx_with_document_xml(doc_xml)).unwrap();
+        assert_eq!(state.model.setup.page, crate::model::PageSetup::default());
     }
 }
