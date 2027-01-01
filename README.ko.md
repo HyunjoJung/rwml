@@ -23,7 +23,7 @@
 파서와 타입 오류를 반환합니다.
 
 ```sh
-cargo add rwml@0.2.0
+cargo add rwml@0.3.0
 ```
 
 ## rwml을 쓰는 이유
@@ -151,7 +151,7 @@ println!("updated package parts: {touched:?}");
 ### CLI 및 PDF 미리보기
 
 ```sh
-cargo install rwml --version =0.2.0 --locked
+cargo install rwml --version =0.3.0 --locked
 
 rwml extract file.docx
 rwml convert legacy.doc md
@@ -163,7 +163,7 @@ PDF 지원은 조판 및 PDF 스택을 추가하므로 선택 기능입니다. `
 한국어·한자, 아랍어, 히브리어를 위한 결정적 OFL Noto 서브셋을 함께 제공합니다.
 
 ```sh
-cargo install rwml --version =0.2.0 --locked --features bundled-fonts
+cargo install rwml --version =0.3.0 --locked --features bundled-fonts
 rwml to-pdf file.docx preview.pdf --report-json render.json
 ```
 
@@ -220,15 +220,15 @@ console.log(toMarkdown(readFileSync("report.docx")));
 
 ## 검증
 
-버전 `0.2.0`은 [crates.io](https://crates.io/crates/rwml/0.2.0)와
-[docs.rs](https://docs.rs/rwml/0.2.0/rwml/)에 배포되어 있습니다. 정확한 크레이트,
+버전 `0.3.0`은 [crates.io](https://crates.io/crates/rwml/0.3.0)와
+[docs.rs](https://docs.rs/rwml/0.3.0/rwml/)에 배포되어 있습니다. 정확한 크레이트,
 체크섬, 공개 위생 감사 결과, 추출 벤치마크, 렌더 검증, 리비전 고정 매니페스트는
-[`v0.2.0` 릴리스](https://github.com/HyunjoJung/rwml/releases/tag/v0.2.0)에
+[`v0.3.0` 릴리스](https://github.com/HyunjoJung/rwml/releases/tag/v0.3.0)에
 첨부되어 있습니다.
 
 | 릴리스 | 안전성 및 툴체인 | 공개 릴리스 근거 |
 |---|---|---|
-| `0.2.0` / MIT | `unsafe` 금지; 코어 MSRV 1.88; `render` MSRV 1.92 | DOCX 픽스처 21개, 렌더 페이지 27쪽, 생성된 DOC 오라클 픽스처 3개, 태그 고정 패키지 매니페스트 |
+| `0.3.0` / MIT | `unsafe` 금지; 코어 MSRV 1.88; `render` MSRV 1.92 | DOCX 픽스처 21개, 렌더 페이지 27쪽, 생성된 DOC 오라클 픽스처 3개, 태그 고정 패키지 매니페스트 |
 
 릴리스 계약은 재배포 가능한 공개 입력만 사용합니다.
 
@@ -273,20 +273,20 @@ x86_64, Intel Core i7-6700, 단일 스레드). 전체 방법론, 확장자별 �
 
 | 크레이트 | Word 오픈 (416건) | OOXML 오픈 (256건) | 읽기 / 저장 패닉 | 무편집 `open → save` ZIP 파트 100% 바이트 일치 (유효 ZIP 239건) |
 |---|---:|---:|---:|---:|
-| **`rwml`** (`main`) | **389 (93.5%)** | **240 (93.8%)** | **0 / 0** | **238 / 238 (100%)** |
+| **`rwml`** `0.3.0` (`4bab970b`) | **389 (93.5%)** | **240 (93.8%)** | **0 / 0** | **238 / 238 (100%)** |
 | `office_oxide` `0.1.17` | 394 (94.7%) | 240 (93.8%) | 0 / 0 | 0 / 239 (0%) |
 | `docx-rs` `0.4.22` | — *(`.doc` 미지원)* | 232 (90.6%) | 1 / 64 | 0 / 169 (0%) |
 | `docx-rust` `0.1.11` | — *(`.doc` 미지원)* | 229 (89.5%) | 0 / 0 | 0 / 228 (0%) |
 
 ### 속도 (7회 인터리브 중앙값, 파일 I/O + 파싱 + 텍스트 추출)
 
-| 측정 경로 | 공통 OOXML (`N = 209`) 중앙값 / 평균 / 기하평균 | 대형 OOXML (`oo ≥ 5 ms`, `N = 14`) 중앙값 / 평균 / 기하평균 | 대형 Word (`oo ≥ 5 ms`, `N = 23`) 중앙값 / 평균 |
+| 측정 경로 | 공통 OOXML (`N = 209`) 중앙값 / 평균 / 기하평균 | 대형 OOXML (`oo ≥ 5 ms`, `N = 12`) 중앙값 / 평균 / 기하평균 | 대형 Word (`oo ≥ 5 ms`, `N = 23`) 중앙값 / 평균 |
 |---|---:|---:|---:|
-| **`rwml` (`extract_text`)** | **0.39** / **1.55** / **0.56 ms** | **6.42** / **13.70** / **7.35 ms** | **3.79** / **11.20 ms** |
-| **`rwml` (`Document::open`)** | 0.99 / **2.79** / 1.15 ms | **7.89** / **25.11** / **10.80 ms** | **7.52** / **17.71 ms** |
-| `office_oxide` `0.1.17` | 1.67 / 3.53 / 1.94 ms | 8.58 / 27.60 / 12.95 ms | 9.03 / 27.91 ms |
-| `docx-rust` `0.1.11` | **0.91** / 3.70 / **1.08 ms** | 9.61 / 40.10 / 13.01 ms | — *(`.doc` 미지원)* |
-| `docx-rs` `0.4.22` | 1.42 / 6.89 / 1.66 ms | 18.31 / 76.61 / 26.58 ms | — *(`.doc` 미지원)* |
+| **`rwml` (`extract_text`)** | **0.32** / **1.10** / **0.44 ms** | **3.73** / **10.45** / **5.60 ms** | **3.16** / **8.80 ms** |
+| **`rwml` (`Document::open`)** | **0.77** / **1.96** / 0.90 ms | **6.49** / **18.76** / **8.06 ms** | **6.51** / **14.11 ms** |
+| `office_oxide` `0.1.17` | 1.55 / 3.08 / 1.78 ms | 6.82 / 26.02 / 11.16 ms | 8.14 / 25.82 ms |
+| `docx-rust` `0.1.11` | 0.77 / 3.09 / **0.87 ms** | 8.63 / 38.76 / 11.95 ms | — *(`.doc` 미지원)* |
+| `docx-rs` `0.4.22` | 1.11 / 5.40 / 1.35 ms | 18.10 / 68.34 / 23.66 ms | — *(`.doc` 미지원)* |
 
 `rwml::extract_text`는 텍스트가 있는 366건 전수에서 `Document::open`과 100%
 바이트 동일한 텍스트를 반환합니다. Windows에서 `office_oxide`는 매 호출 16 MiB
@@ -332,7 +332,7 @@ x86_64, Intel Core i7-6700, 단일 스레드). 전체 방법론, 확장자별 �
 | [Binary distribution](docs/binary-distribution.md) | 네이티브 바이너리 후보, crates.io·GitHub Release 무결성, npm SLSA provenance, 설치 후 스모크 (English) |
 | [npm release](docs/npm-release.md) | `rwml-wasm` 오프라인 빌드, 검증 및 배포 절차 (English) |
 | [라이브 웹 뷰어](https://hyunjojung.github.io/rwml/) | `rwml-wasm` 기반 100% 브라우저 로컬 `.doc`/`.docx` 뷰어 ([`viewer/README.md`](viewer/README.md)) |
-| [ROADMAP.md](ROADMAP.md) | v0.2.0 현황 및 향후 우선순위 (English) |
+| [ROADMAP.md](ROADMAP.md) | v0.3.0 현황 및 향후 우선순위 (English) |
 | [docs.rs](https://docs.rs/rwml/latest/rwml/) | 공개 Rust API 및 기능별 문서 |
 | [`examples/`](examples) | 읽기, 쓰기, 변환, 편집, 진단, 렌더링, WASM 예제 |
 | [`corpus/public/`](corpus/public) | 라이선스가 명확한 픽스처, 매니페스트, 오라클 및 출처 |
@@ -352,7 +352,7 @@ x86_64, Intel Core i7-6700, 단일 스레드). 전체 방법론, 확장자별 �
 사용하세요.
 
 ```toml
-rwml = { version = "0.2.0", default-features = false }
+rwml = { version = "0.3.0", default-features = false }
 ```
 
 Rust 1.88에서는 Cargo의 MSRV 인식 리졸버(예: `resolver = "3"` 또는
@@ -381,7 +381,7 @@ Rust 1.88에서는 Cargo의 MSRV 인식 리졸버(예: `resolver = "3"` 또는
 
 | 영역 | 현재 계약 | 주요 경계 |
 |---|---|---|
-| 레거시 `.doc` | 읽기, 진단, 내보내기, 변환, 미리보기 | 제자리 편집 및 DOC 쓰기 미지원; Word 6/95 및 암호화 파일 거부 |
+| 레거시 `.doc` | 읽기, 진단, 내보내기, 변환, 미리보기 | 제자리 편집 및 DOC 쓰기 미지원; Word 6.0/95 및 97–2003 읽기 지원, 암호화 및 Word 2.0 파일 거부 |
 | `.docx` 읽기 | 주요 WordprocessingML 표면에 대한 모델과 진단 | 모든 생성기 확장이나 레이아웃 의존 필드를 해석하지는 않음 |
 | 새 `.docx` 생성 | 모델 기반 서식 문서 생성 | 지원하는 모델 콘텐츠만 포함하며 원본의 알 수 없는 파트는 미포함 |
 | 패키지 보존 편집 | 기능 검사를 거친 집중 편집과 미수정 파트 유지 | 범용 XML/DOM 편집기나 무음 패키지 재생성 없음 |

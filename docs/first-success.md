@@ -3,17 +3,17 @@
 [Back to README](../README.md) · [Compatibility](compatibility.md) · [Contributing](../CONTRIBUTING.md#validation-by-change-area)
 
 Choose the surface you need: Rust library, `rwml` CLI, or the `rwml-wasm` npm
-package. All three use the same `rwml 0.2.0` core parsers and document model.
+package. All three use the same `rwml 0.3.0` core parsers and document model.
 Repository commands below run from the repository root and use either synthetic
 documents created in memory or public fixtures under [`corpus/public/`](../corpus/public/README.md).
 
 ## Rust library: build, read, and edit a DOCX
 
-Add `rwml 0.2.0` to a project (Rust 1.88+ for the default `docx` feature; see
+Add `rwml 0.3.0` to a project (Rust 1.88+ for the default `docx` feature; see
 [MSRV and resolver notes](compatibility.md#rust-version-and-cargo-features)):
 
 ```sh
-cargo add rwml@0.2.0
+cargo add rwml@0.3.0
 ```
 
 This self-contained snippet creates a `.docx` in memory with `DocBuilder` and
@@ -67,7 +67,7 @@ For a dependency-light legacy `.doc`-only build (only `cfb`, `encoding_rs`, and
 `thiserror`), disable default features:
 
 ```toml
-rwml = { version = "0.2.0", default-features = false }
+rwml = { version = "0.3.0", default-features = false }
 ```
 
 ## CLI: extract, convert, diagnose, and preview
@@ -75,7 +75,7 @@ rwml = { version = "0.2.0", default-features = false }
 Install the released binary from crates.io:
 
 ```sh
-cargo install rwml --version =0.2.0 --locked
+cargo install rwml --version =0.3.0 --locked
 ```
 
 Or run the binary directly from a source checkout with
@@ -106,7 +106,7 @@ enables `render` and registers OFL Noto subsets for Korean/hanja, Arabic, and
 Hebrew before system fallback):
 
 ```sh
-cargo install rwml --version =0.2.0 --locked --features bundled-fonts
+cargo install rwml --version =0.3.0 --locked --features bundled-fonts
 rwml to-pdf corpus/public/synthetic/comments.docx target/preview.pdf --report-json target/preview.json
 ```
 

@@ -22,7 +22,7 @@ subprocess. It handles legacy codepages, including Korean cp949, in-process and
 uses bounded parsers with typed errors for malformed or unsupported input.
 
 ```sh
-cargo add rwml@0.2.0
+cargo add rwml@0.3.0
 ```
 
 ## Why rwml
@@ -144,7 +144,7 @@ println!("updated package parts: {touched:?}");
 ### CLI and PDF preview
 
 ```sh
-cargo install rwml --version =0.2.0 --locked
+cargo install rwml --version =0.3.0 --locked
 
 rwml extract file.docx
 rwml convert legacy.doc md
@@ -157,7 +157,7 @@ PDF support is opt-in because it adds the shaping and PDF stack. The
 hanja, Arabic, and Hebrew:
 
 ```sh
-cargo install rwml --version =0.2.0 --locked --features bundled-fonts
+cargo install rwml --version =0.3.0 --locked --features bundled-fonts
 rwml to-pdf file.docx preview.pdf --report-json render.json
 ```
 
@@ -213,16 +213,16 @@ Fresh DOCX generation is a separate path: `write_docx` serializes the supported
 
 ## Validation
 
-Version `0.2.0` is published on
-[crates.io](https://crates.io/crates/rwml/0.2.0) and
-[docs.rs](https://docs.rs/rwml/0.2.0/rwml/). Its exact crates, checksums,
+Version `0.3.0` is published on
+[crates.io](https://crates.io/crates/rwml/0.3.0) and
+[docs.rs](https://docs.rs/rwml/0.3.0/rwml/). Its exact crates, checksums,
 public-hygiene result, extraction benchmark, render validation, and strict
 revision-bound manifest are attached to the
-[`v0.2.0` release](https://github.com/HyunjoJung/rwml/releases/tag/v0.2.0).
+[`v0.3.0` release](https://github.com/HyunjoJung/rwml/releases/tag/v0.3.0).
 
 | Release | Safety and toolchain | Public release evidence |
 |---|---|---|
-| `0.2.0` / MIT | no `unsafe`; core MSRV 1.88; render MSRV 1.92 | 21 DOCX fixtures, 27 rendered pages, 3 generated DOC oracle fixtures, tag-bound package manifest |
+| `0.3.0` / MIT | no `unsafe`; core MSRV 1.88; render MSRV 1.92 | 21 DOCX fixtures, 27 rendered pages, 3 generated DOC oracle fixtures, tag-bound package manifest |
 
 The release contract uses only redistributable public inputs:
 
@@ -270,20 +270,20 @@ files, and reproducibility instructions live in
 
 | Crate | Word open (416) | OOXML open (256) | Read / save panics | No-op `open → save` 100% part-byte match (239 valid ZIPs) |
 |---|---:|---:|---:|---:|
-| **`rwml`** (`main`) | **389 (93.5%)** | **240 (93.8%)** | **0 / 0** | **238 / 238 (100%)** |
+| **`rwml`** `0.3.0` (`4bab970b`) | **389 (93.5%)** | **240 (93.8%)** | **0 / 0** | **238 / 238 (100%)** |
 | `office_oxide` `0.1.17` | 394 (94.7%) | 240 (93.8%) | 0 / 0 | 0 / 239 (0%) |
 | `docx-rs` `0.4.22` | — *(no `.doc`)* | 232 (90.6%) | 1 / 64 | 0 / 169 (0%) |
 | `docx-rust` `0.1.11` | — *(no `.doc`)* | 229 (89.5%) | 0 / 0 | 0 / 228 (0%) |
 
 ### Speed (7-repeat interleaved median, file I/O + parse + text extraction)
 
-| Arm | Common OOXML (`N = 209`) p50 / mean / geomean | Large OOXML (`oo ≥ 5 ms`, `N = 14`) p50 / mean / geomean | Large Word (`oo ≥ 5 ms`, `N = 23`) p50 / mean |
+| Arm | Common OOXML (`N = 209`) p50 / mean / geomean | Large OOXML (`oo ≥ 5 ms`, `N = 12`) p50 / mean / geomean | Large Word (`oo ≥ 5 ms`, `N = 23`) p50 / mean |
 |---|---:|---:|---:|
-| **`rwml` (`extract_text`)** | **0.39** / **1.55** / **0.56 ms** | **6.42** / **13.70** / **7.35 ms** | **3.79** / **11.20 ms** |
-| **`rwml` (`Document::open`)** | 0.99 / **2.79** / 1.15 ms | **7.89** / **25.11** / **10.80 ms** | **7.52** / **17.71 ms** |
-| `office_oxide` `0.1.17` | 1.67 / 3.53 / 1.94 ms | 8.58 / 27.60 / 12.95 ms | 9.03 / 27.91 ms |
-| `docx-rust` `0.1.11` | **0.91** / 3.70 / **1.08 ms** | 9.61 / 40.10 / 13.01 ms | — *(no `.doc`)* |
-| `docx-rs` `0.4.22` | 1.42 / 6.89 / 1.66 ms | 18.31 / 76.61 / 26.58 ms | — *(no `.doc`)* |
+| **`rwml` (`extract_text`)** | **0.32** / **1.10** / **0.44 ms** | **3.73** / **10.45** / **5.60 ms** | **3.16** / **8.80 ms** |
+| **`rwml` (`Document::open`)** | **0.77** / **1.96** / 0.90 ms | **6.49** / **18.76** / **8.06 ms** | **6.51** / **14.11 ms** |
+| `office_oxide` `0.1.17` | 1.55 / 3.08 / 1.78 ms | 6.82 / 26.02 / 11.16 ms | 8.14 / 25.82 ms |
+| `docx-rust` `0.1.11` | 0.77 / 3.09 / **0.87 ms** | 8.63 / 38.76 / 11.95 ms | — *(no `.doc`)* |
+| `docx-rs` `0.4.22` | 1.11 / 5.40 / 1.35 ms | 18.10 / 68.34 / 23.66 ms | — *(no `.doc`)* |
 
 `rwml::extract_text` returns 100% byte-identical text to `Document::open` on all
 366 documents with indexable text. On Windows, `office_oxide` spawns a 16 MiB
@@ -331,7 +331,7 @@ from the lossy common model.
 | [Binary distribution](docs/binary-distribution.md) | Native binary candidates, crates.io / GitHub Release checksums, SLSA provenance, and local smoke checks |
 | [npm release](docs/npm-release.md) | Building, verifying, and publishing `rwml-wasm` |
 | [Live Web Viewer](https://hyunjojung.github.io/rwml/) | 100% local browser `.doc`/`.docx` viewer powered by `rwml-wasm` ([`viewer/README.md`](viewer/README.md)) |
-| [ROADMAP.md](ROADMAP.md) | Current `v0.2.0` scope and near-term direction |
+| [ROADMAP.md](ROADMAP.md) | Current `v0.3.0` scope and near-term direction |
 | [docs.rs](https://docs.rs/rwml/latest/rwml/) | Public Rust API and feature-gated surfaces |
 | [`examples/`](examples) | Read, write, convert, edit, diagnose, render, and WASM programs |
 | [`corpus/public/`](corpus/public) | License-clean fixtures, manifests, oracles, and provenance |
@@ -350,7 +350,7 @@ from the lossy common model.
 Use `default-features = false` for the dependency-light legacy DOC reader:
 
 ```toml
-rwml = { version = "0.2.0", default-features = false }
+rwml = { version = "0.3.0", default-features = false }
 ```
 
 On Rust 1.88, resolve dependencies with Cargo's MSRV-aware resolver, for
@@ -383,7 +383,7 @@ approximations:
 
 | Area | Current contract | Important boundary |
 |---|---|---|
-| Legacy `.doc` | read, inspect, export, convert, preview | no in-place editing or DOC writer; Word 6/95 and encrypted files are rejected |
+| Legacy `.doc` | read, inspect, export, convert, preview | no in-place editing or DOC writer; Word 6.0/95 and 97–2003 are read-only; encrypted and Word 2.0 files are rejected |
 | `.docx` read | rich model plus diagnostics for major WordprocessingML surfaces | not every producer extension or layout-dependent field can be interpreted |
 | Fresh `.docx` | styled model-backed document generation | output contains supported model content, not unknown parts from a source package |
 | Package-preserving edit | focused, capability-checked mutations with untouched-part retention | no generic XML/DOM editor or silent package regeneration |
