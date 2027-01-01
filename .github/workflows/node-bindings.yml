@@ -1,0 +1,163 @@
+name: Node native bindings
+
+# Verification only. Release publishing runs in node-package-release.yml on node-v* tags.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: node-bindings-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.92.0"
+  RUST_NEWER_VERSION: "1.95.0"
+  NODE_VERSION: "24.20.0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  lint:
+    name: Policy, notices, formatting, clippy, and Rust unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install system libraries (fontconfig for the render feature)
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev pkg-config
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy, rustfmt
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RUST_NEWER_VERSION }}
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bindings/node -> target
+
+      - name: Enforce workflow policy, notices, and Node source checks
+        run: |
+          set -euo pipefail
+          python3 scripts/check_workflow_policy.py
+          python3 -m unittest tests.test_check_workflow_policy
+          python3 -m unittest discover -s bindings/node/tests -p "test_*.py" -v
+          cargo +"$RUST_VERSION" fetch --manifest-path bindings/node/Cargo.toml --locked
+          python3 scripts/generate_node_notices.py --check --toolchain "$RUST_VERSION"
+          python3 scripts/check_node_package.py
+
+      - name: Run rustfmt, clippy (1.92 and 1.95, default and render), and Rust unit tests
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" fmt --manifest-path bindings/node/Cargo.toml --all -- --check
+          cargo +"$RUST_VERSION" clippy --manifest-path bindings/node/Cargo.toml --all-targets --locked -- -D warnings
+          cargo +"$RUST_VERSION" clippy --manifest-path bindings/node/Cargo.toml --all-targets --features render,bundled-fonts --locked -- -D warnings
+          cargo +"$RUST_NEWER_VERSION" clippy --manifest-path bindings/node/Cargo.toml --all-targets --locked -- -D warnings
+          cargo +"$RUST_NEWER_VERSION" clippy --manifest-path bindings/node/Cargo.toml --all-targets --features render,bundled-fonts --locked -- -D warnings
+          cargo +"$RUST_VERSION" test --manifest-path bindings/node/Cargo.toml --lib --locked
+
+  addons:
+    name: Build, clean-consumer smoke, and Rust parity (${{ matrix.os }})
+    needs: lint
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bindings/node -> target
+
+      - name: Install system libraries (fontconfig for the render feature)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev pkg-config
+
+      - name: Install pinned TypeScript toolchain for strict consumer smoke
+        run: |
+          set -euo pipefail
+          npm install --prefix target/npm-tools --ignore-scripts --no-audit --no-fund --package-lock=false --save-exact \
+            typescript@5.9.3 @types/node@22.19.1
+
+      - name: Generate native Rust parity fixtures
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" run --manifest-path bindings/node/Cargo.toml \
+            --example parity-fixtures --locked -- target/node-parity-fixtures
+
+      - name: Build and verify default addon (docx, render OFF)
+        run: |
+          set -euo pipefail
+          node bindings/node/scripts/build.mjs \
+            --toolchain "$RUST_VERSION" \
+            --stage-platform target/node-platform-default
+          rm -rf target/node-tarballs-default
+          mkdir -p target/node-tarballs-default
+          npm pack ./bindings/node --ignore-scripts --pack-destination target/node-tarballs-default
+          npm pack ./target/node-platform-default --ignore-scripts --pack-destination target/node-tarballs-default
+          python scripts/check_node_package.py target/node-tarballs-default/*.tgz
+          pkg_version=$(node -p 'require("./bindings/node/package.json").version')
+          python scripts/public_hygiene_audit.py --archive "target/node-tarballs-default/rwml-native-${pkg_version}.tgz"
+          RWML_NODE_PARITY_DIR="$PWD/target/node-parity-fixtures" \
+            node --test bindings/node/tests/test_bindings.mjs bindings/node/tests/test_rust_parity.mjs
+          node bindings/node/tests/test_clean_consumer.mjs target/node-tarballs-default \
+            --tools target/npm-tools --expect-render false
+
+      - name: Build and verify render+bundled-fonts addon (render ON)
+        run: |
+          set -euo pipefail
+          node bindings/node/scripts/build.mjs \
+            --toolchain "$RUST_VERSION" \
+            --render \
+            --stage-platform target/node-platform-render
+          rm -rf target/node-tarballs-render
+          mkdir -p target/node-tarballs-render
+          npm pack ./bindings/node --ignore-scripts --pack-destination target/node-tarballs-render
+          npm pack ./target/node-platform-render --ignore-scripts --pack-destination target/node-tarballs-render
+          python scripts/check_node_package.py --render target/node-tarballs-render/*.tgz
+          RWML_NODE_PARITY_DIR="$PWD/target/node-parity-fixtures" \
+            node --test bindings/node/tests/test_bindings.mjs bindings/node/tests/test_rust_parity.mjs
+          node bindings/node/tests/test_clean_consumer.mjs target/node-tarballs-render \
+            --tools target/npm-tools --expect-render true
+
+      - name: Remove transient Node build outputs before cache save
+        if: always()
+        run: |
+          rm -rf -- \
+            target/node-platform-default \
+            target/node-platform-render \
+            target/node-tarballs-default \
+            target/node-tarballs-render \
+            target/node-parity-fixtures \
+            target/npm-tools \
+            bindings/node/*.node

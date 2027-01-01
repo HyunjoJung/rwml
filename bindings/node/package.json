@@ -1,0 +1,76 @@
+{
+  "name": "rwml-native",
+  "version": "0.3.0",
+  "description": "Native Node.js bindings (napi-rs) for rwml — read, convert, edit, and preview Microsoft Word (.doc, .docx, .rtf) documents",
+  "license": "MIT",
+  "author": {
+    "name": "Hyunjo Jung",
+    "url": "https://github.com/HyunjoJung"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HyunjoJung/rwml.git",
+    "directory": "bindings/node"
+  },
+  "homepage": "https://github.com/HyunjoJung/rwml",
+  "keywords": [
+    "word",
+    "doc",
+    "docx",
+    "rtf",
+    "pdf",
+    "markdown",
+    "napi",
+    "native",
+    "rust"
+  ],
+  "type": "commonjs",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./index.d.mts",
+        "default": "./index.mjs"
+      },
+      "require": {
+        "types": "./index.d.ts",
+        "default": "./index.js"
+      },
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "index.mjs",
+    "index.d.ts",
+    "index.d.mts",
+    "errors.js",
+    "binding.js",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.txt"
+  ],
+  "optionalDependencies": {
+    "rwml-native-linux-x64-gnu": "0.3.0",
+    "rwml-native-linux-arm64-gnu": "0.3.0",
+    "rwml-native-darwin-x64": "0.3.0",
+    "rwml-native-darwin-arm64": "0.3.0",
+    "rwml-native-win32-x64-msvc": "0.3.0"
+  },
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:render": "node scripts/build.mjs --render",
+    "test": "node --test tests/test_bindings.mjs tests/test_rust_parity.mjs"
+  }
+}

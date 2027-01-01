@@ -1,0 +1,688 @@
+name: Node native package release
+
+# Multi-stage npm OIDC Trusted Publishing workflow for `rwml-native` and its
+# 5 platform binary packages:
+# - `workflow_dispatch`: verification and optional read-only rehearsal
+#   (`rehearse_publication`); builds and validates all 5 platform packages +
+#   main package with `.sha256` manifests without publishing or requesting OIDC tokens.
+# - `push` on `node-v*` tags: verifies exact-SHA CI/CodeQL/node-bindings runs,
+#   main ancestry, tag-to-commit binding, and version alignment; builds and
+#   validates 5 platform packages + main package; and publishes via npm OIDC
+#   Trusted Publishing with SLSA provenance (`environment: npm-rwml-native`).
+on:
+  push:
+    tags:
+      - "node-v*"
+  workflow_dispatch:
+    inputs:
+      rehearse_publication:
+        description: "Rehearse npm packaging and checksum handoff without publishing"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rwml-native-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "24.20.0"
+  MIN_NPM_OIDC_VERSION: "11.5.1"
+  NPM_UPGRADE_VERSION: "11.16.0"
+  RUST_VERSION: "1.92.0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    name: Verify source identity, exact-SHA gates, notices, and SBOM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      version: ${{ steps.identity.outputs.version }}
+      rehearse: ${{ steps.identity.outputs.rehearse }}
+      source_attempt: ${{ steps.identity.outputs.source_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bindings/node -> target
+
+      - name: Validate release event, ancestry, tag binding, and package versions
+        id: identity
+        env:
+          REQUEST_REHEARSAL: ${{ github.event_name == 'workflow_dispatch' && toJSON(inputs.rehearse_publication) || 'false' }}
+        run: |
+          set -euo pipefail
+          case "$REQUEST_REHEARSAL" in
+            true|false) ;;
+            *) echo "rehearsal input must be a boolean" >&2; exit 1 ;;
+          esac
+          if [[ "$REQUEST_REHEARSAL" == "true" ]]; then
+            test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          fi
+          test "$(git rev-parse --is-shallow-repository)" = "false"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code
+          git diff --cached --exit-code
+          git fetch origin main --no-tags
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "release revision $GITHUB_SHA is not on protected origin/main" >&2
+            exit 1
+          fi
+          core_version=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')
+          node_cargo_version=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("bindings/node/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')
+          node_npm_version=$(node -p 'require("./bindings/node/package.json").version')
+          if [[ "$core_version" != "$node_cargo_version" || "$core_version" != "$node_npm_version" ]]; then
+            echo "version mismatch: core=${core_version} cargo=${node_cargo_version} package.json=${node_npm_version}" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            test "$GITHUB_REPOSITORY" = "HyunjoJung/rwml"
+            test "$GITHUB_REF_TYPE" = "tag"
+            if [[ "$GITHUB_REF_NAME" != "node-v${core_version}" ]]; then
+              echo "tag $GITHUB_REF_NAME must be node-v${core_version}" >&2
+              exit 1
+            fi
+            tag_commit=$(git rev-list -n 1 "$GITHUB_REF_NAME")
+            if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+              echo "tag $GITHUB_REF_NAME does not point at workflow revision $GITHUB_SHA" >&2
+              exit 1
+            fi
+          else
+            test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+            echo "workflow_dispatch is verification-only; npm publish will not run"
+          fi
+          echo "version=${core_version}" >> "$GITHUB_OUTPUT"
+          echo "rehearse=${REQUEST_REHEARSAL}" >> "$GITHUB_OUTPUT"
+          echo "source_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+      - name: Require successful exact-SHA CI, CodeQL, and Node bindings runs
+        if: github.event_name == 'push' || steps.identity.outputs.rehearse == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          require_successful_push() {
+            local workflow_file="$1"
+            local expected_path="$2"
+            local label="$3"
+            local selected=""
+            mapfile -t runs < <(gh run list \
+              --repo "$GITHUB_REPOSITORY" \
+              --workflow "$workflow_file" \
+              --commit "$GITHUB_SHA" \
+              --status success \
+              --limit 100 \
+              --json databaseId,conclusion,event,headSha \
+              --jq '.[] | [.databaseId, .headSha, .conclusion, .event] | @tsv')
+            for row in "${runs[@]}"; do
+              IFS=$'\t' read -r run_id head_sha conclusion event <<< "$row"
+              [[ "$head_sha" == "$GITHUB_SHA" && \
+                "$conclusion" == "success" && "$event" == "push" ]] || continue
+              run_path=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .path)
+              [[ "$run_path" == "$expected_path" ]] || continue
+              selected="$run_id"
+              break
+            done
+            [[ -n "$selected" ]] || {
+              echo "$label has no successful push run for exact SHA $GITHUB_SHA" >&2
+              exit 1
+            }
+            echo "$label exact-SHA gate passed in run $selected"
+          }
+          require_successful_push ci.yml .github/workflows/ci.yml CI
+          require_successful_push codeql.yml .github/workflows/codeql.yml CodeQL
+          require_successful_push node-bindings.yml .github/workflows/node-bindings.yml NodeBindings
+
+      - name: Enforce policy, notices, hygiene, and generate SBOM
+        run: |
+          set -euo pipefail
+          python3 scripts/check_workflow_policy.py
+          python3 scripts/check_release_identity.py
+          cargo +"$RUST_VERSION" fetch --manifest-path bindings/node/Cargo.toml --locked
+          python3 scripts/generate_node_notices.py --check --toolchain "$RUST_VERSION"
+          python3 scripts/check_node_package.py
+          python3 scripts/public_hygiene_audit.py
+          mkdir -p target/node-sbom
+          python3 scripts/generate-sbom.py \
+            --manifest-path bindings/node/Cargo.toml \
+            --output target/node-sbom/rwml-native-sbom.cdx.json
+          python3 -m json.tool target/node-sbom/rwml-native-sbom.cdx.json > /dev/null
+          (cd target/node-sbom && sha256sum rwml-native-sbom.cdx.json > rwml-native-sbom.cdx.json.sha256)
+
+      - name: Upload CycloneDX SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-native-sbom-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/node-sbom/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Remove transient SBOM directory before cache save
+        if: always()
+        run: rm -rf -- target/node-sbom
+
+  build-main:
+    name: Pack, audit, and checksum main rwml-native package
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      RWML_VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Pack, validate, audit, and checksum main package
+        run: |
+          set -euo pipefail
+          mkdir -p target/release-main
+          npm pack ./bindings/node --ignore-scripts --pack-destination target/release-main
+          tarball="target/release-main/rwml-native-${RWML_VERSION}.tgz"
+          test -f "$tarball"
+          python3 scripts/check_node_package.py "$tarball"
+          python3 scripts/public_hygiene_audit.py --archive "$tarball"
+          (
+            cd target/release-main
+            tgz_name="rwml-native-${RWML_VERSION}.tgz"
+            sha256sum "$tgz_name" > "${tgz_name}.sha256"
+          )
+
+      - name: Upload verified main package and checksum artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-native-dist-main-${{ needs.verify.outputs.source_attempt }}
+          path: |
+            target/release-main/*.tgz
+            target/release-main/*.tgz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  build-platforms:
+    name: Build platform package (${{ matrix.label }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64-gnu
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            can_test: "true"
+          - label: linux-arm64-gnu
+            os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            can_test: "true"
+          - label: darwin-x64
+            os: macos-latest
+            rust_target: x86_64-apple-darwin
+            can_test: "false"
+          - label: darwin-arm64
+            os: macos-latest
+            rust_target: aarch64-apple-darwin
+            can_test: "true"
+          - label: win32-x64-msvc
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            can_test: "true"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install system libraries (fontconfig for the render feature)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev pkg-config
+
+      - name: Build render+bundled-fonts addon, pack platform tarball, smoke-test, and checksum
+        env:
+          RWML_VERSION: ${{ needs.verify.outputs.version }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          PLATFORM_LABEL: ${{ matrix.label }}
+          CAN_TEST: ${{ matrix.can_test }}
+        run: |
+          set -euo pipefail
+          node bindings/node/scripts/build.mjs \
+            --toolchain "$RUST_VERSION" \
+            --target "$RUST_TARGET" \
+            --render \
+            --no-copy-local \
+            --stage-platform "target/release-stage-${PLATFORM_LABEL}"
+          mkdir -p target/release-platform target/release-smoke
+          npm pack "./target/release-stage-${PLATFORM_LABEL}" --ignore-scripts --pack-destination target/release-platform
+          platform_tgz="target/release-platform/rwml-native-${PLATFORM_LABEL}-${RWML_VERSION}.tgz"
+          test -f "$platform_tgz"
+          python scripts/check_node_package.py --render "$platform_tgz"
+
+          if [[ "$CAN_TEST" == "true" ]]; then
+            cp "$platform_tgz" target/release-smoke/
+            npm pack ./bindings/node --ignore-scripts --pack-destination target/release-smoke
+            node bindings/node/tests/test_clean_consumer.mjs target/release-smoke --expect-render true
+          fi
+
+          (
+            cd target/release-platform
+            tgz_name="rwml-native-${PLATFORM_LABEL}-${RWML_VERSION}.tgz"
+            sha256sum "$tgz_name" > "${tgz_name}.sha256"
+          )
+
+      - name: Upload verified platform tarball and checksum artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-native-dist-platform-${{ matrix.label }}-${{ needs.verify.outputs.source_attempt }}
+          path: |
+            target/release-platform/*.tgz
+            target/release-platform/*.tgz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  rehearse:
+    name: Rehearse npm publication handoff (read-only)
+    needs: [verify, build-main, build-platforms]
+    if: github.event_name == 'workflow_dispatch' && needs.verify.outputs.rehearse == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      RWML_VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Download verified main, platform tarballs, and checksums
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rwml-native-dist-*-${{ needs.verify.outputs.source_attempt }}
+          merge-multiple: true
+          path: target/release-handoff
+          digest-mismatch: error
+
+      - name: Rehearse immutable handoff verification without publishing
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p dist target/release-checksums
+          (
+            cd target/release-handoff
+            sha_files=(*.sha256)
+            test "${#sha_files[@]}" -eq 6
+            for f in "${sha_files[@]}"; do
+              sha256sum --check --strict "$f"
+            done
+          )
+          cp target/release-handoff/*.tgz dist/
+          tarballs=(dist/*.tgz)
+          all_dist=(dist/*)
+          test "${#tarballs[@]}" -eq 6
+          test "${#all_dist[@]}" -eq 6
+          python3 scripts/check_node_package.py --render "${tarballs[@]}"
+          python3 scripts/public_hygiene_audit.py --archive "dist/rwml-native-${RWML_VERSION}.tgz"
+          (cd dist && sha256sum *.tgz > ../target/release-checksums/SHA256SUMS)
+          cat target/release-checksums/SHA256SUMS
+          (
+            cd dist
+            for tgz_name in *.tgz; do
+              npm publish --dry-run --ignore-scripts --access public "./${tgz_name}"
+            done
+          )
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          files = sorted(p.name for p in Path("dist").iterdir() if p.is_file())
+          Path("target/release-checksums/rehearsal-receipt.json").write_text(
+              json.dumps(
+                  {
+                      "files": files,
+                      "git_sha": os.environ["GITHUB_SHA"],
+                      "published": False,
+                      "rehearsal": True,
+                      "version": os.environ["RWML_VERSION"],
+                  },
+                  indent=2,
+                  sort_keys=True,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Upload rehearsal checksums and receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-native-rehearsal-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/release-checksums/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish protected tag to npm via OIDC Trusted Publishing
+    needs: [verify, build-main, build-platforms]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/node-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: npm-rwml-native
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      RWML_VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - name: Ensure npm version supports OIDC Trusted Publishing
+        run: |
+          set -euo pipefail
+          npm_version=$(npm --version)
+          echo "Detected npm version: $npm_version"
+          if ! node -e '
+            const parse = (v) => v.split("-")[0].split(".").map(Number);
+            const [a1, a2, a3] = parse(process.argv[1]);
+            const [b1, b2, b3] = parse(process.argv[2]);
+            const ok = a1 > b1 || (a1 === b1 && (a2 > b2 || (a2 === b2 && a3 >= b3)));
+            process.exit(ok ? 0 : 1);
+          ' "$npm_version" "$MIN_NPM_OIDC_VERSION"; then
+            echo "Upgrading npm to $NPM_UPGRADE_VERSION for OIDC Trusted Publishing (>= $MIN_NPM_OIDC_VERSION)"
+            npm install -g "npm@${NPM_UPGRADE_VERSION}"
+          fi
+          npm --version
+
+      - name: Download verified main, platform tarballs, and checksums
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rwml-native-dist-*-${{ needs.verify.outputs.source_attempt }}
+          merge-multiple: true
+          path: target/release-handoff
+          digest-mismatch: error
+
+      - name: Reverify hosted tag, immutable checksums, and stage clean dist
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "HyunjoJung/rwml"
+          test "$(git rev-parse --is-shallow-repository)" = "false"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch origin main --no-tags
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          git fetch origin "refs/tags/$GITHUB_REF_NAME" --no-tags
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+          git diff --exit-code
+          git diff --cached --exit-code
+          core_version=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')
+          node_cargo_version=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("bindings/node/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')
+          node_npm_version=$(node -p 'require("./bindings/node/package.json").version')
+          test "$core_version" = "$RWML_VERSION"
+          test "$node_cargo_version" = "$RWML_VERSION"
+          test "$node_npm_version" = "$RWML_VERSION"
+          test "$GITHUB_REF_NAME" = "node-v${RWML_VERSION}"
+
+          shopt -s nullglob
+          mkdir -p dist target/release-checksums
+          (
+            cd target/release-handoff
+            sha_files=(*.sha256)
+            test "${#sha_files[@]}" -eq 6
+            for f in "${sha_files[@]}"; do
+              sha256sum --check --strict "$f"
+            done
+          )
+          cp target/release-handoff/*.tgz dist/
+          tarballs=(dist/*.tgz)
+          all_dist=(dist/*)
+          test "${#tarballs[@]}" -eq 6
+          test "${#all_dist[@]}" -eq 6
+          python3 scripts/check_node_package.py --render "${tarballs[@]}"
+          python3 scripts/public_hygiene_audit.py --archive "dist/rwml-native-${RWML_VERSION}.tgz"
+          (cd dist && sha256sum *.tgz > ../target/release-checksums/SHA256SUMS)
+          cat target/release-checksums/SHA256SUMS
+
+      - name: Publish platform packages and main package idempotently with OIDC provenance
+        run: |
+          set -euo pipefail
+          mkdir -p target/release-registry
+          packages=(
+            "rwml-native-linux-x64-gnu"
+            "rwml-native-linux-arm64-gnu"
+            "rwml-native-darwin-x64"
+            "rwml-native-darwin-arm64"
+            "rwml-native-win32-x64-msvc"
+            "rwml-native"
+          )
+
+          verify_registry_matches_tarball() {
+            local tarball_path="$1"
+            local registry_path="$2"
+            python3 - "$tarball_path" "$registry_path" "$RWML_VERSION" <<'PY'
+          import base64
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          tarball = Path(sys.argv[1]).read_bytes()
+          expected_shasum = hashlib.sha1(tarball).hexdigest()
+          expected_integrity = "sha512-" + base64.b64encode(
+              hashlib.sha512(tarball).digest()
+          ).decode("ascii")
+          expected_version = sys.argv[3]
+
+          registry = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+          attestations = registry.get("dist.attestations")
+          provenance = (
+              attestations.get("provenance")
+              if isinstance(attestations, dict)
+              else None
+          )
+          if (
+              registry.get("version") != expected_version
+              or registry.get("dist.shasum") != expected_shasum
+              or registry.get("dist.integrity") != expected_integrity
+              or registry.get("repository.url")
+              != "git+https://github.com/HyunjoJung/rwml.git"
+              or not isinstance(provenance, dict)
+              or provenance.get("predicateType")
+              != "https://slsa.dev/provenance/v1"
+          ):
+              raise SystemExit(
+                  f"existing immutable registry version for {sys.argv[1]} differs from verified candidate"
+              )
+          PY
+          }
+
+          for pkg in "${packages[@]}"; do
+            tgz_name="${pkg}-${RWML_VERSION}.tgz"
+            spec="${pkg}@${RWML_VERSION}"
+            preflight="target/release-registry/${pkg}-preflight.json"
+            error_log="target/release-registry/${pkg}-preflight.stderr"
+            if npm view "$spec" \
+              version dist.shasum dist.integrity repository.url dist.attestations --json \
+              > "$preflight" 2> "$error_log"; then
+              verify_registry_matches_tarball "dist/${tgz_name}" "$preflight"
+              rm -f "$error_log"
+              echo "Idempotent skip: ${spec} already published with matching shasum, integrity, and SLSA provenance"
+            else
+              status=$?
+              if ! grep -Eq '(^|[[:space:]])E404([[:space:]]|$)' "$error_log"; then
+                cat "$error_log" >&2
+                exit "$status"
+              fi
+              rm -f "$error_log"
+              (
+                cd dist
+                npm publish "./${tgz_name}" --provenance --access public --ignore-scripts
+              )
+            fi
+          done
+
+      - name: Verify post-publish registry propagation and SLSA provenance for all 6 packages
+        run: |
+          set -euo pipefail
+          packages=(
+            "rwml-native-linux-x64-gnu"
+            "rwml-native-linux-arm64-gnu"
+            "rwml-native-darwin-x64"
+            "rwml-native-darwin-arm64"
+            "rwml-native-win32-x64-msvc"
+            "rwml-native"
+          )
+
+          for pkg in "${packages[@]}"; do
+            tgz_name="${pkg}-${RWML_VERSION}.tgz"
+            spec="${pkg}@${RWML_VERSION}"
+            registry="target/release-registry/${pkg}-registry.json"
+            for attempt in {1..24}; do
+              if npm view "$spec" \
+                version dist.shasum dist.integrity repository.url dist.attestations --json \
+                > "$registry"; then
+                break
+              fi
+              test "$attempt" -lt 24
+              sleep 10
+            done
+            python3 - "dist/${tgz_name}" "$registry" "$RWML_VERSION" <<'PY'
+          import base64
+          import hashlib
+          import json
+          import sys
+          import urllib.request
+          from pathlib import Path
+
+          tarball = Path(sys.argv[1]).read_bytes()
+          expected_shasum = hashlib.sha1(tarball).hexdigest()
+          expected_integrity = "sha512-" + base64.b64encode(
+              hashlib.sha512(tarball).digest()
+          ).decode("ascii")
+          expected_version = sys.argv[3]
+
+          registry = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+          attestations = registry.get("dist.attestations")
+          provenance = (
+              attestations.get("provenance")
+              if isinstance(attestations, dict)
+              else None
+          )
+          if (
+              registry.get("version") != expected_version
+              or registry.get("dist.shasum") != expected_shasum
+              or registry.get("dist.integrity") != expected_integrity
+              or registry.get("repository.url")
+              != "git+https://github.com/HyunjoJung/rwml.git"
+              or not isinstance(provenance, dict)
+              or provenance.get("predicateType")
+              != "https://slsa.dev/provenance/v1"
+          ):
+              raise SystemExit(
+                  f"post-publish registry metadata differs from verified candidate: {sys.argv[1]}"
+              )
+
+          attestations_url = attestations.get("url")
+          if not isinstance(attestations_url, str) or not attestations_url.startswith(
+              "https://registry.npmjs.org/-/npm/v1/attestations/"
+          ):
+              raise SystemExit(
+                  f"unexpected npm attestations URL for {sys.argv[1]}: {attestations_url!r}"
+              )
+          with urllib.request.urlopen(attestations_url, timeout=30) as resp:
+              if resp.status != 200:
+                  raise SystemExit(
+                      f"attestations URL returned HTTP {resp.status} for {sys.argv[1]}"
+                  )
+              bundle = json.loads(resp.read().decode("utf-8"))
+          entries = bundle.get("attestations") if isinstance(bundle, dict) else None
+          if not isinstance(entries, list) or not any(
+              isinstance(entry, dict)
+              and entry.get("predicateType") == "https://slsa.dev/provenance/v1"
+              for entry in entries
+          ):
+              raise SystemExit(
+                  f"attestations bundle missing SLSA provenance v1 for {sys.argv[1]}"
+              )
+          PY
+            echo "Verified live registry metadata and SLSA provenance for ${spec}"
+          done
+
+      - name: Upload release checksums and registry evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-native-checksums-${{ github.sha }}
+          path: |
+            target/release-checksums/SHA256SUMS
+            target/release-registry/
+          if-no-files-found: warn
+          retention-days: 30
