@@ -1,0 +1,287 @@
+name: Python package release
+
+# Multi-stage PyPI OIDC Trusted Publishing workflow for `rwml-py`:
+# - `workflow_dispatch`: verification and rehearsal only; builds and validates
+#   all platform abi3 wheels + sdist without publishing or requesting OIDC tokens.
+# - `push` on `python-v*` tags: verifies main ancestry and version alignment,
+#   builds and validates Linux/macOS/Windows abi3 wheels + sdist, and publishes
+#   to PyPI via OIDC Trusted Publishing (`environment: pypi-rwml-py`, no secrets).
+on:
+  push:
+    tags:
+      - "python-v*"
+  workflow_dispatch:
+    inputs:
+      rehearse_publication:
+        description: "Rehearse wheel/sdist packaging and checksum handoff without publishing"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rwml-py-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: "1.92.0"
+  MATURIN_VERSION: "1.17.3"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    name: Verify source identity, policy, notices, and SBOM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      version: ${{ steps.identity.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bindings/python -> target
+
+      - name: Validate release event, ancestry, and package versions
+        id: identity
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --is-shallow-repository)" = "false"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code
+          git diff --cached --exit-code
+          git fetch origin main --no-tags
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "release revision $GITHUB_SHA is not on protected origin/main" >&2
+            exit 1
+          fi
+          core_version=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')
+          py_cargo_version=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("bindings/python/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')
+          py_proj_version=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("bindings/python/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
+          if [[ "$core_version" != "$py_cargo_version" || "$core_version" != "$py_proj_version" ]]; then
+            echo "version mismatch: core=${core_version} cargo=${py_cargo_version} pyproject=${py_proj_version}" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            test "$GITHUB_REPOSITORY" = "HyunjoJung/rwml"
+            test "$GITHUB_REF_TYPE" = "tag"
+            if [[ "$GITHUB_REF_NAME" != "python-v${core_version}" ]]; then
+              echo "tag $GITHUB_REF_NAME must be python-v${core_version}" >&2
+              exit 1
+            fi
+          fi
+          echo "version=${core_version}" >> "$GITHUB_OUTPUT"
+
+      - name: Enforce policy, notices, hygiene, and generate SBOM
+        run: |
+          set -euo pipefail
+          python3 scripts/check_workflow_policy.py
+          python3 scripts/check_release_identity.py
+          cargo +"$RUST_VERSION" fetch --manifest-path bindings/python/Cargo.toml --locked
+          python3 scripts/generate_python_notices.py --check --toolchain "$RUST_VERSION"
+          python3 scripts/check_python_package.py
+          python3 scripts/public_hygiene_audit.py
+          mkdir -p target/python-sbom
+          python3 scripts/generate-sbom.py \
+            --manifest-path bindings/python/Cargo.toml \
+            --output target/python-sbom/rwml-py-sbom.cdx.json
+          python3 -m json.tool target/python-sbom/rwml-py-sbom.cdx.json > /dev/null
+
+      - name: Upload CycloneDX SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-py-sbom-${{ github.sha }}
+          path: target/python-sbom/rwml-py-sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Remove transient SBOM directory before cache save
+        if: always()
+        run: rm -rf -- target/python-sbom
+
+  build-wheels:
+    name: Build abi3 wheel (${{ matrix.label }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64
+            rust_target: x86_64-unknown-linux-gnu
+            manylinux: auto
+            can_test: true
+          - label: linux-aarch64
+            os: ubuntu-24.04
+            target: aarch64
+            rust_target: aarch64-unknown-linux-gnu
+            manylinux: auto
+            can_test: false
+          - label: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            rust_target: x86_64-apple-darwin
+            manylinux: ""
+            can_test: false
+          - label: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            rust_target: aarch64-apple-darwin
+            manylinux: ""
+            can_test: true
+          - label: windows-x86_64
+            os: windows-latest
+            target: x64
+            rust_target: x86_64-pc-windows-msvc
+            manylinux: ""
+            can_test: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.rust_target }}
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          args: >-
+            --release --locked
+            -m bindings/python/Cargo.toml
+            --features extension-module,render,bundled-fonts
+            -o target/release-wheels
+
+      - name: Validate built wheel and smoke-test native target
+        run: |
+          set -euo pipefail
+          python scripts/check_python_package.py --render target/release-wheels/rwml_py-*.whl
+          if [[ "${{ matrix.can_test }}" == "true" ]]; then
+            python -m venv target/smoke-venv
+            if [[ -f target/smoke-venv/Scripts/python.exe ]]; then
+              VENV_PY="$PWD/target/smoke-venv/Scripts/python.exe"
+            else
+              VENV_PY="$PWD/target/smoke-venv/bin/python"
+            fi
+            "$VENV_PY" -m pip install --no-deps --force-reinstall target/release-wheels/rwml_py-*.whl
+            TEST_DIR="$PWD/bindings/python/tests"
+            (
+              cd "$RUNNER_TEMP"
+              "$VENV_PY" -c "import rwml_py; assert rwml_py.has_render_support() is True; assert rwml_py.version() == '${{ needs.verify.outputs.version }}'"
+              "$VENV_PY" -m unittest "$TEST_DIR/test_bindings.py" -v
+            )
+          fi
+
+      - name: Upload verified wheel artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-py-wheel-${{ matrix.label }}-${{ github.run_attempt }}
+          path: target/release-wheels/*.whl
+          if-no-files-found: error
+          retention-days: 14
+
+  build-sdist:
+    name: Build and audit source distribution
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build and audit sdist
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip
+          python3 -m pip install "maturin==${MATURIN_VERSION}"
+          maturin sdist -m bindings/python/Cargo.toml -o target/release-sdist
+          for archive in target/release-sdist/*.tar.gz; do
+            python3 scripts/public_hygiene_audit.py --archive "$archive"
+          done
+
+      - name: Upload verified sdist artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-py-sdist-${{ github.run_attempt }}
+          path: target/release-sdist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish protected tag to PyPI via OIDC Trusted Publishing
+    needs: [verify, build-wheels, build-sdist]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/python-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: pypi-rwml-py
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download verified wheels and sdist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rwml-py-*-${{ github.run_attempt }}
+          merge-multiple: true
+          path: dist
+          digest-mismatch: error
+
+      - name: Reverify distributions and record checksums
+        run: |
+          set -euo pipefail
+          ls -la dist
+          python3 scripts/check_python_package.py --render dist/*.whl
+          for archive in dist/*.tar.gz; do
+            python3 scripts/public_hygiene_audit.py --archive "$archive"
+          done
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Publish to PyPI with OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+          attestations: true

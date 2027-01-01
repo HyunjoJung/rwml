@@ -1,0 +1,10 @@
+/target/
+/dist/
+/__pycache__/
+*.py[cod]
+*.egg-info/
+*.whl
+*.tar.gz
+.pytest_cache/
+.mypy_cache/
+.venv/

@@ -16,6 +16,8 @@ EXPECTED_WORKFLOWS = (
     "ci.yml",
     "codeql.yml",
     "fuzz.yml",
+    "python-bindings.yml",
+    "python-package-release.yml",
     "release.yml",
     "render-hardening.yml",
     "render-oracle.yml",
@@ -78,6 +80,12 @@ REVIEWED_ACTION_PINS: dict[str, set[tuple[str, str]]] = {
     },
     "docker/setup-buildx-action": {
         ("f87e5991a6d7451dcb8d9637bfbc97413f497069", "v4.4.1"),
+    },
+    "PyO3/maturin-action": {
+        ("e83996d129638aa358a18fbd1dfb82f0b0fb5d3b", "v1.51.0"),
+    },
+    "pypa/gh-action-pypi-publish": {
+        ("7245906fb61fa33a13554f9d5fb856fe61758086", "v1.14.3"),
     },
 }
 
@@ -462,11 +470,15 @@ def audit_permissions(path: Path, text: str) -> list[str]:
     active = _without_commented_lines(text)
     if re.search(r"^\s*permissions:\s*write-all\b", active, re.MULTILINE):
         errors.append(f"{path}: permissions: write-all is forbidden")
-    if path.name not in {"wasm-package-release.yml", "viewer-pages.yml"} and re.search(
+    if path.name not in {
+        "wasm-package-release.yml",
+        "python-package-release.yml",
+        "viewer-pages.yml",
+    } and re.search(
         r"\bid-token:\s*write\b", active
     ):
         errors.append(
-            f"{path}: id-token: write is restricted to the OIDC npm release and GitHub Pages workflows"
+            f"{path}: id-token: write is restricted to OIDC release and GitHub Pages workflows"
         )
     return errors
 
@@ -874,6 +886,96 @@ def audit_viewer_pages_workflow(path: Path, text: str) -> list[str]:
     return errors
 
 
+def audit_python_bindings_workflow(path: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    triggers, trigger_errors = _workflow_trigger_names(text)
+    errors.extend(f"{path}: {err}" for err in trigger_errors)
+    for required in ("push", "pull_request"):
+        if required not in triggers:
+            errors.append(f"{path}: Python bindings workflow must trigger on {required}")
+    active = _without_commented_lines(text)
+    for snippet, label in (
+        ("python3 scripts/check_workflow_policy.py", "workflow policy gate"),
+        ("scripts/generate_python_notices.py --check", "Python third-party notices check"),
+        ("scripts/check_python_package.py", "Python wheel and typing stub gate"),
+        ("extension-module,render,bundled-fonts", "render+bundled-fonts wheel verification"),
+        ("ubuntu-24.04", "Linux wheel verification runner"),
+        ("macos-latest", "macOS wheel verification runner"),
+        ("windows-latest", "Windows wheel verification runner"),
+    ):
+        if snippet not in active:
+            errors.append(f"{path}: missing {label} ({snippet!r})")
+    return errors
+
+
+def audit_python_package_release_workflow(path: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    triggers, trigger_errors = _workflow_trigger_names(text)
+    errors.extend(f"{path}: {err}" for err in trigger_errors)
+    if triggers != {"push", "workflow_dispatch"}:
+        errors.append(
+            f"{path}: Python release workflow must trigger only on push tags and workflow_dispatch (got {sorted(triggers)})"
+        )
+    active = _without_commented_lines(text)
+    if '"python-v*"' not in active and "'python-v*'" not in active:
+        errors.append(f"{path}: Python release workflow must trigger on python-v* tags")
+    for forbidden in ("TWINE_PASSWORD", "PYPI_API_TOKEN", "secrets."):
+        if forbidden in active:
+            errors.append(
+                f"{path}: OIDC PyPI release workflow must not reference long-lived secret {forbidden!r}"
+            )
+
+    jobs = _job_blocks(text)
+    for required_job in ("verify", "build-wheels", "build-sdist", "publish"):
+        if required_job not in jobs:
+            errors.append(
+                f"{path}: Python release workflow is missing required job {required_job!r}"
+            )
+
+    for job_name, job_body in jobs.items():
+        perm_inline, perm_children = _job_mapping_block(job_body, "permissions")
+        perm_map = _parse_permissions_map(perm_inline, perm_children)
+        env_value, _ = _job_mapping_block(job_body, "environment")
+        env_name = _yaml_scalar_name(env_value or "")
+        if job_name == "publish":
+            if env_name != "pypi-rwml-py":
+                errors.append(
+                    f"{path}: publish job must target protected environment: pypi-rwml-py"
+                )
+            if perm_map != {"contents": "read", "id-token": "write"}:
+                errors.append(
+                    f"{path}: publish job permissions must be exactly contents: read and id-token: write"
+                )
+            if_value, _ = _job_mapping_block(job_body, "if")
+            if (
+                not if_value
+                or "github.event_name == 'push'" not in if_value
+                or "startsWith(github.ref, 'refs/tags/python-v')" not in if_value
+            ):
+                errors.append(
+                    f"{path}: publish job must be gated to push refs/tags/python-v events"
+                )
+        else:
+            if re.search(r"\bid-token:\s*write\b", job_body):
+                errors.append(
+                    f"{path}: non-publish job {job_name!r} must not grant id-token: write"
+                )
+            if env_name == "pypi-rwml-py":
+                errors.append(
+                    f"{path}: non-publish job {job_name!r} must not bind environment: pypi-rwml-py"
+                )
+
+    publish_job = jobs.get("publish", "")
+    for snippet, label in (
+        ("actions/download-artifact@", "verified distribution download"),
+        ("digest-mismatch: error", "strict artifact digest verification"),
+        ("pypa/gh-action-pypi-publish@", "OIDC PyPI Trusted Publishing action"),
+    ):
+        if snippet not in publish_job:
+            errors.append(f"{path}: publish job missing {label} ({snippet!r})")
+    return errors
+
+
 def audit_repository(root: Path = ROOT) -> list[str]:
     workflow_dir = root / WORKFLOW_DIR
     if not workflow_dir.is_dir():
@@ -914,6 +1016,10 @@ def audit_repository(root: Path = ROOT) -> list[str]:
             errors.extend(audit_render_hardening_workflow(rel, text))
         elif path.name == "viewer-pages.yml":
             errors.extend(audit_viewer_pages_workflow(rel, text))
+        elif path.name == "python-bindings.yml":
+            errors.extend(audit_python_bindings_workflow(rel, text))
+        elif path.name == "python-package-release.yml":
+            errors.extend(audit_python_package_release_workflow(rel, text))
 
     return errors
 
