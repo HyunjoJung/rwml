@@ -517,6 +517,10 @@ pub fn doc_replace_body_substring(
     new_text: String,
 ) -> napi::Result<u32> {
     run_safely(|| {
+        {
+            let guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+            ensure_editable(&guard.doc)?;
+        }
         if old_text.is_empty() {
             return Err(edit_rejected_error(
                 "replaceBodySubstring requires non-empty search text",
@@ -595,9 +599,9 @@ pub fn doc_set_core_property(
     value: String,
 ) -> napi::Result<()> {
     run_safely(|| {
-        let property = parse_core_property(&name)?;
         let mut guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
         ensure_editable(&guard.doc)?;
+        let property = parse_core_property(&name)?;
         let mut session = guard
             .doc
             .edit_session()

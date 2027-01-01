@@ -25,13 +25,17 @@ archive.
 
 ## Supported platforms (5 prebuilt targets)
 
-| Platform package | OS | CPU | libc | Rust target |
+| Platform package | OS | CPU | libc / floor | Rust target |
 |---|---|---|---|---|
-| `rwml-native-linux-x64-gnu` | `linux` | `x64` | `glibc` | `x86_64-unknown-linux-gnu` |
-| `rwml-native-linux-arm64-gnu` | `linux` | `arm64` | `glibc` | `aarch64-unknown-linux-gnu` |
+| `rwml-native-linux-x64-gnu` | `linux` | `x64` | `glibc` (`2.39+`, Ubuntu 24.04) | `x86_64-unknown-linux-gnu` |
+| `rwml-native-linux-arm64-gnu` | `linux` | `arm64` | `glibc` (`2.39+`, Ubuntu 24.04) | `aarch64-unknown-linux-gnu` |
 | `rwml-native-darwin-x64` | `darwin` | `x64` | — | `x86_64-apple-darwin` |
 | `rwml-native-darwin-arm64` | `darwin` | `arm64` | — | `aarch64-apple-darwin` |
 | `rwml-native-win32-x64-msvc` | `win32` | `x64` | — | `x86_64-pc-windows-msvc` |
+
+Prebuilt Linux binaries are compiled on Ubuntu 24.04 (`glibc 2.39+`). Consumers
+on older Linux distributions (`glibc < 2.39`, such as Ubuntu 22.04, Debian 12,
+or RHEL 9) or musl libc should build from source or use `rwml-wasm`.
 
 At runtime, `binding.js` checks for a locally built `./rwml-native.<triple>.node`
 addon first (for local development and source builds) and then resolves the
@@ -154,12 +158,21 @@ allows independent Node packaging fixes.
    `build-main`, `build-platforms`, and the protected `publish` job in
    `environment: npm-rwml-native` with
    `permissions: { contents: read, id-token: write }`.
-3. **Immutable handoff & publish order:** `publish` re-verifies `origin/main`
-   ancestry, hosted tag binding (`FETCH_HEAD^{commit}`), clean working tree, and
-   exact SHA-256 digests for all 6 tarballs (writing `SHA256SUMS` outside the
-   package staging directory), then publishes the 5 platform tarballs first
-   followed by the main `rwml-native` tarball via
-   `npm publish --provenance --access public --ignore-scripts`.
+3. **Immutable handoff, idempotent publish, & post-publish provenance verification:**
+   `publish` re-verifies `origin/main` ancestry, hosted tag binding
+   (`FETCH_HEAD^{commit}`), clean working tree, and exact SHA-256 digests for
+   all 6 tarballs (writing `SHA256SUMS` outside `dist/` under
+   `target/release-checksums/SHA256SUMS`). For each of the 6 packages (5
+   platform packages first, root `rwml-native` last), it computes the local
+   tarball `shasum`/`integrity` and runs an idempotent `npm view` preflight:
+   if absent (`E404`), it publishes from inside `dist/` with an explicit `./`
+   path (`npm publish "./<tarball>" --provenance --access public --ignore-scripts`);
+   if already published, it safely skips only when `version`, `dist.shasum`,
+   `dist.integrity`, `repository.url`, and `dist.attestations.provenance.predicateType`
+   (`https://slsa.dev/provenance/v1`) match the local verified tarball 100%
+   (failing closed on any mismatch). Finally, it polls `npm view` for all 6
+   packages and verifies each package's live `dist.attestations.url` returns
+   HTTP 200 with a valid `https://slsa.dev/provenance/v1` attestation.
 
 ## `rwml 0.3.0` editing ceiling note
 
@@ -172,3 +185,7 @@ allows independent Node packaging fixes.
   `set_paragraph_text` delegate through `rwml::wasm::edit_docx`, which enforces
   a **16 MiB** saved `.docx` output ceiling. Use native operations for `>16 MiB`
   packages.
+- In `rwml 0.3.0`, the 3 `EditSession`-only operations (`set_hyperlink_target`,
+  `set_comment_text`, `fill_content_control_by_tag`) cannot be combined with
+  `set_paragraph_text` or `replace_body_substring` in a single
+  `applyEditOperations()` call; split them into separate calls.

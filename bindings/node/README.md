@@ -11,13 +11,13 @@ npm install rwml-native
 ```
 
 `rwml-native` installs the matching prebuilt native binary via `optionalDependencies` for:
-- Linux `x64` glibc (`rwml-native-linux-x64-gnu`)
-- Linux `arm64` glibc (`rwml-native-linux-arm64-gnu`)
+- Linux `x64` glibc (`rwml-native-linux-x64-gnu`, Ubuntu 24.04 / glibc `2.39+`)
+- Linux `arm64` glibc (`rwml-native-linux-arm64-gnu`, Ubuntu 24.04 / glibc `2.39+`)
 - macOS `x64` (`rwml-native-darwin-x64`)
 - macOS `arm64` (`rwml-native-darwin-arm64`)
 - Windows `x64` MSVC (`rwml-native-win32-x64-msvc`)
 
-For browsers or environments where native addons cannot run, use [`rwml-wasm`](https://www.npmjs.com/package/rwml-wasm).
+On older Linux distributions with glibc `< 2.39` (such as Ubuntu 22.04, Debian 12, or RHEL 9) or musl libc, build from source or use [`rwml-wasm`](https://www.npmjs.com/package/rwml-wasm). For browsers or environments where native addons cannot run, use [`rwml-wasm`](https://www.npmjs.com/package/rwml-wasm).
 
 ## Quick start
 
@@ -80,6 +80,7 @@ All document, limit, read-only, edit, feature, and I/O errors throw a single typ
 
 - Native `EditSession` operations (`replaceBodyText`, `setTableCellText`, `setCoreProperty`, `save`, `savePath`, and `applyEditOperations` batches using the 13 native operations `replace_body_text`, `replace_header_footer_text`, `replace_note_text`, `set_core_property`, `insert_body_paragraph`, `remove_body_block`, `move_body_block`, `set_table_cell_text`, `accept_all_revisions`, `reject_all_revisions`, `set_hyperlink_target`, `set_comment_text`, `fill_content_control_by_tag`) execute directly in memory against the retained OPC package with **no 16 MiB adapter cap**.
 - In `rwml 0.3.0`, `replaceBodySubstring`, `setBodyParagraphText`, and `applyEditOperations` batches containing `replace_body_substring` or `set_paragraph_text` delegate through `rwml::wasm::edit_docx`, which enforces a **16 MiB** saved `.docx` output ceiling. For larger `.docx` packages (`>16 MiB`), use the native operations listed above.
+- **Mixed-batch constraint (`rwml 0.3.0`):** Because `set_hyperlink_target`, `set_comment_text`, and `fill_content_control_by_tag` are `EditSession`-only (not supported by `rwml::wasm::edit_docx`), do not mix those 3 operations with `set_paragraph_text` or `replace_body_substring` inside the same `applyEditOperations()` array — execute them in separate calls.
 - Legacy `.doc`, `.rtf`, and non-preservable `.docx` documents always fail closed with `RwmlError(kind="read_only_document")`, and `savePath()` never creates or truncates the destination file on failure.
 
 ## Building from source

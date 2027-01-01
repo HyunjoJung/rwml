@@ -382,9 +382,12 @@ jobs:
           python3 scripts/public_hygiene_audit.py --archive "dist/rwml-native-${RWML_VERSION}.tgz"
           (cd dist && sha256sum *.tgz > ../target/release-checksums/SHA256SUMS)
           cat target/release-checksums/SHA256SUMS
-          for tgz in "${tarballs[@]}"; do
-            npm publish --dry-run --ignore-scripts --access public "$tgz"
-          done
+          (
+            cd dist
+            for tgz_name in *.tgz; do
+              npm publish --dry-run --ignore-scripts --access public "./${tgz_name}"
+            done
+          )
           python3 - <<'PY'
           import json
           import os
@@ -508,21 +511,178 @@ jobs:
           (cd dist && sha256sum *.tgz > ../target/release-checksums/SHA256SUMS)
           cat target/release-checksums/SHA256SUMS
 
-      - name: Publish platform packages and main package to npm with OIDC provenance
+      - name: Publish platform packages and main package idempotently with OIDC provenance
         run: |
           set -euo pipefail
-          for triple in linux-x64-gnu linux-arm64-gnu darwin-x64 darwin-arm64 win32-x64-msvc; do
-            npm publish "dist/rwml-native-${triple}-${RWML_VERSION}.tgz" \
-              --provenance --access public --ignore-scripts
-          done
-          npm publish "dist/rwml-native-${RWML_VERSION}.tgz" \
-            --provenance --access public --ignore-scripts
+          mkdir -p target/release-registry
+          packages=(
+            "rwml-native-linux-x64-gnu"
+            "rwml-native-linux-arm64-gnu"
+            "rwml-native-darwin-x64"
+            "rwml-native-darwin-arm64"
+            "rwml-native-win32-x64-msvc"
+            "rwml-native"
+          )
 
-      - name: Upload release checksums
+          verify_registry_matches_tarball() {
+            local tarball_path="$1"
+            local registry_path="$2"
+            python3 - "$tarball_path" "$registry_path" "$RWML_VERSION" <<'PY'
+          import base64
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          tarball = Path(sys.argv[1]).read_bytes()
+          expected_shasum = hashlib.sha1(tarball).hexdigest()
+          expected_integrity = "sha512-" + base64.b64encode(
+              hashlib.sha512(tarball).digest()
+          ).decode("ascii")
+          expected_version = sys.argv[3]
+
+          registry = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+          attestations = registry.get("dist.attestations")
+          provenance = (
+              attestations.get("provenance")
+              if isinstance(attestations, dict)
+              else None
+          )
+          if (
+              registry.get("version") != expected_version
+              or registry.get("dist.shasum") != expected_shasum
+              or registry.get("dist.integrity") != expected_integrity
+              or registry.get("repository.url")
+              != "git+https://github.com/HyunjoJung/rwml.git"
+              or not isinstance(provenance, dict)
+              or provenance.get("predicateType")
+              != "https://slsa.dev/provenance/v1"
+          ):
+              raise SystemExit(
+                  f"existing immutable registry version for {sys.argv[1]} differs from verified candidate"
+              )
+          PY
+          }
+
+          for pkg in "${packages[@]}"; do
+            tgz_name="${pkg}-${RWML_VERSION}.tgz"
+            spec="${pkg}@${RWML_VERSION}"
+            preflight="target/release-registry/${pkg}-preflight.json"
+            error_log="target/release-registry/${pkg}-preflight.stderr"
+            if npm view "$spec" \
+              version dist.shasum dist.integrity repository.url dist.attestations --json \
+              > "$preflight" 2> "$error_log"; then
+              verify_registry_matches_tarball "dist/${tgz_name}" "$preflight"
+              rm -f "$error_log"
+              echo "Idempotent skip: ${spec} already published with matching shasum, integrity, and SLSA provenance"
+            else
+              status=$?
+              if ! grep -Eq '(^|[[:space:]])E404([[:space:]]|$)' "$error_log"; then
+                cat "$error_log" >&2
+                exit "$status"
+              fi
+              rm -f "$error_log"
+              (
+                cd dist
+                npm publish "./${tgz_name}" --provenance --access public --ignore-scripts
+              )
+            fi
+          done
+
+      - name: Verify post-publish registry propagation and SLSA provenance for all 6 packages
+        run: |
+          set -euo pipefail
+          packages=(
+            "rwml-native-linux-x64-gnu"
+            "rwml-native-linux-arm64-gnu"
+            "rwml-native-darwin-x64"
+            "rwml-native-darwin-arm64"
+            "rwml-native-win32-x64-msvc"
+            "rwml-native"
+          )
+
+          for pkg in "${packages[@]}"; do
+            tgz_name="${pkg}-${RWML_VERSION}.tgz"
+            spec="${pkg}@${RWML_VERSION}"
+            registry="target/release-registry/${pkg}-registry.json"
+            for attempt in {1..24}; do
+              if npm view "$spec" \
+                version dist.shasum dist.integrity repository.url dist.attestations --json \
+                > "$registry"; then
+                break
+              fi
+              test "$attempt" -lt 24
+              sleep 10
+            done
+            python3 - "dist/${tgz_name}" "$registry" "$RWML_VERSION" <<'PY'
+          import base64
+          import hashlib
+          import json
+          import sys
+          import urllib.request
+          from pathlib import Path
+
+          tarball = Path(sys.argv[1]).read_bytes()
+          expected_shasum = hashlib.sha1(tarball).hexdigest()
+          expected_integrity = "sha512-" + base64.b64encode(
+              hashlib.sha512(tarball).digest()
+          ).decode("ascii")
+          expected_version = sys.argv[3]
+
+          registry = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+          attestations = registry.get("dist.attestations")
+          provenance = (
+              attestations.get("provenance")
+              if isinstance(attestations, dict)
+              else None
+          )
+          if (
+              registry.get("version") != expected_version
+              or registry.get("dist.shasum") != expected_shasum
+              or registry.get("dist.integrity") != expected_integrity
+              or registry.get("repository.url")
+              != "git+https://github.com/HyunjoJung/rwml.git"
+              or not isinstance(provenance, dict)
+              or provenance.get("predicateType")
+              != "https://slsa.dev/provenance/v1"
+          ):
+              raise SystemExit(
+                  f"post-publish registry metadata differs from verified candidate: {sys.argv[1]}"
+              )
+
+          attestations_url = attestations.get("url")
+          if not isinstance(attestations_url, str) or not attestations_url.startswith(
+              "https://registry.npmjs.org/-/npm/v1/attestations/"
+          ):
+              raise SystemExit(
+                  f"unexpected npm attestations URL for {sys.argv[1]}: {attestations_url!r}"
+              )
+          with urllib.request.urlopen(attestations_url, timeout=30) as resp:
+              if resp.status != 200:
+                  raise SystemExit(
+                      f"attestations URL returned HTTP {resp.status} for {sys.argv[1]}"
+                  )
+              bundle = json.loads(resp.read().decode("utf-8"))
+          entries = bundle.get("attestations") if isinstance(bundle, dict) else None
+          if not isinstance(entries, list) or not any(
+              isinstance(entry, dict)
+              and entry.get("predicateType") == "https://slsa.dev/provenance/v1"
+              for entry in entries
+          ):
+              raise SystemExit(
+                  f"attestations bundle missing SLSA provenance v1 for {sys.argv[1]}"
+              )
+          PY
+            echo "Verified live registry metadata and SLSA provenance for ${spec}"
+          done
+
+      - name: Upload release checksums and registry evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rwml-native-checksums-${{ github.sha }}
-          path: target/release-checksums/SHA256SUMS
+          path: |
+            target/release-checksums/SHA256SUMS
+            target/release-registry/
           if-no-files-found: warn
           retention-days: 30

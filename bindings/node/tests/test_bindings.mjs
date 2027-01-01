@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
 import * as esmRwml from "../index.mjs";
 import { readZipEntries, writeZipEntries, zipPartHashes } from "./_zip.mjs";
@@ -333,9 +334,11 @@ test("all 8 edit/save methods fail closed on read-only .doc and .rtf without clo
       const calls = [
         () => roDoc.replaceBodyText("a", "b"),
         () => roDoc.replaceBodySubstring("a", "b"),
+        () => roDoc.replaceBodySubstring("", "x"),
         () => roDoc.setBodyParagraphText(0, "x"),
         () => roDoc.setTableCellText(0, 0, 0, "x"),
         () => roDoc.setCoreProperty("title", "x"),
+        () => roDoc.setCoreProperty("nonexistent_prop", "x"),
         () =>
           roDoc.applyEditOperations(
             JSON.stringify([{ op: "set_core_property", property: "title", value: "x" }])
@@ -364,13 +367,23 @@ test("malformed, encrypted, limit, option boundary, and I/O errors", () => {
     assertRwmlError(() => esmRwml.open(bad), "malformed_document");
   }
 
-  // Wrong input types
+  // Wrong input types (including forged Symbol.toStringTag and non-Uint8Array TypedArrays)
   assert.throws(() => esmRwml.open("not bytes"), TypeError);
   assert.throws(() => esmRwml.open(null), TypeError);
+  assert.throws(() => esmRwml.open({ [Symbol.toStringTag]: "Uint8Array" }), TypeError);
+  assert.throws(() => esmRwml.open(new Uint8ClampedArray(8)), TypeError);
+  assert.throws(() => esmRwml.open(new Int8Array(8)), TypeError);
+  assert.throws(() => esmRwml.open(new ArrayBuffer(8)), TypeError);
   assert.throws(() => esmRwml.extractText(123), TypeError);
+  assert.throws(() => esmRwml.extractText({ [Symbol.toStringTag]: "Uint8Array" }), TypeError);
   assert.throws(() => esmRwml.openPath(123), TypeError);
 
   const raw = fs.readFileSync(COMMENTS_DOCX);
+
+  // Cross-realm Uint8Array (via node:vm) must be accepted cleanly
+  const crossRealmU8 = vm.runInNewContext("new Uint8Array(src)", { src: raw });
+  assert.equal(esmRwml.open(crossRealmU8).format, "docx");
+  assert.equal(esmRwml.extractText(crossRealmU8), esmRwml.extractText(raw));
 
   // OpenOptions boundary validation (negative, NaN, Infinity, non-integer, unsafe integer)
   for (const badVal of [-1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1.5, 1e20]) {

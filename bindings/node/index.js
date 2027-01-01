@@ -1,5 +1,6 @@
 "use strict";
 
+const { types } = require("node:util");
 const { loadNativeBinding } = require("./binding.js");
 const { RwmlError, rethrowMapped } = require("./errors.js");
 
@@ -12,11 +13,7 @@ const OPEN_OPTION_KEYS = [
 ];
 
 function assertBytes(data, argName = "data") {
-  if (
-    Buffer.isBuffer(data) ||
-    data instanceof Uint8Array ||
-    Object.prototype.toString.call(data) === "[object Uint8Array]"
-  ) {
+  if (types.isUint8Array(data)) {
     return data;
   }
   throw new TypeError(`${argName} must be a Buffer or Uint8Array`);

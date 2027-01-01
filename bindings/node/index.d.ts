@@ -139,7 +139,9 @@ export declare class Document {
    * `set_hyperlink_target`, `set_comment_text`, `fill_content_control_by_tag`)
    * execute directly in memory with no 16 MiB cap. Batches containing
    * `set_paragraph_text` or `replace_body_substring` delegate through
-   * `rwml::wasm::edit_docx` (16 MiB cap in `rwml 0.3.0`).
+   * `rwml::wasm::edit_docx` (16 MiB cap in `rwml 0.3.0`, and cannot be mixed in
+   * the same batch with `set_hyperlink_target`, `set_comment_text`, or
+   * `fill_content_control_by_tag`).
    */
   applyEditOperations(opsJson: string): string[];
 

@@ -70,6 +70,24 @@ class NodeWorkflowPolicyTests(unittest.TestCase):
                 "dist/SHA256SUMS",
             ),
             (
+                'npm publish --dry-run --ignore-scripts --access public "./${tgz_name}"',
+                'npm publish --dry-run --ignore-scripts --access public "dist/${tgz_name}"',
+            ),
+            (
+                'npm publish "./${tgz_name}" --provenance --access public --ignore-scripts',
+                'npm publish "dist/${tgz_name}" --provenance --access public --ignore-scripts',
+            ),
+            (
+                'npm publish "./${tgz_name}" --provenance --access public --ignore-scripts',
+                'npm publish "${tgz_name}" --provenance --access public --ignore-scripts',
+            ),
+            ("npm view", "true"),
+            ("E404", "E999"),
+            ("dist.shasum", "dist.other"),
+            ("dist.integrity", "dist.other"),
+            ("https://slsa.dev/provenance/v1", "https://example.invalid/v0"),
+            ("for attempt in {1..24}; do", "for attempt in 1; do"),
+            (
                 "npm publish",
                 "echo ${{ secrets.NPM_TOKEN }} && npm publish",
             ),

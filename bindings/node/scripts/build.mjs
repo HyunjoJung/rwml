@@ -187,9 +187,12 @@ function main() {
   });
 
   const profileDir = opts.release ? "release" : "debug";
+  const cargoTargetRoot = process.env.CARGO_TARGET_DIR
+    ? path.resolve(process.env.CARGO_TARGET_DIR)
+    : path.join(NODE_DIR, "target");
   const targetDir = opts.target
-    ? path.join(NODE_DIR, "target", opts.target, profileDir)
-    : path.join(NODE_DIR, "target", profileDir);
+    ? path.join(cargoTargetRoot, opts.target, profileDir)
+    : path.join(cargoTargetRoot, profileDir);
   const builtBinary = path.join(targetDir, info.cdylib);
   if (!fs.existsSync(builtBinary)) {
     throw new Error(`Expected compiled binary not found: ${builtBinary}`);

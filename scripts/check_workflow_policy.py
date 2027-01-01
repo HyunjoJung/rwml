@@ -1184,6 +1184,29 @@ def audit_node_package_release_workflow(path: Path, text: str) -> list[str]:
                     f"{path}: {consumer_job_name} download-artifact pattern {cleaned!r} must match rwml-native-dist-platform-* and rwml-native-dist-main-* artifacts"
                 )
 
+        # Ensure every `npm publish` invocation passes an explicit `./`-prefixed
+        # tarball path (never a bare `dist/...` 2-segment path, which npm parses
+        # as a GitHub repository shorthand).
+        joined_body = re.sub(r"\\\n\s*", " ", consumer_body)
+        publish_lines = [
+            line.strip()
+            for line in joined_body.splitlines()
+            if re.search(r"\bnpm\s+publish\b", line)
+        ]
+        if not publish_lines:
+            errors.append(
+                f"{path}: {consumer_job_name} job is missing npm publish command"
+            )
+        for cmd_line in publish_lines:
+            if re.search(r'(?:^|\s)["\']?dist/', cmd_line):
+                errors.append(
+                    f"{path}: {consumer_job_name} npm publish must not pass bare dist/ path ({cmd_line!r})"
+                )
+            if not re.search(r'(?:^|\s)["\']?\./[^\s"\']+["\']?(?:\s|$)', cmd_line):
+                errors.append(
+                    f"{path}: {consumer_job_name} npm publish must pass an explicit ./-prefixed tarball path ({cmd_line!r})"
+                )
+
     publish_job = jobs.get("publish", "")
     for snippet, label in (
         ('registry-url: "https://registry.npmjs.org"', "explicit public npm registry URL"),
@@ -1193,6 +1216,13 @@ def audit_node_package_release_workflow(path: Path, text: str) -> list[str]:
         ("sha256sum --check --strict", "strict per-artifact SHA-256 verification"),
         ("FETCH_HEAD^{commit}", "hosted tag commit re-verification"),
         ("../target/release-checksums/SHA256SUMS", "checksum file written outside dist/"),
+        ("npm view", "idempotent preflight and post-publish registry lookup"),
+        ("E404", "strict E404 check before publishing"),
+        ("dist.shasum", "registry tarball shasum verification"),
+        ("dist.integrity", "registry tarball integrity verification"),
+        ("dist.attestations", "registry attestations verification"),
+        ("https://slsa.dev/provenance/v1", "SLSA provenance v1 predicate verification"),
+        ("for attempt in {1..24}; do", "post-publish registry propagation polling"),
         ("npm publish", "npm publish invocation"),
         ("--provenance", "SLSA provenance flag"),
         ("--access public", "public npm access flag"),
