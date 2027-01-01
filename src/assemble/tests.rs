@@ -1881,7 +1881,15 @@ fn legacy_header_footer_falls_back_when_plcf_hdd_has_no_setup_stories() {
         running_column_break_regions,
         text_start: _,
         pictures: _,
-    } = build_legacy_region_blocks(&src, &mut numberer, &fib, &plcf_hdd, &[]);
+    } = build_legacy_region_blocks(
+        &src,
+        &mut numberer,
+        &[],
+        &fib,
+        &plcf_hdd,
+        &[],
+        &DocumentLimits::default(),
+    );
     assert_eq!(pagination_hints.len(), blocks.len());
     assert_eq!(line_spacing_hints.len(), blocks.len());
     #[cfg(any(feature = "docx", feature = "render"))]

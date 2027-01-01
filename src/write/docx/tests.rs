@@ -55,6 +55,8 @@ fn source_style_names_fill_only_undefined_paragraph_styles() {
     let xml = styles_xml(
         &explicit,
         true,
+        false,
+        false,
         &[
             SourceParagraphStyle {
                 id: "Normal".to_string(),
@@ -2311,7 +2313,7 @@ fn source_note_payloads_validate_alignment_components_and_siblings() {
         url: "#bad anchor".to_string(),
     };
     let (footnotes, _, footnote_rels, _, _) = render(&malformed_anchor);
-    assert_eq!(counts(&footnotes, "footnote", "FOOT"), (1, 0, 2, 0, 0, 0));
+    assert_eq!(counts(&footnotes, "footnote", "FOOT"), (2, 1, 0, 1, 2, 1));
     assert!(!footnotes.contains("<w:hyperlink"));
     assert!(footnote_rels.is_empty());
 
@@ -2332,7 +2334,7 @@ fn source_note_payloads_validate_alignment_components_and_siblings() {
     };
     paragraph.runs[0].bookmark = Some("Bad Target".to_string());
     let (footnotes, _, footnote_rels, _, _) = render(&malformed_bookmark);
-    assert_eq!(counts(&footnotes, "footnote", "FOOT"), (1, 0, 2, 0, 0, 0));
+    assert_eq!(counts(&footnotes, "footnote", "FOOT"), (2, 1, 0, 1, 2, 1));
     assert!(!footnotes.contains("<w:bookmark"));
     assert!(footnote_rels.is_empty());
 
@@ -2344,8 +2346,10 @@ fn source_note_payloads_validate_alignment_components_and_siblings() {
         instruction: "CUSTOM unsupported-note".to_string(),
     };
     let (footnotes, _, footnote_rels, _, _) = render(&mixed_semantics);
-    assert_eq!(counts(&footnotes, "footnote", "FOOT"), (1, 0, 2, 0, 0, 0));
-    assert!(footnote_rels.is_empty());
+    assert_eq!(counts(&footnotes, "footnote", "FOOT"), (2, 1, 0, 1, 2, 1));
+    assert!(!footnotes.contains("<w:fldSimple"));
+    assert!(footnotes.contains(r#"<w:hyperlink r:id="rId1">"#));
+    assert_eq!(footnote_rels.len(), 1);
 
     let image_run = |mime: &str| Run {
         image: Some(Image {
@@ -2401,7 +2405,7 @@ fn source_note_payloads_validate_alignment_components_and_siblings() {
     assert_eq!(footnote_rels[1].rel_type, REL_IMAGE);
     assert_eq!(media.len(), 1);
 
-    let reject_image = |image: Image| {
+    let placeholder_image = |image: Image| {
         let mut payloads = valid.clone();
         let Block::Paragraph(paragraph) = &mut payloads[0][0].as_mut().unwrap().blocks[1] else {
             panic!("paragraph payload")
@@ -2411,36 +2415,48 @@ fn source_note_payloads_validate_alignment_components_and_siblings() {
             ..Run::default()
         });
         let (footnotes, _, footnote_rels, _, media) = render(&payloads);
-        assert_eq!(counts(&footnotes, "footnote", "FOOT"), (1, 0, 2, 0, 0, 0));
+        assert_eq!(counts(&footnotes, "footnote", "FOOT"), (2, 1, 0, 1, 2, 1));
         assert!(!footnotes.contains("<w:drawing>"));
+        assert!(footnotes.contains("[rwml image placeholder:"));
         assert!(footnote_rels.is_empty());
         assert!(media.is_empty());
     };
-    reject_image(Image {
+    placeholder_image(Image {
         mime: Some("image/png".to_string()),
         ..Image::default()
     });
-    reject_image(Image {
+    placeholder_image(Image {
         bytes: Some(Vec::new()),
         mime: Some("image/png".to_string()),
         ..Image::default()
     });
-    reject_image(Image {
+    placeholder_image(Image {
         bytes: Some(vec![1, 2, 3]),
         mime: Some(crate::image::MIME_RAW_RGBA.to_string()),
         ..Image::default()
     });
-    reject_image(Image {
+    placeholder_image(Image {
         bytes: Some(vec![1, 2, 3]),
         mime: Some("image/unknown".to_string()),
         ..Image::default()
     });
-    reject_image(Image {
-        bytes: Some(vec![1, 2, 3]),
-        mime: Some("image/png".to_string()),
-        floating_offset_emu: Some((1, 2)),
-        ..Image::default()
+    let mut floating_raster = valid.clone();
+    let Block::Paragraph(paragraph) = &mut floating_raster[0][0].as_mut().unwrap().blocks[1] else {
+        panic!("paragraph payload")
+    };
+    paragraph.runs.push(Run {
+        image: Some(Image {
+            bytes: Some(vec![1, 2, 3]),
+            mime: Some("image/png".to_string()),
+            floating_offset_emu: Some((1, 2)),
+            ..Image::default()
+        }),
+        ..Run::default()
     });
+    let (footnotes, _, footnote_rels, _, media) = render(&floating_raster);
+    assert!(footnotes.contains("<wp:anchor "));
+    assert_eq!(footnote_rels.len(), 1);
+    assert_eq!(media.len(), 1);
 
     let Block::Paragraph(model_paragraph) = &model.blocks[0] else {
         panic!("body paragraph")
@@ -2655,7 +2671,7 @@ fn source_note_table_payloads_validate_components_leaves_and_siblings() {
 
     assert_eq!(
         render_counts(&valid),
-        ((2, 4, 2, 0, 2, 2, 2, 2, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
+        ((2, 5, 2, 0, 2, 2, 2, 2, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
     );
 
     let mut bad_table_outer = valid.clone();
@@ -2666,7 +2682,7 @@ fn source_note_table_payloads_validate_components_leaves_and_siblings() {
         .clear();
     assert_eq!(
         render_counts(&bad_table_outer),
-        ((2, 4, 0, 2, 0, 0, 0, 0, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
+        ((2, 5, 0, 2, 0, 0, 0, 0, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
     );
 
     let mut bad_row_component = valid.clone();
@@ -2677,7 +2693,7 @@ fn source_note_table_payloads_validate_components_leaves_and_siblings() {
         .clear();
     assert_eq!(
         render_counts(&bad_row_component),
-        ((2, 4, 2, 0, 1, 2, 2, 2, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
+        ((2, 5, 2, 0, 1, 2, 2, 2, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
     );
 
     let mut bad_line_component = valid.clone();
@@ -2688,7 +2704,7 @@ fn source_note_table_payloads_validate_components_leaves_and_siblings() {
         .clear();
     assert_eq!(
         render_counts(&bad_line_component),
-        ((2, 4, 2, 0, 2, 2, 1, 2, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
+        ((2, 5, 2, 0, 2, 2, 1, 2, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
     );
 
     let mut bad_break_leaf = valid.clone();
@@ -2698,7 +2714,7 @@ fn source_note_table_payloads_validate_components_leaves_and_siblings() {
         .cell_column_breaks[0][0][0] = vec![5, 5];
     assert_eq!(
         render_counts(&bad_break_leaf),
-        ((2, 4, 1, 1, 2, 2, 2, 2, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
+        ((2, 5, 1, 1, 2, 2, 2, 2, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
     );
 
     let mut missing_nested_slot = valid.clone();
@@ -2708,7 +2724,7 @@ fn source_note_table_payloads_validate_components_leaves_and_siblings() {
         .nested[0][0][2] = None;
     assert_eq!(
         render_counts(&missing_nested_slot),
-        ((2, 4, 1, 1, 1, 1, 1, 1, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
+        ((2, 5, 1, 1, 1, 1, 1, 1, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
     );
 
     let mut bad_nested_rows = valid.clone();
@@ -2722,7 +2738,7 @@ fn source_note_table_payloads_validate_components_leaves_and_siblings() {
         .clear();
     assert_eq!(
         render_counts(&bad_nested_rows),
-        ((2, 4, 2, 0, 1, 2, 2, 2, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
+        ((2, 5, 2, 0, 1, 2, 2, 2, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
     );
 
     let mut bad_nested_break = valid.clone();
@@ -2735,7 +2751,7 @@ fn source_note_table_payloads_validate_components_leaves_and_siblings() {
         .cell_column_breaks[0][0][0] = vec![6, 6];
     assert_eq!(
         render_counts(&bad_nested_break),
-        ((2, 4, 1, 1, 2, 2, 2, 2, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
+        ((2, 5, 1, 1, 2, 2, 2, 2, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
     );
 
     let mut relationship_bearing = valid.clone();
@@ -2757,7 +2773,7 @@ fn source_note_table_payloads_validate_components_leaves_and_siblings() {
             counts(&footnotes, "footnote", "TABLE"),
             counts(&endnotes, "endnote", "END")
         ),
-        ((2, 4, 2, 0, 2, 2, 2, 2, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
+        ((2, 5, 2, 0, 2, 2, 2, 2, 2), (0, 1, 0, 0, 0, 0, 1, 0, 0))
     );
     assert!(footnotes.contains(r#"<w:hyperlink r:id="rId1">"#));
     assert_eq!(footnote_rels.len(), 1);

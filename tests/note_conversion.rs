@@ -4,8 +4,8 @@
 use std::io::{Read, Write};
 
 use rwml::{
-    Block, Chart, ChartKind, ChartSeries, DocModel, Document, FieldEvaluationReason,
-    FieldEvaluationReasonCount, FieldKind, FieldRole,
+    Block, Chart, ChartKind, ChartSeries, DocModel, Document, DocumentWarning,
+    FieldEvaluationReason, FieldEvaluationReasonCount, FieldKind, FieldRole, NoteKind,
 };
 
 fn docx_fixture(parts: &[(&str, &str)]) -> Vec<u8> {
@@ -1077,7 +1077,13 @@ fn opened_docx_simple_table_note_roundtrips_without_disabling_supported_sibling_
     let endnote = note_with_marker(endnotes, "endnote", "END ONE");
 
     assert_eq!(footnote.matches("<w:tbl>").count(), 1, "{footnote}");
-    assert_eq!(footnote.matches("<w:p>").count(), 1, "{footnote}");
+    assert!(
+        footnote.contains(
+            r#"<w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r></w:p><w:tbl>"#
+        ),
+        "{footnote}"
+    );
+    assert_eq!(footnote.matches("<w:p>").count(), 2, "{footnote}");
     assert_eq!(endnote.matches("<w:p>").count(), 2, "{endnote}");
     assert!(endnote.contains("<w:keepNext/>"), "{endnote}");
     assert!(endnote.contains(r#"w:line="240" w:lineRule="exact""#));
@@ -1202,8 +1208,7 @@ fn nested_note_table_roundtrips_without_disabling_supported_sibling() {
     assert_eq!(footnote.matches(r#"<w:br w:type="column"/>"#).count(), 1);
     assert!(footnote.contains("<w:b/>"));
 
-    assert!(!endnote.contains("<w:tbl>"), "{endnote}");
-    assert_eq!(endnote.matches("<w:p>").count(), 1, "{endnote}");
+    assert!(endnote.contains("<w:tbl>"), "{endnote}");
     assert!(!endnote.contains("<w:fldSimple"), "{endnote}");
 
     let reopened = Document::open(&converted).expect("converted nested note table reopens");
@@ -1248,7 +1253,10 @@ fn opened_docx_note_external_hyperlinks_keep_part_local_relationships() {
     assert!(end_one.contains(r#"<w:hyperlink r:id="rId1">"#));
     assert!(end_two.contains(r#"<w:hyperlink r:id="rId2">"#));
     assert_eq!(end_two.matches("<w:tbl>").count(), 2, "{end_two}");
-    assert!(!rejected.contains("<w:hyperlink"), "{rejected}");
+    assert!(
+        rejected.contains(r#"<w:hyperlink r:id="rId3">"#),
+        "{rejected}"
+    );
     assert!(!rejected.contains("<w:fldSimple"), "{rejected}");
     assert_eq!(rejected.matches("<w:p>").count(), 1, "{rejected}");
 
@@ -1257,12 +1265,13 @@ fn opened_docx_note_external_hyperlinks_keep_part_local_relationships() {
     assert!(footnote_rels.contains(r#"Id="rId2""#));
     assert!(footnote_rels.contains("https://example.com/foot-one?x=1&amp;y=2"));
     assert!(footnote_rels.contains("https://example.com/foot-two"));
-    assert_eq!(endnote_rels.matches("TargetMode=\"External\"").count(), 2);
+    assert_eq!(endnote_rels.matches("TargetMode=\"External\"").count(), 3);
     assert!(endnote_rels.contains(r#"Id="rId1""#));
     assert!(endnote_rels.contains(r#"Id="rId2""#));
+    assert!(endnote_rels.contains(r#"Id="rId3""#));
     assert!(endnote_rels.contains("https://example.com/end-one"));
     assert!(endnote_rels.contains("https://example.com/end-two"));
-    assert!(!endnote_rels.contains("https://example.com/rejected"));
+    assert!(endnote_rels.contains("https://example.com/rejected"));
     for target in ["foot-one", "foot-two", "end-one", "end-two", "rejected"] {
         assert!(!document_rels.contains(target), "{document_rels}");
     }
@@ -1350,7 +1359,7 @@ fn opened_docx_note_internal_anchors_keep_bookmarks_without_relationships() {
     );
     assert_eq!(rejected_anchor.matches("<w:p>").count(), 1);
     assert!(
-        !rejected_bookmark.contains("<w:hyperlink"),
+        rejected_bookmark.contains(r#"<w:hyperlink w:anchor="BodyTarget">"#),
         "{rejected_bookmark}"
     );
     assert!(
@@ -2568,12 +2577,13 @@ fn opened_docx_note_context_free_formula_fields_keep_results_and_instructions() 
         rejected_defined.text(),
         "DEFINED FORMULA BEFORE 1 DEFINED FORMULA AFTER"
     );
-    let Block::Paragraph(rejected_positional) = &reopened_model.blocks[6] else {
-        panic!("positional formula flattened fallback paragraph")
+    let Block::Table(rejected_positional) = &reopened_model.blocks[6] else {
+        panic!("positional formula table preserved")
     };
+    assert_eq!(rejected_positional.rows.len(), 1);
     assert_eq!(
-        rejected_positional.text(),
-        "2\t3\tPOSITIONAL FORMULA BEFORE 5 POSITIONAL FORMULA AFTER"
+        rejected_positional.rows[0].cells[2].text(),
+        "POSITIONAL FORMULA BEFORE 5 POSITIONAL FORMULA AFTER"
     );
     let Block::Paragraph(rejected_nonfinite) = &reopened_model.blocks[7] else {
         panic!("nonfinite formula fallback paragraph")
@@ -2671,19 +2681,16 @@ fn opened_docx_note_span_free_table_formulas_keep_results_and_instructions() {
     assert!(!endnote.contains("w:dirty="), "{endnote}");
 
     for rejected in [rejected_multi, rejected_span] {
-        assert!(!rejected.contains("<w:tbl>"), "{rejected}");
+        assert!(rejected.contains("<w:tbl>"), "{rejected}");
         assert!(!rejected.contains("<w:fldSimple"), "{rejected}");
         assert!(!rejected.contains("<w:fldChar"), "{rejected}");
-        assert_eq!(rejected.matches("<w:p>").count(), 1, "{rejected}");
     }
     assert!(
         rejected_multi.contains("MULTI TABLE FORMULA")
             && rejected_multi.contains(">2</w:t>")
             && rejected_multi.contains(">3</w:t>")
             && rejected_multi.contains(">4</w:t>")
-            && rejected_multi.contains(">5</w:t>")
-            && rejected_multi.matches("<w:tab/>").count() == 2
-            && rejected_multi.matches("<w:br/>").count() == 2,
+            && rejected_multi.contains(">5</w:t>"),
         "{rejected_multi}"
     );
     assert!(
@@ -2692,9 +2699,7 @@ fn opened_docx_note_span_free_table_formulas_keep_results_and_instructions() {
             && rejected_span.contains(">1</w:t>")
             && rejected_span.contains(">2</w:t>")
             && rejected_span.contains(">3</w:t>")
-            && rejected_span.contains(">5</w:t>")
-            && rejected_span.matches("<w:tab/>").count() == 3
-            && rejected_span.matches("<w:br/>").count() == 2,
+            && rejected_span.contains(">5</w:t>"),
         "{rejected_span}"
     );
     assert!(!footnotes.contains("STALE MULTI FORMULA"), "{footnotes}");
@@ -2727,30 +2732,35 @@ fn opened_docx_note_span_free_table_formulas_keep_results_and_instructions() {
     }
 
     let reopened_model = reopened.model();
-    assert_eq!(reopened_model.blocks.len(), 8);
-    assert_eq!(normalized_model.blocks.len(), 10);
-    for (reopened_index, normalized_index) in [(0, 0), (1, 1), (3, 3), (5, 6)] {
-        assert_eq!(
-            reopened_model.blocks[reopened_index],
-            normalized_model.blocks[normalized_index]
-        );
+    assert_eq!(reopened_model.blocks.len(), normalized_model.blocks.len());
+    for index in [0, 1, 3, 4, 6, 8] {
+        assert_eq!(reopened_model.blocks[index], normalized_model.blocks[index]);
     }
-    for (reopened_index, normalized_index) in [(2, 2), (6, 7)] {
-        let mut normalized_ownership = reopened_model.blocks[reopened_index].clone();
+    for index in [2, 7] {
+        let mut normalized_ownership = reopened_model.blocks[index].clone();
         clear_simple_field_ownership(&mut normalized_ownership);
-        assert_eq!(
-            normalized_ownership,
-            normalized_model.blocks[normalized_index]
-        );
+        assert_eq!(normalized_ownership, normalized_model.blocks[index]);
     }
-    let Block::Paragraph(rejected_multi) = &reopened_model.blocks[4] else {
-        panic!("multiple-formula fallback paragraph")
-    };
-    assert_eq!(rejected_multi.text(), "MULTI TABLE FORMULA\n2\t3\n4\t5");
-    let Block::Paragraph(rejected_span) = &reopened_model.blocks[7] else {
-        panic!("spanned-formula fallback paragraph")
-    };
-    assert_eq!(rejected_span.text(), "SPAN TABLE FORMULA\n9\t1\n2\t3\t5");
+    for index in [5, 9] {
+        let mut normalized_block = normalized_model.blocks[index].clone();
+        if let Block::Table(table) = &mut normalized_block {
+            for block in table
+                .rows
+                .iter_mut()
+                .flat_map(|row| &mut row.cells)
+                .flat_map(|cell| &mut cell.blocks)
+            {
+                if let Block::Paragraph(p) = block {
+                    for run in &mut p.runs {
+                        if matches!(run.field, FieldRole::Simple { .. } | FieldRole::Other) {
+                            run.field = FieldRole::None;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(reopened_model.blocks[index], normalized_block);
+    }
     assert_eq!(reopened.to_docx(), converted);
 
     let standalone = unzip_parts(&standalone_bytes);
@@ -3222,7 +3232,6 @@ fn opened_docx_note_same_note_style_ref_fields_keep_results_and_instructions() {
     ] {
         assert!(!rejected.contains("<w:fldSimple"), "{rejected}");
         assert!(!rejected.contains("<w:fldChar"), "{rejected}");
-        assert_eq!(rejected.matches("<w:p>").count(), 1, "{rejected}");
     }
     assert!(!footnotes.contains("STALE CROSS STYLE"), "{footnotes}");
     assert!(!footnotes.contains("STALE MULTI SOURCE"), "{footnotes}");
@@ -3257,39 +3266,32 @@ fn opened_docx_note_same_note_style_ref_fields_keep_results_and_instructions() {
     }
 
     let reopened_model = reopened.model();
-    assert_eq!(reopened_model.blocks.len(), 9);
-    assert_eq!(normalized_model.blocks.len(), 12);
+    assert_eq!(reopened_model.blocks.len(), normalized_model.blocks.len());
     assert_eq!(reopened_model.blocks[0], normalized_model.blocks[0]);
     assert_eq!(reopened_model.blocks[1], normalized_model.blocks[1]);
     let mut normalized_foot_field = reopened_model.blocks[2].clone();
     clear_simple_field_ownership(&mut normalized_foot_field);
     assert_eq!(normalized_foot_field, normalized_model.blocks[2]);
-    let mut normalized_end_field = reopened_model.blocks[6].clone();
+    let mut normalized_end_field = reopened_model.blocks[8].clone();
     clear_simple_field_ownership(&mut normalized_end_field);
     assert_eq!(normalized_end_field, normalized_model.blocks[8]);
     for (index, expected) in [
         (3, "CROSS STYLE BEFORE Foot Heading CROSS STYLE AFTER"),
+        (4, "Multi Source"),
+        (5, "MULTI SOURCE BEFORE Multi Source MULTI SOURCE AFTER"),
+        (6, "Split Source"),
+        (7, "SPLIT STYLE BEFORE Split Source SPLIT STYLE AFTER"),
+        (9, "Numbered Source"),
+        (10, "NUMBERED STYLE BEFORE 1 NUMBERED STYLE AFTER"),
         (
-            4,
-            "Multi Source\nMULTI SOURCE BEFORE Multi Source MULTI SOURCE AFTER",
-        ),
-        (
-            5,
-            "Split Source\nSPLIT STYLE BEFORE Split Source SPLIT STYLE AFTER",
-        ),
-        (
-            7,
-            "Numbered Source\nNUMBERED STYLE BEFORE 1 NUMBERED STYLE AFTER",
-        ),
-        (
-            8,
+            11,
             "MALFORMED STYLE BEFORE CACHED MALFORMED STYLE MALFORMED STYLE AFTER",
         ),
     ] {
         let Block::Paragraph(rejected) = &reopened_model.blocks[index] else {
-            panic!("STYLEREF fallback block {index} was not a paragraph")
+            panic!("STYLEREF block {index} was not a paragraph")
         };
-        assert_eq!(rejected.text(), expected, "fallback block {index}");
+        assert_eq!(rejected.text(), expected, "block {index}");
     }
     assert_eq!(reopened.to_docx(), converted);
 
@@ -3989,13 +3991,15 @@ fn opened_docx_note_local_ref_fields_keep_results_instructions_and_targets() {
     for rejected in [rejected_cross, rejected_multi] {
         assert!(!rejected.contains("<w:fldSimple"), "{rejected}");
         assert!(!rejected.contains("<w:fldChar"), "{rejected}");
-        assert!(!rejected.contains("<w:bookmark"), "{rejected}");
-        assert_eq!(rejected.matches("<w:p>").count(), 1, "{rejected}");
     }
+    assert!(!rejected_cross.contains("<w:bookmark"), "{rejected_cross}");
+    assert!(
+        rejected_multi.contains(r#"w:name="MultiTarget""#),
+        "{rejected_multi}"
+    );
     assert!(!footnotes.contains("STALE CROSS REF"));
     assert!(!endnotes.contains("STALE MULTI REF"));
     assert!(!footnotes.contains(r#"w:name="MultiTarget""#));
-    assert!(!endnotes.contains(r#"w:name="MultiTarget""#));
 
     let reopened = Document::open(&converted).expect("converted local-ref notes reopen");
     assert_eq!(reopened.report().features.fields, 2);
@@ -4088,12 +4092,18 @@ fn opened_docx_note_inline_rasters_keep_media_and_relationship_ownership() {
     assert!(end_two.contains(r#"<w:hyperlink r:id="rId2">"#));
     assert!(end_two.contains(r#"r:embed="rId3""#));
     assert_eq!(end_two.matches("<w:tbl>").count(), 2, "{end_two}");
-    assert!(!rejected.contains("<w:drawing>"), "{rejected}");
+    assert!(rejected.contains("<w:drawing>"), "{rejected}");
     assert!(!rejected.contains("<w:fldSimple"), "{rejected}");
     assert_eq!(rejected.matches("<w:p>").count(), 1, "{rejected}");
 
     assert!(document_rels.contains(r#"Target="media/image1.png""#));
-    for target in ["image2.png", "image3.png", "image4.png", "image5.png"] {
+    for target in [
+        "image2.png",
+        "image3.png",
+        "image4.png",
+        "image5.png",
+        "image6.png",
+    ] {
         assert!(!document_rels.contains(target), "{document_rels}");
     }
     assert!(footnote_rels.contains(r#"Id="rId1""#));
@@ -4108,18 +4118,18 @@ fn opened_docx_note_inline_rasters_keep_media_and_relationship_ownership() {
     assert!(endnote_rels.contains(r#"Target="https://example.com/end-image""#));
     assert!(endnote_rels.contains(r#"Id="rId3""#));
     assert!(endnote_rels.contains(r#"Target="media/image5.png""#));
-    assert!(!endnote_rels.contains("rejected"));
+    assert!(endnote_rels.contains(r#"Id="rId4""#));
+    assert!(endnote_rels.contains(r#"Target="media/image6.png""#));
     assert!(content_types.contains(r#"Extension="png" ContentType="image/png""#));
 
     let media = parts
         .iter()
         .filter(|(name, _)| name.starts_with("word/media/"))
         .collect::<Vec<_>>();
-    assert_eq!(media.len(), 5, "{:?}", parts.keys().collect::<Vec<_>>());
-    for index in 1..=5 {
+    assert_eq!(media.len(), 6, "{:?}", parts.keys().collect::<Vec<_>>());
+    for index in 1..=6 {
         assert_eq!(parts[&format!("word/media/image{index}.png")], png);
     }
-    assert!(!parts.contains_key("word/media/image6.png"));
 
     let reopened = Document::open(&converted).expect("converted raster notes reopen");
     let reopened_model = reopened.model();
@@ -4166,10 +4176,9 @@ fn opened_docx_note_modeled_charts_keep_package_and_relationship_ownership() {
         assert!(footnotes.contains(namespace), "{footnotes}");
     }
     assert!(!footnotes.contains("xmlns:cx="), "{footnotes}");
-    for namespace in ["xmlns:r=", "xmlns:wp=", "xmlns:a=", "xmlns:cx="] {
+    for namespace in ["xmlns:r=", "xmlns:wp=", "xmlns:a=", "xmlns:c=", "xmlns:cx="] {
         assert!(endnotes.contains(namespace), "{endnotes}");
     }
-    assert!(!endnotes.contains("xmlns:c="), "{endnotes}");
     assert!(foot_one.contains(r#"<c:chart r:id="rId1"/>"#));
     assert!(foot_one.contains(r#"descr="Foot &lt;chart&gt;""#));
     assert!(foot_one.contains(r#"<wp:extent cx="3810000" cy="2286000"/>"#));
@@ -4178,12 +4187,18 @@ fn opened_docx_note_modeled_charts_keep_package_and_relationship_ownership() {
     assert!(end_one.contains(r#"<cx:chart r:id="rId1"/>"#));
     assert!(end_two.contains(r#"<cx:chart r:id="rId2"/>"#));
     assert_eq!(end_two.matches("<w:tbl>").count(), 2, "{end_two}");
-    assert!(!rejected.contains("<w:drawing>"), "{rejected}");
+    assert!(rejected.contains(r#"<c:chart r:id="rId3"/>"#), "{rejected}");
     assert!(!rejected.contains("<w:fldSimple"), "{rejected}");
-    assert_eq!(rejected.matches("<w:p>").count(), 1, "{rejected}");
+    assert_eq!(rejected.matches("<w:p>").count(), 2, "{rejected}");
 
     assert!(document_rels.contains(r#"Target="charts/chart1.xml""#));
-    for target in ["chart2.xml", "chartEx3.xml", "chart4.xml", "chartEx5.xml"] {
+    for target in [
+        "chart2.xml",
+        "chartEx3.xml",
+        "chart4.xml",
+        "chartEx5.xml",
+        "chart6.xml",
+    ] {
         assert!(!document_rels.contains(target), "{document_rels}");
     }
     assert!(footnote_rels.contains(r#"Id="rId1""#));
@@ -4194,7 +4209,8 @@ fn opened_docx_note_modeled_charts_keep_package_and_relationship_ownership() {
     assert!(endnote_rels.contains(r#"Target="charts/chartEx3.xml""#));
     assert!(endnote_rels.contains(r#"Id="rId2""#));
     assert!(endnote_rels.contains(r#"Target="charts/chartEx5.xml""#));
-    assert!(!endnote_rels.contains("chart6"));
+    assert!(endnote_rels.contains(r#"Id="rId3""#));
+    assert!(endnote_rels.contains(r#"Target="charts/chart6.xml""#));
 
     let chart_paths = parts
         .keys()
@@ -4207,12 +4223,12 @@ fn opened_docx_note_modeled_charts_keep_package_and_relationship_ownership() {
             "word/charts/chart1.xml",
             "word/charts/chart2.xml",
             "word/charts/chart4.xml",
+            "word/charts/chart6.xml",
             "word/charts/chartEx3.xml",
             "word/charts/chartEx5.xml",
         ]
     );
-    assert!(!parts.contains_key("word/charts/chart6.xml"));
-    for index in [1, 2, 4] {
+    for index in [1, 2, 4, 6] {
         let chart = std::str::from_utf8(&parts[&format!("word/charts/chart{index}.xml")]).unwrap();
         assert!(chart.contains("<a:t>Core source</a:t>"), "{chart}");
         assert!(chart.contains("<c:v>Core values</c:v>"), "{chart}");
@@ -4238,7 +4254,7 @@ fn opened_docx_note_modeled_charts_keep_package_and_relationship_ownership() {
         content_types
             .matches("application/vnd.openxmlformats-officedocument.drawingml.chart+xml")
             .count(),
-        3
+        4
     );
     assert_eq!(
         content_types
@@ -4249,19 +4265,20 @@ fn opened_docx_note_modeled_charts_keep_package_and_relationship_ownership() {
 
     let reopened = Document::open(&converted).expect("converted chart notes reopen");
     let reopened_model = reopened.model();
-    assert_eq!(
-        reopened_model.blocks.len() + 1,
-        normalized_model.blocks.len()
-    );
-    let supported_end = reopened_model.blocks.len() - 1;
+    assert_eq!(reopened_model.blocks.len(), normalized_model.blocks.len());
+    let supported_end = reopened_model.blocks.len() - 2;
     assert_eq!(
         &reopened_model.blocks[..supported_end],
         &normalized_model.blocks[..supported_end]
     );
-    let Block::Paragraph(rejected_fallback) = &reopened_model.blocks[supported_end] else {
-        panic!("rejected chart note fallback paragraph")
+    let Block::Paragraph(rejected_text) = &reopened_model.blocks[supported_end] else {
+        panic!("rejected chart note text paragraph")
     };
-    assert_eq!(rejected_fallback.text(), "REJECTED CHART UNSUPPORTED FIELD");
+    assert_eq!(rejected_text.text(), "REJECTED CHART UNSUPPORTED FIELD");
+    assert_eq!(
+        reopened_model.blocks[supported_end + 1],
+        normalized_model.blocks[supported_end + 1]
+    );
     assert_eq!(reopened.to_docx(), converted);
 
     let standalone = unzip_parts(&standalone_bytes);
@@ -4269,4 +4286,418 @@ fn opened_docx_note_modeled_charts_keep_package_and_relationship_ownership() {
     assert!(!standalone.contains_key("word/endnotes.xml"));
     assert!(!standalone.contains_key("word/_rels/footnotes.xml.rels"));
     assert!(!standalone.contains_key("word/_rels/endnotes.xml.rels"));
+}
+
+#[test]
+fn to_docx_emits_superscript_footnote_and_endnote_references_and_note_marks() {
+    let source = docx_fixture(&[
+        (
+            "[Content_Types].xml",
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/><Override PartName="/word/endnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdF" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/><Relationship Id="rIdE" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes" Target="endnotes.xml"/></Relationships>"#,
+        ),
+        (
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Body text</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:t> and endnote</w:t></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        ),
+        (
+            "word/footnotes.xml",
+            r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t>First footnote.</w:t></w:r></w:p></w:footnote></w:footnotes>"#,
+        ),
+        (
+            "word/endnotes.xml",
+            r#"<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:endnote w:id="1"><w:p><w:r><w:endnoteRef/></w:r><w:r><w:t>First endnote.</w:t></w:r></w:p></w:endnotes>"#,
+        ),
+    ]);
+
+    let doc = Document::open(&source).expect("open source notes docx");
+    let converted = doc.to_docx();
+    let parts = unzip_parts(&converted);
+
+    let document_xml = std::str::from_utf8(&parts["word/document.xml"]).unwrap();
+    let styles_xml = std::str::from_utf8(&parts["word/styles.xml"]).unwrap();
+    let footnotes_xml = std::str::from_utf8(&parts["word/footnotes.xml"]).unwrap();
+    let endnotes_xml = std::str::from_utf8(&parts["word/endnotes.xml"]).unwrap();
+
+    // Body references must use standard FootnoteReference/EndnoteReference character styles.
+    assert!(
+        document_xml.contains(
+            r#"<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/></w:r>"#
+        ),
+        "body missing styled footnoteReference: {document_xml}"
+    );
+    assert!(
+        document_xml.contains(
+            r#"<w:r><w:rPr><w:rStyle w:val="EndnoteReference"/></w:rPr><w:endnoteReference w:id="1"/></w:r>"#
+        ),
+        "body missing styled endnoteReference: {document_xml}"
+    );
+
+    // Styles must define superscript FootnoteReference/EndnoteReference + FootnoteText/EndnoteText.
+    assert!(
+        styles_xml.contains(r#"w:type="character" w:styleId="FootnoteReference""#)
+            && styles_xml.contains(r#"w:type="character" w:styleId="EndnoteReference""#)
+            && styles_xml.contains(r#"<w:vertAlign w:val="superscript"/>"#)
+            && styles_xml.contains(r#"w:type="paragraph" w:styleId="FootnoteText""#)
+            && styles_xml.contains(r#"w:type="paragraph" w:styleId="EndnoteText""#),
+        "styles.xml missing note styles: {styles_xml}"
+    );
+
+    // Footnotes/endnotes parts must contain separators and note-side footnoteRef/endnoteRef marks.
+    assert!(
+        footnotes_xml.contains(r#"w:type="separator" w:id="-1""#)
+            && footnotes_xml.contains(r#"w:type="continuationSeparator" w:id="0""#)
+            && footnotes_xml.contains(
+                r#"<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>"#
+            ),
+        "footnotes.xml missing footnoteRef: {footnotes_xml}"
+    );
+    assert!(
+        endnotes_xml.contains(r#"w:type="separator" w:id="-1""#)
+            && endnotes_xml.contains(r#"w:type="continuationSeparator" w:id="0""#)
+            && endnotes_xml.contains(
+                r#"<w:r><w:rPr><w:rStyle w:val="EndnoteReference"/></w:rPr><w:endnoteRef/></w:r>"#
+            ),
+        "endnotes.xml missing endnoteRef: {endnotes_xml}"
+    );
+
+    let reopened = Document::open(&converted).expect("reopen converted notes docx");
+    assert_eq!(reopened.main_text(), "Body text and endnote");
+    assert_eq!(reopened.notes().len(), 2);
+    assert_eq!(reopened.notes()[0].kind, NoteKind::Footnote);
+    assert_eq!(reopened.notes()[0].text, "First footnote.");
+    assert_eq!(reopened.notes()[1].kind, NoteKind::Endnote);
+    assert_eq!(reopened.notes()[1].text, "First endnote.");
+    assert_eq!(reopened.to_docx(), converted);
+
+    // CLI `rwml to-docx` path intentionally keeps notes inline in the body.
+    let cli_bytes = doc.to_docx_with_notes_in_body();
+    let cli_parts = unzip_parts(&cli_bytes);
+    assert!(!cli_parts.contains_key("word/footnotes.xml"));
+    assert!(!cli_parts.contains_key("word/endnotes.xml"));
+}
+
+#[test]
+fn to_docx_preserves_rich_content_in_pageref_and_citation_footnotes_with_warnings() {
+    let png = tiny_png();
+    let inline_drawing = r#"<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="19050" cy="28575"/><wp:docPr id="5" name="Pic1" descr="Footnote pic"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="5" name="Pic1"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdImg"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="19050" cy="28575"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>"#;
+    let source = docx_fixture_with_media(
+        &[
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+            ),
+            (
+                "word/_rels/document.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdF" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/></Relationships>"#,
+            ),
+            (
+                "word/_rels/footnotes.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/ref" TargetMode="External"/><Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/></Relationships>"#,
+            ),
+            (
+                "word/document.xml",
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:bookmarkStart w:id="0" w:name="Sec1"/><w:r><w:t>Chapter 1</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p><w:p><w:r><w:t>Claim A</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:t> Claim B</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r><w:r><w:t> Claim C</w:t></w:r><w:r><w:footnoteReference w:id="3"/></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+            ),
+            (
+                "word/footnotes.xml",
+                &format!(
+                    concat!(
+                        r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+                        r#"<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:rPr><w:rFonts w:ascii="Georgia" w:hAnsi="Georgia"/><w:b/><w:i/><w:color w:val="CC0000"/><w:sz w:val="22"/><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">PAGEREF NOTE </w:t></w:r><w:fldSimple w:instr=" PAGEREF Sec1 \h "><w:r><w:t>42</w:t></w:r></w:fldSimple><w:r><w:t xml:space="preserve"> </w:t></w:r><w:hyperlink r:id="rIdLink"><w:r><w:t>RefLink</w:t></w:r></w:hyperlink><w:r>{img}</w:r></w:p><w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Cell1</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl></w:footnote>"#,
+                        r#"<w:footnote w:id="2"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:rPr><w:b/><w:color w:val="0055AA"/></w:rPr><w:t xml:space="preserve">CITATION NOTE </w:t></w:r><w:fldSimple w:instr=" CITATION Smi20 \l 1033 "><w:r><w:t>(Smith, 2020)</w:t></w:r></w:fldSimple><w:r><w:t xml:space="preserve"> </w:t></w:r><w:hyperlink r:id="rIdLink"><w:r><w:t>CitLink</w:t></w:r></w:hyperlink><w:r>{img}</w:r></w:p></w:footnote>"#,
+                        r#"<w:footnote w:id="3"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">CUSTOM NOTE </w:t></w:r><w:fldSimple w:instr=" CUSTOM opaque "><w:r><w:t>OpaqueValue</w:t></w:r></w:fldSimple><w:r><w:t xml:space="preserve"> </w:t></w:r><w:hyperlink r:id="rIdLink"><w:r><w:t>KeepLink</w:t></w:r></w:hyperlink><w:r>{img}</w:r></w:p></w:footnote>"#,
+                        r#"</w:footnotes>"#,
+                    ),
+                    img = inline_drawing,
+                ),
+            ),
+        ],
+        &[("word/media/image1.png", &png)],
+    );
+
+    let doc = Document::open(&source).expect("open rich field notes docx");
+    assert!(
+        doc.report()
+            .warnings
+            .iter()
+            .any(|w| matches!(w, DocumentWarning::UnsupportedFieldEvaluation { .. })),
+        "source document must warn on PAGEREF/CITATION/CUSTOM fields: {:?}",
+        doc.report().warnings
+    );
+
+    let converted = doc.to_docx();
+    let parts = unzip_parts(&converted);
+    let footnotes = std::str::from_utf8(&parts["word/footnotes.xml"]).unwrap();
+    let footnote_rels = std::str::from_utf8(&parts["word/_rels/footnotes.xml.rels"]).unwrap();
+
+    let fn1 = note_with_marker(footnotes, "footnote", "PAGEREF NOTE");
+    assert!(fn1.contains("<w:b/>"), "{fn1}");
+    assert!(fn1.contains("<w:i/>"), "{fn1}");
+    assert!(fn1.contains(r#"w:val="CC0000""#), "{fn1}");
+    assert!(fn1.contains(r#"w:ascii="Georgia""#), "{fn1}");
+    assert!(fn1.contains(r#"<w:sz w:val="22"/>"#), "{fn1}");
+    assert!(fn1.contains(r#"<w:u w:val="single"/>"#), "{fn1}");
+    assert!(
+        fn1.contains(r#"<w:fldSimple w:instr=" PAGEREF Sec1 \h ">"#),
+        "{fn1}"
+    );
+    assert!(fn1.contains("<w:hyperlink "), "{fn1}");
+    assert!(fn1.contains("<w:drawing>"), "{fn1}");
+    assert!(fn1.contains("<w:tbl>"), "{fn1}");
+
+    let fn2 = note_with_marker(footnotes, "footnote", "CITATION NOTE");
+    assert!(fn2.contains("<w:b/>"), "{fn2}");
+    assert!(fn2.contains(r#"w:val="0055AA""#), "{fn2}");
+    assert!(
+        fn2.contains(r#"<w:fldSimple w:instr=" CITATION Smi20 \l 1033 ">"#),
+        "{fn2}"
+    );
+    assert!(fn2.contains("<w:hyperlink "), "{fn2}");
+    assert!(fn2.contains("<w:drawing>"), "{fn2}");
+
+    // Even when a footnote contains an unsupported CUSTOM field, sibling bold/hyperlink/image survive.
+    let fn3 = note_with_marker(footnotes, "footnote", "CUSTOM NOTE");
+    assert!(!fn3.contains("<w:fldSimple"), "{fn3}");
+    assert!(fn3.contains("OpaqueValue"), "{fn3}");
+    assert!(fn3.contains("<w:b/>"), "{fn3}");
+    assert!(fn3.contains("<w:hyperlink "), "{fn3}");
+    assert!(fn3.contains("<w:drawing>"), "{fn3}");
+    assert!(footnote_rels.contains("https://example.com/ref"));
+
+    let reopened = Document::open(&converted).expect("reopen rich field notes docx");
+    assert!(
+        reopened
+            .report()
+            .warnings
+            .iter()
+            .any(|w| matches!(w, DocumentWarning::UnsupportedFieldEvaluation { .. })),
+        "reopened document must still warn on preserved PAGEREF/CITATION fields: {:?}",
+        reopened.report().warnings
+    );
+    assert_eq!(reopened.notes().len(), 3);
+    assert_eq!(reopened.to_docx(), converted);
+}
+
+#[test]
+fn empty_footnote_adjacent_to_populated_footnotes_preserves_exact_numbering() {
+    let source = docx_fixture(&[
+        (
+            "[Content_Types].xml",
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdF" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/></Relationships>"#,
+        ),
+        (
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Alpha</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:t> Beta</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r><w:r><w:t> Gamma</w:t></w:r><w:r><w:footnoteReference w:id="3"/></w:r><w:r><w:t> Delta</w:t></w:r><w:r><w:footnoteReference w:id="4"/></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        ),
+        (
+            "word/footnotes.xml",
+            concat!(
+                r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t>First note</w:t></w:r></w:p></w:footnote>"#,
+                r#"<w:footnote w:id="2"><w:p/></w:footnote>"#,
+                r#"<w:footnote w:id="3"/>"#,
+                r#"<w:footnote w:id="4"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>Fourth note</w:t></w:r></w:p></w:footnote>"#,
+                r#"</w:footnotes>"#,
+            ),
+        ),
+    ]);
+
+    let doc = Document::open(&source).expect("open empty-adjacent footnotes docx");
+    let notes = doc.notes();
+    assert_eq!(notes.len(), 4);
+    assert_eq!(
+        notes
+            .iter()
+            .map(|n| (n.id.as_str(), n.text.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("1", "First note"),
+            ("2", ""),
+            ("3", ""),
+            ("4", "Fourth note")
+        ]
+    );
+
+    let converted = doc.to_docx();
+    let parts = unzip_parts(&converted);
+    let document_xml = std::str::from_utf8(&parts["word/document.xml"]).unwrap();
+    let footnotes_xml = std::str::from_utf8(&parts["word/footnotes.xml"]).unwrap();
+
+    // Every footnote reference must remain in exact body position with sequential IDs 1..=4.
+    let mut cursor = 0;
+    for needle in [
+        ">Alpha</w:t>",
+        r#"<w:footnoteReference w:id="1"/>"#,
+        "> Beta</w:t>",
+        r#"<w:footnoteReference w:id="2"/>"#,
+        "> Gamma</w:t>",
+        r#"<w:footnoteReference w:id="3"/>"#,
+        "> Delta</w:t>",
+        r#"<w:footnoteReference w:id="4"/>"#,
+    ] {
+        let pos = document_xml[cursor..]
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing ordered fragment {needle:?} in {document_xml}"));
+        cursor += pos + needle.len();
+    }
+    assert!(footnotes_xml.contains(r#"<w:footnote w:id="1">"#));
+    assert!(footnotes_xml.contains(r#"<w:footnote w:id="2">"#));
+    assert!(footnotes_xml.contains(r#"<w:footnote w:id="3">"#));
+    let fn4 = note_with_marker(footnotes_xml, "footnote", "Fourth note");
+    assert!(fn4.contains(r#"<w:footnote w:id="4">"#), "{fn4}");
+    assert!(fn4.contains("<w:b/>"), "{fn4}");
+
+    let reopened = Document::open(&converted).expect("reopen empty-adjacent footnotes docx");
+    assert_eq!(
+        reopened
+            .notes()
+            .iter()
+            .map(|n| (n.id.as_str(), n.text.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("1", "First note"),
+            ("2", ""),
+            ("3", ""),
+            ("4", "Fourth note")
+        ]
+    );
+    assert_eq!(reopened.to_docx(), converted);
+}
+
+#[test]
+fn to_docx_and_write_docx_deduplicate_styles_xml_case_insensitively() {
+    fn extract_style_ids(styles_xml: &str) -> Vec<String> {
+        styles_xml
+            .split(r#"w:styleId=""#)
+            .skip(1)
+            .filter_map(|part| part.split('"').next().map(ToOwned::to_owned))
+            .collect()
+    }
+
+    let source = docx_fixture(&[
+        (
+            "[Content_Types].xml",
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/><Override PartName="/word/endnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rIdF" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/><Relationship Id="rIdE" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes" Target="endnotes.xml"/></Relationships>"#,
+        ),
+        (
+            "word/styles.xml",
+            concat!(
+                r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+                r#"<w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>"#,
+                r#"<w:style w:type="character" w:styleId="EndnoteReference"><w:name w:val="endnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>"#,
+                r#"<w:style w:type="paragraph" w:styleId="footnoteText"><w:name w:val="footnote text"/></w:style>"#,
+                r#"<w:style w:type="paragraph" w:styleId="ENDNOTETEXT"><w:name w:val="endnote text"/></w:style>"#,
+                r#"</w:styles>"#,
+            ),
+        ),
+        (
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="FootnoteReference"/></w:pPr><w:r><w:t>Body</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:t> end</w:t></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        ),
+        (
+            "word/footnotes.xml",
+            r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:pPr><w:pStyle w:val="footnoteText"/></w:pPr><w:r><w:footnoteRef/></w:r><w:r><w:t>Foot</w:t></w:r></w:p></w:footnote></w:footnotes>"#,
+        ),
+        (
+            "word/endnotes.xml",
+            r#"<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:endnote w:id="1"><w:p><w:pPr><w:pStyle w:val="ENDNOTETEXT"/></w:pPr><w:r><w:endnoteRef/></w:r><w:r><w:t>End</w:t></w:r></w:p></w:endnote></w:endnotes>"#,
+        ),
+    ]);
+
+    let doc = Document::open(&source).expect("open duplicate-style notes docx");
+    let converted = doc.to_docx();
+    let parts = unzip_parts(&converted);
+    let styles_xml = std::str::from_utf8(&parts["word/styles.xml"]).unwrap();
+    let ids = extract_style_ids(styles_xml);
+    let mut seen = std::collections::HashSet::new();
+    for id in &ids {
+        assert!(
+            seen.insert(id.to_ascii_lowercase()),
+            "duplicate w:styleId {id:?} in to_docx styles.xml: {ids:?}"
+        );
+    }
+    assert!(styles_xml.contains(
+        r#"<w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>"#
+    ));
+    assert!(styles_xml.contains(
+        r#"<w:style w:type="character" w:styleId="EndnoteReference"><w:name w:val="endnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>"#
+    ));
+
+    // Also verify direct rwml::write_docx(&model) with colliding caller styles.
+    let mut model = DocModel::default();
+    for (id, name) in [
+        ("FootnoteReference", "footnote reference"),
+        ("EndnoteReference", "endnote reference"),
+        ("footnoteText", "footnote text"),
+        ("ENDNOTETEXT", "endnote text"),
+    ] {
+        model.setup.styles.push(rwml::ParagraphStyle {
+            id: id.to_string(),
+            name: name.to_string(),
+            ..rwml::ParagraphStyle::default()
+        });
+    }
+    model.blocks.push(Block::Paragraph(rwml::Paragraph {
+        runs: vec![
+            rwml::Run {
+                text: "One".to_string(),
+                note: Some(rwml::AuthoredNote {
+                    kind: NoteKind::Footnote,
+                    text: "Foot".to_string(),
+                }),
+                ..rwml::Run::default()
+            },
+            rwml::Run {
+                text: "Two".to_string(),
+                note: Some(rwml::AuthoredNote {
+                    kind: NoteKind::Endnote,
+                    text: "End".to_string(),
+                }),
+                ..rwml::Run::default()
+            },
+        ],
+        ..rwml::Paragraph::default()
+    }));
+    let written = rwml::write_docx(&model);
+    let written_parts = unzip_parts(&written);
+    let written_styles = std::str::from_utf8(&written_parts["word/styles.xml"]).unwrap();
+    let written_ids = extract_style_ids(written_styles);
+    let mut seen_written = std::collections::HashSet::new();
+    for id in &written_ids {
+        assert!(
+            seen_written.insert(id.to_ascii_lowercase()),
+            "duplicate w:styleId {id:?} in write_docx styles.xml: {written_ids:?}"
+        );
+    }
+    assert!(written_styles.contains(r#"w:type="character" w:styleId="FootnoteReference""#));
+    assert!(written_styles.contains(r#"w:type="character" w:styleId="EndnoteReference""#));
 }

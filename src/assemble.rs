@@ -214,7 +214,7 @@ pub(crate) fn build_model_with_render_hints(
         running_column_break_regions,
         text_start: _,
         pictures,
-    } = build_legacy_region_blocks(&src, numberer, fib, table, &section_spans);
+    } = build_legacy_region_blocks(&src, numberer, word, fib, table, &section_spans, limits);
     #[cfg(any(feature = "docx", feature = "render"))]
     let shared_tab_size = running_tab_regions
         .iter()
@@ -663,17 +663,55 @@ fn apply_legacy_section_setup_to_doc_setup(section: &SectionSetup, setup: &mut D
     setup.doc_grid = section.doc_grid;
 }
 
+fn legacy_note_text_ranges(
+    word: &[u8],
+    table: &[u8],
+    fib: &Fib,
+    ref_slot: usize,
+    txt_slot: usize,
+    ccp_note: u32,
+    max_notes: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let (ref_fc, ref_lcb) = crate::fib::fc_lcb_pair(word, ref_slot)?;
+    let refs = crate::annotation::legacy_doc_note_reference_cps(
+        table,
+        ref_fc,
+        ref_lcb,
+        fib.ccp_text,
+        max_notes,
+    );
+    if refs.is_empty() {
+        return None;
+    }
+    let (txt_fc, txt_lcb) = crate::fib::fc_lcb_pair(word, txt_slot)?;
+    crate::annotation::legacy_doc_note_text_cp_ranges(
+        table,
+        txt_fc,
+        txt_lcb,
+        ccp_note,
+        refs.len(),
+        max_notes,
+    )
+}
+
 fn build_legacy_region_blocks(
     src: &LegacySource<'_>,
     numberer: &mut Numberer<'_>,
+    word: &[u8],
     fib: &Fib,
     table: &[u8],
     section_spans: &[LegacySectionSpan],
+    limits: &DocumentLimits,
 ) -> LegacyRegionOutput {
     let mut output = LegacyRegionOutput::default();
     let mut source_start_cp = 0usize;
     let header_stories = header_footer_story_ranges(fib, table);
     let has_setup_stories = has_header_footer_setup_stories(&header_stories);
+    let max_notes = limits
+        .max_text_bytes
+        .min(crate::annotation::MAX_LEGACY_DOC_NOTE_RANGES);
+    let footnote_ranges = legacy_note_text_ranges(word, table, fib, 2, 3, fib.ccp_ftn, max_notes);
+    let endnote_ranges = legacy_note_text_ranges(word, table, fib, 46, 47, fib.ccp_edn, max_notes);
 
     for (kind, source_len_cp) in legacy_region_specs(fib) {
         if kind == SourceRegionKind::Main && section_spans.len() > 1 {
@@ -684,6 +722,42 @@ fn build_legacy_region_blocks(
                 source_start_cp,
                 section_spans,
             );
+        } else if kind == SourceRegionKind::Footnote && footnote_ranges.is_some() {
+            if let Some(ranges) = &footnote_ranges {
+                for (index, &(start_cp, end_cp)) in ranges.iter().enumerate() {
+                    push_legacy_region(
+                        src,
+                        numberer,
+                        &mut output,
+                        RegionSpec {
+                            kind,
+                            source_start_cp: source_start_cp.saturating_add(start_cp),
+                            source_len_cp: end_cp.saturating_sub(start_cp),
+                            source_story_index: Some(index),
+                            include_empty: true,
+                            suppress_terminal_page_break: false,
+                        },
+                    );
+                }
+            }
+        } else if kind == SourceRegionKind::Endnote && endnote_ranges.is_some() {
+            if let Some(ranges) = &endnote_ranges {
+                for (index, &(start_cp, end_cp)) in ranges.iter().enumerate() {
+                    push_legacy_region(
+                        src,
+                        numberer,
+                        &mut output,
+                        RegionSpec {
+                            kind,
+                            source_start_cp: source_start_cp.saturating_add(start_cp),
+                            source_len_cp: end_cp.saturating_sub(start_cp),
+                            source_story_index: Some(index),
+                            include_empty: true,
+                            suppress_terminal_page_break: false,
+                        },
+                    );
+                }
+            }
         } else if kind == SourceRegionKind::HeaderFooter && has_setup_stories {
             for story in header_stories
                 .iter()

@@ -101,16 +101,76 @@ pub(crate) fn legacy_doc_comment_metadata(
     metadata
 }
 
+/// Maximum number of footnote or endnote text ranges accepted from
+/// `PlcffndTxt` / `PlcfendTxt` in a single legacy `.doc` family.
+pub(crate) const MAX_LEGACY_DOC_NOTE_RANGES: usize = 4_096;
+
 pub(crate) fn legacy_doc_note_reference_cps(
     table: &[u8],
     fc: usize,
     lcb: usize,
     ccp_text: u32,
+    max_notes: usize,
 ) -> Vec<usize> {
+    if max_notes == 0 {
+        return Vec::new();
+    }
     let Some(slice) = table_slice(table, fc, lcb) else {
         return Vec::new();
     };
-    parse_plc_reference_cps(slice, FRD_LEN, ccp_text as usize).unwrap_or_default()
+    parse_plc_reference_cps(slice, FRD_LEN, ccp_text as usize, true, Some(max_notes))
+        .unwrap_or_default()
+}
+
+/// Parse `PlcffndTxt` / `PlcfendTxt`: a `cbData = 0` PLC of note-subdocument CP
+/// boundaries for `expected_count` footnotes or endnotes.
+///
+/// Word emits `expected_count + 2` CPs (start of each note, end of the last note,
+/// and the trailing dummy paragraph end at `ccpFtn`/`ccpEdn`); some writers omit
+/// the trailing sentinel and emit `expected_count + 1` CPs.
+///
+/// Each real note occupies at least one character position (for example a bare
+/// paragraph mark `\r` for an empty footnote), so the first `expected_count + 1`
+/// boundaries must be strictly increasing; this also prevents zero-length CP
+/// amplification against `DocumentLimits::max_text_bytes`.
+pub(crate) fn legacy_doc_note_text_cp_ranges(
+    table: &[u8],
+    fc: usize,
+    lcb: usize,
+    ccp_note: u32,
+    expected_count: usize,
+    max_notes: usize,
+) -> Option<Vec<(usize, usize)>> {
+    if expected_count == 0 || expected_count > max_notes || lcb == 0 {
+        return None;
+    }
+    let slice = table_slice(table, fc, lcb)?;
+    if slice.len() < 4 || !slice.len().is_multiple_of(4) {
+        return None;
+    }
+    let cp_count = slice.len() / 4;
+    if cp_count != expected_count.checked_add(2)? && cp_count != expected_count.checked_add(1)? {
+        return None;
+    }
+    let ccp_note = ccp_note as usize;
+    let mut cps = Vec::with_capacity(cp_count);
+    for index in 0..cp_count {
+        let cp = u32le(slice, index * 4)? as usize;
+        let out_of_order = if index <= expected_count {
+            cps.last().is_some_and(|prev| cp <= *prev)
+        } else {
+            cps.last().is_some_and(|prev| cp < *prev)
+        };
+        if cp > ccp_note || out_of_order {
+            return None;
+        }
+        cps.push(cp);
+    }
+    let mut ranges = Vec::with_capacity(expected_count);
+    for index in 0..expected_count {
+        ranges.push((cps[index], cps[index + 1]));
+    }
+    Some(ranges)
 }
 
 pub(crate) fn legacy_doc_shape_anchor_cps(
@@ -122,10 +182,16 @@ pub(crate) fn legacy_doc_shape_anchor_cps(
     let Some(slice) = table_slice(table, fc, lcb) else {
         return Vec::new();
     };
-    parse_plc_reference_cps(slice, SPA_LEN, ccp_text as usize).unwrap_or_default()
+    parse_plc_reference_cps(slice, SPA_LEN, ccp_text as usize, false, None).unwrap_or_default()
 }
 
-fn parse_plc_reference_cps(slice: &[u8], data_len: usize, ccp_text: usize) -> Option<Vec<usize>> {
+fn parse_plc_reference_cps(
+    slice: &[u8],
+    data_len: usize,
+    ccp_text: usize,
+    strict_monotonic: bool,
+    max_entries: Option<usize>,
+) -> Option<Vec<usize>> {
     if slice.is_empty() {
         return Some(Vec::new());
     }
@@ -133,6 +199,9 @@ fn parse_plc_reference_cps(slice: &[u8], data_len: usize, ccp_text: usize) -> Op
         return None;
     }
     let count = (slice.len() - 4) / (4 + data_len);
+    if max_entries.is_some_and(|limit| count > limit) {
+        return None;
+    }
     let cp_bytes = count.checked_add(1)?.checked_mul(4)?;
     let data_end = cp_bytes.checked_add(count.checked_mul(data_len)?)?;
     if data_end != slice.len() {
@@ -143,6 +212,9 @@ fn parse_plc_reference_cps(slice: &[u8], data_len: usize, ccp_text: usize) -> Op
     for index in 0..count {
         let cp = u32le(slice, index * 4)? as usize;
         if cp >= ccp_text {
+            return None;
+        }
+        if strict_monotonic && cps.last().is_some_and(|prev| cp <= *prev) {
             return None;
         }
         cps.push(cp);

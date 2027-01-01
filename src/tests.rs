@@ -175,8 +175,10 @@ struct SyntheticDocTables<'a> {
     owner_lcb_override: Option<u32>,
     footnote_ref_cps: Option<&'a [u32]>,
     footnote_ref_lcb_override: Option<u32>,
+    footnote_txt_cps: Option<&'a [u32]>,
     endnote_ref_cps: Option<&'a [u32]>,
     endnote_ref_lcb_override: Option<u32>,
+    endnote_txt_cps: Option<&'a [u32]>,
     shape_anchor_cps: Option<&'a [u32]>,
     shape_anchor_lcb_override: Option<u32>,
     prcs: Option<&'a [&'a [u8]]>,
@@ -334,11 +336,31 @@ fn synth_doc_with_ccp_and_tables(
         word[fclcb + 2 * 8 + 4..fclcb + 2 * 8 + 8].copy_from_slice(&lcb.to_le_bytes());
     }
 
+    if let Some(cps) = tables.footnote_txt_cps {
+        let offset = clx.len() as u32;
+        for &cp in cps {
+            clx.extend_from_slice(&cp.to_le_bytes());
+        }
+        let lcb = (cps.len() * 4) as u32;
+        word[fclcb + 3 * 8..fclcb + 3 * 8 + 4].copy_from_slice(&offset.to_le_bytes());
+        word[fclcb + 3 * 8 + 4..fclcb + 3 * 8 + 8].copy_from_slice(&lcb.to_le_bytes());
+    }
+
     if let Some(refs) = tables.endnote_ref_cps {
         let (offset, lcb) =
             append_plc_with_u16_records(&mut clx, refs, ccp[0], tables.endnote_ref_lcb_override);
         word[fclcb + 46 * 8..fclcb + 46 * 8 + 4].copy_from_slice(&offset.to_le_bytes());
         word[fclcb + 46 * 8 + 4..fclcb + 46 * 8 + 8].copy_from_slice(&lcb.to_le_bytes());
+    }
+
+    if let Some(cps) = tables.endnote_txt_cps {
+        let offset = clx.len() as u32;
+        for &cp in cps {
+            clx.extend_from_slice(&cp.to_le_bytes());
+        }
+        let lcb = (cps.len() * 4) as u32;
+        word[fclcb + 47 * 8..fclcb + 47 * 8 + 4].copy_from_slice(&offset.to_le_bytes());
+        word[fclcb + 47 * 8 + 4..fclcb + 47 * 8 + 8].copy_from_slice(&lcb.to_le_bytes());
     }
 
     if let Some(refs) = tables.shape_anchor_cps {
@@ -2875,6 +2897,237 @@ fn opened_legacy_doc_exact_notes_roundtrip_through_fresh_conversion() {
     assert!(
         !docx_part(&write_docx(&public_model), "word/document.xml").contains("footnoteReference")
     );
+}
+
+#[cfg(feature = "docx")]
+#[test]
+fn opened_legacy_doc_rich_footnotes_and_empty_adjacent_notes_roundtrip_via_to_docx() {
+    // Body has 3 footnote references at CPs 2, 6, 10.
+    // Footnote subdocument (via PlcffndTxt):
+    //   Note 1 (CP 0..10): "Bold\rMore\r" where "Bold" is bold+red.
+    //   Note 2 (CP 10..11): "\r" (intentionally empty footnote!).
+    //   Note 3 (CP 11..16): "Ital\r" where "Ital" is italic.
+    //   Sentinel dummy CP: 17 ("\r").
+    let main = "AA\u{0002}BB\rCC\u{0002}DD\rEE\u{0002}FF\r";
+    let main_len = main.encode_utf16().count() as u32;
+    let ftn_text = "Bold\rMore\r\rItal\r\r";
+    let ftn_len = ftn_text.encode_utf16().count() as u32;
+    let all = format!("{main}{ftn_text}");
+    let bold_red_end = main_len + 4; // "Bold"
+    let ital_start = main_len + 11; // "Ital"
+    let ital_end = main_len + 15;
+    let chpx = [
+        SyntheticChpxRun {
+            cp_lim: main_len,
+            grpprl: Vec::new(),
+        },
+        SyntheticChpxRun {
+            cp_lim: bold_red_end,
+            // sprmCFBold=1 (0x0835), sprmCCv=0x000000CC (0x6870: R=CC,G=00,B=00,00)
+            grpprl: vec![0x35, 0x08, 0x01, 0x70, 0x68, 0xCC, 0x00, 0x00, 0x00],
+        },
+        SyntheticChpxRun {
+            cp_lim: ital_start,
+            grpprl: Vec::new(),
+        },
+        SyntheticChpxRun {
+            cp_lim: ital_end,
+            // sprmCFItalic=1 (0x0836)
+            grpprl: vec![0x36, 0x08, 0x01],
+        },
+        SyntheticChpxRun {
+            cp_lim: main_len + ftn_len,
+            grpprl: Vec::new(),
+        },
+    ];
+    let bytes = synth_doc_with_ccp_and_tables(
+        &all,
+        "",
+        0x00C1,
+        0,
+        0,
+        [main_len, ftn_len, 0, 0, 0, 0],
+        SyntheticDocTables {
+            footnote_ref_cps: Some(&[2, 8, 14]),
+            footnote_txt_cps: Some(&[0, 10, 11, 16, 17]),
+            chpx_runs: Some(&chpx),
+            ..SyntheticDocTables::default()
+        },
+    );
+
+    let doc = Document::open(&bytes).unwrap();
+    assert!(
+        doc.report().warnings.iter().any(|w| matches!(
+            w,
+            crate::DocumentWarning::LegacyDocFlattenedSubdocuments { footnotes, .. } if *footnotes > 0
+        )),
+        "legacy doc report must include LegacyDocFlattenedSubdocuments warning: {:?}",
+        doc.report().warnings
+    );
+    let notes = doc.notes();
+    assert_eq!(notes.len(), 3);
+    assert_eq!(notes[0].text, "Bold\nMore");
+    assert_eq!(notes[1].text, "");
+    assert_eq!(notes[2].text, "Ital");
+
+    let converted = doc.to_docx();
+    let body = docx_part(&converted, "word/document.xml");
+    let styles = docx_part(&converted, "word/styles.xml");
+    let footnotes = docx_part(&converted, "word/footnotes.xml");
+
+    assert!(body.contains(
+        r#"<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/></w:r>"#
+    ));
+    assert!(body.contains(
+        r#"<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="2"/></w:r>"#
+    ));
+    assert!(body.contains(
+        r#"<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="3"/></w:r>"#
+    ));
+    assert!(styles.contains(r#"w:styleId="FootnoteReference""#));
+    assert!(styles.contains(r#"<w:vertAlign w:val="superscript"/>"#));
+    assert!(footnotes.contains("<w:footnoteRef/>"));
+    assert!(
+        footnotes.contains("<w:b/>"),
+        "bold lost in legacy footnote: {footnotes}"
+    );
+    assert!(
+        footnotes.contains(r#"w:val="CC0000""#),
+        "color lost in legacy footnote: {footnotes}"
+    );
+    assert!(
+        footnotes.contains("<w:i/>"),
+        "italic lost in legacy footnote: {footnotes}"
+    );
+    assert!(footnotes.contains(">More</w:t>"), "{footnotes}");
+
+    let reopened = Document::open(&converted).unwrap();
+    assert_eq!(
+        reopened
+            .notes()
+            .iter()
+            .map(|n| (n.id.as_str(), n.text.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("1", "Bold\nMore"), ("2", ""), ("3", "Ital")]
+    );
+    assert_eq!(reopened.to_docx(), converted);
+}
+
+#[cfg(feature = "docx")]
+#[test]
+fn legacy_doc_note_tables_reject_duplicate_cps_zero_ranges_and_enforce_limits() {
+    // 1. Attack A6c: 4-byte body + 50,000 duplicate CP PlcffndRef + 50,002 zero CP
+    //    PlcffndTxt under max_text_bytes = 512 must not allocate 50,000 SourceRegions/Notes.
+    let dup_refs = vec![1u32; 50_000];
+    let zero_txt = vec![0u32; 50_002];
+    let dup_bytes = synth_doc_with_ccp_and_tables(
+        "A\u{0002}\r\r",
+        "",
+        0x00C1,
+        0,
+        0,
+        [3, 1, 0, 0, 0, 0],
+        SyntheticDocTables {
+            footnote_ref_cps: Some(&dup_refs),
+            footnote_txt_cps: Some(&zero_txt),
+            ..SyntheticDocTables::default()
+        },
+    );
+    let tight = DocumentLimits {
+        max_text_bytes: 512,
+        ..DocumentLimits::default()
+    };
+    let doc = Document::open_with_limits(&dup_bytes, &tight).unwrap();
+    assert!(doc.notes().is_empty());
+    assert!(
+        doc.model()
+            .source_regions(SourceRegionKind::Footnote)
+            .count()
+            <= 1
+    );
+
+    // 2. Distinct markers exceeding max_text_bytes = 512 (10,000 empty notes) must
+    //    be capped instead of creating 10,000 empty SourceRegions/Notes.
+    let count = 10_000usize;
+    let mut main = String::with_capacity(count * 2 + 2);
+    let mut refs = Vec::with_capacity(count);
+    for i in 0..count {
+        main.push('a');
+        refs.push((i * 2 + 1) as u32);
+        main.push('\u{0002}');
+    }
+    main.push('\r');
+    let ftn = "\r".repeat(count + 1);
+    let txt_cps: Vec<u32> = (0..=(count + 1) as u32).collect();
+    let flood_bytes = synth_doc_with_ccp_and_tables(
+        &format!("{main}{ftn}"),
+        "",
+        0x00C1,
+        0,
+        0,
+        [
+            main.encode_utf16().count() as u32,
+            ftn.encode_utf16().count() as u32,
+            0,
+            0,
+            0,
+            0,
+        ],
+        SyntheticDocTables {
+            footnote_ref_cps: Some(&refs),
+            footnote_txt_cps: Some(&txt_cps),
+            ..SyntheticDocTables::default()
+        },
+    );
+    // Exceeds default MAX_LEGACY_DOC_NOTE_RANGES (4096) too, so it must stay bounded.
+    let flood_doc = Document::open(&flood_bytes).unwrap();
+    assert!(flood_doc.notes().is_empty());
+    assert!(
+        flood_doc
+            .model()
+            .source_regions(SourceRegionKind::Footnote)
+            .count()
+            <= 1
+    );
+
+    // 3. Single-paragraph linear scaling: 2,000 valid empty notes in one paragraph
+    //    must attach in O(N) without quadratic blowup.
+    let linear_n = 2_000usize;
+    let mut main2 = String::with_capacity(linear_n * 2 + 2);
+    let mut refs2 = Vec::with_capacity(linear_n);
+    for i in 0..linear_n {
+        main2.push('x');
+        refs2.push((i * 2 + 1) as u32);
+        main2.push('\u{0002}');
+    }
+    main2.push('\r');
+    let ftn2 = "\r".repeat(linear_n + 1);
+    let txt_cps2: Vec<u32> = (0..=(linear_n + 1) as u32).collect();
+    let linear_bytes = synth_doc_with_ccp_and_tables(
+        &format!("{main2}{ftn2}"),
+        "",
+        0x00C1,
+        0,
+        0,
+        [
+            main2.encode_utf16().count() as u32,
+            ftn2.encode_utf16().count() as u32,
+            0,
+            0,
+            0,
+            0,
+        ],
+        SyntheticDocTables {
+            footnote_ref_cps: Some(&refs2),
+            footnote_txt_cps: Some(&txt_cps2),
+            ..SyntheticDocTables::default()
+        },
+    );
+    let linear_doc = Document::open(&linear_bytes).unwrap();
+    assert_eq!(linear_doc.notes().len(), linear_n);
+    let converted = linear_doc.to_docx();
+    let body = docx_part(&converted, "word/document.xml");
+    assert_eq!(body.matches("<w:footnoteReference ").count(), linear_n);
 }
 
 #[cfg(feature = "docx")]

@@ -739,3 +739,272 @@ fn unmapped_symbols_in_headers_footers_and_notes_are_counted_once_per_surface() 
         "{warnings:?}"
     );
 }
+
+#[test]
+fn intentionally_empty_header_and_footer_do_not_resurrect_previous_section() {
+    let body = format!(
+        concat!(
+            r#"{s1}<w:p><w:pPr><w:sectPr>"#,
+            r#"<w:headerReference w:type="default" r:id="rIdH1"/>"#,
+            r#"<w:footerReference w:type="default" r:id="rIdF1"/>"#,
+            r#"</w:sectPr></w:pPr></w:p>"#,
+            r#"{s2}<w:p><w:pPr><w:sectPr>"#,
+            r#"<w:headerReference w:type="default" r:id="rIdHEmpty"/>"#,
+            r#"<w:footerReference w:type="default" r:id="rIdFEmpty"/>"#,
+            r#"</w:sectPr></w:pPr></w:p>"#,
+            r#"{s3}<w:sectPr/>"#,
+        ),
+        s1 = paragraph("Section One"),
+        s2 = paragraph("Section Two"),
+        s3 = paragraph("Section Three"),
+    );
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rIdF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/><Relationship Id="rIdHEmpty" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/><Relationship Id="rIdFEmpty" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer2.xml"/></Relationships>"#;
+    let source = package(&[
+        ("word/document.xml", document(&body)),
+        ("word/_rels/document.xml.rels", rels.to_string()),
+        (
+            "word/header1.xml",
+            format!(r#"<w:hdr {W}><w:p><w:r><w:t>Sec1 Header</w:t></w:r></w:p></w:hdr>"#),
+        ),
+        (
+            "word/footer1.xml",
+            format!(r#"<w:ftr {W}><w:p><w:r><w:t>Sec1 Footer</w:t></w:r></w:p></w:ftr>"#),
+        ),
+        ("word/header2.xml", format!(r#"<w:hdr {W}><w:p/></w:hdr>"#)),
+        ("word/footer2.xml", format!(r#"<w:ftr {W}><w:p/></w:ftr>"#)),
+    ]);
+
+    let doc = Document::open(&source).unwrap();
+    assert_eq!(rwml::extract_text(&source).unwrap(), doc.text());
+    assert_eq!(doc.header_text(), "Sec1 Header\nSec1 Footer");
+
+    // Check section model before conversion: section 1 has header/footer, sections 2 & 3 are empty.
+    let model = doc.model();
+    let breaks: Vec<_> = model
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            rwml::Block::SectionBreak(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(breaks.len(), 2);
+    assert!(!breaks[0].header.is_empty());
+    assert!(!breaks[0].footer.is_empty());
+    assert!(breaks[1].header.is_empty());
+    assert!(breaks[1].footer.is_empty());
+    assert!(model.setup.header.is_empty());
+    assert!(model.setup.footer.is_empty());
+
+    // Round-trip through BOTH Document::to_docx() and rwml::write_docx(&model).
+    for (label, saved) in [
+        ("to_docx", doc.to_docx()),
+        ("write_docx", rwml::write_docx(&model)),
+    ] {
+        let reopened = Document::open(&saved).unwrap();
+        assert_eq!(
+            rwml::extract_text(&saved).unwrap(),
+            reopened.text(),
+            "{label}: fast_text parity"
+        );
+        assert_eq!(reopened.header_text(), doc.header_text(), "{label}");
+        assert_eq!(reopened.text(), doc.text(), "{label}");
+        let reopened_model = reopened.model();
+        let reopened_breaks: Vec<_> = reopened_model
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                rwml::Block::SectionBreak(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reopened_breaks.len(), 2, "{label}");
+        assert!(!reopened_breaks[0].header.is_empty(), "{label}");
+        assert!(!reopened_breaks[0].footer.is_empty(), "{label}");
+        assert!(
+            reopened_breaks[1].header.is_empty(),
+            "{label}: section 2 header resurrected"
+        );
+        assert!(
+            reopened_breaks[1].footer.is_empty(),
+            "{label}: section 2 footer resurrected"
+        );
+        assert!(
+            reopened_model.setup.header.is_empty(),
+            "{label}: section 3 header resurrected"
+        );
+        assert!(
+            reopened_model.setup.footer.is_empty(),
+            "{label}: section 3 footer resurrected"
+        );
+    }
+
+    // Conversely, genuinely omitting headerReference in section 2 MUST still inherit section 1.
+    let inherited_bytes = sectioned_package(&[&[("header", "default", "headerA")], &[]]);
+    let inherited_doc = Document::open(&inherited_bytes).unwrap();
+    assert!(!inherited_doc.model().setup.header.is_empty());
+    let inherited_reopened = Document::open(&inherited_doc.to_docx()).unwrap();
+    assert!(!inherited_reopened.model().setup.header.is_empty());
+}
+
+#[test]
+fn inherited_header_and_footer_together_do_not_repeat_extracted_text() {
+    // 3 sections where Section 1 defines BOTH header and footer, and Sections 2 & 3 inherit both.
+    let both_inherited = sectioned_package(&[
+        &[
+            ("header", "default", "headerA"),
+            ("footer", "default", "footerA"),
+        ],
+        &[],
+        &[],
+    ]);
+    let doc = Document::open(&both_inherited).unwrap();
+    let fast = rwml::extract_text(&both_inherited).unwrap();
+    assert_eq!(fast, doc.text());
+    assert_eq!(
+        doc.header_text().matches("headerA").count(),
+        1,
+        "header repeated: {:?}",
+        doc.header_text()
+    );
+    assert_eq!(
+        doc.header_text().matches("footerA").count(),
+        1,
+        "footer repeated: {:?}",
+        doc.header_text()
+    );
+    assert_eq!(doc.text().matches("headerA").count(), 1, "{:?}", doc.text());
+    assert_eq!(doc.text().matches("footerA").count(), 1, "{:?}", doc.text());
+
+    let converted = doc.to_docx();
+    let reopened = Document::open(&converted).unwrap();
+    assert_eq!(rwml::extract_text(&converted).unwrap(), reopened.text());
+    assert_eq!(reopened.text(), doc.text());
+    assert_eq!(reopened.header_text(), doc.header_text());
+
+    // Section 1 has H1 + F1, Section 2 changes header to H2 while inheriting F1,
+    // Section 3 inherits H2 + F1 -> H1 once, H2 once, F1 once.
+    let partial_change = sectioned_package(&[
+        &[
+            ("header", "default", "headerA"),
+            ("footer", "default", "footerA"),
+        ],
+        &[("header", "default", "headerB")],
+        &[],
+    ]);
+    let doc2 = Document::open(&partial_change).unwrap();
+    assert_eq!(rwml::extract_text(&partial_change).unwrap(), doc2.text());
+    assert_eq!(doc2.header_text().matches("headerA").count(), 1);
+    assert_eq!(doc2.header_text().matches("headerB").count(), 1);
+    assert_eq!(doc2.header_text().matches("footerA").count(), 1);
+}
+
+#[test]
+fn intentionally_empty_first_and_even_headers_and_footers_do_not_resurrect() {
+    let body = format!(
+        concat!(
+            r#"{s1}<w:p><w:pPr><w:sectPr>"#,
+            r#"<w:headerReference w:type="first" r:id="rIdHF1"/>"#,
+            r#"<w:headerReference w:type="even" r:id="rIdHE1"/>"#,
+            r#"<w:footerReference w:type="first" r:id="rIdFF1"/>"#,
+            r#"<w:footerReference w:type="even" r:id="rIdFE1"/>"#,
+            r#"<w:titlePg/>"#,
+            r#"</w:sectPr></w:pPr></w:p>"#,
+            r#"{s2}<w:sectPr>"#,
+            r#"<w:headerReference w:type="first" r:id="rIdHF2"/>"#,
+            r#"<w:headerReference w:type="even" r:id="rIdHE2"/>"#,
+            r#"<w:footerReference w:type="first" r:id="rIdFF2"/>"#,
+            r#"<w:footerReference w:type="even" r:id="rIdFE2"/>"#,
+            r#"<w:titlePg/>"#,
+            r#"</w:sectPr>"#,
+        ),
+        s1 = paragraph("Section One"),
+        s2 = paragraph("Section Two"),
+    );
+    let rels = concat!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        r#"<Relationship Id="rIdHF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+        r#"<Relationship Id="rIdHE1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/>"#,
+        r#"<Relationship Id="rIdFF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>"#,
+        r#"<Relationship Id="rIdFE1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer2.xml"/>"#,
+        r#"<Relationship Id="rIdHF2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header3.xml"/>"#,
+        r#"<Relationship Id="rIdHE2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header4.xml"/>"#,
+        r#"<Relationship Id="rIdFF2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer3.xml"/>"#,
+        r#"<Relationship Id="rIdFE2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer4.xml"/>"#,
+        r#"</Relationships>"#,
+    );
+    let source = package(&[
+        ("word/document.xml", document(&body)),
+        ("word/_rels/document.xml.rels", rels.to_string()),
+        (
+            "word/settings.xml",
+            format!(r#"<w:settings {W}><w:evenAndOddHeaders/></w:settings>"#),
+        ),
+        (
+            "word/header1.xml",
+            format!(r#"<w:hdr {W}><w:p><w:r><w:t>First1</w:t></w:r></w:p></w:hdr>"#),
+        ),
+        (
+            "word/header2.xml",
+            format!(r#"<w:hdr {W}><w:p><w:r><w:t>Even1</w:t></w:r></w:p></w:hdr>"#),
+        ),
+        (
+            "word/footer1.xml",
+            format!(r#"<w:ftr {W}><w:p><w:r><w:t>FF1</w:t></w:r></w:p></w:ftr>"#),
+        ),
+        (
+            "word/footer2.xml",
+            format!(r#"<w:ftr {W}><w:p><w:r><w:t>EF1</w:t></w:r></w:p></w:ftr>"#),
+        ),
+        ("word/header3.xml", format!(r#"<w:hdr {W}><w:p/></w:hdr>"#)),
+        ("word/header4.xml", format!(r#"<w:hdr {W}><w:p/></w:hdr>"#)),
+        ("word/footer3.xml", format!(r#"<w:ftr {W}><w:p/></w:ftr>"#)),
+        ("word/footer4.xml", format!(r#"<w:ftr {W}><w:p/></w:ftr>"#)),
+    ]);
+
+    let doc = Document::open(&source).unwrap();
+    assert_eq!(rwml::extract_text(&source).unwrap(), doc.text());
+
+    for (label, saved) in [
+        ("to_docx", doc.to_docx()),
+        ("write_docx", rwml::write_docx(&doc.model())),
+    ] {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&saved)).unwrap();
+        let mut doc_xml = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name("word/document.xml").unwrap(), &mut doc_xml)
+            .unwrap();
+        // Extract the final section's <w:sectPr>...</w:sectPr>.
+        let last_sect = doc_xml
+            .rsplit("<w:sectPr>")
+            .next()
+            .expect("final sectPr missing");
+        assert!(
+            last_sect.contains(r#"<w:headerReference w:type="first" "#),
+            "{label}: section 2 missing explicit empty first header reset: {last_sect}"
+        );
+        assert!(
+            last_sect.contains(r#"<w:headerReference w:type="even" "#),
+            "{label}: section 2 missing explicit empty even header reset: {last_sect}"
+        );
+        assert!(
+            last_sect.contains(r#"<w:footerReference w:type="first" "#),
+            "{label}: section 2 missing explicit empty first footer reset: {last_sect}"
+        );
+        assert!(
+            last_sect.contains(r#"<w:footerReference w:type="even" "#),
+            "{label}: section 2 missing explicit empty even footer reset: {last_sect}"
+        );
+
+        let reopened = Document::open(&saved).unwrap();
+        assert_eq!(rwml::extract_text(&saved).unwrap(), reopened.text());
+        assert_eq!(reopened.text(), doc.text(), "{label}");
+        assert_eq!(reopened.header_text(), doc.header_text(), "{label}");
+        assert!(reopened.model().setup.first_header.is_empty(), "{label}");
+        assert!(reopened.model().setup.even_header.is_empty(), "{label}");
+        assert!(reopened.model().setup.first_footer.is_empty(), "{label}");
+        assert!(reopened.model().setup.even_footer.is_empty(), "{label}");
+        if label == "to_docx" {
+            assert_eq!(reopened.to_docx(), saved, "to_docx idempotency");
+        }
+    }
+}

@@ -435,7 +435,7 @@ fn try_extract_text_fast_inner(
         // `ModelRunningSurfaces::new` + `running_surfaces_text` while enforcing
         // BOTH `max_repeated_header_footer_bytes` (including its 128 MiB default)
         // and incremental `TextBudget` before allocating repeated output.
-        let mut previous: Vec<String> = Vec::new();
+        let mut previous_by_slot: [Vec<String>; 6] = Default::default();
         let mut copied_once: HashSet<&str> = HashSet::new();
         let mut emitted_once: HashSet<&str> = HashSet::new();
         let mut hf_repeat_est_bytes: usize = 0;
@@ -450,7 +450,9 @@ fn try_extract_text_fast_inner(
             let Some(surfaces) = sections_surfaces.get(idx) else {
                 continue;
             };
-            for parts in surfaces {
+            let mut section_emitted: [&[String]; 6] = [&[]; 6];
+            let mut section_emitted_len = 0usize;
+            for (slot, parts) in surfaces.iter().enumerate() {
                 // `ModelRunningSurfaces::new` copies every section's parts before
                 // consecutive-surface deduplication; conservatively bound
                 // `HeaderFooterCopies` across all limits (including default).
@@ -475,7 +477,14 @@ fn try_extract_text_fast_inner(
                         }
                     }
                 }
-                if !parts.is_empty() && parts.as_slice() == previous.as_slice() {
+                if parts.is_empty() {
+                    previous_by_slot[slot].clear();
+                    continue;
+                }
+                if parts.as_slice() == previous_by_slot[slot].as_slice()
+                    || section_emitted[..section_emitted_len].contains(&parts.as_slice())
+                {
+                    previous_by_slot[slot].clone_from(parts);
                     continue;
                 }
                 let start = raw.len();
@@ -503,8 +512,10 @@ fn try_extract_text_fast_inner(
                         raw.push_str(&part.raw);
                     }
                 }
-                if !raw[start..].trim().is_empty() {
-                    previous.clone_from(parts);
+                previous_by_slot[slot].clone_from(parts);
+                if !raw[start..].trim().is_empty() && section_emitted_len < section_emitted.len() {
+                    section_emitted[section_emitted_len] = parts.as_slice();
+                    section_emitted_len += 1;
                 }
             }
         }

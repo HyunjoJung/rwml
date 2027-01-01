@@ -6,6 +6,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `Document::to_docx()` footnote and endnote fidelity, legacy `.doc` note
+  extraction, and multi-section header/footer inheritance:
+  - Emit standard OOXML superscript `FootnoteReference` / `EndnoteReference`
+    character styles (`<w:vertAlign w:val="superscript"/>`), styled body
+    `<w:footnoteReference/>` / `<w:endnoteReference/>` references, and
+    note-side `<w:footnoteRef/>` / `<w:endnoteRef/>` marks with
+    case-insensitive `w:styleId` deduplication in `word/styles.xml`.
+  - Preserve rich note content (character formatting, hyperlinks, inline
+    images, charts, and tables including empty cells) alongside `PAGEREF`,
+    `CITATION`, and `BIBLIOGRAPHY` fields, and sanitize unsupported note
+    elements individually instead of collapsing whole notes silently.
+  - Parse Word 97–2003 `PlcffndTxt` / `PlcfendTxt` note boundaries (with
+    strict monotonic CP checks, `DocumentLimits` caps, and O(N) / O(N log P)
+    note attachment and anchor resolution) so legacy `.doc` footnotes promote
+    with rich formatting and exact empty-note boundaries.
+  - Preserve empty and self-closing footnotes/endnotes without shifting
+    adjacent note numbering or anchors.
+  - Emit explicit blank `<w:hdr><w:p/></w:hdr>` / `<w:ftr><w:p/></w:ftr>`
+    reset parts for `default`, `first`, and `even` headers/footers when a
+    subsequent section clears a previously active running surface, and
+    deduplicate inherited header+footer text per running slot across both
+    `Document::open()?.text()` and `extract_text()`.
+
 ## [0.3.0] - 2027-01-01
 
 ### Added

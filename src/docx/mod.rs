@@ -3191,8 +3191,9 @@ fn note_write_payload(
     let mut table_pagination = Vec::with_capacity(blocks.len());
     for (local_index, block) in blocks.iter().enumerate() {
         match block {
-            Block::Paragraph(_) | Block::PageBreak => table_pagination.push(None),
-            Block::Chart(chart) if note_write_chart_supported(chart) => table_pagination.push(None),
+            Block::Paragraph(_) | Block::PageBreak | Block::Image(_) | Block::Chart(_) => {
+                table_pagination.push(None);
+            }
             Block::Table(table) if note_write_table_shape_supported(table) => {
                 let index = block_offset.checked_add(local_index)?;
                 table_pagination.push(Some(crate::model::TablePaginationHints {
@@ -3233,13 +3234,9 @@ fn note_write_table_shape_supported(table: &crate::model::Table) -> bool {
         let mut has_cell = false;
         for cell in table.rows.iter().flat_map(|row| &row.cells) {
             has_cell = true;
-            if cell.blocks.is_empty() {
-                return false;
-            }
             for block in &cell.blocks {
                 match block {
-                    Block::Paragraph(_) | Block::PageBreak => {}
-                    Block::Chart(chart) if note_write_chart_supported(chart) => {}
+                    Block::Paragraph(_) | Block::PageBreak | Block::Image(_) | Block::Chart(_) => {}
                     Block::Table(table) => pending.push(table),
                     _ => return false,
                 }
@@ -4634,10 +4631,9 @@ fn exact_fresh_conversion_notes_from_scans(
 
     let mut note_by_key = HashMap::new();
     for note in notes {
-        if note.text.is_empty()
-            || note_by_key
-                .insert((note_kind_key(note.kind), note.id.as_str()), note)
-                .is_some()
+        if note_by_key
+            .insert((note_kind_key(note.kind), note.id.as_str()), note)
+            .is_some()
         {
             return None;
         }
@@ -4771,21 +4767,33 @@ fn attach_note_reference_anchors_from_scans(
 }
 
 /// Raw text of the running headers and footers in section order. A section that
-/// inherits or re-references the part printed immediately before it shows the
-/// same stored content again, so that part is not repeated. Distinct parts are
-/// kept even when their text is equal.
+/// inherits or re-references the same part in the same running slot (or repeats
+/// a part already emitted in the same section) does not repeat that part's text.
+/// Distinct parts are kept even when their text is equal.
 fn running_surfaces_text(running: &ModelRunningSurfaces) -> String {
     let mut out = String::new();
-    let mut previous: &[String] = &[];
-    let blocks = running.blocks.iter().flatten();
-    for (blocks, parts) in blocks.zip(running.parts.iter().flatten()) {
-        if !parts.is_empty() && parts.as_slice() == previous {
-            continue;
-        }
-        let start = out.len();
-        flatten(blocks, &mut out);
-        if !out[start..].trim().is_empty() {
-            previous = parts;
+    let mut previous_by_slot: [&[String]; 6] = [&[]; 6];
+    for (section_blocks, section_parts) in running.blocks.iter().zip(&running.parts) {
+        let mut section_emitted: [&[String]; 6] = [&[]; 6];
+        let mut section_emitted_len = 0usize;
+        for (slot, (blocks, parts)) in section_blocks.iter().zip(section_parts).enumerate() {
+            if parts.is_empty() {
+                previous_by_slot[slot] = &[];
+                continue;
+            }
+            if parts.as_slice() == previous_by_slot[slot]
+                || section_emitted[..section_emitted_len].contains(&parts.as_slice())
+            {
+                previous_by_slot[slot] = parts.as_slice();
+                continue;
+            }
+            let start = out.len();
+            flatten(blocks, &mut out);
+            previous_by_slot[slot] = parts.as_slice();
+            if !out[start..].trim().is_empty() && section_emitted_len < section_emitted.len() {
+                section_emitted[section_emitted_len] = parts.as_slice();
+                section_emitted_len += 1;
+            }
         }
     }
     out
