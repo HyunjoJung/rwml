@@ -214,7 +214,7 @@ pub(crate) fn build_model_with_render_hints(
         running_column_break_regions,
         text_start: _,
         pictures,
-    } = build_legacy_region_blocks(&src, numberer, word, fib, table, &section_spans);
+    } = build_legacy_region_blocks(&src, numberer, word, fib, table, &section_spans, limits);
     #[cfg(any(feature = "docx", feature = "render"))]
     let shared_tab_size = running_tab_regions
         .iter()
@@ -670,15 +670,28 @@ fn legacy_note_text_ranges(
     ref_slot: usize,
     txt_slot: usize,
     ccp_note: u32,
+    max_notes: usize,
 ) -> Option<Vec<(usize, usize)>> {
     let (ref_fc, ref_lcb) = crate::fib::fc_lcb_pair(word, ref_slot)?;
-    let refs =
-        crate::annotation::legacy_doc_note_reference_cps(table, ref_fc, ref_lcb, fib.ccp_text);
+    let refs = crate::annotation::legacy_doc_note_reference_cps(
+        table,
+        ref_fc,
+        ref_lcb,
+        fib.ccp_text,
+        max_notes,
+    );
     if refs.is_empty() {
         return None;
     }
     let (txt_fc, txt_lcb) = crate::fib::fc_lcb_pair(word, txt_slot)?;
-    crate::annotation::legacy_doc_note_text_cp_ranges(table, txt_fc, txt_lcb, ccp_note, refs.len())
+    crate::annotation::legacy_doc_note_text_cp_ranges(
+        table,
+        txt_fc,
+        txt_lcb,
+        ccp_note,
+        refs.len(),
+        max_notes,
+    )
 }
 
 fn build_legacy_region_blocks(
@@ -688,13 +701,17 @@ fn build_legacy_region_blocks(
     fib: &Fib,
     table: &[u8],
     section_spans: &[LegacySectionSpan],
+    limits: &DocumentLimits,
 ) -> LegacyRegionOutput {
     let mut output = LegacyRegionOutput::default();
     let mut source_start_cp = 0usize;
     let header_stories = header_footer_story_ranges(fib, table);
     let has_setup_stories = has_header_footer_setup_stories(&header_stories);
-    let footnote_ranges = legacy_note_text_ranges(word, table, fib, 2, 3, fib.ccp_ftn);
-    let endnote_ranges = legacy_note_text_ranges(word, table, fib, 46, 47, fib.ccp_edn);
+    let max_notes = limits
+        .max_text_bytes
+        .min(crate::annotation::MAX_LEGACY_DOC_NOTE_RANGES);
+    let footnote_ranges = legacy_note_text_ranges(word, table, fib, 2, 3, fib.ccp_ftn, max_notes);
+    let endnote_ranges = legacy_note_text_ranges(word, table, fib, 46, 47, fib.ccp_edn, max_notes);
 
     for (kind, source_len_cp) in legacy_region_specs(fib) {
         if kind == SourceRegionKind::Main && section_spans.len() > 1 {

@@ -898,3 +898,113 @@ fn inherited_header_and_footer_together_do_not_repeat_extracted_text() {
     assert_eq!(doc2.header_text().matches("headerB").count(), 1);
     assert_eq!(doc2.header_text().matches("footerA").count(), 1);
 }
+
+#[test]
+fn intentionally_empty_first_and_even_headers_and_footers_do_not_resurrect() {
+    let body = format!(
+        concat!(
+            r#"{s1}<w:p><w:pPr><w:sectPr>"#,
+            r#"<w:headerReference w:type="first" r:id="rIdHF1"/>"#,
+            r#"<w:headerReference w:type="even" r:id="rIdHE1"/>"#,
+            r#"<w:footerReference w:type="first" r:id="rIdFF1"/>"#,
+            r#"<w:footerReference w:type="even" r:id="rIdFE1"/>"#,
+            r#"<w:titlePg/>"#,
+            r#"</w:sectPr></w:pPr></w:p>"#,
+            r#"{s2}<w:sectPr>"#,
+            r#"<w:headerReference w:type="first" r:id="rIdHF2"/>"#,
+            r#"<w:headerReference w:type="even" r:id="rIdHE2"/>"#,
+            r#"<w:footerReference w:type="first" r:id="rIdFF2"/>"#,
+            r#"<w:footerReference w:type="even" r:id="rIdFE2"/>"#,
+            r#"<w:titlePg/>"#,
+            r#"</w:sectPr>"#,
+        ),
+        s1 = paragraph("Section One"),
+        s2 = paragraph("Section Two"),
+    );
+    let rels = concat!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        r#"<Relationship Id="rIdHF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+        r#"<Relationship Id="rIdHE1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/>"#,
+        r#"<Relationship Id="rIdFF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>"#,
+        r#"<Relationship Id="rIdFE1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer2.xml"/>"#,
+        r#"<Relationship Id="rIdHF2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header3.xml"/>"#,
+        r#"<Relationship Id="rIdHE2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header4.xml"/>"#,
+        r#"<Relationship Id="rIdFF2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer3.xml"/>"#,
+        r#"<Relationship Id="rIdFE2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer4.xml"/>"#,
+        r#"</Relationships>"#,
+    );
+    let source = package(&[
+        ("word/document.xml", document(&body)),
+        ("word/_rels/document.xml.rels", rels.to_string()),
+        (
+            "word/settings.xml",
+            format!(r#"<w:settings {W}><w:evenAndOddHeaders/></w:settings>"#),
+        ),
+        (
+            "word/header1.xml",
+            format!(r#"<w:hdr {W}><w:p><w:r><w:t>First1</w:t></w:r></w:p></w:hdr>"#),
+        ),
+        (
+            "word/header2.xml",
+            format!(r#"<w:hdr {W}><w:p><w:r><w:t>Even1</w:t></w:r></w:p></w:hdr>"#),
+        ),
+        (
+            "word/footer1.xml",
+            format!(r#"<w:ftr {W}><w:p><w:r><w:t>FF1</w:t></w:r></w:p></w:ftr>"#),
+        ),
+        (
+            "word/footer2.xml",
+            format!(r#"<w:ftr {W}><w:p><w:r><w:t>EF1</w:t></w:r></w:p></w:ftr>"#),
+        ),
+        ("word/header3.xml", format!(r#"<w:hdr {W}><w:p/></w:hdr>"#)),
+        ("word/header4.xml", format!(r#"<w:hdr {W}><w:p/></w:hdr>"#)),
+        ("word/footer3.xml", format!(r#"<w:ftr {W}><w:p/></w:ftr>"#)),
+        ("word/footer4.xml", format!(r#"<w:ftr {W}><w:p/></w:ftr>"#)),
+    ]);
+
+    let doc = Document::open(&source).unwrap();
+    assert_eq!(rwml::extract_text(&source).unwrap(), doc.text());
+
+    for (label, saved) in [
+        ("to_docx", doc.to_docx()),
+        ("write_docx", rwml::write_docx(&doc.model())),
+    ] {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&saved)).unwrap();
+        let mut doc_xml = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name("word/document.xml").unwrap(), &mut doc_xml)
+            .unwrap();
+        // Extract the final section's <w:sectPr>...</w:sectPr>.
+        let last_sect = doc_xml
+            .rsplit("<w:sectPr>")
+            .next()
+            .expect("final sectPr missing");
+        assert!(
+            last_sect.contains(r#"<w:headerReference w:type="first" "#),
+            "{label}: section 2 missing explicit empty first header reset: {last_sect}"
+        );
+        assert!(
+            last_sect.contains(r#"<w:headerReference w:type="even" "#),
+            "{label}: section 2 missing explicit empty even header reset: {last_sect}"
+        );
+        assert!(
+            last_sect.contains(r#"<w:footerReference w:type="first" "#),
+            "{label}: section 2 missing explicit empty first footer reset: {last_sect}"
+        );
+        assert!(
+            last_sect.contains(r#"<w:footerReference w:type="even" "#),
+            "{label}: section 2 missing explicit empty even footer reset: {last_sect}"
+        );
+
+        let reopened = Document::open(&saved).unwrap();
+        assert_eq!(rwml::extract_text(&saved).unwrap(), reopened.text());
+        assert_eq!(reopened.text(), doc.text(), "{label}");
+        assert_eq!(reopened.header_text(), doc.header_text(), "{label}");
+        assert!(reopened.model().setup.first_header.is_empty(), "{label}");
+        assert!(reopened.model().setup.even_header.is_empty(), "{label}");
+        assert!(reopened.model().setup.first_footer.is_empty(), "{label}");
+        assert!(reopened.model().setup.even_footer.is_empty(), "{label}");
+        if label == "to_docx" {
+            assert_eq!(reopened.to_docx(), saved, "to_docx idempotency");
+        }
+    }
+}

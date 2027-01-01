@@ -4583,3 +4583,121 @@ fn empty_footnote_adjacent_to_populated_footnotes_preserves_exact_numbering() {
     );
     assert_eq!(reopened.to_docx(), converted);
 }
+
+#[test]
+fn to_docx_and_write_docx_deduplicate_styles_xml_case_insensitively() {
+    fn extract_style_ids(styles_xml: &str) -> Vec<String> {
+        styles_xml
+            .split(r#"w:styleId=""#)
+            .skip(1)
+            .filter_map(|part| part.split('"').next().map(ToOwned::to_owned))
+            .collect()
+    }
+
+    let source = docx_fixture(&[
+        (
+            "[Content_Types].xml",
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/><Override PartName="/word/endnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rIdF" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/><Relationship Id="rIdE" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes" Target="endnotes.xml"/></Relationships>"#,
+        ),
+        (
+            "word/styles.xml",
+            concat!(
+                r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+                r#"<w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>"#,
+                r#"<w:style w:type="character" w:styleId="EndnoteReference"><w:name w:val="endnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>"#,
+                r#"<w:style w:type="paragraph" w:styleId="footnoteText"><w:name w:val="footnote text"/></w:style>"#,
+                r#"<w:style w:type="paragraph" w:styleId="ENDNOTETEXT"><w:name w:val="endnote text"/></w:style>"#,
+                r#"</w:styles>"#,
+            ),
+        ),
+        (
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="FootnoteReference"/></w:pPr><w:r><w:t>Body</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:t> end</w:t></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        ),
+        (
+            "word/footnotes.xml",
+            r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:pPr><w:pStyle w:val="footnoteText"/></w:pPr><w:r><w:footnoteRef/></w:r><w:r><w:t>Foot</w:t></w:r></w:p></w:footnote></w:footnotes>"#,
+        ),
+        (
+            "word/endnotes.xml",
+            r#"<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:endnote w:id="1"><w:p><w:pPr><w:pStyle w:val="ENDNOTETEXT"/></w:pPr><w:r><w:endnoteRef/></w:r><w:r><w:t>End</w:t></w:r></w:p></w:endnote></w:endnotes>"#,
+        ),
+    ]);
+
+    let doc = Document::open(&source).expect("open duplicate-style notes docx");
+    let converted = doc.to_docx();
+    let parts = unzip_parts(&converted);
+    let styles_xml = std::str::from_utf8(&parts["word/styles.xml"]).unwrap();
+    let ids = extract_style_ids(styles_xml);
+    let mut seen = std::collections::HashSet::new();
+    for id in &ids {
+        assert!(
+            seen.insert(id.to_ascii_lowercase()),
+            "duplicate w:styleId {id:?} in to_docx styles.xml: {ids:?}"
+        );
+    }
+    assert!(styles_xml.contains(
+        r#"<w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>"#
+    ));
+    assert!(styles_xml.contains(
+        r#"<w:style w:type="character" w:styleId="EndnoteReference"><w:name w:val="endnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>"#
+    ));
+
+    // Also verify direct rwml::write_docx(&model) with colliding caller styles.
+    let mut model = DocModel::default();
+    for (id, name) in [
+        ("FootnoteReference", "footnote reference"),
+        ("EndnoteReference", "endnote reference"),
+        ("footnoteText", "footnote text"),
+        ("ENDNOTETEXT", "endnote text"),
+    ] {
+        model.setup.styles.push(rwml::ParagraphStyle {
+            id: id.to_string(),
+            name: name.to_string(),
+            ..rwml::ParagraphStyle::default()
+        });
+    }
+    model.blocks.push(Block::Paragraph(rwml::Paragraph {
+        runs: vec![
+            rwml::Run {
+                text: "One".to_string(),
+                note: Some(rwml::AuthoredNote {
+                    kind: NoteKind::Footnote,
+                    text: "Foot".to_string(),
+                }),
+                ..rwml::Run::default()
+            },
+            rwml::Run {
+                text: "Two".to_string(),
+                note: Some(rwml::AuthoredNote {
+                    kind: NoteKind::Endnote,
+                    text: "End".to_string(),
+                }),
+                ..rwml::Run::default()
+            },
+        ],
+        ..rwml::Paragraph::default()
+    }));
+    let written = rwml::write_docx(&model);
+    let written_parts = unzip_parts(&written);
+    let written_styles = std::str::from_utf8(&written_parts["word/styles.xml"]).unwrap();
+    let written_ids = extract_style_ids(written_styles);
+    let mut seen_written = std::collections::HashSet::new();
+    for id in &written_ids {
+        assert!(
+            seen_written.insert(id.to_ascii_lowercase()),
+            "duplicate w:styleId {id:?} in write_docx styles.xml: {written_ids:?}"
+        );
+    }
+    assert!(written_styles.contains(r#"w:type="character" w:styleId="FootnoteReference""#));
+    assert!(written_styles.contains(r#"w:type="character" w:styleId="EndnoteReference""#));
+}

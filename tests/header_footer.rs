@@ -2280,11 +2280,16 @@ fn opened_docx_running_layout_isolates_six_variants_and_inheritance() {
     );
 
     let standalone = unzip_parts(&standalone);
+    let mut non_empty_standalone_parts = 0usize;
     for (name, body) in &standalone {
         if !(name.starts_with("word/header") || name.starts_with("word/footer")) {
             continue;
         }
         let xml = std::str::from_utf8(body).unwrap();
+        if xml.ends_with("><w:p/></w:hdr>") || xml.ends_with("><w:p/></w:ftr>") {
+            continue;
+        }
+        non_empty_standalone_parts += 1;
         assert!(!xml.contains(r#"<w:br w:type="column"/>"#), "{name}");
         assert_eq!(
             xml.matches(r#"<w:br w:type="page"/>"#).count(),
@@ -2297,4 +2302,5 @@ fn opened_docx_running_layout_isolates_six_variants_and_inheritance() {
         assert!(!xml.contains("w:lineRule="), "{name}");
         assert!(!xml.contains("<w:tabs>"), "{name}");
     }
+    assert_eq!(non_empty_standalone_parts, 8);
 }

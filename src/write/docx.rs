@@ -974,18 +974,22 @@ fn styles_xml(
     source_styles: &[SourceParagraphStyle],
 ) -> String {
     let mut s = String::new();
+    let mut emitted_ids = std::collections::HashSet::new();
+    let mut claim_id = |id: &str| emitted_ids.insert(id.to_ascii_lowercase());
     s.push_str(XML_DECL);
     s.push_str(&format!(r#"<w:styles xmlns:w="{W_NS}">"#));
+    claim_id("Normal");
     s.push_str(
         r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
     );
     if include_headings {
         for (lvl, sz) in [(1u8, 32), (2, 28), (3, 26), (4, 24), (5, 22), (6, 22)] {
             let style_id = format!("Heading{lvl}");
+            claim_id(&style_id);
             let default_name = format!("heading {lvl}");
             let name = source_styles
                 .iter()
-                .find(|style| style.id == style_id)
+                .find(|style| style.id.eq_ignore_ascii_case(&style_id))
                 .map(|style| style.name.as_str())
                 .unwrap_or(default_name.as_str());
             s.push_str(&format!(
@@ -1004,13 +1008,15 @@ fn styles_xml(
         }
     }
     if include_footnotes {
-        s.push_str(
-            r#"<w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>"#,
-        );
-        if !caller_defines_style(styles, "FootnoteText") {
+        if claim_id("FootnoteReference") {
+            s.push_str(
+                r#"<w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>"#,
+            );
+        }
+        if !caller_defines_style(styles, "FootnoteText") && claim_id("FootnoteText") {
             let name = source_styles
                 .iter()
-                .find(|style| style.id == "FootnoteText")
+                .find(|style| style.id.eq_ignore_ascii_case("FootnoteText"))
                 .map(|style| style.name.as_str())
                 .unwrap_or("footnote text");
             s.push_str(&format!(
@@ -1020,13 +1026,15 @@ fn styles_xml(
         }
     }
     if include_endnotes {
-        s.push_str(
-            r#"<w:style w:type="character" w:styleId="EndnoteReference"><w:name w:val="endnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>"#,
-        );
-        if !caller_defines_style(styles, "EndnoteText") {
+        if claim_id("EndnoteReference") {
+            s.push_str(
+                r#"<w:style w:type="character" w:styleId="EndnoteReference"><w:name w:val="endnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>"#,
+            );
+        }
+        if !caller_defines_style(styles, "EndnoteText") && claim_id("EndnoteText") {
             let name = source_styles
                 .iter()
-                .find(|style| style.id == "EndnoteText")
+                .find(|style| style.id.eq_ignore_ascii_case("EndnoteText"))
                 .map(|style| style.name.as_str())
                 .unwrap_or("endnote text");
             s.push_str(&format!(
@@ -1036,21 +1044,24 @@ fn styles_xml(
         }
     }
     for style in styles {
+        let Some(id) = non_empty_trimmed(Some(&style.id)) else {
+            continue;
+        };
+        if non_empty_trimmed(Some(&style.name)).is_none() || !claim_id(id) {
+            continue;
+        }
         write_paragraph_style(&mut s, style);
     }
     for style in source_styles {
-        if source_style_is_defined(
-            style,
-            styles,
-            include_headings,
-            include_footnotes,
-            include_endnotes,
-        ) {
+        let Some(id) = non_empty_trimmed(Some(&style.id)) else {
+            continue;
+        };
+        if !claim_id(id) {
             continue;
         }
         s.push_str(&format!(
             r#"<w:style w:type="paragraph" w:styleId="{}"><w:name w:val="{}"/></w:style>"#,
-            esc_attr(&style.id),
+            esc_attr(id),
             esc_attr(&style.name)
         ));
     }
@@ -1060,27 +1071,9 @@ fn styles_xml(
 
 fn caller_defines_style(styles: &[ParagraphStyle], id: &str) -> bool {
     styles.iter().any(|style| {
-        non_empty_trimmed(Some(&style.id)) == Some(id)
+        non_empty_trimmed(Some(&style.id)).is_some_and(|style_id| style_id.eq_ignore_ascii_case(id))
             && non_empty_trimmed(Some(&style.name)).is_some()
     })
-}
-
-fn source_style_is_defined(
-    source: &SourceParagraphStyle,
-    styles: &[ParagraphStyle],
-    include_headings: bool,
-    include_footnotes: bool,
-    include_endnotes: bool,
-) -> bool {
-    source.id == "Normal"
-        || caller_defines_style(styles, &source.id)
-        || (include_headings
-            && matches!(
-                source.id.as_str(),
-                "Heading1" | "Heading2" | "Heading3" | "Heading4" | "Heading5" | "Heading6"
-            ))
-        || (include_footnotes && source.id == "FootnoteText")
-        || (include_endnotes && source.id == "EndnoteText")
 }
 
 fn write_paragraph_style(out: &mut String, style: &ParagraphStyle) {
@@ -1344,14 +1337,14 @@ struct Ctx {
     /// source parts. Sections that show the same source part reference one
     /// generated part, as the source did, instead of a copy each.
     shared_hf_rids: HashMap<(&'static str, Vec<String>), String>,
-    /// Whether the preceding section established a non-empty default header, so a
-    /// subsequent section with an empty default header must emit an explicit empty
-    /// header part instead of inheriting the previous section's header.
-    active_default_header: bool,
-    /// Whether the preceding section established a non-empty default footer, so a
-    /// subsequent section with an empty default footer must emit an explicit empty
-    /// footer part instead of inheriting the previous section's footer.
-    active_default_footer: bool,
+    /// Whether the preceding section established a non-empty header for each
+    /// slot (`[default, first, even]`), so a subsequent section that clears it
+    /// emits an explicit blank header part instead of inheriting the prior one.
+    active_headers: [bool; 3],
+    /// Whether the preceding section established a non-empty footer for each
+    /// slot (`[default, first, even]`), so a subsequent section that clears it
+    /// emits an explicit blank footer part instead of inheriting the prior one.
+    active_footers: [bool; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -1401,8 +1394,8 @@ impl Ctx {
             header_id: 0,
             footer_id: 0,
             shared_hf_rids: HashMap::new(),
-            active_default_header: false,
-            active_default_footer: false,
+            active_headers: [false; 3],
+            active_footers: [false; 3],
         }
     }
 
@@ -1563,19 +1556,27 @@ impl Ctx {
         refs: &mut String,
         type_name: &str,
         blocks: &[Block],
-        source_parts: &[String],
+        source_parts: Option<&[String]>,
         hints: RunningBlockWriteHints<'_>,
     ) {
+        let slot = match type_name {
+            "first" => 1,
+            "even" => 2,
+            _ => 0,
+        };
+        let parts_slice = source_parts.unwrap_or(&[]);
         if blocks.is_empty() {
-            if type_name == "default" && self.active_default_header {
-                let rid = if let Some(rid) = self.shared_hf_rid(REL_HEADER, source_parts) {
+            let should_reset = self.active_headers[slot]
+                && (slot == 0 || source_parts.is_none_or(|parts| !parts.is_empty()));
+            if should_reset {
+                let rid = if let Some(rid) = self.shared_hf_rid(REL_HEADER, parts_slice) {
                     rid
                 } else {
                     self.header_id += 1;
                     let path = format!("word/header{}.xml", self.header_id);
                     let target = format!("header{}.xml", self.header_id);
                     let rid = self.add_rel(REL_HEADER, &target, false);
-                    self.share_hf_rid(REL_HEADER, source_parts, &rid);
+                    self.share_hf_rid(REL_HEADER, parts_slice, &rid);
                     self.hf_parts
                         .push((path, CT_HEADER, hf_part("hdr", "<w:p/>")));
                     rid
@@ -1583,14 +1584,12 @@ impl Ctx {
                 refs.push_str(&format!(
                     r#"<w:headerReference w:type="{type_name}" r:id="{rid}"/>"#
                 ));
-                self.active_default_header = false;
+                self.active_headers[slot] = false;
             }
             return;
         }
-        if type_name == "default" {
-            self.active_default_header = true;
-        }
-        if let Some(rid) = self.shared_hf_rid(REL_HEADER, source_parts) {
+        self.active_headers[slot] = true;
+        if let Some(rid) = self.shared_hf_rid(REL_HEADER, parts_slice) {
             refs.push_str(&format!(
                 r#"<w:headerReference w:type="{type_name}" r:id="{rid}"/>"#
             ));
@@ -1600,7 +1599,7 @@ impl Ctx {
         let path = format!("word/header{}.xml", self.header_id);
         let target = format!("header{}.xml", self.header_id);
         let rid = self.add_rel(REL_HEADER, &target, false);
-        self.share_hf_rid(REL_HEADER, source_parts, &rid);
+        self.share_hf_rid(REL_HEADER, parts_slice, &rid);
         let mut rels = Vec::new();
         let body = render_hf_body(self, blocks, hints, false, &mut rels);
         if !rels.is_empty() {
@@ -1617,20 +1616,28 @@ impl Ctx {
         refs: &mut String,
         type_name: &str,
         blocks: &[Block],
-        source_parts: &[String],
+        source_parts: Option<&[String]>,
         hints: RunningBlockWriteHints<'_>,
         page_numbers: bool,
     ) {
+        let slot = match type_name {
+            "first" => 1,
+            "even" => 2,
+            _ => 0,
+        };
+        let parts_slice = source_parts.unwrap_or(&[]);
         if blocks.is_empty() && !page_numbers {
-            if type_name == "default" && self.active_default_footer {
-                let rid = if let Some(rid) = self.shared_hf_rid(REL_FOOTER, source_parts) {
+            let should_reset = self.active_footers[slot]
+                && (slot == 0 || source_parts.is_none_or(|parts| !parts.is_empty()));
+            if should_reset {
+                let rid = if let Some(rid) = self.shared_hf_rid(REL_FOOTER, parts_slice) {
                     rid
                 } else {
                     self.footer_id += 1;
                     let path = format!("word/footer{}.xml", self.footer_id);
                     let target = format!("footer{}.xml", self.footer_id);
                     let rid = self.add_rel(REL_FOOTER, &target, false);
-                    self.share_hf_rid(REL_FOOTER, source_parts, &rid);
+                    self.share_hf_rid(REL_FOOTER, parts_slice, &rid);
                     self.hf_parts
                         .push((path, CT_FOOTER, hf_part("ftr", "<w:p/>")));
                     rid
@@ -1638,16 +1645,14 @@ impl Ctx {
                 refs.push_str(&format!(
                     r#"<w:footerReference w:type="{type_name}" r:id="{rid}"/>"#
                 ));
-                self.active_default_footer = false;
+                self.active_footers[slot] = false;
             }
             return;
         }
-        if type_name == "default" {
-            self.active_default_footer = true;
-        }
+        self.active_footers[slot] = true;
         // A generated page number is not part of the source footer.
-        let source_parts = if page_numbers { &[] } else { source_parts };
-        if let Some(rid) = self.shared_hf_rid(REL_FOOTER, source_parts) {
+        let parts_slice = if page_numbers { &[] } else { parts_slice };
+        if let Some(rid) = self.shared_hf_rid(REL_FOOTER, parts_slice) {
             refs.push_str(&format!(
                 r#"<w:footerReference w:type="{type_name}" r:id="{rid}"/>"#
             ));
@@ -1657,7 +1662,7 @@ impl Ctx {
         let path = format!("word/footer{}.xml", self.footer_id);
         let target = format!("footer{}.xml", self.footer_id);
         let rid = self.add_rel(REL_FOOTER, &target, false);
-        self.share_hf_rid(REL_FOOTER, source_parts, &rid);
+        self.share_hf_rid(REL_FOOTER, parts_slice, &rid);
         let mut rels = Vec::new();
         let body = render_hf_body(self, blocks, hints, page_numbers, &mut rels);
         if !rels.is_empty() {
@@ -1680,7 +1685,7 @@ impl Ctx {
         let parts = |surface: usize| {
             section_hints
                 .running_parts
-                .map_or(&[][..], |parts| parts[surface].as_slice())
+                .map(|parts| parts[surface].as_slice())
         };
         let running_spacing = section_hints.running_line_spacing;
         let running_pagination = section_hints.running_pagination;

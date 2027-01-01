@@ -3015,6 +3015,123 @@ fn opened_legacy_doc_rich_footnotes_and_empty_adjacent_notes_roundtrip_via_to_do
 
 #[cfg(feature = "docx")]
 #[test]
+fn legacy_doc_note_tables_reject_duplicate_cps_zero_ranges_and_enforce_limits() {
+    // 1. Attack A6c: 4-byte body + 50,000 duplicate CP PlcffndRef + 50,002 zero CP
+    //    PlcffndTxt under max_text_bytes = 512 must not allocate 50,000 SourceRegions/Notes.
+    let dup_refs = vec![1u32; 50_000];
+    let zero_txt = vec![0u32; 50_002];
+    let dup_bytes = synth_doc_with_ccp_and_tables(
+        "A\u{0002}\r\r",
+        "",
+        0x00C1,
+        0,
+        0,
+        [3, 1, 0, 0, 0, 0],
+        SyntheticDocTables {
+            footnote_ref_cps: Some(&dup_refs),
+            footnote_txt_cps: Some(&zero_txt),
+            ..SyntheticDocTables::default()
+        },
+    );
+    let tight = DocumentLimits {
+        max_text_bytes: 512,
+        ..DocumentLimits::default()
+    };
+    let doc = Document::open_with_limits(&dup_bytes, &tight).unwrap();
+    assert!(doc.notes().is_empty());
+    assert!(
+        doc.model()
+            .source_regions(SourceRegionKind::Footnote)
+            .count()
+            <= 1
+    );
+
+    // 2. Distinct markers exceeding max_text_bytes = 512 (10,000 empty notes) must
+    //    be capped instead of creating 10,000 empty SourceRegions/Notes.
+    let count = 10_000usize;
+    let mut main = String::with_capacity(count * 2 + 2);
+    let mut refs = Vec::with_capacity(count);
+    for i in 0..count {
+        main.push('a');
+        refs.push((i * 2 + 1) as u32);
+        main.push('\u{0002}');
+    }
+    main.push('\r');
+    let ftn = "\r".repeat(count + 1);
+    let txt_cps: Vec<u32> = (0..=(count + 1) as u32).collect();
+    let flood_bytes = synth_doc_with_ccp_and_tables(
+        &format!("{main}{ftn}"),
+        "",
+        0x00C1,
+        0,
+        0,
+        [
+            main.encode_utf16().count() as u32,
+            ftn.encode_utf16().count() as u32,
+            0,
+            0,
+            0,
+            0,
+        ],
+        SyntheticDocTables {
+            footnote_ref_cps: Some(&refs),
+            footnote_txt_cps: Some(&txt_cps),
+            ..SyntheticDocTables::default()
+        },
+    );
+    // Exceeds default MAX_LEGACY_DOC_NOTE_RANGES (4096) too, so it must stay bounded.
+    let flood_doc = Document::open(&flood_bytes).unwrap();
+    assert!(flood_doc.notes().is_empty());
+    assert!(
+        flood_doc
+            .model()
+            .source_regions(SourceRegionKind::Footnote)
+            .count()
+            <= 1
+    );
+
+    // 3. Single-paragraph linear scaling: 2,000 valid empty notes in one paragraph
+    //    must attach in O(N) without quadratic blowup.
+    let linear_n = 2_000usize;
+    let mut main2 = String::with_capacity(linear_n * 2 + 2);
+    let mut refs2 = Vec::with_capacity(linear_n);
+    for i in 0..linear_n {
+        main2.push('x');
+        refs2.push((i * 2 + 1) as u32);
+        main2.push('\u{0002}');
+    }
+    main2.push('\r');
+    let ftn2 = "\r".repeat(linear_n + 1);
+    let txt_cps2: Vec<u32> = (0..=(linear_n + 1) as u32).collect();
+    let linear_bytes = synth_doc_with_ccp_and_tables(
+        &format!("{main2}{ftn2}"),
+        "",
+        0x00C1,
+        0,
+        0,
+        [
+            main2.encode_utf16().count() as u32,
+            ftn2.encode_utf16().count() as u32,
+            0,
+            0,
+            0,
+            0,
+        ],
+        SyntheticDocTables {
+            footnote_ref_cps: Some(&refs2),
+            footnote_txt_cps: Some(&txt_cps2),
+            ..SyntheticDocTables::default()
+        },
+    );
+    let linear_doc = Document::open(&linear_bytes).unwrap();
+    assert_eq!(linear_doc.notes().len(), linear_n);
+    let converted = linear_doc.to_docx();
+    let body = docx_part(&converted, "word/document.xml");
+    assert_eq!(body.matches("<w:footnoteReference ").count(), linear_n);
+}
+
+#[cfg(feature = "docx")]
+#[test]
 fn reopened_docx_custom_note_mark_keeps_flattened_fresh_conversion_fallback() {
     let bytes = synth_doc_with_note_reference_tables(
         "A\u{0002}B\rNOTE\r",
