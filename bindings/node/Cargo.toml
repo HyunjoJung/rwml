@@ -17,7 +17,7 @@ name = "rwml_native"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-napi = { version = "3.18.0", default-features = false, features = ["napi8"] }
+napi = { version = "3.18.0", default-features = false, features = ["napi8", "dyn-symbols"] }
 napi-derive = "3.9.0"
 rwml = { path = "../..", version = "0.3.0", default-features = false, features = ["docx", "external-wasm-bindings"] }
 rwml-fonts = { path = "../../rwml-fonts", version = "0.3.0", optional = true }
