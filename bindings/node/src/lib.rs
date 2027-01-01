@@ -12,7 +12,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Mutex;
 
-use napi::bindgen_prelude::{Buffer, Uint8Array};
+use napi::bindgen_prelude::{Buffer, External, Uint8Array};
 use napi::Status;
 use napi_derive::napi;
 use serde_json::{json, Map, Value};
@@ -241,13 +241,12 @@ fn render_document_pdf(
     ))
 }
 
-/// Internal native handle wrapped by the exported JavaScript `Document` class.
-#[napi]
-pub struct NativeDocument {
+/// Internal native handle owned by a V8 `External` and wrapped by the JS `Document` class.
+pub struct DocumentHandle {
     inner: Mutex<DocumentInner>,
 }
 
-impl NativeDocument {
+impl DocumentHandle {
     fn from_bytes(bytes: &[u8], parsed: ParsedLimits) -> Result<Self, ClassifiedError> {
         let limits = build_limits(parsed);
         let doc = rwml::Document::open_with_limits(bytes, &limits)
@@ -288,391 +287,408 @@ impl NativeDocument {
     }
 }
 
+/// Return detected source format (`"docx"`, `"doc"`, or `"rtf"`).
 #[napi]
-impl NativeDocument {
-    /// Detected source format: `"docx"`, `"doc"`, or `"rtf"`.
-    #[napi(getter)]
-    pub fn format(&self) -> napi::Result<String> {
-        run_safely(|| {
-            let guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-            Ok(format_as_str(guard.doc.report().format).to_owned())
-        })
-    }
+pub fn doc_format(doc: &External<DocumentHandle>) -> napi::Result<String> {
+    run_safely(|| {
+        let guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        Ok(format_as_str(guard.doc.report().format).to_owned())
+    })
+}
 
-    /// Return normalized plain text across all sub-documents.
-    #[napi]
-    pub fn text(&self) -> napi::Result<String> {
-        run_safely(|| {
-            let guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-            Ok(guard.doc.text())
-        })
-    }
+/// Return normalized plain text across all sub-documents.
+#[napi]
+pub fn doc_text(doc: &External<DocumentHandle>) -> napi::Result<String> {
+    run_safely(|| {
+        let guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        Ok(guard.doc.text())
+    })
+}
 
-    /// Return normalized main body text.
-    #[napi]
-    pub fn main_text(&self) -> napi::Result<String> {
-        run_safely(|| {
-            let guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-            Ok(guard.doc.main_text())
-        })
-    }
+/// Return normalized main body text.
+#[napi]
+pub fn doc_main_text(doc: &External<DocumentHandle>) -> napi::Result<String> {
+    run_safely(|| {
+        let guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        Ok(guard.doc.main_text())
+    })
+}
 
-    /// Return extracted comment/annotation text.
-    #[napi]
-    pub fn annotation_text(&self) -> napi::Result<String> {
-        run_safely(|| {
-            let guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-            Ok(guard.doc.annotation_text())
-        })
-    }
+/// Return extracted comment/annotation text.
+#[napi]
+pub fn doc_annotation_text(doc: &External<DocumentHandle>) -> napi::Result<String> {
+    run_safely(|| {
+        let guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        Ok(guard.doc.annotation_text())
+    })
+}
 
-    /// Render the document as GitHub-Flavored Markdown.
-    #[napi]
-    pub fn to_markdown(&self) -> napi::Result<String> {
-        run_safely(|| {
-            let guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-            guard
-                .doc
-                .to_markdown_with_max_bytes(rwml::DEFAULT_MAX_EXPORT_BYTES)
-                .map_err(|err| classify_rwml_error(&err, ErrorContext::Export))
-        })
-    }
+/// Render the document as GitHub-Flavored Markdown.
+#[napi]
+pub fn doc_to_markdown(doc: &External<DocumentHandle>) -> napi::Result<String> {
+    run_safely(|| {
+        let guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        guard
+            .doc
+            .to_markdown_with_max_bytes(rwml::DEFAULT_MAX_EXPORT_BYTES)
+            .map_err(|err| classify_rwml_error(&err, ErrorContext::Export))
+    })
+}
 
-    /// Render the document as semantic HTML.
-    #[napi]
-    pub fn to_html(&self) -> napi::Result<String> {
-        run_safely(|| {
-            let guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-            guard
-                .doc
-                .to_html_with_max_bytes(rwml::DEFAULT_MAX_EXPORT_BYTES)
-                .map_err(|err| classify_rwml_error(&err, ErrorContext::Export))
-        })
-    }
+/// Render the document as semantic HTML.
+#[napi]
+pub fn doc_to_html(doc: &External<DocumentHandle>) -> napi::Result<String> {
+    run_safely(|| {
+        let guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        guard
+            .doc
+            .to_html_with_max_bytes(rwml::DEFAULT_MAX_EXPORT_BYTES)
+            .map_err(|err| classify_rwml_error(&err, ErrorContext::Export))
+    })
+}
 
-    /// Convert the document to a fresh `.docx` buffer, bounded by `DEFAULT_MAX_EXPORT_BYTES`.
-    #[napi]
-    pub fn to_docx(&self) -> napi::Result<Buffer> {
-        let bytes = run_safely(|| {
-            let guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-            let out = guard.doc.to_docx();
-            if out.is_empty() {
-                let model = guard.doc.model();
-                return match rwml::try_write_docx(&model) {
-                    Ok(fallback) => {
-                        if fallback.len() > rwml::DEFAULT_MAX_EXPORT_BYTES {
-                            let mut details = Map::new();
-                            details
-                                .insert("location".to_owned(), Value::String("output".to_owned()));
-                            details.insert(
-                                "limit".to_owned(),
-                                Value::from(rwml::DEFAULT_MAX_EXPORT_BYTES),
-                            );
-                            details.insert("actual".to_owned(), Value::from(fallback.len()));
-                            return Err(limit_exceeded_error(
-                                format!(
-                                    "DOCX export output ({} bytes) exceeds the {}-byte limit",
-                                    fallback.len(),
-                                    rwml::DEFAULT_MAX_EXPORT_BYTES
-                                ),
-                                details,
-                            ));
-                        }
-                        Ok(fallback)
+/// Convert the document to a fresh `.docx` buffer, bounded by `DEFAULT_MAX_EXPORT_BYTES`.
+#[napi]
+pub fn doc_to_docx(doc: &External<DocumentHandle>) -> napi::Result<Buffer> {
+    let bytes = run_safely(|| {
+        let guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        let out = guard.doc.to_docx();
+        if out.is_empty() {
+            let model = guard.doc.model();
+            return match rwml::try_write_docx(&model) {
+                Ok(fallback) => {
+                    if fallback.len() > rwml::DEFAULT_MAX_EXPORT_BYTES {
+                        let mut details = Map::new();
+                        details.insert("location".to_owned(), Value::String("output".to_owned()));
+                        details.insert(
+                            "limit".to_owned(),
+                            Value::from(rwml::DEFAULT_MAX_EXPORT_BYTES),
+                        );
+                        details.insert("actual".to_owned(), Value::from(fallback.len()));
+                        return Err(limit_exceeded_error(
+                            format!(
+                                "DOCX export output ({} bytes) exceeds the {}-byte limit",
+                                fallback.len(),
+                                rwml::DEFAULT_MAX_EXPORT_BYTES
+                            ),
+                            details,
+                        ));
                     }
-                    Err(err) => Err(classify_rwml_error(&err, ErrorContext::Export)),
-                };
-            }
-            if out.len() > rwml::DEFAULT_MAX_EXPORT_BYTES {
-                let mut details = Map::new();
-                details.insert("location".to_owned(), Value::String("output".to_owned()));
-                details.insert(
-                    "limit".to_owned(),
-                    Value::from(rwml::DEFAULT_MAX_EXPORT_BYTES),
-                );
-                details.insert("actual".to_owned(), Value::from(out.len()));
-                return Err(limit_exceeded_error(
-                    format!(
-                        "DOCX export output ({} bytes) exceeds the {}-byte limit",
-                        out.len(),
-                        rwml::DEFAULT_MAX_EXPORT_BYTES
-                    ),
-                    details,
-                ));
-            }
-            Ok(out)
+                    Ok(fallback)
+                }
+                Err(err) => Err(classify_rwml_error(&err, ErrorContext::Export)),
+            };
+        }
+        if out.len() > rwml::DEFAULT_MAX_EXPORT_BYTES {
+            let mut details = Map::new();
+            details.insert("location".to_owned(), Value::String("output".to_owned()));
+            details.insert(
+                "limit".to_owned(),
+                Value::from(rwml::DEFAULT_MAX_EXPORT_BYTES),
+            );
+            details.insert("actual".to_owned(), Value::from(out.len()));
+            return Err(limit_exceeded_error(
+                format!(
+                    "DOCX export output ({} bytes) exceeds the {}-byte limit",
+                    out.len(),
+                    rwml::DEFAULT_MAX_EXPORT_BYTES
+                ),
+                details,
+            ));
+        }
+        Ok(out)
+    })?;
+    Ok(Buffer::from(bytes))
+}
+
+/// Render the document to PDF bytes (requires the `render` feature).
+#[napi]
+pub fn doc_to_pdf(doc: &External<DocumentHandle>) -> napi::Result<Buffer> {
+    let bytes = run_safely(|| {
+        let guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        render_document_pdf(&guard.doc, guard.max_pages)
+    })?;
+    Ok(Buffer::from(bytes))
+}
+
+/// Return machine-readable `DocumentReport` + `ContentWarning` JSON.
+#[napi]
+pub fn doc_report_json(doc: &External<DocumentHandle>) -> napi::Result<String> {
+    run_safely(|| {
+        let guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        Ok(guard
+            .doc
+            .report()
+            .to_json_with_content_warnings(&guard.doc.content_warnings()))
+    })
+}
+
+/// Return bounded structured JSON for `DocModel` and document annotations.
+#[napi]
+pub fn doc_model_json(doc: &External<DocumentHandle>) -> napi::Result<String> {
+    run_safely(|| {
+        let guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        serialize_document_model(&guard.doc)
+    })
+}
+
+/// Return JSON describing package-preserving edit capability and read-only reasons.
+#[napi]
+pub fn doc_edit_capability_json(doc: &External<DocumentHandle>) -> napi::Result<String> {
+    run_safely(|| {
+        let guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        Ok(serialize_edit_capability(&guard.doc.edit_capability()))
+    })
+}
+
+/// Inspect directly editable body paragraphs as an array of `{ index, text }`.
+#[napi]
+pub fn doc_inspect_editable_paragraphs(
+    doc: &External<DocumentHandle>,
+) -> napi::Result<Vec<EditableParagraph>> {
+    run_safely(|| {
+        let guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        if !guard.doc.edit_capability().package_preserving {
+            return Ok(Vec::new());
+        }
+        let saved = guard
+            .doc
+            .save()
+            .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
+        let raw = rwml::wasm::inspect_editable_paragraphs(&saved)
+            .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
+        let parsed: Value = serde_json::from_str(&raw).map_err(|err| {
+            edit_rejected_error(
+                format!("failed to parse editable paragraphs metadata: {err}"),
+                None,
+            )
         })?;
-        Ok(Buffer::from(bytes))
-    }
-
-    /// Render the document to PDF bytes (requires the `render` feature).
-    #[napi]
-    pub fn to_pdf(&self) -> napi::Result<Buffer> {
-        let bytes = run_safely(|| {
-            let guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-            render_document_pdf(&guard.doc, guard.max_pages)
-        })?;
-        Ok(Buffer::from(bytes))
-    }
-
-    /// Return machine-readable `DocumentReport` + `ContentWarning` JSON.
-    #[napi]
-    pub fn report_json(&self) -> napi::Result<String> {
-        run_safely(|| {
-            let guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-            Ok(guard
-                .doc
-                .report()
-                .to_json_with_content_warnings(&guard.doc.content_warnings()))
-        })
-    }
-
-    /// Return bounded structured JSON for `DocModel` and document annotations.
-    #[napi]
-    pub fn model_json(&self) -> napi::Result<String> {
-        run_safely(|| {
-            let guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-            serialize_document_model(&guard.doc)
-        })
-    }
-
-    /// Return JSON describing package-preserving edit capability and read-only reasons.
-    #[napi]
-    pub fn edit_capability_json(&self) -> napi::Result<String> {
-        run_safely(|| {
-            let guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-            Ok(serialize_edit_capability(&guard.doc.edit_capability()))
-        })
-    }
-
-    /// Inspect directly editable body paragraphs as an array of `{ index, text }`.
-    #[napi]
-    pub fn inspect_editable_paragraphs(&self) -> napi::Result<Vec<EditableParagraph>> {
-        run_safely(|| {
-            let guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-            if !guard.doc.edit_capability().package_preserving {
-                return Ok(Vec::new());
+        let mut out = Vec::new();
+        if let Some(items) = parsed.get("paragraphs").and_then(Value::as_array) {
+            for item in items {
+                let index = item
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        edit_rejected_error("invalid paragraph index in metadata", None)
+                    })?;
+                let text = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| edit_rejected_error("invalid paragraph text in metadata", None))?
+                    .to_owned();
+                out.push(EditableParagraph { index, text });
             }
-            let saved = guard
-                .doc
-                .save()
-                .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
-            let raw = rwml::wasm::inspect_editable_paragraphs(&saved)
-                .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
-            let parsed: Value = serde_json::from_str(&raw).map_err(|err| {
-                edit_rejected_error(
-                    format!("failed to parse editable paragraphs metadata: {err}"),
-                    None,
-                )
-            })?;
-            let mut out = Vec::new();
-            if let Some(items) = parsed.get("paragraphs").and_then(Value::as_array) {
-                for item in items {
-                    let index = item
-                        .get("index")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u32::try_from(v).ok())
-                        .ok_or_else(|| {
-                            edit_rejected_error("invalid paragraph index in metadata", None)
-                        })?;
-                    let text = item
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            edit_rejected_error("invalid paragraph text in metadata", None)
-                        })?
-                        .to_owned();
-                    out.push(EditableParagraph { index, text });
-                }
-            }
-            Ok(out)
-        })
-    }
+        }
+        Ok(out)
+    })
+}
 
-    /// Replace exact matching body text runs while preserving untouched `.docx` parts.
-    #[napi]
-    pub fn replace_body_text(&self, old_text: String, new_text: String) -> napi::Result<u32> {
-        run_safely(|| {
-            let mut guard = self.inner.lock().map_err(|_| internal_lock_error())?;
+/// Replace exact matching body text runs while preserving untouched `.docx` parts.
+#[napi]
+pub fn doc_replace_body_text(
+    doc: &External<DocumentHandle>,
+    old_text: String,
+    new_text: String,
+) -> napi::Result<u32> {
+    run_safely(|| {
+        let mut guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        ensure_editable(&guard.doc)?;
+        let mut session = guard
+            .doc
+            .edit_session()
+            .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
+        let count = session
+            .replace_body_text(&old_text, &new_text)
+            .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
+        session
+            .commit()
+            .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    })
+}
+
+/// Replace matching substrings inside body text runs while preserving untouched `.docx` parts.
+#[napi]
+pub fn doc_replace_body_substring(
+    doc: &External<DocumentHandle>,
+    old_text: String,
+    new_text: String,
+) -> napi::Result<u32> {
+    run_safely(|| {
+        if old_text.is_empty() {
+            return Err(edit_rejected_error(
+                "replaceBodySubstring requires non-empty search text",
+                None,
+            ));
+        }
+        let ops_json = json!([
+            {
+                "op": "replace_body_substring",
+                "old": old_text,
+                "new": new_text,
+            }
+        ])
+        .to_string();
+        let (_parts, count) = doc.apply_wasm_edit_batch(&ops_json)?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    })
+}
+
+/// Set the text of a directly editable body paragraph by index.
+#[napi]
+pub fn doc_set_body_paragraph_text(
+    doc: &External<DocumentHandle>,
+    index: f64,
+    text: String,
+) -> napi::Result<()> {
+    let idx = validate_index_arg("index", index)?;
+    run_safely(|| {
+        let ops_json = json!([
+            {
+                "op": "set_paragraph_text",
+                "index": idx,
+                "text": text,
+            }
+        ])
+        .to_string();
+        let _ = doc.apply_wasm_edit_batch(&ops_json)?;
+        Ok(())
+    })
+}
+
+/// Set the text of a table cell `(table, row, col)` while preserving untouched `.docx` parts.
+#[napi]
+pub fn doc_set_table_cell_text(
+    doc: &External<DocumentHandle>,
+    table: f64,
+    row: f64,
+    col: f64,
+    text: String,
+) -> napi::Result<()> {
+    let table_idx = validate_index_arg("table", table)?;
+    let row_idx = validate_index_arg("row", row)?;
+    let col_idx = validate_index_arg("col", col)?;
+    run_safely(|| {
+        let mut guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        ensure_editable(&guard.doc)?;
+        let mut session = guard
+            .doc
+            .edit_session()
+            .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
+        session
+            .set_table_cell_text(table_idx, row_idx, col_idx, &text)
+            .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
+        session
+            .commit()
+            .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
+        Ok(())
+    })
+}
+
+/// Set a `.docx` core document property (e.g. `"title"`, `"creator"`, `"subject"`).
+#[napi]
+pub fn doc_set_core_property(
+    doc: &External<DocumentHandle>,
+    name: String,
+    value: String,
+) -> napi::Result<()> {
+    run_safely(|| {
+        let property = parse_core_property(&name)?;
+        let mut guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        ensure_editable(&guard.doc)?;
+        let mut session = guard
+            .doc
+            .edit_session()
+            .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
+        session
+            .set_core_property(property, &value)
+            .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
+        session
+            .commit()
+            .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
+        Ok(())
+    })
+}
+
+/// Atomically apply a JSON array of package-preserving edit operations and return edited part paths.
+#[napi]
+pub fn doc_apply_edit_operations(
+    doc: &External<DocumentHandle>,
+    ops_json: String,
+) -> napi::Result<Vec<String>> {
+    run_safely(|| {
+        let ops = parse_edit_operations(&ops_json)?;
+        if ops.iter().all(EditOp::is_native) {
+            let mut guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
             ensure_editable(&guard.doc)?;
-            let mut session = guard
-                .doc
-                .edit_session()
-                .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
-            let count = session
-                .replace_body_text(&old_text, &new_text)
-                .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
-            session
-                .commit()
-                .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
-            Ok(u32::try_from(count).unwrap_or(u32::MAX))
-        })
-    }
+            return apply_native_operations(&mut guard.doc, &ops);
+        }
+        let (parts, _count) = doc.apply_wasm_edit_batch(&ops_json)?;
+        Ok(parts)
+    })
+}
 
-    /// Replace matching substrings inside body text runs while preserving untouched `.docx` parts.
-    ///
-    /// Note: in `rwml 0.3.0`, this operation delegates through `rwml::wasm::edit_docx`
-    /// (16 MiB saved `.docx` ceiling).
-    #[napi]
-    pub fn replace_body_substring(&self, old_text: String, new_text: String) -> napi::Result<u32> {
-        run_safely(|| {
-            if old_text.is_empty() {
-                return Err(edit_rejected_error(
-                    "replaceBodySubstring requires non-empty search text",
-                    None,
-                ));
-            }
-            let ops_json = json!([
-                {
-                    "op": "replace_body_substring",
-                    "old": old_text,
-                    "new": new_text,
-                }
-            ])
-            .to_string();
-            let (_parts, count) = self.apply_wasm_edit_batch(&ops_json)?;
-            Ok(u32::try_from(count).unwrap_or(u32::MAX))
-        })
-    }
+/// Save the retained `.docx` package to a `Buffer` with untouched parts preserved verbatim.
+#[napi]
+pub fn doc_save(doc: &External<DocumentHandle>) -> napi::Result<Buffer> {
+    let bytes = run_safely(|| {
+        let guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
+        ensure_editable(&guard.doc)?;
+        guard
+            .doc
+            .save()
+            .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))
+    })?;
+    Ok(Buffer::from(bytes))
+}
 
-    /// Set the text of a directly editable body paragraph by index.
-    ///
-    /// Note: in `rwml 0.3.0`, this operation delegates through `rwml::wasm::edit_docx`
-    /// (16 MiB saved `.docx` ceiling).
-    #[napi]
-    pub fn set_body_paragraph_text(&self, index: f64, text: String) -> napi::Result<()> {
-        let idx = validate_index_arg("index", index)?;
-        run_safely(|| {
-            let ops_json = json!([
-                {
-                    "op": "set_paragraph_text",
-                    "index": idx,
-                    "text": text,
-                }
-            ])
-            .to_string();
-            let _ = self.apply_wasm_edit_batch(&ops_json)?;
-            Ok(())
-        })
-    }
-
-    /// Set the text of a table cell `(table, row, col)` while preserving untouched `.docx` parts.
-    #[napi]
-    pub fn set_table_cell_text(
-        &self,
-        table: f64,
-        row: f64,
-        col: f64,
-        text: String,
-    ) -> napi::Result<()> {
-        let table_idx = validate_index_arg("table", table)?;
-        let row_idx = validate_index_arg("row", row)?;
-        let col_idx = validate_index_arg("col", col)?;
-        run_safely(|| {
-            let mut guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-            ensure_editable(&guard.doc)?;
-            let mut session = guard
-                .doc
-                .edit_session()
-                .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
-            session
-                .set_table_cell_text(table_idx, row_idx, col_idx, &text)
-                .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
-            session
-                .commit()
-                .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
-            Ok(())
-        })
-    }
-
-    /// Set a `.docx` core document property (e.g. `"title"`, `"creator"`, `"subject"`).
-    #[napi]
-    pub fn set_core_property(&self, name: String, value: String) -> napi::Result<()> {
-        run_safely(|| {
-            let property = parse_core_property(&name)?;
-            let mut guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-            ensure_editable(&guard.doc)?;
-            let mut session = guard
-                .doc
-                .edit_session()
-                .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
-            session
-                .set_core_property(property, &value)
-                .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
-            session
-                .commit()
-                .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
-            Ok(())
-        })
-    }
-
-    /// Atomically apply a JSON array of package-preserving edit operations and return edited part paths.
-    #[napi]
-    pub fn apply_edit_operations(&self, ops_json: String) -> napi::Result<Vec<String>> {
-        run_safely(|| {
-            let ops = parse_edit_operations(&ops_json)?;
-            if ops.iter().all(EditOp::is_native) {
-                let mut guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-                ensure_editable(&guard.doc)?;
-                return apply_native_operations(&mut guard.doc, &ops);
-            }
-            let (parts, _count) = self.apply_wasm_edit_batch(&ops_json)?;
-            Ok(parts)
-        })
-    }
-
-    /// Save the retained `.docx` package to a `Buffer` with untouched parts preserved verbatim.
-    #[napi]
-    pub fn save(&self) -> napi::Result<Buffer> {
-        let bytes = run_safely(|| {
-            let guard = self.inner.lock().map_err(|_| internal_lock_error())?;
+/// Save the retained `.docx` package to a filesystem path without touching the target on failure.
+#[napi]
+pub fn doc_save_path(doc: &External<DocumentHandle>, path: String) -> napi::Result<()> {
+    run_safely(|| {
+        let target = Path::new(&path);
+        let bytes = {
+            let guard = doc.inner.lock().map_err(|_| internal_lock_error())?;
             ensure_editable(&guard.doc)?;
             guard
                 .doc
                 .save()
-                .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))
-        })?;
-        Ok(Buffer::from(bytes))
-    }
-
-    /// Save the retained `.docx` package to a filesystem path without touching the target on failure.
-    #[napi]
-    pub fn save_path(&self, path: String) -> napi::Result<()> {
-        run_safely(|| {
-            let target = Path::new(&path);
-            let bytes = {
-                let guard = self.inner.lock().map_err(|_| internal_lock_error())?;
-                ensure_editable(&guard.doc)?;
-                guard
-                    .doc
-                    .save()
-                    .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?
-            };
-            std::fs::write(target, &bytes).map_err(|err| classify_io_error(&err, target))?;
-            Ok(())
-        })
-    }
+                .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?
+        };
+        std::fs::write(target, &bytes).map_err(|err| classify_io_error(&err, target))?;
+        Ok(())
+    })
 }
 
 /// Open a `.docx`, `.doc`, or `.rtf` document from a `Buffer` or `Uint8Array`.
 #[napi]
-pub fn open(data: Uint8Array, options: Option<OpenOptions>) -> napi::Result<NativeDocument> {
+pub fn open(
+    data: Uint8Array,
+    options: Option<OpenOptions>,
+) -> napi::Result<External<DocumentHandle>> {
     let parsed = parse_open_options(options)?;
-    run_safely(|| {
+    let handle = run_safely(|| {
         let slice = check_input_slice(&data, parsed.max_input_bytes)?;
-        NativeDocument::from_bytes(slice, parsed)
-    })
+        DocumentHandle::from_bytes(slice, parsed)
+    })?;
+    Ok(External::new(handle))
 }
 
 /// Open a `.docx`, `.doc`, or `.rtf` document from a filesystem path.
 #[napi]
-pub fn open_path(path: String, options: Option<OpenOptions>) -> napi::Result<NativeDocument> {
+pub fn open_path(
+    path: String,
+    options: Option<OpenOptions>,
+) -> napi::Result<External<DocumentHandle>> {
     let parsed = parse_open_options(options)?;
-    run_safely(|| {
+    let handle = run_safely(|| {
         let target = Path::new(&path);
         let bytes = read_path_bounded(target, parsed.max_input_bytes)?;
-        NativeDocument::from_bytes(&bytes, parsed)
-    })
+        DocumentHandle::from_bytes(&bytes, parsed)
+    })?;
+    Ok(External::new(handle))
 }
 
 /// Extract normalized plain text directly from `.docx`, `.doc`, or `.rtf` bytes.

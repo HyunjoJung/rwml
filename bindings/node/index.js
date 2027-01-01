@@ -78,69 +78,84 @@ class Document {
   }
 
   get format() {
-    return callNative(() => this[kNativeDoc].format);
+    const native = loadNativeBinding();
+    return callNative(() => native.docFormat(this[kNativeDoc]));
   }
 
   text() {
-    return callNative(() => this[kNativeDoc].text());
+    const native = loadNativeBinding();
+    return callNative(() => native.docText(this[kNativeDoc]));
   }
 
   mainText() {
-    return callNative(() => this[kNativeDoc].mainText());
+    const native = loadNativeBinding();
+    return callNative(() => native.docMainText(this[kNativeDoc]));
   }
 
   annotationText() {
-    return callNative(() => this[kNativeDoc].annotationText());
+    const native = loadNativeBinding();
+    return callNative(() => native.docAnnotationText(this[kNativeDoc]));
   }
 
   toMarkdown() {
-    return callNative(() => this[kNativeDoc].toMarkdown());
+    const native = loadNativeBinding();
+    return callNative(() => native.docToMarkdown(this[kNativeDoc]));
   }
 
   toHtml() {
-    return callNative(() => this[kNativeDoc].toHtml());
+    const native = loadNativeBinding();
+    return callNative(() => native.docToHtml(this[kNativeDoc]));
   }
 
   toDocx() {
-    return callNative(() => this[kNativeDoc].toDocx());
+    const native = loadNativeBinding();
+    return callNative(() => native.docToDocx(this[kNativeDoc]));
   }
 
   toPdf() {
-    return callNative(() => this[kNativeDoc].toPdf());
+    const native = loadNativeBinding();
+    return callNative(() => native.docToPdf(this[kNativeDoc]));
   }
 
   reportJson() {
-    return callNative(() => this[kNativeDoc].reportJson());
+    const native = loadNativeBinding();
+    return callNative(() => native.docReportJson(this[kNativeDoc]));
   }
 
   modelJson() {
-    return callNative(() => this[kNativeDoc].modelJson());
+    const native = loadNativeBinding();
+    return callNative(() => native.docModelJson(this[kNativeDoc]));
   }
 
   editCapabilityJson() {
-    return callNative(() => this[kNativeDoc].editCapabilityJson());
+    const native = loadNativeBinding();
+    return callNative(() => native.docEditCapabilityJson(this[kNativeDoc]));
   }
 
   inspectEditableParagraphs() {
-    return callNative(() => this[kNativeDoc].inspectEditableParagraphs());
+    const native = loadNativeBinding();
+    return callNative(() => native.docInspectEditableParagraphs(this[kNativeDoc]));
   }
 
   replaceBodyText(oldText, newText) {
     assertString(oldText, "oldText");
     assertString(newText, "newText");
-    return callNative(() => this[kNativeDoc].replaceBodyText(oldText, newText));
+    const native = loadNativeBinding();
+    return callNative(() => native.docReplaceBodyText(this[kNativeDoc], oldText, newText));
   }
 
   replaceBodySubstring(oldText, newText) {
     assertString(oldText, "oldText");
     assertString(newText, "newText");
-    return callNative(() => this[kNativeDoc].replaceBodySubstring(oldText, newText));
+    const native = loadNativeBinding();
+    return callNative(() => native.docReplaceBodySubstring(this[kNativeDoc], oldText, newText));
   }
 
   setBodyParagraphText(index, text) {
     assertNonNegativeSafeInt(index, "index");
     assertString(text, "text");
-    return callNative(() => this[kNativeDoc].setBodyParagraphText(index, text));
+    const native = loadNativeBinding();
+    return callNative(() => native.docSetBodyParagraphText(this[kNativeDoc], index, text));
   }
 
   setTableCellText(table, row, col, text) {
@@ -148,27 +163,32 @@ class Document {
     assertNonNegativeSafeInt(row, "row");
     assertNonNegativeSafeInt(col, "col");
     assertString(text, "text");
-    return callNative(() => this[kNativeDoc].setTableCellText(table, row, col, text));
+    const native = loadNativeBinding();
+    return callNative(() => native.docSetTableCellText(this[kNativeDoc], table, row, col, text));
   }
 
   setCoreProperty(name, value) {
     assertString(name, "name");
     assertString(value, "value");
-    return callNative(() => this[kNativeDoc].setCoreProperty(name, value));
+    const native = loadNativeBinding();
+    return callNative(() => native.docSetCoreProperty(this[kNativeDoc], name, value));
   }
 
   applyEditOperations(opsJson) {
     assertString(opsJson, "opsJson");
-    return callNative(() => this[kNativeDoc].applyEditOperations(opsJson));
+    const native = loadNativeBinding();
+    return callNative(() => native.docApplyEditOperations(this[kNativeDoc], opsJson));
   }
 
   save() {
-    return callNative(() => this[kNativeDoc].save());
+    const native = loadNativeBinding();
+    return callNative(() => native.docSave(this[kNativeDoc]));
   }
 
   savePath(filePath) {
     assertString(filePath, "path");
-    return callNative(() => this[kNativeDoc].savePath(filePath));
+    const native = loadNativeBinding();
+    return callNative(() => native.docSavePath(this[kNativeDoc], filePath));
   }
 }
 
