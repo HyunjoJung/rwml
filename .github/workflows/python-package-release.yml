@@ -279,7 +279,7 @@ jobs:
       - name: Upload verified wheel and checksum artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rwml-py-wheel-${{ matrix.label }}-${{ needs.verify.outputs.source_attempt }}
+          name: rwml-py-dist-wheel-${{ matrix.label }}-${{ needs.verify.outputs.source_attempt }}
           path: |
             target/release-wheels/*.whl
             target/release-wheels/*.whl.sha256
@@ -322,7 +322,7 @@ jobs:
       - name: Upload verified sdist and checksum artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rwml-py-sdist-${{ needs.verify.outputs.source_attempt }}
+          name: rwml-py-dist-sdist-${{ needs.verify.outputs.source_attempt }}
           path: |
             target/release-sdist/*.tar.gz
             target/release-sdist/*.tar.gz.sha256
@@ -351,7 +351,7 @@ jobs:
       - name: Download verified wheels, sdist, and checksums
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: rwml-py-*-${{ needs.verify.outputs.source_attempt }}
+          pattern: rwml-py-dist-*-${{ needs.verify.outputs.source_attempt }}
           merge-multiple: true
           path: target/release-handoff
           digest-mismatch: error
@@ -435,7 +435,7 @@ jobs:
       - name: Download verified wheels, sdist, and checksums
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: rwml-py-*-${{ needs.verify.outputs.source_attempt }}
+          pattern: rwml-py-dist-*-${{ needs.verify.outputs.source_attempt }}
           merge-multiple: true
           path: target/release-handoff
           digest-mismatch: error

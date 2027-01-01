@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 from pathlib import Path
 import re
 import sys
@@ -983,6 +984,41 @@ def audit_python_package_release_workflow(path: Path, text: str) -> list[str]:
     ):
         if snippet not in verify_job:
             errors.append(f"{path}: verify job missing {label} ({snippet!r})")
+
+    build_wheels_job = jobs.get("build-wheels", "")
+    if "name: rwml-py-dist-wheel-" not in build_wheels_job:
+        errors.append(
+            f"{path}: build-wheels job must upload artifacts prefixed with rwml-py-dist-wheel-"
+        )
+    build_sdist_job = jobs.get("build-sdist", "")
+    if "name: rwml-py-dist-sdist-" not in build_sdist_job:
+        errors.append(
+            f"{path}: build-sdist job must upload artifacts prefixed with rwml-py-dist-sdist-"
+        )
+
+    for consumer_job_name in ("rehearse", "publish"):
+        consumer_body = jobs.get(consumer_job_name, "")
+        patterns = re.findall(r"^\s*pattern:\s*(.+?)\s*$", consumer_body, re.MULTILINE)
+        if not patterns:
+            errors.append(
+                f"{path}: {consumer_job_name} job is missing download-artifact pattern"
+            )
+            continue
+        for raw_pattern in patterns:
+            cleaned = _strip_yaml_inline_comment(raw_pattern).strip().strip("\"'")
+            glob_pattern = re.sub(r"\$\{\{[^}]+\}\}", "1", cleaned)
+            if fnmatch.fnmatchcase(
+                "rwml-py-sbom-0000000000000000000000000000000000000000-1", glob_pattern
+            ):
+                errors.append(
+                    f"{path}: {consumer_job_name} download-artifact pattern {cleaned!r} must not match rwml-py-sbom-* artifacts"
+                )
+            if not fnmatch.fnmatchcase(
+                "rwml-py-dist-wheel-linux-x86_64-1", glob_pattern
+            ) or not fnmatch.fnmatchcase("rwml-py-dist-sdist-1", glob_pattern):
+                errors.append(
+                    f"{path}: {consumer_job_name} download-artifact pattern {cleaned!r} must match rwml-py-dist-wheel-* and rwml-py-dist-sdist-* artifacts"
+                )
 
     publish_job = jobs.get("publish", "")
     for snippet, label in (
