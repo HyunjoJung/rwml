@@ -271,25 +271,43 @@ fn b1_repeated_header_footer_enforces_text_budget_and_default_repeat_limit() {
     fn build_sectpr_docx(sections: usize, hdr_bytes: usize) -> Vec<u8> {
         let mut body = String::with_capacity(sections * 140 + 512);
         body.push_str(&format!("<w:document {W_NS} {R_NS}><w:body>"));
-        for _ in 0..sections {
-            body.push_str(
-                r#"<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rIdH1"/><w:footerReference w:type="default" r:id="rIdF1"/></w:sectPr></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#,
-            );
+        // Alternate two distinct header parts across sections so every section
+        // introduces a non-inherited header change (testing the text/repeat
+        // budgets without relying on inherited-slot duplication).
+        for idx in 0..sections {
+            let hdr_rid = if idx.is_multiple_of(2) {
+                "rIdH1"
+            } else {
+                "rIdH2"
+            };
+            body.push_str(&format!(
+                r#"<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="{hdr_rid}"/><w:footerReference w:type="default" r:id="rIdF1"/></w:sectPr></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#,
+            ));
         }
-        body.push_str(
-            r#"<w:sectPr><w:headerReference w:type="default" r:id="rIdH1"/><w:footerReference w:type="default" r:id="rIdF1"/></w:sectPr></w:body></w:document>"#,
-        );
-        let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rIdF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>"#;
-        let hdr = format!(
+        let final_hdr_rid = if sections.is_multiple_of(2) {
+            "rIdH1"
+        } else {
+            "rIdH2"
+        };
+        body.push_str(&format!(
+            r#"<w:sectPr><w:headerReference w:type="default" r:id="{final_hdr_rid}"/><w:footerReference w:type="default" r:id="rIdF1"/></w:sectPr></w:body></w:document>"#,
+        ));
+        let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rIdH2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/><Relationship Id="rIdF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>"#;
+        let hdr1 = format!(
             r#"<w:hdr {W_NS}><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:hdr>"#,
             "H".repeat(hdr_bytes)
+        );
+        let hdr2 = format!(
+            r#"<w:hdr {W_NS}><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:hdr>"#,
+            "h".repeat(hdr_bytes)
         );
         let ftr = format!(r#"<w:ftr {W_NS}><w:p><w:r><w:t>F</w:t></w:r></w:p></w:ftr>"#);
         docx_with(
             &body,
             &[
                 ("word/_rels/document.xml.rels", rels),
-                ("word/header1.xml", hdr.as_bytes()),
+                ("word/header1.xml", hdr1.as_bytes()),
+                ("word/header2.xml", hdr2.as_bytes()),
                 ("word/footer1.xml", ftr.as_bytes()),
             ],
         )

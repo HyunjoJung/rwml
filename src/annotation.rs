@@ -113,6 +113,46 @@ pub(crate) fn legacy_doc_note_reference_cps(
     parse_plc_reference_cps(slice, FRD_LEN, ccp_text as usize).unwrap_or_default()
 }
 
+/// Parse `PlcffndTxt` / `PlcfendTxt`: a `cbData = 0` PLC of note-subdocument CP
+/// boundaries for `expected_count` footnotes or endnotes.
+///
+/// Word emits `expected_count + 2` CPs (start of each note, end of the last note,
+/// and the trailing dummy paragraph end at `ccpFtn`/`ccpEdn`); some writers omit
+/// the trailing sentinel and emit `expected_count + 1` CPs.
+pub(crate) fn legacy_doc_note_text_cp_ranges(
+    table: &[u8],
+    fc: usize,
+    lcb: usize,
+    ccp_note: u32,
+    expected_count: usize,
+) -> Option<Vec<(usize, usize)>> {
+    if expected_count == 0 || lcb == 0 {
+        return None;
+    }
+    let slice = table_slice(table, fc, lcb)?;
+    if slice.len() < 4 || !slice.len().is_multiple_of(4) {
+        return None;
+    }
+    let cp_count = slice.len() / 4;
+    if cp_count != expected_count.checked_add(2)? && cp_count != expected_count.checked_add(1)? {
+        return None;
+    }
+    let ccp_note = ccp_note as usize;
+    let mut cps = Vec::with_capacity(cp_count);
+    for index in 0..cp_count {
+        let cp = u32le(slice, index * 4)? as usize;
+        if cp > ccp_note || cps.last().is_some_and(|prev| cp < *prev) {
+            return None;
+        }
+        cps.push(cp);
+    }
+    let mut ranges = Vec::with_capacity(expected_count);
+    for index in 0..expected_count {
+        ranges.push((cps[index], cps[index + 1]));
+    }
+    Some(ranges)
+}
+
 pub(crate) fn legacy_doc_shape_anchor_cps(
     table: &[u8],
     fc: usize,

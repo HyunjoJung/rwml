@@ -1417,9 +1417,11 @@ impl Document {
             Backend::Doc(state) => {
                 let mut assembled = legacy_build_output_from_doc_state(state);
                 legacy_project_promoted_running_surfaces(&mut assembled);
-                if promote_notes {
-                    legacy_promote_exact_notes_for_fresh_conversion(state, &mut assembled);
-                }
+                let note_payloads = if promote_notes {
+                    legacy_promote_exact_notes_for_fresh_conversion(state, &mut assembled)
+                } else {
+                    Vec::new()
+                };
                 write::try_to_docx_with_source_hints(
                     &assembled.model,
                     Some(write::SourceWriteHints {
@@ -1439,7 +1441,7 @@ impl Document {
                         running_table_cell_tab_stops: &assembled.running_table_cell_tab_stops,
                         running_table_layout: &[],
                         running_column_break_offsets: &assembled.running_column_break_offsets,
-                        note_payloads: &[],
+                        note_payloads: &note_payloads,
                         paragraph_line_spacing: &assembled.line_spacing_hints,
                         paragraph_pagination: &assembled.pagination_hints,
                         paragraph_tab_stops: &assembled.tab_stops,

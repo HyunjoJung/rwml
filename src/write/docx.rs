@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 use super::opc::{Package, Rel};
 use super::{esc_attr, esc_text};
-use crate::annotation::{filename_field_syntax, merge_field_syntax};
+use crate::annotation::{filename_field_syntax, merge_field_syntax, page_ref_field_syntax};
 use crate::docx::{
     computed_preserved_listnum_start_result, computed_preserved_note_local_ref_result,
     computed_preserved_note_local_style_ref_result, computed_preserved_sequence_reset_result,
@@ -963,11 +963,14 @@ fn settings_xml(even_and_odd_headers: bool, document_id: Option<&str>) -> String
     format!(r#"{XML_DECL}<w:settings xmlns:w="{W_NS}"{w14}>{even_odd}{doc_id}</w:settings>"#)
 }
 
-/// A `word/styles.xml` defining `Normal`, optional `Heading1..6`, caller-supplied
-/// paragraph styles, and otherwise undefined source style id/name pairs.
+/// A `word/styles.xml` defining `Normal`, optional `Heading1..6`, optional
+/// footnote/endnote reference and text styles, caller-supplied paragraph styles,
+/// and otherwise undefined source style id/name pairs.
 fn styles_xml(
     styles: &[ParagraphStyle],
     include_headings: bool,
+    include_footnotes: bool,
+    include_endnotes: bool,
     source_styles: &[SourceParagraphStyle],
 ) -> String {
     let mut s = String::new();
@@ -1000,11 +1003,49 @@ fn styles_xml(
             ));
         }
     }
+    if include_footnotes {
+        s.push_str(
+            r#"<w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>"#,
+        );
+        if !caller_defines_style(styles, "FootnoteText") {
+            let name = source_styles
+                .iter()
+                .find(|style| style.id == "FootnoteText")
+                .map(|style| style.name.as_str())
+                .unwrap_or("footnote text");
+            s.push_str(&format!(
+                r#"<w:style w:type="paragraph" w:styleId="FootnoteText"><w:name w:val="{}"/><w:basedOn w:val="Normal"/></w:style>"#,
+                esc_attr(name)
+            ));
+        }
+    }
+    if include_endnotes {
+        s.push_str(
+            r#"<w:style w:type="character" w:styleId="EndnoteReference"><w:name w:val="endnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>"#,
+        );
+        if !caller_defines_style(styles, "EndnoteText") {
+            let name = source_styles
+                .iter()
+                .find(|style| style.id == "EndnoteText")
+                .map(|style| style.name.as_str())
+                .unwrap_or("endnote text");
+            s.push_str(&format!(
+                r#"<w:style w:type="paragraph" w:styleId="EndnoteText"><w:name w:val="{}"/><w:basedOn w:val="Normal"/></w:style>"#,
+                esc_attr(name)
+            ));
+        }
+    }
     for style in styles {
         write_paragraph_style(&mut s, style);
     }
     for style in source_styles {
-        if source_style_is_defined(style, styles, include_headings) {
+        if source_style_is_defined(
+            style,
+            styles,
+            include_headings,
+            include_footnotes,
+            include_endnotes,
+        ) {
             continue;
         }
         s.push_str(&format!(
@@ -1017,21 +1058,29 @@ fn styles_xml(
     s
 }
 
+fn caller_defines_style(styles: &[ParagraphStyle], id: &str) -> bool {
+    styles.iter().any(|style| {
+        non_empty_trimmed(Some(&style.id)) == Some(id)
+            && non_empty_trimmed(Some(&style.name)).is_some()
+    })
+}
+
 fn source_style_is_defined(
     source: &SourceParagraphStyle,
     styles: &[ParagraphStyle],
     include_headings: bool,
+    include_footnotes: bool,
+    include_endnotes: bool,
 ) -> bool {
     source.id == "Normal"
-        || styles.iter().any(|style| {
-            non_empty_trimmed(Some(&style.id)) == Some(source.id.as_str())
-                && non_empty_trimmed(Some(&style.name)).is_some()
-        })
+        || caller_defines_style(styles, &source.id)
         || (include_headings
             && matches!(
                 source.id.as_str(),
                 "Heading1" | "Heading2" | "Heading3" | "Heading4" | "Heading5" | "Heading6"
             ))
+        || (include_footnotes && source.id == "FootnoteText")
+        || (include_endnotes && source.id == "EndnoteText")
 }
 
 fn write_paragraph_style(out: &mut String, style: &ParagraphStyle) {
@@ -1295,6 +1344,14 @@ struct Ctx {
     /// source parts. Sections that show the same source part reference one
     /// generated part, as the source did, instead of a copy each.
     shared_hf_rids: HashMap<(&'static str, Vec<String>), String>,
+    /// Whether the preceding section established a non-empty default header, so a
+    /// subsequent section with an empty default header must emit an explicit empty
+    /// header part instead of inheriting the previous section's header.
+    active_default_header: bool,
+    /// Whether the preceding section established a non-empty default footer, so a
+    /// subsequent section with an empty default footer must emit an explicit empty
+    /// footer part instead of inheriting the previous section's footer.
+    active_default_footer: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1344,6 +1401,8 @@ impl Ctx {
             header_id: 0,
             footer_id: 0,
             shared_hf_rids: HashMap::new(),
+            active_default_header: false,
+            active_default_footer: false,
         }
     }
 
@@ -1508,7 +1567,28 @@ impl Ctx {
         hints: RunningBlockWriteHints<'_>,
     ) {
         if blocks.is_empty() {
+            if type_name == "default" && self.active_default_header {
+                let rid = if let Some(rid) = self.shared_hf_rid(REL_HEADER, source_parts) {
+                    rid
+                } else {
+                    self.header_id += 1;
+                    let path = format!("word/header{}.xml", self.header_id);
+                    let target = format!("header{}.xml", self.header_id);
+                    let rid = self.add_rel(REL_HEADER, &target, false);
+                    self.share_hf_rid(REL_HEADER, source_parts, &rid);
+                    self.hf_parts
+                        .push((path, CT_HEADER, hf_part("hdr", "<w:p/>")));
+                    rid
+                };
+                refs.push_str(&format!(
+                    r#"<w:headerReference w:type="{type_name}" r:id="{rid}"/>"#
+                ));
+                self.active_default_header = false;
+            }
             return;
+        }
+        if type_name == "default" {
+            self.active_default_header = true;
         }
         if let Some(rid) = self.shared_hf_rid(REL_HEADER, source_parts) {
             refs.push_str(&format!(
@@ -1542,7 +1622,28 @@ impl Ctx {
         page_numbers: bool,
     ) {
         if blocks.is_empty() && !page_numbers {
+            if type_name == "default" && self.active_default_footer {
+                let rid = if let Some(rid) = self.shared_hf_rid(REL_FOOTER, source_parts) {
+                    rid
+                } else {
+                    self.footer_id += 1;
+                    let path = format!("word/footer{}.xml", self.footer_id);
+                    let target = format!("footer{}.xml", self.footer_id);
+                    let rid = self.add_rel(REL_FOOTER, &target, false);
+                    self.share_hf_rid(REL_FOOTER, source_parts, &rid);
+                    self.hf_parts
+                        .push((path, CT_FOOTER, hf_part("ftr", "<w:p/>")));
+                    rid
+                };
+                refs.push_str(&format!(
+                    r#"<w:footerReference w:type="{type_name}" r:id="{rid}"/>"#
+                ));
+                self.active_default_footer = false;
+            }
             return;
+        }
+        if type_name == "default" {
+            self.active_default_footer = true;
         }
         // A generated page number is not part of the source footer.
         let source_parts = if page_numbers { &[] } else { source_parts };
@@ -1992,10 +2093,24 @@ impl Ctx {
         payload: &NoteWritePayload,
         rels: &mut Vec<Rel>,
     ) -> Option<String> {
-        if !source_note_payload_is_supported(note, payload) {
+        if payload.kind != note.kind
+            || payload.text != note.text
+            || payload.blocks.is_empty()
+            || crate::docx::blocks_text(&payload.blocks) != payload.text
+        {
             return None;
         }
-        let block_count = payload.blocks.len();
+        let sanitized;
+        let blocks = if source_note_payload_is_supported(note, payload) {
+            payload.blocks.as_slice()
+        } else {
+            sanitized = sanitize_note_blocks_for_write(&payload.blocks);
+            if sanitized.is_empty() {
+                return None;
+            }
+            sanitized.as_slice()
+        };
+        let block_count = blocks.len();
         let pagination =
             (payload.pagination.len() == block_count).then_some(payload.pagination.as_slice());
         let line_spacing =
@@ -2007,7 +2122,7 @@ impl Ctx {
         let table_pagination = (payload.table_pagination.len() == block_count)
             .then_some(payload.table_pagination.as_slice());
         let mut body = String::new();
-        for (index, block) in payload.blocks.iter().enumerate() {
+        for (index, block) in blocks.iter().enumerate() {
             let table_hints = table_pagination
                 .and_then(|hints| hints.get(index))
                 .and_then(Option::as_ref);
@@ -2036,7 +2151,7 @@ impl Ctx {
                 },
             );
         }
-        Some(body)
+        (!body.is_empty()).then_some(body)
     }
 
     fn write_note_reference(
@@ -2064,9 +2179,14 @@ impl Ctx {
                 body_xml
             }
         };
-        let (tag, notes) = match note.kind {
-            NoteKind::Footnote => ("footnoteReference", &mut self.footnotes),
-            NoteKind::Endnote => ("endnoteReference", &mut self.endnotes),
+        self.has_styles = true;
+        let (tag, style, notes) = match note.kind {
+            NoteKind::Footnote => (
+                "footnoteReference",
+                "FootnoteReference",
+                &mut self.footnotes,
+            ),
+            NoteKind::Endnote => ("endnoteReference", "EndnoteReference", &mut self.endnotes),
         };
         let id = (notes.len() + 1).to_string();
         notes.push(WrittenNote {
@@ -2074,7 +2194,9 @@ impl Ctx {
             text: note.text.clone(),
             body_xml,
         });
-        out.push_str(&format!(r#"<w:r><w:{tag} w:id="{id}"/></w:r>"#));
+        out.push_str(&format!(
+            r#"<w:r><w:rPr><w:rStyle w:val="{style}"/></w:rPr><w:{tag} w:id="{id}"/></w:r>"#
+        ));
     }
 
     fn bookmark_wrapper(&mut self, name: Option<&str>, run_xml: &str) -> String {
@@ -3182,7 +3304,6 @@ fn comment_para_id_for_id(comments: &[WrittenComment], id: &str) -> Option<Strin
 
 fn source_note_payload_is_supported(note: &AuthoredNote, payload: &NoteWritePayload) -> bool {
     if payload.kind != note.kind
-        || payload.text.is_empty()
         || payload.text != note.text
         || payload.blocks.is_empty()
         || crate::docx::blocks_text(&payload.blocks) != payload.text
@@ -3192,12 +3313,162 @@ fn source_note_payload_is_supported(note: &AuthoredNote, payload: &NoteWritePayl
     payload.blocks.iter().all(|block| match block {
         Block::Paragraph(paragraph) => source_note_paragraph_is_supported(paragraph),
         Block::Table(table) => source_note_table_is_supported(table),
+        Block::Image(image) => source_note_image_is_supported(image),
         Block::Chart(chart) => crate::docx::note_write_chart_supported(chart),
         Block::PageBreak => true,
-        _ => false,
+        Block::SectionBreak(_) => false,
     }) && source_note_local_ref_fields_are_supported(&payload.blocks)
         && source_note_style_ref_fields_are_supported(&payload.blocks)
         && source_note_table_formula_fields_are_supported(&payload.blocks)
+}
+
+fn sanitize_note_blocks_for_write(blocks: &[Block]) -> Vec<Block> {
+    let local_refs_ok = source_note_local_ref_fields_are_supported(blocks);
+    let style_refs_ok = source_note_style_ref_fields_are_supported(blocks);
+    let table_formulas_ok = source_note_table_formula_fields_are_supported(blocks);
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if let Some(sanitized) =
+            sanitize_note_block(block, local_refs_ok, style_refs_ok, table_formulas_ok)
+        {
+            out.push(sanitized);
+        }
+    }
+    out
+}
+
+fn sanitize_note_block(
+    block: &Block,
+    local_refs_ok: bool,
+    style_refs_ok: bool,
+    table_formulas_ok: bool,
+) -> Option<Block> {
+    match block {
+        Block::Paragraph(paragraph) => {
+            let mut paragraph = paragraph.clone();
+            let has_split_field = paragraph
+                .runs
+                .iter()
+                .any(|run| matches!(run.field, FieldRole::Other));
+            for run in &mut paragraph.runs {
+                sanitize_note_run(
+                    run,
+                    has_split_field,
+                    local_refs_ok,
+                    style_refs_ok,
+                    table_formulas_ok,
+                );
+            }
+            paragraph.runs.retain(|run| {
+                !run.text.is_empty()
+                    || run.image.is_some()
+                    || !matches!(run.field, FieldRole::None)
+                    || run.bookmark.is_some()
+                    || run.content_control.is_some()
+            });
+            Some(Block::Paragraph(paragraph))
+        }
+        Block::Table(table) => {
+            let mut table = table.clone();
+            for row in &mut table.rows {
+                for cell in &mut row.cells {
+                    let mut sanitized_cells = Vec::with_capacity(cell.blocks.len());
+                    for child in &cell.blocks {
+                        if let Some(sanitized) = sanitize_note_block(
+                            child,
+                            local_refs_ok,
+                            style_refs_ok,
+                            table_formulas_ok,
+                        ) {
+                            sanitized_cells.push(sanitized);
+                        }
+                    }
+                    cell.blocks = sanitized_cells;
+                }
+            }
+            Some(Block::Table(table))
+        }
+        Block::Image(image) => {
+            let mut image = image.clone();
+            if !note_raster_bytes_supported(&image) {
+                image.bytes = None;
+            }
+            Some(Block::Image(image))
+        }
+        Block::Chart(chart) => {
+            let mut chart = chart.clone();
+            if !crate::docx::note_write_chart_supported(&chart) {
+                chart.series.clear();
+            }
+            Some(Block::Chart(chart))
+        }
+        Block::PageBreak => Some(Block::PageBreak),
+        Block::SectionBreak(_) => None,
+    }
+}
+
+fn note_raster_bytes_supported(image: &Image) -> bool {
+    image.bytes.as_ref().is_some_and(|bytes| !bytes.is_empty())
+        && matches!(
+            image.mime.as_deref(),
+            Some(
+                "image/png"
+                    | "image/jpeg"
+                    | "image/gif"
+                    | "image/bmp"
+                    | "image/tiff"
+                    | "image/webp"
+            )
+        )
+}
+
+fn sanitize_note_run(
+    run: &mut crate::model::Run,
+    has_split_field: bool,
+    local_refs_ok: bool,
+    style_refs_ok: bool,
+    table_formulas_ok: bool,
+) {
+    let keep_field = match &run.field {
+        FieldRole::None => true,
+        FieldRole::Hyperlink { url } => {
+            !matches!(hyperlink_write_target(url), HyperlinkWriteTarget::Invalid)
+        }
+        FieldRole::Simple { instruction } => {
+            !has_split_field
+                && source_note_field_is_supported(run)
+                && match FieldKind::from_instruction(instruction) {
+                    FieldKind::Ref => local_refs_ok,
+                    FieldKind::DocumentStructure(kind) if kind == "STYLEREF" => style_refs_ok,
+                    _ if source_note_run_is_contextual_table_formula(run) => table_formulas_ok,
+                    _ => true,
+                }
+        }
+        FieldRole::Other => false,
+    };
+    if !keep_field {
+        run.field = FieldRole::None;
+        run.field_dirty = false;
+        run.field_unsupported_reason = None;
+    }
+    if let Some(image) = &mut run.image {
+        if !note_raster_bytes_supported(image) {
+            image.bytes = None;
+        }
+    }
+    if !source_note_content_control_is_supported(run.content_control.as_ref()) {
+        run.content_control = None;
+    }
+    if run
+        .bookmark
+        .as_deref()
+        .is_some_and(|name| !referenceable_bookmark_name(name))
+    {
+        run.bookmark = None;
+    }
+    run.comment = None;
+    run.revision = None;
+    run.note = None;
 }
 
 fn source_note_local_ref_fields_are_supported(blocks: &[Block]) -> bool {
@@ -3453,6 +3724,10 @@ fn source_note_field_is_supported(run: &crate::model::Run) -> bool {
                 FieldKind::Filename => {
                     run.field_unsupported_reason.is_none() && filename_field_syntax(instruction)
                 }
+                FieldKind::PageRef => page_ref_field_syntax(instruction).is_some(),
+                FieldKind::ReferenceIndex(kind) if kind == "CITATION" || kind == "BIBLIOGRAPHY" => {
+                    run.field_unsupported_reason == Some(FieldUnsupportedReason::NoComputedResult)
+                }
                 FieldKind::ReferenceIndex(_) => {
                     run.field_unsupported_reason.is_none()
                         && supports_reference_index_marker_syntax(instruction)
@@ -3547,13 +3822,11 @@ fn source_note_table_is_supported(table: &Table) -> bool {
         let mut has_cell = false;
         for cell in table.rows.iter().flat_map(|row| &row.cells) {
             has_cell = true;
-            if cell.blocks.is_empty() {
-                return false;
-            }
             for block in &cell.blocks {
                 match block {
                     Block::Paragraph(paragraph)
                         if source_note_paragraph_is_supported(paragraph) => {}
+                    Block::Image(image) if source_note_image_is_supported(image) => {}
                     Block::Chart(chart) if crate::docx::note_write_chart_supported(chart) => {}
                     Block::Table(table) => pending.push(table),
                     Block::PageBreak => {}
@@ -3713,12 +3986,27 @@ fn notes_xml(root: &str, item: &str, notes: &[WrittenNote], has_relationships: b
         ),
         item = item
     ));
+    let ref_run = match item {
+        "footnote" => {
+            r#"<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>"#
+        }
+        "endnote" => {
+            r#"<w:r><w:rPr><w:rStyle w:val="EndnoteReference"/></w:rPr><w:endnoteRef/></w:r>"#
+        }
+        _ => "",
+    };
     for note in notes {
         s.push_str(&format!(r#"<w:{item} w:id="{}">"#, esc_attr(&note.id)));
         if let Some(body_xml) = &note.body_xml {
-            s.push_str(body_xml);
+            write_note_body_with_ref(&mut s, body_xml, ref_run);
+        } else if note.text.is_empty() {
+            s.push_str("<w:p>");
+            s.push_str(ref_run);
+            s.push_str("</w:p>");
         } else {
-            s.push_str("<w:p><w:r>");
+            s.push_str("<w:p>");
+            s.push_str(ref_run);
+            s.push_str("<w:r>");
             write_run_text(&mut s, &note.text);
             s.push_str("</w:r></w:p>");
         }
@@ -3726,6 +4014,41 @@ fn notes_xml(root: &str, item: &str, notes: &[WrittenNote], has_relationships: b
     }
     s.push_str(&format!("</w:{root}>"));
     s.into_bytes()
+}
+
+/// Insert the standard `<w:footnoteRef/>` / `<w:endnoteRef/>` run at the start
+/// of the first top-level paragraph in a serialized note body (after any `<w:pPr>`).
+/// If the note body starts with a table or other non-paragraph block, prepend a
+/// dedicated paragraph containing the note reference mark.
+fn write_note_body_with_ref(out: &mut String, body_xml: &str, ref_run: &str) {
+    if ref_run.is_empty() {
+        out.push_str(body_xml);
+        return;
+    }
+    if let Some(rest) = body_xml.strip_prefix("<w:p/>") {
+        out.push_str("<w:p>");
+        out.push_str(ref_run);
+        out.push_str("</w:p>");
+        out.push_str(rest);
+    } else if body_xml.starts_with("<w:p>") {
+        let after_open = "<w:p>".len();
+        let insert_at = if body_xml[after_open..].starts_with("<w:pPr>") {
+            body_xml[after_open..]
+                .find("</w:pPr>")
+                .map(|end| after_open + end + "</w:pPr>".len())
+                .unwrap_or(after_open)
+        } else {
+            after_open
+        };
+        out.push_str(&body_xml[..insert_at]);
+        out.push_str(ref_run);
+        out.push_str(&body_xml[insert_at..]);
+    } else {
+        out.push_str("<w:p>");
+        out.push_str(ref_run);
+        out.push_str("</w:p>");
+        out.push_str(body_xml);
+    }
 }
 
 fn write_comment_text(out: &mut String, text: &str) {
@@ -4216,12 +4539,14 @@ pub(crate) fn try_to_docx_with_source_hints(
             comments_ext,
         );
     }
+    let has_footnotes = br.footnotes_xml.is_some();
     if let Some(footnotes) = br.footnotes_xml {
         pkg.add_part("word/footnotes.xml", Some(CT_FOOTNOTES), footnotes);
     }
     if !br.footnote_rels.is_empty() {
         pkg.add_rels("word/_rels/footnotes.xml.rels", br.footnote_rels);
     }
+    let has_endnotes = br.endnotes_xml.is_some();
     if let Some(endnotes) = br.endnotes_xml {
         pkg.add_part("word/endnotes.xml", Some(CT_ENDNOTES), endnotes);
     }
@@ -4306,7 +4631,14 @@ pub(crate) fn try_to_docx_with_source_hints(
         pkg.add_part(
             "word/styles.xml",
             Some(CT_STYLES),
-            styles_xml(&model.setup.styles, br.has_heading, &br.source_styles).into_bytes(),
+            styles_xml(
+                &model.setup.styles,
+                br.has_heading,
+                has_footnotes,
+                has_endnotes,
+                &br.source_styles,
+            )
+            .into_bytes(),
         );
     }
     if let Some(settings_xml) = br.settings_xml {

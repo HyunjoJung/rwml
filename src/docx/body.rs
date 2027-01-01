@@ -878,6 +878,11 @@ pub(crate) fn parse_note_entries_with_well_formed(
                     entries.push(entry);
                 }
             }
+            Ok(Event::Empty(e)) if local(e.name().as_ref()) == tag => {
+                if let Some(id) = note_entry_id(&e) {
+                    entries.push((id, Vec::new()));
+                }
+            }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
@@ -930,6 +935,11 @@ fn read_note_entries_alternate_content_branch(
                     entries.push(entry);
                 }
             }
+            Ok(Event::Empty(e)) if local(e.name().as_ref()) == tag => {
+                if let Some(id) = note_entry_id(&e) {
+                    entries.push((id, Vec::new()));
+                }
+            }
             Ok(Event::Start(_)) => skip_subtree(r),
             Ok(Event::End(e)) if local(e.name().as_ref()) == branch => break,
             Ok(Event::Eof) | Err(_) => break,
@@ -938,20 +948,23 @@ fn read_note_entries_alternate_content_branch(
     }
 }
 
-fn read_note_entry(
-    r: &mut Xml<'_>,
-    ctx: &Ctx<'_>,
-    e: &BytesStart<'_>,
-) -> Option<(String, Vec<Block>)> {
+fn note_entry_id(e: &BytesStart<'_>) -> Option<String> {
     let boilerplate = matches!(
         attr_local_trimmed(e, b"type").as_deref(),
         Some("separator") | Some("continuationSeparator") | Some("continuationNotice")
     );
     if boilerplate {
-        skip_subtree(r);
         return None;
     }
-    let Some(id) = attr_local_trimmed(e, b"id") else {
+    attr_local_trimmed(e, b"id")
+}
+
+fn read_note_entry(
+    r: &mut Xml<'_>,
+    ctx: &Ctx<'_>,
+    e: &BytesStart<'_>,
+) -> Option<(String, Vec<Block>)> {
+    let Some(id) = note_entry_id(e) else {
         skip_subtree(r);
         return None;
     };
