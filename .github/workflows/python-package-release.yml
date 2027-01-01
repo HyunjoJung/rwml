@@ -195,11 +195,11 @@ jobs:
             manylinux: auto
             can_test: true
           - label: linux-aarch64
-            os: ubuntu-24.04
+            os: ubuntu-24.04-arm
             target: aarch64
             rust_target: aarch64-unknown-linux-gnu
             manylinux: auto
-            can_test: false
+            can_test: true
           - label: macos-x86_64
             os: macos-latest
             target: x86_64-apple-darwin
@@ -232,13 +232,24 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ matrix.rust_target }}
+      - name: Prepare runner-owned wheel output directory
+        run: mkdir -p target/release-wheels
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
           maturin-version: ${{ env.MATURIN_VERSION }}
-          before-script-linux: >-
-            yum install -y fontconfig-devel || dnf install -y fontconfig-devel
+          before-script-linux: |
+            if command -v dnf >/dev/null 2>&1; then
+              dnf install -y fontconfig-devel
+            elif command -v yum >/dev/null 2>&1; then
+              yum install -y fontconfig-devel
+            elif command -v apt-get >/dev/null 2>&1; then
+              apt-get update && apt-get install -y libfontconfig1-dev pkg-config
+            else
+              echo "No supported package manager (dnf, yum, apt-get) found for fontconfig development headers" >&2
+              exit 1
+            fi
           args: >-
             --release --locked
             -m bindings/python/Cargo.toml
@@ -254,13 +265,17 @@ jobs:
           shopt -s nullglob
           wheels=(target/release-wheels/rwml_py-*.whl)
           test "${#wheels[@]}" -eq 1
+          chmod a+r "${wheels[0]}"
+          test -r "${wheels[0]}"
           python scripts/check_python_package.py --render "${wheels[0]}"
           if [[ "$CAN_TEST" == "true" ]]; then
-            python -m venv target/smoke-venv
-            if [[ -f target/smoke-venv/Scripts/python.exe ]]; then
-              VENV_PY="$PWD/target/smoke-venv/Scripts/python.exe"
+            SMOKE_VENV="$(cd "$RUNNER_TEMP" && pwd)/smoke-venv"
+            rm -rf "$SMOKE_VENV"
+            python -m venv "$SMOKE_VENV"
+            if [[ -f "$SMOKE_VENV/Scripts/python.exe" ]]; then
+              VENV_PY="$SMOKE_VENV/Scripts/python.exe"
             else
-              VENV_PY="$PWD/target/smoke-venv/bin/python"
+              VENV_PY="$SMOKE_VENV/bin/python"
             fi
             "$VENV_PY" -m pip install --no-deps --force-reinstall "${wheels[0]}"
             TEST_DIR="$PWD/bindings/python/tests"
@@ -269,11 +284,13 @@ jobs:
               "$VENV_PY" -c "import os, rwml_py; assert rwml_py.has_render_support() is True; assert rwml_py.version() == os.environ['RWML_VERSION']"
               "$VENV_PY" -m unittest discover -s "$TEST_DIR" -p "test_bindings.py" -v
             )
+            rm -rf "$SMOKE_VENV"
           fi
           (
             cd target/release-wheels
             whl_name=$(basename "${wheels[0]}")
             sha256sum "$whl_name" > "${whl_name}.sha256"
+            test -s "${whl_name}.sha256"
           )
 
       - name: Upload verified wheel and checksum artifact
