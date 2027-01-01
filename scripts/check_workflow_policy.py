@@ -17,6 +17,8 @@ EXPECTED_WORKFLOWS = (
     "ci.yml",
     "codeql.yml",
     "fuzz.yml",
+    "node-bindings.yml",
+    "node-package-release.yml",
     "python-bindings.yml",
     "python-package-release.yml",
     "release.yml",
@@ -474,6 +476,7 @@ def audit_permissions(path: Path, text: str) -> list[str]:
     if path.name not in {
         "wasm-package-release.yml",
         "python-package-release.yml",
+        "node-package-release.yml",
         "viewer-pages.yml",
     } and re.search(
         r"\bid-token:\s*write\b", active
@@ -1034,6 +1037,171 @@ def audit_python_package_release_workflow(path: Path, text: str) -> list[str]:
     return errors
 
 
+def audit_node_bindings_workflow(path: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    triggers, trigger_errors = _workflow_trigger_names(text)
+    errors.extend(f"{path}: {err}" for err in trigger_errors)
+    for required in ("push", "pull_request"):
+        if required not in triggers:
+            errors.append(f"{path}: Node bindings workflow must trigger on {required}")
+    active = _without_commented_lines(text)
+    for snippet, label in (
+        ("python3 scripts/check_workflow_policy.py", "workflow policy gate"),
+        ("scripts/generate_node_notices.py --check", "Node third-party notices check"),
+        ("scripts/check_node_package.py", "Node package and declaration gate"),
+        ("render,bundled-fonts", "render+bundled-fonts clippy verification"),
+        ("test_clean_consumer.mjs", "clean CJS/ESM/TS consumer smoke"),
+        ("test_rust_parity.mjs", "native Rust parity verification"),
+        ("ubuntu-24.04", "Linux addon verification runner"),
+        ("macos-latest", "macOS addon verification runner"),
+        ("windows-latest", "Windows addon verification runner"),
+    ):
+        if snippet not in active:
+            errors.append(f"{path}: missing {label} ({snippet!r})")
+    return errors
+
+
+def audit_node_package_release_workflow(path: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    triggers, trigger_errors = _workflow_trigger_names(text)
+    errors.extend(f"{path}: {err}" for err in trigger_errors)
+    if triggers != {"push", "workflow_dispatch"}:
+        errors.append(
+            f"{path}: Node release workflow must trigger only on push tags and workflow_dispatch (got {sorted(triggers)})"
+        )
+    active = _without_commented_lines(text)
+    if '"node-v*"' not in active and "'node-v*'" not in active:
+        errors.append(f"{path}: Node release workflow must trigger on node-v* tags")
+    if '"v*"' in active or "'v*'" in active:
+        errors.append(f"{path}: Node release workflow must not trigger on core v* tags")
+    if "rehearse_publication:" not in active:
+        errors.append(
+            f"{path}: Node release workflow must support workflow_dispatch rehearse_publication"
+        )
+    for forbidden in (
+        "NPM_TOKEN",
+        "NODE_AUTH_TOKEN",
+        "secrets.",
+        "dist/SHA256SUMS",
+        "> SHA256SUMS",
+    ):
+        if forbidden in active:
+            errors.append(
+                f"{path}: OIDC npm release workflow must not contain {forbidden!r}"
+            )
+
+    jobs = _job_blocks(text)
+    for required_job in ("verify", "build-main", "build-platforms", "rehearse", "publish"):
+        if required_job not in jobs:
+            errors.append(
+                f"{path}: Node release workflow is missing required job {required_job!r}"
+            )
+
+    for job_name, job_body in jobs.items():
+        perm_inline, perm_children = _job_mapping_block(job_body, "permissions")
+        perm_map = _parse_permissions_map(perm_inline, perm_children)
+        env_value, _ = _job_mapping_block(job_body, "environment")
+        env_name = _yaml_scalar_name(env_value or "")
+        if job_name == "publish":
+            if env_name != "npm-rwml-native":
+                errors.append(
+                    f"{path}: publish job must target protected environment: npm-rwml-native"
+                )
+            if perm_map != {"contents": "read", "id-token": "write"}:
+                errors.append(
+                    f"{path}: publish job permissions must be exactly contents: read and id-token: write"
+                )
+            if_value, _ = _job_mapping_block(job_body, "if")
+            if (
+                not if_value
+                or "github.event_name == 'push'" not in if_value
+                or "startsWith(github.ref, 'refs/tags/node-v')" not in if_value
+            ):
+                errors.append(
+                    f"{path}: publish job must be gated to push refs/tags/node-v events"
+                )
+        else:
+            if re.search(r"\bid-token:\s*write\b", job_body):
+                errors.append(
+                    f"{path}: non-publish job {job_name!r} must not grant id-token: write"
+                )
+            if env_name == "npm-rwml-native":
+                errors.append(
+                    f"{path}: non-publish job {job_name!r} must not bind environment: npm-rwml-native"
+                )
+            if job_name == "verify" and perm_map != {
+                "actions": "read",
+                "contents": "read",
+            }:
+                errors.append(
+                    f"{path}: verify job permissions must be actions: read and contents: read"
+                )
+
+    verify_job = jobs.get("verify", "")
+    for snippet, label in (
+        ("require_successful_push ci.yml", "exact-SHA CI verification"),
+        ("require_successful_push codeql.yml", "exact-SHA CodeQL verification"),
+        ("require_successful_push node-bindings.yml", "exact-SHA Node bindings verification"),
+        ('git rev-list -n 1 "$GITHUB_REF_NAME"', "tag-to-commit binding verification"),
+        ("name: rwml-native-sbom-", "SBOM artifact upload prefix"),
+    ):
+        if snippet not in verify_job:
+            errors.append(f"{path}: verify job missing {label} ({snippet!r})")
+
+    build_main_job = jobs.get("build-main", "")
+    if "name: rwml-native-dist-main-" not in build_main_job:
+        errors.append(
+            f"{path}: build-main job must upload artifacts prefixed with rwml-native-dist-main-"
+        )
+    build_platforms_job = jobs.get("build-platforms", "")
+    if "name: rwml-native-dist-platform-" not in build_platforms_job:
+        errors.append(
+            f"{path}: build-platforms job must upload artifacts prefixed with rwml-native-dist-platform-"
+        )
+
+    for consumer_job_name in ("rehearse", "publish"):
+        consumer_body = jobs.get(consumer_job_name, "")
+        patterns = re.findall(r"^\s*pattern:\s*(.+?)\s*$", consumer_body, re.MULTILINE)
+        if not patterns:
+            errors.append(
+                f"{path}: {consumer_job_name} job is missing download-artifact pattern"
+            )
+            continue
+        for raw_pattern in patterns:
+            cleaned = _strip_yaml_inline_comment(raw_pattern).strip().strip("\"'")
+            glob_pattern = re.sub(r"\$\{\{[^}]+\}\}", "1", cleaned)
+            if fnmatch.fnmatchcase(
+                "rwml-native-sbom-0000000000000000000000000000000000000000-1",
+                glob_pattern,
+            ):
+                errors.append(
+                    f"{path}: {consumer_job_name} download-artifact pattern {cleaned!r} must not match rwml-native-sbom-* artifacts"
+                )
+            if not fnmatch.fnmatchcase(
+                "rwml-native-dist-platform-linux-x64-gnu-1", glob_pattern
+            ) or not fnmatch.fnmatchcase("rwml-native-dist-main-1", glob_pattern):
+                errors.append(
+                    f"{path}: {consumer_job_name} download-artifact pattern {cleaned!r} must match rwml-native-dist-platform-* and rwml-native-dist-main-* artifacts"
+                )
+
+    publish_job = jobs.get("publish", "")
+    for snippet, label in (
+        ('registry-url: "https://registry.npmjs.org"', "explicit public npm registry URL"),
+        ("package-manager-cache: false", "disabled mutable package-manager cache"),
+        ("actions/download-artifact@", "verified distribution download"),
+        ("digest-mismatch: error", "strict artifact digest verification"),
+        ("sha256sum --check --strict", "strict per-artifact SHA-256 verification"),
+        ("FETCH_HEAD^{commit}", "hosted tag commit re-verification"),
+        ("../target/release-checksums/SHA256SUMS", "checksum file written outside dist/"),
+        ("npm publish", "npm publish invocation"),
+        ("--provenance", "SLSA provenance flag"),
+        ("--access public", "public npm access flag"),
+    ):
+        if snippet not in publish_job:
+            errors.append(f"{path}: publish job missing {label} ({snippet!r})")
+    return errors
+
+
 def audit_repository(root: Path = ROOT) -> list[str]:
     workflow_dir = root / WORKFLOW_DIR
     if not workflow_dir.is_dir():
@@ -1078,6 +1246,10 @@ def audit_repository(root: Path = ROOT) -> list[str]:
             errors.extend(audit_python_bindings_workflow(rel, text))
         elif path.name == "python-package-release.yml":
             errors.extend(audit_python_package_release_workflow(rel, text))
+        elif path.name == "node-bindings.yml":
+            errors.extend(audit_node_bindings_workflow(rel, text))
+        elif path.name == "node-package-release.yml":
+            errors.extend(audit_node_package_release_workflow(rel, text))
 
     return errors
 

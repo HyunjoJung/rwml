@@ -1,0 +1,53 @@
+[workspace]
+
+[package]
+name = "rwml-native"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Native Node.js bindings (napi-rs) for rwml — read, convert, edit, and preview Microsoft Word (.doc, .docx, .rtf) documents"
+repository = "https://github.com/HyunjoJung/rwml"
+homepage = "https://github.com/HyunjoJung/rwml"
+readme = "README.md"
+publish = false
+
+[lib]
+name = "rwml_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+napi = { version = "3.18.0", default-features = false, features = ["napi8"] }
+napi-derive = "3.9.0"
+rwml = { path = "../..", version = "0.3.0", default-features = false, features = ["docx", "external-wasm-bindings"] }
+rwml-fonts = { path = "../../rwml-fonts", version = "0.3.0", optional = true }
+serde_json = "1.0"
+
+[build-dependencies]
+napi-build = "2.8.0"
+
+[dev-dependencies]
+cfb = "0.17"
+encoding_rs = "0.8"
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
+
+[features]
+default = []
+render = ["rwml/render"]
+bundled-fonts = ["render", "rwml/bundled-fonts", "dep:rwml-fonts"]
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+
+[[example]]
+name = "parity-fixtures"
+path = "examples/parity_fixtures.rs"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
