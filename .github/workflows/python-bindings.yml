@@ -166,7 +166,7 @@ jobs:
           (
             cd "$RUNNER_TEMP"
             "$SDIST_DIR/venv/bin/python" -c "import rwml_py; assert rwml_py.has_render_support() is False"
-            "$SDIST_DIR/venv/bin/python" -m unittest "$TEST_DIR/test_bindings.py" -v
+            "$SDIST_DIR/venv/bin/python" -m unittest discover -s "$TEST_DIR" -p "test_bindings.py" -v
           )
           rm -rf "$SDIST_DIR"
 

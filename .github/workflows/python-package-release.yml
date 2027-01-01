@@ -267,7 +267,7 @@ jobs:
             (
               cd "$RUNNER_TEMP"
               "$VENV_PY" -c "import os, rwml_py; assert rwml_py.has_render_support() is True; assert rwml_py.version() == os.environ['RWML_VERSION']"
-              "$VENV_PY" -m unittest "$TEST_DIR/test_bindings.py" -v
+              "$VENV_PY" -m unittest discover -s "$TEST_DIR" -p "test_bindings.py" -v
             )
           fi
           (
