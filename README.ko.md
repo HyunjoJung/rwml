@@ -12,6 +12,8 @@
 
 [![Crates.io](https://img.shields.io/crates/v/rwml.svg)](https://crates.io/crates/rwml)
 [![Docs.rs](https://docs.rs/rwml/badge.svg)](https://docs.rs/rwml)
+[![PyPI](https://img.shields.io/pypi/v/rwml-py.svg)](https://pypi.org/project/rwml-py/)
+[![npm](https://img.shields.io/npm/v/rwml-wasm.svg)](https://www.npmjs.com/package/rwml-wasm)
 [![Live viewer](https://img.shields.io/badge/live-viewer-176b3a.svg)](https://hyunjojung.github.io/rwml/)
 [![CI](https://github.com/HyunjoJung/rwml/actions/workflows/ci.yml/badge.svg)](https://github.com/HyunjoJung/rwml/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -71,11 +73,13 @@ cargo add rwml@0.3.0
 | 패키지 보존 편집 | `Document` 편집 메서드, `EditSession`, `save` |
 | 브라우저/Node 검사 | `rwml::wasm`, `rwml-wasm`, `examples/wasm-demo/` |
 
-Node.js와 브라우저 애플리케이션에서는 네이티브 실행 파일 없이 텍스트,
-Markdown, HTML 및 JSON 진단을 제공하는 `rwml-wasm` 패키지를 사용할 수 있습니다.
-자세한 내용은 [패키지 API(English)](bindings/wasm/npm/README.md),
+Rust 밖에서는 같은 모델을 `rwml-wasm`(Node.js·브라우저), PDF 미리보기까지 제공하는
+네이티브 Node.js용 `rwml-native`, Python용 `rwml-py` 패키지로 배포합니다. 자세한
+내용은 [WASM 패키지 API(English)](bindings/wasm/npm/README.md),
 [WASM 응답 계약(English)](docs/wasm-response-contracts.md),
-[빌드·검증·배포 가이드(English)](docs/npm-release.md)를 참고하세요.
+[네이티브 Node 패키지 가이드(English)](bindings/node/README.md),
+[Python 패키지 가이드(English)](bindings/python/README.md),
+[npm 배포 가이드(English)](docs/npm-release.md)를 참고하세요.
 
 ## 빠른 시작
 
@@ -181,7 +185,7 @@ rwml to-pdf file.docx preview.pdf --report-json render.json
 
 ### Node.js와 브라우저
 
-읽기 전용 WASM 패키지를 설치하면 Rust 툴체인이나 설치 스크립트 없이 Node.js 20
+WASM 패키지를 설치하면 Rust 툴체인이나 설치 스크립트 없이 Node.js 20
 이상(CommonJS 및 ESM)에서 같은 API를 사용할 수 있습니다.
 
 ```sh
@@ -195,11 +199,71 @@ import { toMarkdown } from "rwml-wasm";
 console.log(toMarkdown(readFileSync("report.docx")));
 ```
 
-이 패키지는 `.doc`과 `.docx`의 텍스트, HTML 및 JSON 진단도 지원합니다.
-브라우저 코드에서는 `rwml-wasm/web` 진입점을 초기화해 사용하세요. 초기화,
-타입 오류, 32 MiB 입력 제한은
-[패키지 가이드(English)](bindings/wasm/npm/README.md)를 참고하세요. WASM 패키지는
-읽기와 내보내기를 다루며, PDF 미리보기에는 네이티브 CLI를 사용합니다.
+`rwml-wasm`은 `.doc`, `.docx`, `.rtf`를 읽고 텍스트, HTML, JSON 진단과 함께
+`toDocx` 변환, 패키지 보존 `editDocx` 편집을 제공합니다. PDF 렌더러는 포함하지
+않습니다. 브라우저 코드에서는 `rwml-wasm/web` 진입점을 초기화해 사용하세요.
+초기화, 타입 오류, 32 MiB 입력 제한은
+[패키지 가이드(English)](bindings/wasm/npm/README.md)를 참고하세요.
+
+Node.js에서 PDF 미리보기가 필요하면 네이티브 바인딩 `rwml-native`를 설치하세요.
+Linux(glibc, x64·arm64), macOS(x64·arm64), Windows(x64)용 미리 빌드된 바이너리를
+제공합니다.
+
+```sh
+npm install rwml-native
+```
+
+```js
+import { writeFileSync } from "node:fs";
+import { openPath, hasRenderSupport } from "rwml-native";
+
+const doc = openPath("report.docx");
+console.log(doc.toMarkdown());
+if (hasRenderSupport()) writeFileSync("report.pdf", doc.toPdf());
+```
+
+자세한 내용은 [네이티브 Node 패키지 가이드(English)](bindings/node/README.md)와
+[릴리스 가이드(English)](docs/node-release.md)를 참고하세요. `rwml` CLI로도 PDF를
+렌더링할 수 있습니다.
+
+### Python
+
+PyPI에 배포된 휠은 Rust 툴체인, JVM, LibreOffice 없이 설치됩니다. 배포 이름은
+`rwml-py`, import 이름은 `rwml_py`입니다.
+
+```sh
+pip install rwml-py
+```
+
+```python
+import rwml_py
+
+doc = rwml_py.open_path("report.docx")  # 또는 rwml_py.open(bytes)
+print(doc.text())                       # 정규화된 일반 텍스트
+print(doc.to_html())                    # 시맨틱 HTML
+print(doc.to_markdown())                # GitHub-Flavored Markdown
+
+# 패키지 보존 .docx 편집 (건드리지 않은 ZIP 파트는 바이트 그대로 유지)
+doc.replace_body_substring("Draft", "Final")
+doc.set_core_property("title", "Final Report")
+doc.save_path("report-final.docx")
+
+# 레거시 .doc 또는 .rtf 문서를 .docx로 변환
+docx_bytes = rwml_py.open_path("legacy.doc").to_docx()
+
+# 네이티브 PDF 미리보기 (미리 빌드된 휠에 포함)
+if rwml_py.has_render_support():
+    pdf_bytes = doc.to_pdf()
+```
+
+`rwml_py.open(data)`, `rwml_py.extract_text(data)`, `rwml_py.to_pdf(data)`도
+제공합니다. 문서, 제한, 읽기 전용, 편집, 기능, I/O 오류는 모두 `.kind`,
+`.message`, `.details`를 가진 `rwml_py.RwmlError`로 발생합니다. 미리 빌드된
+`abi3` 휠은 Python 3.9 이상에서 Linux(x86_64, aarch64), macOS(x86_64, arm64),
+Windows(x86_64)를 지원하며 `render`, `bundled-fonts` 기능이 포함되어 `to_pdf()`가
+바로 동작합니다. 자세한 내용은
+[Python 패키지 가이드(English)](bindings/python/README.md)와
+[릴리스 가이드(English)](docs/python-release.md)를 참고하세요.
 
 ## 보존 편집
 
@@ -331,6 +395,10 @@ x86_64, Intel Core i7-6700, 단일 스레드). 전체 방법론, 확장자별 �
 | [WASM response contracts](docs/wasm-response-contracts.md) | `rwml-wasm` 공개 API, 크기·예산 상한, `RwmlErrorObject`, `reportJson` 스키마 (English) |
 | [Binary distribution](docs/binary-distribution.md) | 네이티브 바이너리 후보, crates.io·GitHub Release 무결성, npm SLSA provenance, 설치 후 스모크 (English) |
 | [npm release](docs/npm-release.md) | `rwml-wasm` 오프라인 빌드, 검증 및 배포 절차 (English) |
+| [네이티브 Node 패키지](bindings/node/README.md) | `rwml-native` API, 플랫폼별 미리 빌드된 패키지, 제한 (English) |
+| [Node 릴리스](docs/node-release.md) | 플랫폼 패키지, 검증, npm OIDC Trusted Publishing (English) |
+| [Python 패키지](bindings/python/README.md) | `rwml_py` API, 오류 종류, 휠·sdist 차이 (English) |
+| [Python 릴리스](docs/python-release.md) | 휠 변형, 검증, PyPI OIDC Trusted Publishing (English) |
 | [라이브 웹 뷰어](https://hyunjojung.github.io/rwml/) | `rwml-wasm` 기반 100% 브라우저 로컬 `.doc`/`.docx` 뷰어 ([`viewer/README.md`](viewer/README.md)) |
 | [ROADMAP.md](ROADMAP.md) | v0.3.0 현황 및 향후 우선순위 (English) |
 | [docs.rs](https://docs.rs/rwml/latest/rwml/) | 공개 Rust API 및 기능별 문서 |
@@ -372,8 +440,8 @@ Rust 1.88에서는 Cargo의 MSRV 인식 리졸버(예: `resolver = "3"` 또는
   메타데이터.
 - **내보내기 및 진단:** 텍스트, Markdown, HTML, 이미지 추출, 기계 판독용 기능·
   경고 JSON 리포트.
-- **이식성 인터페이스:** 네이티브 라이브러리·CLI, 얇은 WASM 읽기/진단 어댑터,
-  브라우저 인스펙터 예제.
+- **이식성 인터페이스:** 네이티브 라이브러리·CLI, Python용 `rwml-py`, Node.js용
+  `rwml-native`, Node.js·브라우저용 `rwml-wasm`, 브라우저 인스펙터 예제.
 
 ## 호환성과 한계
 
@@ -386,7 +454,7 @@ Rust 1.88에서는 Cargo의 MSRV 인식 리졸버(예: `resolver = "3"` 또는
 | 새 `.docx` 생성 | 모델 기반 서식 문서 생성 | 지원하는 모델 콘텐츠만 포함하며 원본의 알 수 없는 파트는 미포함 |
 | 패키지 보존 편집 | 기능 검사를 거친 집중 편집과 미수정 파트 유지 | 범용 XML/DOM 편집기나 무음 패키지 재생성 없음 |
 | PDF | 페이지 기하, 스타일, 목록, 표, 이미지, 차트, 링크 및 제한된 부동 도형 힌트를 지원하는 텍스트 선택 가능 미리보기 | Word와 동일한 페이지 나눔, 일반 부동 개체 리플로우, 완전한 OfficeArt 렌더링은 아님 |
-| WASM | 추출, Markdown/HTML, JSON 진단 | 브라우저 예제는 인스펙터이며 편집 UI가 아님 |
+| WASM | 추출, Markdown/HTML, JSON 진단, `.docx` 변환, 패키지 보존 편집 | PDF 렌더링과 번들 폰트 없음; 브라우저 예제는 인스펙터이며 편집 UI가 아님 |
 
 알 수 없는 DOCX 파트는 보존 패키지에 안전하게 유지됩니다. 지원하지 않는 메타파일,
 부동 도형, 임베드 개체, 차트 형식, 레이아웃 의존 필드는 진단 경고, 캐시 텍스트,

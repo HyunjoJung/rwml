@@ -12,6 +12,8 @@ local WebAssembly, no file upload) with the
 
 [![Crates.io](https://img.shields.io/crates/v/rwml.svg)](https://crates.io/crates/rwml)
 [![Docs.rs](https://docs.rs/rwml/badge.svg)](https://docs.rs/rwml)
+[![PyPI](https://img.shields.io/pypi/v/rwml-py.svg)](https://pypi.org/project/rwml-py/)
+[![npm](https://img.shields.io/npm/v/rwml-wasm.svg)](https://www.npmjs.com/package/rwml-wasm)
 [![Live viewer](https://img.shields.io/badge/live-viewer-176b3a.svg)](https://hyunjojung.github.io/rwml/)
 [![CI](https://github.com/HyunjoJung/rwml/actions/workflows/ci.yml/badge.svg)](https://github.com/HyunjoJung/rwml/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -67,11 +69,14 @@ The source format changes the parser, not the application-facing model:
 | Package-preserving edits | `Document` edit methods, `EditSession`, `save` |
 | Browser inspection | `rwml::wasm`, `examples/wasm-demo/` |
 
-For Node and browser applications, the `rwml-wasm` package provides text,
-Markdown, HTML and JSON diagnostics without a native executable. See the
-[package API](bindings/wasm/npm/README.md),
-[WASM response contracts](docs/wasm-response-contracts.md), and
-[build, verification and publication guide](docs/npm-release.md).
+For Node.js, browser, and Python applications, published packages wrap the
+same model without a Rust toolchain: `rwml-wasm` for Node.js and browsers,
+`rwml-native` for native Node.js with PDF preview, and `rwml-py` for Python.
+See the [WASM package API](bindings/wasm/npm/README.md),
+[WASM response contracts](docs/wasm-response-contracts.md),
+[native Node package guide](bindings/node/README.md),
+[Python package guide](bindings/python/README.md), and
+[npm publication guide](docs/npm-release.md).
 
 ## Quick start
 
@@ -174,8 +179,8 @@ Ordinary and bundled-font rendering APIs still allow system fallback.
 
 ### Node.js and browsers
 
-Install the read-only WASM package. Node.js 20 and later can use the same API
-from CommonJS or ESM, with no Rust toolchain or install script.
+Install the WASM package. Node.js 20 and later can use the same API from
+CommonJS or ESM, with no Rust toolchain or install script.
 
 ```sh
 npm install rwml-wasm
@@ -188,11 +193,70 @@ import { toMarkdown } from "rwml-wasm";
 console.log(toMarkdown(readFileSync("report.docx")));
 ```
 
-The package also supports text, HTML and diagnostics for `.doc` and `.docx`.
-Browser code can initialize the `rwml-wasm/web` entry. See the
-[package guide](bindings/wasm/npm/README.md) for initialization, typed errors and
-input limits. The WASM package covers reading and exports. Use the native CLI
-for PDF previews.
+`rwml-wasm` reads `.doc`, `.docx`, and `.rtf`, and also provides text, HTML,
+JSON diagnostics, `toDocx` conversion, and package-preserving `editDocx`
+edits. It does not include PDF rendering. Browser code can initialize the
+`rwml-wasm/web` entry. See the [package guide](bindings/wasm/npm/README.md) for
+initialization, typed errors and input limits.
+
+For PDF previews in Node.js, install the native bindings. `rwml-native` ships
+prebuilt binaries for Linux (glibc, x64 and arm64), macOS (x64 and arm64), and
+Windows (x64):
+
+```sh
+npm install rwml-native
+```
+
+```js
+import { writeFileSync } from "node:fs";
+import { openPath, hasRenderSupport } from "rwml-native";
+
+const doc = openPath("report.docx");
+console.log(doc.toMarkdown());
+if (hasRenderSupport()) writeFileSync("report.pdf", doc.toPdf());
+```
+
+See the [native Node package guide](bindings/node/README.md) and
+[release notes](docs/node-release.md). The `rwml` CLI also renders PDFs.
+
+### Python
+
+Prebuilt wheels on PyPI install with no Rust toolchain, JVM, or LibreOffice.
+The distribution name is `rwml-py` and the import name is `rwml_py`.
+
+```sh
+pip install rwml-py
+```
+
+```python
+import rwml_py
+
+doc = rwml_py.open_path("report.docx")  # or rwml_py.open(bytes)
+print(doc.text())                       # normalized plain text
+print(doc.to_html())                    # semantic HTML
+print(doc.to_markdown())                # GitHub-Flavored Markdown
+
+# Package-preserving .docx edit (untouched ZIP parts stay byte-identical)
+doc.replace_body_substring("Draft", "Final")
+doc.set_core_property("title", "Final Report")
+doc.save_path("report-final.docx")
+
+# Convert a legacy .doc or .rtf document to .docx
+docx_bytes = rwml_py.open_path("legacy.doc").to_docx()
+
+# Native PDF preview (included in the prebuilt wheels)
+if rwml_py.has_render_support():
+    pdf_bytes = doc.to_pdf()
+```
+
+The module also exposes `rwml_py.open(data)`, `rwml_py.extract_text(data)`, and
+`rwml_py.to_pdf(data)`. Document, limit, read-only, edit, feature, and I/O
+errors raise `rwml_py.RwmlError` with `.kind`, `.message`, and `.details`.
+Prebuilt `abi3` wheels cover Python 3.9+ on Linux (x86_64, aarch64), macOS
+(x86_64, arm64), and Windows (x86_64), and include the `render` and
+`bundled-fonts` features, so `to_pdf()` works out of the box. See the
+[Python package guide](bindings/python/README.md) and
+[release notes](docs/python-release.md).
 
 ## Preservation
 
@@ -330,6 +394,10 @@ from the lossy common model.
 | [WASM response contracts](docs/wasm-response-contracts.md) | `rwml-wasm` exports, size/budget limits, `RwmlErrorObject`, and `reportJson` schema |
 | [Binary distribution](docs/binary-distribution.md) | Native binary candidates, crates.io / GitHub Release checksums, SLSA provenance, and local smoke checks |
 | [npm release](docs/npm-release.md) | Building, verifying, and publishing `rwml-wasm` |
+| [Native Node package](bindings/node/README.md) | `rwml-native` API, prebuilt platform packages, and limits |
+| [Node release](docs/node-release.md) | Platform packages, verification, and npm OIDC Trusted Publishing |
+| [Python package](bindings/python/README.md) | `rwml_py` API, error kinds, and wheel/sdist differences |
+| [Python release](docs/python-release.md) | Wheel variants, verification, and PyPI OIDC Trusted Publishing |
 | [Live Web Viewer](https://hyunjojung.github.io/rwml/) | 100% local browser `.doc`/`.docx` viewer powered by `rwml-wasm` ([`viewer/README.md`](viewer/README.md)) |
 | [ROADMAP.md](ROADMAP.md) | Current `v0.3.0` scope and near-term direction |
 | [docs.rs](https://docs.rs/rwml/latest/rwml/) | Public Rust API and feature-gated surfaces |
@@ -373,8 +441,9 @@ feature on Rust 1.92 to 1.95 needs the same setting, because `parlance` 0.1.2
   surfaces, and metadata represented by the public model/builders.
 - **Export and diagnostics:** text, Markdown, HTML, image extraction, and
   machine-readable feature/report JSON.
-- **Portable interfaces:** native library and CLI plus a thin WASM read/report
-  adapter and browser inspector example.
+- **Portable interfaces:** native library and CLI, `rwml-py` for Python and
+  `rwml-native` for Node.js, `rwml-wasm` for Node.js and browsers, and a
+  browser inspector example.
 
 ## Compatibility and limits
 
@@ -388,7 +457,7 @@ approximations:
 | Fresh `.docx` | styled model-backed document generation | output contains supported model content, not unknown parts from a source package |
 | Package-preserving edit | focused, capability-checked mutations with untouched-part retention | no generic XML/DOM editor or silent package regeneration |
 | PDF | selectable-text preview with page geometry, styles, lists, tables, images, charts, links, and bounded floating-shape hints | not Word-exact pagination, general floating-object reflow, or complete Office-Art rendering |
-| WASM | extraction, Markdown/HTML, and diagnostics | the browser example is an inspector, not an editing UI |
+| WASM | extraction, Markdown/HTML, diagnostics, `.docx` conversion, and package-preserving edits | no PDF rendering or bundled fonts; the browser example is an inspector, not an editing UI |
 
 Unknown DOCX parts remain in a safe retained package. Unsupported metafiles,
 floating shapes, embedded objects, chart forms, and layout-dependent fields may
