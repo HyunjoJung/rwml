@@ -1,20 +1,20 @@
 # rwml roadmap
 
-This document describes the current state of `rwml` (`v0.2.0`) and its
+This document describes the current state of `rwml` (`v0.3.0`) and its
 near-term priorities — not release dates or an exhaustive feature wish list.
 Follow [GitHub issues](https://github.com/HyunjoJung/rwml/issues) for current
 status and discussion.
 
-## Where `rwml 0.2.0` stands
+## Where `rwml 0.3.0` stands
 
-`rwml` is a native, `#![forbid(unsafe_code)]` Rust toolkit that reads both
-legacy `.doc` (Word 97–2003 binary) and modern `.docx` (OOXML WordprocessingML)
-into one `DocModel`:
+`rwml` is a native, `#![forbid(unsafe_code)]` Rust toolkit that reads legacy
+`.doc` (Word 6.0/95 and Word 97–2003 binary), modern `.docx` (OOXML
+WordprocessingML), and Rich Text Format (`.rtf`) into one `DocModel`:
 
-- **Unified reading & export:** `.doc` and `.docx` parsing, plain text,
-  Markdown/HTML with inline data-URI images, feature reports, and explicit
-  `ContentWarning` completeness diagnostics (including bounded repeated-content
-  and damaged-stream reporting introduced in `v0.1.8`).
+- **Unified reading & export:** `.doc`, `.docx`, and `.rtf` parsing, fast
+  streaming `extract_text`, Markdown/HTML with inline data-URI images, feature
+  reports, and explicit `ContentWarning` completeness diagnostics (including
+  bounded repeated-content and damaged-stream reporting introduced in `v0.1.8`).
 - **Fresh authoring & conversion:** `DocBuilder` / `write_docx` /
   `try_write_docx`, plus `Document::to_docx()` with source layout hints and
   shared header/footer deduplication.
@@ -24,8 +24,9 @@ into one `DocModel`:
 - **Bounded preview rendering:** Optional `render` (`parley` + `krilla` +
   `skrifa`) and `bundled-fonts` (`rwml-fonts`) PDF previews, plus font-isolated
   diagnostic APIs and Render Oracle evidence tooling.
-- **Portable interfaces:** Native `rwml` CLI binary and read-only `rwml-wasm`
-  npm package for Node.js 20+ and browsers.
+- **Portable interfaces:** Native `rwml` CLI binary, `rwml-wasm` npm package
+  for Node.js 20+ and browsers (read, `.docx` conversion, and package-preserving
+  `.docx` editing), and the 100% local WebAssembly web viewer.
 
 See [Compatibility](docs/compatibility.md),
 [Preservation and conversion](docs/preservation.md),

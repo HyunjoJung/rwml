@@ -122,18 +122,20 @@ unsupported note constructs; see [Preservation and conversion](preservation.md#f
 
 - **Runtime:** Node.js `>= 20` (CommonJS and ESM, synchronous initialization)
   and browsers via `rwml-wasm/web` (async `init()`).
-- **Exports:** `extractText`, `toMarkdown`, `toHtml`, `reportJson`,
-  `maxInputBytes`, `maxExportOutputBytes`.
+- **Exports:** `extractText`, `toMarkdown`, `toHtml`, `reportJson`, `toDocx`,
+  `inspectEditableParagraphs`, `editDocx`, `maxInputBytes`,
+  `maxExportOutputBytes`, `maxEditOperationsJsonBytes`, `maxEditOperations`.
 - **Input ceiling:** `maxInputBytes()` returns **`33,554,432` bytes (32 MiB)**.
   Inputs larger than 32 MiB throw `RwmlError` with `kind: "input_too_large"`
   before copying bytes into WASM linear memory. Non-`Uint8Array` inputs throw
   `kind: "input_type"`.
 - **Export output ceiling:** `maxExportOutputBytes()` returns **`16,777,216`
-  bytes (16 MiB)**. `toMarkdown` and `toHtml` enforce this UTF-8 output limit
-  and throw `RwmlError` with `kind: "output_too_large"` (`location: "output"`)
-  when a document's serialized Markdown or HTML would exceed it.
-- **Scope:** Read-only. Authoring, package-preserving editing, and PDF
-  rendering are intentionally excluded from `rwml-wasm`.
+  bytes (16 MiB)**. `toMarkdown`, `toHtml`, `toDocx`, and `editDocx` enforce
+  this output limit and throw `RwmlError` with `kind: "output_too_large"`
+  (`location: "output"`) when the output would exceed it.
+- **Scope:** Reading, `.docx` conversion, and package-preserving `.docx`
+  editing (`EditSession` atomic rollback, fail-closed on read-only inputs).
+  Native PDF rendering and bundled fonts remain excluded from `rwml-wasm`.
 - **Threading:** All calls are synchronous with no streaming or cancellation;
   run large files in a Web Worker in browser applications.
 

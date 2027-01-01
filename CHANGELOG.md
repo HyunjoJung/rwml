@@ -6,8 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
 ### Added
 
+- `.docx` coverage enhancements preserving 100% byte-identical no-op `save()`
+  and `DocumentLimits` budgets:
+  - Relationship-based main WordprocessingML part resolution from `_rels/.rels`
+    (`officeDocument` Transitional & Strict OOXML, falling back to
+    `word/document.xml`) with path-traversal defense and case-insensitive ZIP
+    part lookup threaded through editing and reporting.
+  - `<w:altChunk>` embedded content resolution supporting HTML/XHTML, plain
+    text, RTF, and nested `.docx` (capped at `MAX_ALTCHUNK_NESTING_DEPTH = 4`
+    with cycle detection and explicit `ContentWarning::UnreadablePart` for
+    unsupported or external targets).
+  - DrawingML and ChartEx chart text extraction (titles, labels, series names,
+    deduplicated categories, and cached values) under `DecompressionBudget` and
+    `TextBudget` without double decompression.
+  - `Document::annotation_text()` wired for `.docx` comment side-tables while
+    keeping `Document::text()` round-trip invariants intact.
 - Read-only Word 6.0 / Word 95 legacy `.doc` support (`wIdent = 0xA5DC` and
   verified FarEast/Unicode `0xA699` with `fExtChar`, `nFib = 101..=104`) built
   directly into `rwml` with zero external dependencies and zero Word 97–2003
@@ -141,6 +158,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in `body.rs`, boxed table style properties and fast-path XML validation in
   `styles.rs`, and single-pass UTF-8 text finalization (`text::finalize`) without
   double-flattening `main_text` / `text`.
+- Split oversized source files under `src/` into focused modules (`src/document/`,
+  `src/docx/body/`, `src/docx/floating.rs`, `src/render/chart.rs`,
+  `src/render/running_surface.rs`, `src/render/floating_shape.rs`,
+  `src/write/docx/chart.rs`, and sibling `tests.rs` modules) so every production
+  `.rs` file stays below 5,500 lines, enforced in CI via
+  `scripts/check_file_sizes.py`.
 - **Breaking (0.3.0):** Marked `DocumentFormat`, `EditReadOnlyReason`, `Error`, and
   `DocumentWarning` as `#[non_exhaustive]`, and added `DocumentFormat::Rtf`,
   `EditReadOnlyReason::Rtf`, and `Error::Rtf(String)`.
@@ -2427,7 +2450,8 @@ with no JVM, no Apache POI, no other `.docx` crate, and no subprocess.
   preserve body-coordinated constructs, so package-preserving editing is
   element-tree only.
 
-[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/HyunjoJung/rwml/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/HyunjoJung/rwml/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/HyunjoJung/rwml/compare/v0.1.8...v0.2.0
 [0.1.8]: https://github.com/HyunjoJung/rwml/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/HyunjoJung/rwml/compare/v0.1.6...v0.1.7

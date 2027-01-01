@@ -10,9 +10,9 @@ consumers can check artifact integrity after downloading or installing them.
 
 | Channel | Package / artifact | Published on tags? | Integrity & provenance |
 |---|---|---|---|
-| **crates.io** | `rwml` (`0.2.0`), `rwml-fonts` (`0.2.0`) | Yes (`v*` via `.github/workflows/release.yml`) | Exact `.crate` archives also attached to the GitHub Release with SHA-256 digests in `rwml-release-manifest.json` |
+| **crates.io** | `rwml` (`0.3.0`), `rwml-fonts` (`0.3.0`) | Yes (`v*` via `.github/workflows/release.yml`) | Exact `.crate` archives also attached to the GitHub Release with SHA-256 digests in `rwml-release-manifest.json` |
 | **GitHub Releases** | Source `.crate` archives, CycloneDX 1.5 SBOM, release manifest, and verification reports | Yes (`v*` via `.github/workflows/release.yml`) | SHA-256 digests recorded in `rwml-release-manifest.json` (`rwml.release-manifest.v1`) |
-| **npm** | `rwml-wasm` (`0.2.0`) | Yes (`v*` and `wasm-v*` via `.github/workflows/wasm-package-release.yml`) | OIDC Trusted Publishing (no long-lived token) + SLSA Provenance v1 (`npm audit signatures`) |
+| **npm** | `rwml-wasm` (`0.3.0`) | Yes (`v*` and `wasm-v*` via `.github/workflows/wasm-package-release.yml`) | OIDC Trusted Publishing (no long-lived token) + SLSA Provenance v1 (`npm audit signatures`) |
 | **GitHub Actions CI artifacts** | Unsigned native CLI binary candidates (`linux-x64`, `windows-x64`, `macos-arm64`) | **No** — CI verification artifacts only (`.github/workflows/binary-candidate.yml`, 14-day retention) | Per-archive `.zip.sha256`, `candidate.json`, and `.verification.json` (`publication: "not_published"`) |
 
 > **Current status of prebuilt native binaries:** GitHub Releases currently
@@ -20,7 +20,7 @@ consumers can check artifact integrity after downloading or installing them.
 > manifest, and validation reports — **not** prebuilt native executables.
 > Prebuilt native CLI binaries are built and verified as unsigned CI candidate
 > artifacts by `.github/workflows/binary-candidate.yml`. For production native
-> CLI installs today, build from crates.io with `cargo install rwml --version =0.2.0 --locked`.
+> CLI installs today, build from crates.io with `cargo install rwml --version =0.3.0 --locked`.
 
 ## Multi-package identity alignment
 
@@ -85,11 +85,11 @@ runs `python scripts/binary_candidate.py build`:
 
 ```sh
 # 1. Verify the outer archive SHA-256
-sha256sum --check rwml-0.2.0-candidate-<sha>-linux-x64.zip.sha256
+sha256sum --check rwml-0.3.0-candidate-<sha>-linux-x64.zip.sha256
 
 # 2. Validate archive envelope, member hashes/modes, native header, and metadata
 python3 scripts/binary_candidate.py verify \
-  rwml-0.2.0-candidate-<sha>-linux-x64.zip \
+  rwml-0.3.0-candidate-<sha>-linux-x64.zip \
   --expected-sha <40-hex-git-sha> \
   --platform linux-x64 \
   --expected-sha256 <64-hex-archive-sha256>
@@ -141,7 +141,7 @@ Download the release bundle and check every asset's byte length and SHA-256
 digest against `rwml-release-manifest.json`:
 
 ```sh
-gh release download v0.2.0 --repo HyunjoJung/rwml --dir target/verify-release
+gh release download v0.3.0 --repo HyunjoJung/rwml --dir target/verify-release
 
 python3 - <<'PY'
 import hashlib, json
@@ -150,7 +150,7 @@ from pathlib import Path
 root = Path("target/verify-release")
 manifest = json.loads((root / "rwml-release-manifest.json").read_text(encoding="utf-8"))
 assert manifest["schema"] == "rwml.release-manifest.v1"
-assert manifest["version"] == "0.2.0"
+assert manifest["version"] == "0.3.0"
 
 for item in manifest["artifacts"]:
     asset = root / item["name"]
@@ -166,14 +166,14 @@ From a repository checkout, you can also re-run the core crate gate, archive
 hygiene scan, and crates.io download comparison:
 
 ```sh
-python3 scripts/check_core_package.py target/verify-release/rwml-0.2.0.crate
+python3 scripts/check_core_package.py target/verify-release/rwml-0.3.0.crate
 python3 scripts/public_hygiene_audit.py \
-  --archive target/verify-release/rwml-0.2.0.crate \
-  --archive target/verify-release/rwml-fonts-0.2.0.crate
+  --archive target/verify-release/rwml-0.3.0.crate \
+  --archive target/verify-release/rwml-fonts-0.3.0.crate
 
 # Optional: compare the GitHub Release .crate SHA-256 with crates.io
-curl -fsSL https://static.crates.io/crates/rwml/rwml-0.2.0.crate -o target/verify-release/crates-io-rwml-0.2.0.crate
-sha256sum target/verify-release/rwml-0.2.0.crate target/verify-release/crates-io-rwml-0.2.0.crate
+curl -fsSL https://static.crates.io/crates/rwml/rwml-0.3.0.crate -o target/verify-release/crates-io-rwml-0.3.0.crate
+sha256sum target/verify-release/rwml-0.3.0.crate target/verify-release/crates-io-rwml-0.3.0.crate
 ```
 
 Inspect the deterministic CycloneDX 1.5 SBOM (`bomFormat: "CycloneDX"`,
@@ -218,7 +218,7 @@ Check registry metadata and SLSA Provenance v1 predicate type before or after
 installing:
 
 ```sh
-npm view rwml-wasm@0.2.0 \
+npm view rwml-wasm@0.3.0 \
   version dist.shasum dist.integrity repository.url dist.attestations --json
 ```
 
@@ -232,7 +232,7 @@ npm 9.5+ / Node 20+; npm 11.5.1+ recommended):
 ```sh
 mkdir rwml-wasm-verify && cd rwml-wasm-verify
 npm init --yes
-npm install --ignore-scripts rwml-wasm@0.2.0
+npm install --ignore-scripts rwml-wasm@0.3.0
 npm audit signatures
 ```
 
@@ -260,7 +260,7 @@ rehearsal, and publication workflow.
 
 ### `rwml` CLI smoke
 
-After installing from crates.io (`cargo install rwml --version =0.2.0 --locked`)
+After installing from crates.io (`cargo install rwml --version =0.3.0 --locked`)
 or unpacking a verified binary candidate:
 
 ```sh
@@ -282,7 +282,7 @@ Confirm that `rwml diagnose` emits valid JSON with `"schema_version": 1`,
 and `"warnings": []` on `corpus/public/synthetic/comments.docx`.
 
 If you installed with PDF preview support
-(`cargo install rwml --version =0.2.0 --locked --features bundled-fonts`), also
+(`cargo install rwml --version =0.3.0 --locked --features bundled-fonts`), also
 verify PDF generation:
 
 ```sh
@@ -293,12 +293,12 @@ From a repository checkout, you can also run the automated isolated crates.io
 distribution smoke script:
 
 ```sh
-python3 scripts/smoke_crate_distribution.py --registry-version 0.2.0
+python3 scripts/smoke_crate_distribution.py --registry-version 0.3.0
 ```
 
 ### `rwml-wasm` local smoke
 
-In a project with `rwml-wasm@0.2.0` installed (`npm install --ignore-scripts rwml-wasm@0.2.0`):
+In a project with `rwml-wasm@0.3.0` installed (`npm install --ignore-scripts rwml-wasm@0.3.0`):
 
 ```sh
 npm audit signatures
