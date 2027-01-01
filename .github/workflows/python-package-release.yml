@@ -1,0 +1,498 @@
+name: Python package release
+
+# Multi-stage PyPI OIDC Trusted Publishing workflow for `rwml-py`:
+# - `workflow_dispatch`: verification and optional read-only rehearsal (`rehearse_publication`);
+#   builds and validates all platform abi3 wheels + sdist and verifies immutable `.sha256`
+#   handoff without publishing or requesting OIDC tokens.
+# - `push` on `python-v*` tags: verifies exact-SHA CI/CodeQL/python-bindings runs, main
+#   ancestry, tag-to-commit binding, and version alignment; builds and validates 5 platform
+#   abi3 wheels + 1 sdist with `.sha256` manifests; and publishes ONLY `.whl`/`.tar.gz`
+#   files from `dist/` via PyPI OIDC Trusted Publishing (`environment: pypi-rwml-py`).
+on:
+  push:
+    tags:
+      - "python-v*"
+  workflow_dispatch:
+    inputs:
+      rehearse_publication:
+        description: "Rehearse wheel/sdist packaging and checksum handoff without publishing"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rwml-py-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: "1.92.0"
+  MATURIN_VERSION: "1.17.3"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    name: Verify source identity, exact-SHA gates, notices, and SBOM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      version: ${{ steps.identity.outputs.version }}
+      rehearse: ${{ steps.identity.outputs.rehearse }}
+      source_attempt: ${{ steps.identity.outputs.source_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bindings/python -> target
+
+      - name: Validate release event, ancestry, tag binding, and package versions
+        id: identity
+        env:
+          REQUEST_REHEARSAL: ${{ github.event_name == 'workflow_dispatch' && toJSON(inputs.rehearse_publication) || 'false' }}
+        run: |
+          set -euo pipefail
+          case "$REQUEST_REHEARSAL" in
+            true|false) ;;
+            *) echo "rehearsal input must be a boolean" >&2; exit 1 ;;
+          esac
+          if [[ "$REQUEST_REHEARSAL" == "true" ]]; then
+            test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          fi
+          test "$(git rev-parse --is-shallow-repository)" = "false"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code
+          git diff --cached --exit-code
+          git fetch origin main --no-tags
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "release revision $GITHUB_SHA is not on protected origin/main" >&2
+            exit 1
+          fi
+          core_version=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')
+          py_cargo_version=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("bindings/python/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')
+          py_proj_version=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("bindings/python/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
+          if [[ "$core_version" != "$py_cargo_version" || "$core_version" != "$py_proj_version" ]]; then
+            echo "version mismatch: core=${core_version} cargo=${py_cargo_version} pyproject=${py_proj_version}" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            test "$GITHUB_REPOSITORY" = "HyunjoJung/rwml"
+            test "$GITHUB_REF_TYPE" = "tag"
+            if [[ "$GITHUB_REF_NAME" != "python-v${core_version}" ]]; then
+              echo "tag $GITHUB_REF_NAME must be python-v${core_version}" >&2
+              exit 1
+            fi
+            tag_commit=$(git rev-list -n 1 "$GITHUB_REF_NAME")
+            if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+              echo "tag $GITHUB_REF_NAME does not point at workflow revision $GITHUB_SHA" >&2
+              exit 1
+            fi
+          else
+            test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+            echo "workflow_dispatch is verification-only; PyPI publish will not run"
+          fi
+          echo "version=${core_version}" >> "$GITHUB_OUTPUT"
+          echo "rehearse=${REQUEST_REHEARSAL}" >> "$GITHUB_OUTPUT"
+          echo "source_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+      - name: Require successful exact-SHA CI, CodeQL, and Python bindings runs
+        if: github.event_name == 'push' || steps.identity.outputs.rehearse == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          require_successful_push() {
+            local workflow_file="$1"
+            local expected_path="$2"
+            local label="$3"
+            local selected=""
+            mapfile -t runs < <(gh run list \
+              --repo "$GITHUB_REPOSITORY" \
+              --workflow "$workflow_file" \
+              --commit "$GITHUB_SHA" \
+              --status success \
+              --limit 100 \
+              --json databaseId,conclusion,event,headSha \
+              --jq '.[] | [.databaseId, .headSha, .conclusion, .event] | @tsv')
+            for row in "${runs[@]}"; do
+              IFS=$'\t' read -r run_id head_sha conclusion event <<< "$row"
+              [[ "$head_sha" == "$GITHUB_SHA" && \
+                "$conclusion" == "success" && "$event" == "push" ]] || continue
+              run_path=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .path)
+              [[ "$run_path" == "$expected_path" ]] || continue
+              selected="$run_id"
+              break
+            done
+            [[ -n "$selected" ]] || {
+              echo "$label has no successful push run for exact SHA $GITHUB_SHA" >&2
+              exit 1
+            }
+            echo "$label exact-SHA gate passed in run $selected"
+          }
+          require_successful_push ci.yml .github/workflows/ci.yml CI
+          require_successful_push codeql.yml .github/workflows/codeql.yml CodeQL
+          require_successful_push python-bindings.yml .github/workflows/python-bindings.yml PythonBindings
+
+      - name: Enforce policy, notices, hygiene, and generate SBOM
+        run: |
+          set -euo pipefail
+          python3 scripts/check_workflow_policy.py
+          python3 scripts/check_release_identity.py
+          cargo +"$RUST_VERSION" fetch --manifest-path bindings/python/Cargo.toml --locked
+          python3 scripts/generate_python_notices.py --check --toolchain "$RUST_VERSION"
+          python3 scripts/check_python_package.py
+          python3 scripts/public_hygiene_audit.py
+          mkdir -p target/python-sbom
+          python3 scripts/generate-sbom.py \
+            --manifest-path bindings/python/Cargo.toml \
+            --output target/python-sbom/rwml-py-sbom.cdx.json
+          python3 -m json.tool target/python-sbom/rwml-py-sbom.cdx.json > /dev/null
+          (cd target/python-sbom && sha256sum rwml-py-sbom.cdx.json > rwml-py-sbom.cdx.json.sha256)
+
+      - name: Upload CycloneDX SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-py-sbom-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/python-sbom/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Remove transient SBOM directory before cache save
+        if: always()
+        run: rm -rf -- target/python-sbom
+
+  build-wheels:
+    name: Build abi3 wheel (${{ matrix.label }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64
+            rust_target: x86_64-unknown-linux-gnu
+            manylinux: auto
+            can_test: true
+          - label: linux-aarch64
+            os: ubuntu-24.04
+            target: aarch64
+            rust_target: aarch64-unknown-linux-gnu
+            manylinux: auto
+            can_test: false
+          - label: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            rust_target: x86_64-apple-darwin
+            manylinux: ""
+            can_test: false
+          - label: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            rust_target: aarch64-apple-darwin
+            manylinux: ""
+            can_test: true
+          - label: windows-x86_64
+            os: windows-latest
+            target: x64
+            rust_target: x86_64-pc-windows-msvc
+            manylinux: ""
+            can_test: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.rust_target }}
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          before-script-linux: >-
+            yum install -y fontconfig-devel || dnf install -y fontconfig-devel
+          args: >-
+            --release --locked
+            -m bindings/python/Cargo.toml
+            --features extension-module,render,bundled-fonts
+            -o target/release-wheels
+
+      - name: Validate built wheel, smoke-test native target, and record checksum
+        env:
+          RWML_VERSION: ${{ needs.verify.outputs.version }}
+          CAN_TEST: ${{ matrix.can_test }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wheels=(target/release-wheels/rwml_py-*.whl)
+          test "${#wheels[@]}" -eq 1
+          python scripts/check_python_package.py --render "${wheels[0]}"
+          if [[ "$CAN_TEST" == "true" ]]; then
+            python -m venv target/smoke-venv
+            if [[ -f target/smoke-venv/Scripts/python.exe ]]; then
+              VENV_PY="$PWD/target/smoke-venv/Scripts/python.exe"
+            else
+              VENV_PY="$PWD/target/smoke-venv/bin/python"
+            fi
+            "$VENV_PY" -m pip install --no-deps --force-reinstall "${wheels[0]}"
+            TEST_DIR="$PWD/bindings/python/tests"
+            (
+              cd "$RUNNER_TEMP"
+              "$VENV_PY" -c "import os, rwml_py; assert rwml_py.has_render_support() is True; assert rwml_py.version() == os.environ['RWML_VERSION']"
+              "$VENV_PY" -m unittest discover -s "$TEST_DIR" -p "test_bindings.py" -v
+            )
+          fi
+          (
+            cd target/release-wheels
+            whl_name=$(basename "${wheels[0]}")
+            sha256sum "$whl_name" > "${whl_name}.sha256"
+          )
+
+      - name: Upload verified wheel and checksum artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-py-dist-wheel-${{ matrix.label }}-${{ needs.verify.outputs.source_attempt }}
+          path: |
+            target/release-wheels/*.whl
+            target/release-wheels/*.whl.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  build-sdist:
+    name: Build, audit, and checksum source distribution
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build, audit, and checksum sdist
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip
+          python3 -m pip install "maturin==${MATURIN_VERSION}"
+          maturin sdist -m bindings/python/Cargo.toml -o target/release-sdist
+          shopt -s nullglob
+          archives=(target/release-sdist/*.tar.gz)
+          test "${#archives[@]}" -eq 1
+          python3 scripts/public_hygiene_audit.py --archive "${archives[0]}"
+          (
+            cd target/release-sdist
+            sdist_name=$(basename "${archives[0]}")
+            sha256sum "$sdist_name" > "${sdist_name}.sha256"
+          )
+
+      - name: Upload verified sdist and checksum artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-py-dist-sdist-${{ needs.verify.outputs.source_attempt }}
+          path: |
+            target/release-sdist/*.tar.gz
+            target/release-sdist/*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  rehearse:
+    name: Rehearse PyPI publication handoff (read-only)
+    needs: [verify, build-wheels, build-sdist]
+    if: github.event_name == 'workflow_dispatch' && needs.verify.outputs.rehearse == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      RWML_VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download verified wheels, sdist, and checksums
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rwml-py-dist-*-${{ needs.verify.outputs.source_attempt }}
+          merge-multiple: true
+          path: target/release-handoff
+          digest-mismatch: error
+
+      - name: Rehearse immutable handoff verification without publishing
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p dist target/release-checksums
+          (
+            cd target/release-handoff
+            sha_files=(*.sha256)
+            test "${#sha_files[@]}" -eq 6
+            for f in "${sha_files[@]}"; do
+              sha256sum --check --strict "$f"
+            done
+          )
+          cp target/release-handoff/*.whl target/release-handoff/*.tar.gz dist/
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          all_dist=(dist/*)
+          test "${#wheels[@]}" -eq 5
+          test "${#sdists[@]}" -eq 1
+          test "${#all_dist[@]}" -eq 6
+          python3 scripts/check_python_package.py --render "${wheels[@]}"
+          python3 scripts/public_hygiene_audit.py --archive "${sdists[0]}"
+          (cd dist && sha256sum *.whl *.tar.gz > ../target/release-checksums/SHA256SUMS)
+          cat target/release-checksums/SHA256SUMS
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          files = sorted(p.name for p in Path("dist").iterdir() if p.is_file())
+          Path("target/release-checksums/rehearsal-receipt.json").write_text(
+              json.dumps(
+                  {
+                      "files": files,
+                      "git_sha": os.environ["GITHUB_SHA"],
+                      "published": False,
+                      "rehearsal": True,
+                      "version": os.environ["RWML_VERSION"],
+                  },
+                  indent=2,
+                  sort_keys=True,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Upload rehearsal checksums and receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-py-rehearsal-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/release-checksums/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish protected tag to PyPI via OIDC Trusted Publishing
+    needs: [verify, build-wheels, build-sdist]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/python-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: pypi-rwml-py
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      RWML_VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download verified wheels, sdist, and checksums
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rwml-py-dist-*-${{ needs.verify.outputs.source_attempt }}
+          merge-multiple: true
+          path: target/release-handoff
+          digest-mismatch: error
+
+      - name: Reverify hosted tag, immutable checksums, and stage clean dist
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "HyunjoJung/rwml"
+          test "$(git rev-parse --is-shallow-repository)" = "false"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch origin main --no-tags
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          git fetch origin "refs/tags/$GITHUB_REF_NAME" --no-tags
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+          git diff --exit-code
+          git diff --cached --exit-code
+          core_version=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')
+          py_cargo_version=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("bindings/python/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')
+          py_proj_version=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("bindings/python/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
+          test "$core_version" = "$RWML_VERSION"
+          test "$py_cargo_version" = "$RWML_VERSION"
+          test "$py_proj_version" = "$RWML_VERSION"
+          test "$GITHUB_REF_NAME" = "python-v${RWML_VERSION}"
+
+          shopt -s nullglob
+          mkdir -p dist target/release-checksums
+          (
+            cd target/release-handoff
+            sha_files=(*.sha256)
+            test "${#sha_files[@]}" -eq 6
+            for f in "${sha_files[@]}"; do
+              sha256sum --check --strict "$f"
+            done
+          )
+          cp target/release-handoff/*.whl target/release-handoff/*.tar.gz dist/
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          all_dist=(dist/*)
+          test "${#wheels[@]}" -eq 5
+          test "${#sdists[@]}" -eq 1
+          test "${#all_dist[@]}" -eq 6
+          python3 scripts/check_python_package.py --render "${wheels[@]}"
+          python3 scripts/public_hygiene_audit.py --archive "${sdists[0]}"
+          (cd dist && sha256sum *.whl *.tar.gz > ../target/release-checksums/SHA256SUMS)
+          cat target/release-checksums/SHA256SUMS
+
+      - name: Publish to PyPI with OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+          attestations: true
+
+      - name: Upload release checksums
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rwml-py-checksums-${{ github.sha }}
+          path: target/release-checksums/SHA256SUMS
+          if-no-files-found: warn
+          retention-days: 30

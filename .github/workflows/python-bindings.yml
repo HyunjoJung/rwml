@@ -1,0 +1,175 @@
+name: Python native bindings
+
+# Verification only. Release publishing runs in python-package-release.yml on python-v* tags.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-bindings-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.92.0"
+  MATURIN_VERSION: "1.17.3"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  lint:
+    name: Policy, notices, formatting, and clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install system libraries (fontconfig for the render feature)
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev pkg-config
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bindings/python -> target
+
+      - name: Enforce workflow policy and Python source checks
+        run: |
+          set -euo pipefail
+          python3 scripts/check_workflow_policy.py
+          cargo +"$RUST_VERSION" fetch --manifest-path bindings/python/Cargo.toml --locked
+          python3 scripts/generate_python_notices.py --check --toolchain "$RUST_VERSION"
+          python3 scripts/check_python_package.py
+
+      - name: Run rustfmt, clippy, and Rust unit tests
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" fmt --manifest-path bindings/python/Cargo.toml --all -- --check
+          cargo +"$RUST_VERSION" clippy --manifest-path bindings/python/Cargo.toml --all-targets --locked -- -D warnings
+          cargo +"$RUST_VERSION" clippy --manifest-path bindings/python/Cargo.toml --all-targets --features render,bundled-fonts --locked -- -D warnings
+          cargo +"$RUST_VERSION" test --manifest-path bindings/python/Cargo.toml --lib --locked
+
+  wheels:
+    name: Build, smoke-test, and parity-check (${{ matrix.os }})
+    needs: lint
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bindings/python -> target
+
+      - name: Install pinned maturin
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install "maturin==${MATURIN_VERSION}"
+
+      - name: Install system libraries (fontconfig for the render feature)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev pkg-config
+
+      - name: Generate native Rust parity fixtures
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" run --manifest-path bindings/python/Cargo.toml \
+            --example parity-fixtures --locked -- target/python-parity-fixtures
+
+      - name: Build and verify default wheel (docx, render OFF) in clean venv
+        run: |
+          set -euo pipefail
+          maturin build --release --locked -m bindings/python/Cargo.toml -o target/wheels-default
+          python scripts/check_python_package.py target/wheels-default/rwml_py-*.whl
+          python -m venv target/venv-default
+          if [[ -f target/venv-default/Scripts/python.exe ]]; then
+            VENV_PY="$PWD/target/venv-default/Scripts/python.exe"
+          else
+            VENV_PY="$PWD/target/venv-default/bin/python"
+          fi
+          "$VENV_PY" -m pip install --no-deps --force-reinstall target/wheels-default/rwml_py-*.whl
+          PARITY_DIR="$PWD/target/python-parity-fixtures"
+          TEST_DIR="$PWD/bindings/python/tests"
+          (
+            cd "$RUNNER_TEMP"
+            RWML_PYTHON_PARITY_DIR="$PARITY_DIR" "$VENV_PY" -c "import rwml_py; assert rwml_py.has_render_support() is False"
+            RWML_PYTHON_PARITY_DIR="$PARITY_DIR" "$VENV_PY" -m unittest discover -s "$TEST_DIR" -v
+          )
+
+      - name: Build and verify render+bundled-fonts wheel in clean venv
+        run: |
+          set -euo pipefail
+          maturin build --release --locked -m bindings/python/Cargo.toml \
+            --features extension-module,render,bundled-fonts -o target/wheels-render
+          python scripts/check_python_package.py --render target/wheels-render/rwml_py-*.whl
+          python -m venv target/venv-render
+          if [[ -f target/venv-render/Scripts/python.exe ]]; then
+            VENV_PY="$PWD/target/venv-render/Scripts/python.exe"
+          else
+            VENV_PY="$PWD/target/venv-render/bin/python"
+          fi
+          "$VENV_PY" -m pip install --no-deps --force-reinstall target/wheels-render/rwml_py-*.whl
+          PARITY_DIR="$PWD/target/python-parity-fixtures"
+          TEST_DIR="$PWD/bindings/python/tests"
+          (
+            cd "$RUNNER_TEMP"
+            RWML_PYTHON_PARITY_DIR="$PARITY_DIR" "$VENV_PY" -c "import rwml_py; assert rwml_py.has_render_support() is True"
+            RWML_PYTHON_PARITY_DIR="$PARITY_DIR" "$VENV_PY" -m unittest discover -s "$TEST_DIR" -v
+          )
+
+      - name: Verify isolated sdist-to-wheel build in clean venv (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          maturin sdist -m bindings/python/Cargo.toml -o target/wheels-sdist
+          shopt -s nullglob
+          sdists=(target/wheels-sdist/*.tar.gz)
+          test "${#sdists[@]}" -eq 1
+          python3 scripts/public_hygiene_audit.py --archive "${sdists[0]}"
+          SDIST_DIR="$RUNNER_TEMP/rwml-py-sdist-isolated"
+          rm -rf "$SDIST_DIR"
+          mkdir -p "$SDIST_DIR"
+          tar -xzf "${sdists[0]}" -C "$SDIST_DIR"
+          EXTRACTED_DIR=$(find "$SDIST_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          (
+            cd "$EXTRACTED_DIR"
+            maturin build --release -o "$SDIST_DIR/wheels"
+          )
+          sdist_wheels=("$SDIST_DIR"/wheels/rwml_py-*.whl)
+          test "${#sdist_wheels[@]}" -eq 1
+          python3 scripts/check_python_package.py "${sdist_wheels[0]}"
+          python3 -m venv "$SDIST_DIR/venv"
+          "$SDIST_DIR/venv/bin/pip" install --no-deps --force-reinstall "${sdist_wheels[0]}"
+          TEST_DIR="$PWD/bindings/python/tests"
+          (
+            cd "$RUNNER_TEMP"
+            "$SDIST_DIR/venv/bin/python" -c "import rwml_py; assert rwml_py.has_render_support() is False"
+            "$SDIST_DIR/venv/bin/python" -m unittest discover -s "$TEST_DIR" -p "test_bindings.py" -v
+          )
+          rm -rf "$SDIST_DIR"
+
+      - name: Remove transient Python build outputs before cache save
+        if: always()
+        run: rm -rf -- target/wheels-default target/wheels-render target/wheels-sdist target/venv-default target/venv-render target/python-parity-fixtures
