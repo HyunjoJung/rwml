@@ -317,6 +317,36 @@ class WorkflowPolicyTests(unittest.TestCase):
                     )
                 )
 
+    def test_python_package_release_workflow_passes_and_rejects_mutations(self) -> None:
+        py_release_text = (WORKFLOWS / "python-package-release.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(
+            self.policy.audit_python_package_release_workflow(
+                Path("python-package-release.yml"), py_release_text
+            ),
+            [],
+        )
+        for old, new in (
+            ("        run: mkdir -p target/release-wheels\n", "        run: true\n"),
+            ('python -m venv "$SMOKE_VENV"', "python -m venv target/smoke-venv"),
+            ("os: ubuntu-24.04-arm", "os: ubuntu-24.04"),
+            (
+                "apt-get update && apt-get install -y libfontconfig1-dev pkg-config",
+                "true",
+            ),
+            ("    environment: pypi-rwml-py\n", ""),
+            ("      id-token: write\n", "      contents: write\n"),
+        ):
+            with self.subTest(py_release_mutation=old):
+                mutated = py_release_text.replace(old, new, 1)
+                self.assertNotEqual(mutated, py_release_text)
+                self.assertTrue(
+                    self.policy.audit_python_package_release_workflow(
+                        Path("python-package-release.yml"), mutated
+                    )
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

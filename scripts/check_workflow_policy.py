@@ -993,6 +993,32 @@ def audit_python_package_release_workflow(path: Path, text: str) -> list[str]:
         errors.append(
             f"{path}: build-wheels job must upload artifacts prefixed with rwml-py-dist-wheel-"
         )
+    if "mkdir -p target/release-wheels" not in build_wheels_job:
+        errors.append(
+            f"{path}: build-wheels job must pre-create runner-owned target/release-wheels before maturin-action"
+        )
+    elif (
+        "PyO3/maturin-action@" in build_wheels_job
+        and build_wheels_job.index("mkdir -p target/release-wheels")
+        > build_wheels_job.index("PyO3/maturin-action@")
+    ):
+        errors.append(
+            f"{path}: build-wheels job must run mkdir -p target/release-wheels before PyO3/maturin-action"
+        )
+    if "python -m venv target/" in build_wheels_job:
+        errors.append(
+            f"{path}: build-wheels job must create smoke-venv under $RUNNER_TEMP instead of target/"
+        )
+    for snippet, label in (
+        ("ubuntu-24.04-arm", "native ARM64 Linux wheel runner"),
+        ("dnf install -y fontconfig-devel", "dnf fontconfig-devel branch"),
+        ("yum install -y fontconfig-devel", "yum fontconfig-devel branch"),
+        ("apt-get install -y libfontconfig1-dev", "apt-get libfontconfig1-dev branch"),
+        ("smoke-venv", "isolated smoke-test virtualenv"),
+        ("$RUNNER_TEMP", "runner temp directory for smoke-test virtualenv"),
+    ):
+        if snippet not in build_wheels_job:
+            errors.append(f"{path}: build-wheels job missing {label} ({snippet!r})")
     build_sdist_job = jobs.get("build-sdist", "")
     if "name: rwml-py-dist-sdist-" not in build_sdist_job:
         errors.append(
