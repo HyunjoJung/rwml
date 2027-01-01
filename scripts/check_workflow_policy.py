@@ -899,6 +899,7 @@ def audit_python_bindings_workflow(path: Path, text: str) -> list[str]:
         ("scripts/generate_python_notices.py --check", "Python third-party notices check"),
         ("scripts/check_python_package.py", "Python wheel and typing stub gate"),
         ("extension-module,render,bundled-fonts", "render+bundled-fonts wheel verification"),
+        ("maturin sdist", "isolated sdist build verification"),
         ("ubuntu-24.04", "Linux wheel verification runner"),
         ("macos-latest", "macOS wheel verification runner"),
         ("windows-latest", "Windows wheel verification runner"),
@@ -919,14 +920,18 @@ def audit_python_package_release_workflow(path: Path, text: str) -> list[str]:
     active = _without_commented_lines(text)
     if '"python-v*"' not in active and "'python-v*'" not in active:
         errors.append(f"{path}: Python release workflow must trigger on python-v* tags")
-    for forbidden in ("TWINE_PASSWORD", "PYPI_API_TOKEN", "secrets."):
+    if "rehearse_publication:" not in active:
+        errors.append(
+            f"{path}: Python release workflow must support workflow_dispatch rehearse_publication"
+        )
+    for forbidden in ("TWINE_PASSWORD", "PYPI_API_TOKEN", "secrets.", "dist/SHA256SUMS", "> SHA256SUMS"):
         if forbidden in active:
             errors.append(
-                f"{path}: OIDC PyPI release workflow must not reference long-lived secret {forbidden!r}"
+                f"{path}: OIDC PyPI release workflow must not contain {forbidden!r}"
             )
 
     jobs = _job_blocks(text)
-    for required_job in ("verify", "build-wheels", "build-sdist", "publish"):
+    for required_job in ("verify", "build-wheels", "build-sdist", "rehearse", "publish"):
         if required_job not in jobs:
             errors.append(
                 f"{path}: Python release workflow is missing required job {required_job!r}"
@@ -964,11 +969,28 @@ def audit_python_package_release_workflow(path: Path, text: str) -> list[str]:
                 errors.append(
                     f"{path}: non-publish job {job_name!r} must not bind environment: pypi-rwml-py"
                 )
+            if job_name == "verify" and perm_map != {"actions": "read", "contents": "read"}:
+                errors.append(
+                    f"{path}: verify job permissions must be actions: read and contents: read"
+                )
+
+    verify_job = jobs.get("verify", "")
+    for snippet, label in (
+        ("require_successful_push ci.yml", "exact-SHA CI verification"),
+        ("require_successful_push codeql.yml", "exact-SHA CodeQL verification"),
+        ("require_successful_push python-bindings.yml", "exact-SHA Python bindings verification"),
+        ('git rev-list -n 1 "$GITHUB_REF_NAME"', "tag-to-commit binding verification"),
+    ):
+        if snippet not in verify_job:
+            errors.append(f"{path}: verify job missing {label} ({snippet!r})")
 
     publish_job = jobs.get("publish", "")
     for snippet, label in (
         ("actions/download-artifact@", "verified distribution download"),
         ("digest-mismatch: error", "strict artifact digest verification"),
+        ("sha256sum --check --strict", "strict per-artifact SHA-256 verification"),
+        ("FETCH_HEAD^{commit}", "hosted tag commit re-verification"),
+        ("../target/release-checksums/SHA256SUMS", "checksum file written outside dist/"),
         ("pypa/gh-action-pypi-publish@", "OIDC PyPI Trusted Publishing action"),
     ):
         if snippet not in publish_job:

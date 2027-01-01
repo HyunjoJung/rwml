@@ -105,17 +105,44 @@ Python-only packaging fix.
 ### Release and rehearsal flow
 
 1. **Dry-run rehearsal (`workflow_dispatch`):** manually run **Python package
-   release** from `main`. All platform wheels (`manylinux` x86_64/aarch64, macOS
-   x86_64/arm64, Windows x86_64) and the source distribution (`sdist`) are built,
-   validated with `scripts/check_python_package.py`, smoke-tested in clean
-   virtual environments, audited with `scripts/public_hygiene_audit.py`, and
-   uploaded as workflow artifacts alongside a CycloneDX SBOM and SHA-256
-   checksums. The `publish` job does **not** run on `workflow_dispatch`.
+   release** from `main` with `rehearse_publication: true`. The `verify` job
+   checks exact-SHA `ci.yml`, `codeql.yml`, and `python-bindings.yml` push
+   runs, main ancestry, workflow policy, release identity, third-party notices,
+   public hygiene, and CycloneDX SBOM generation. All 5 platform wheels
+   (`manylinux` x86_64/aarch64, macOS x86_64/arm64, Windows x86_64) and the
+   source distribution (`sdist`) are built with per-artifact `.sha256`
+   checksums and validated. The read-only `rehearse` job (no `id-token: write`,
+   no `pypi-rwml-py` environment) downloads those exact artifacts with strict
+   digest checking, verifies every `.sha256` via `sha256sum --check --strict`,
+   stages ONLY the 5 wheels + 1 sdist into `dist/`, writes `SHA256SUMS` and
+   `rehearsal-receipt.json` outside `dist/` (`target/release-checksums/`), and
+   uploads the receipt. The `publish` job does **not** run on `workflow_dispatch`.
 2. **Tag publication (`python-v<version>`):** pushing a `python-v<version>` tag
    pointing at a commit on `origin/main` whose version matches `Cargo.toml`,
-   `bindings/python/Cargo.toml`, and `bindings/python/pyproject.toml` runs the
-   full build/verify matrix followed by the protected `publish` job in
-   `environment: pypi-rwml-py` with `permissions: { contents: read, id-token: write }`.
-3. **Immutable handoff:** `publish` downloads the exact verified wheel and sdist
-   artifacts produced by the build jobs (strict digest check + `sha256sum`),
-   never rebuilds, and publishes them to PyPI with OIDC attestation.
+   `bindings/python/Cargo.toml`, and `bindings/python/pyproject.toml` runs
+   `verify` (including exact-SHA CI/CodeQL/`python-bindings` gates and
+   `git rev-list -n 1` tag-commit binding) followed by the build matrix and the
+   protected `publish` job in `environment: pypi-rwml-py` with
+   `permissions: { contents: read, id-token: write }`.
+3. **Immutable handoff:** `publish` re-verifies `origin/main` ancestry, hosted
+   tag-to-SHA binding (`FETCH_HEAD^{commit}`), clean working tree, and manifest
+   versions, downloads the exact verified wheel, sdist, and `.sha256` artifacts
+   with `digest-mismatch: error`, verifies every `.sha256` with
+   `sha256sum --check --strict`, stages strictly the 5 `.whl` files and 1
+   `.tar.gz` sdist into `dist/` (writing `SHA256SUMS` outside `dist/` under
+   `target/release-checksums/SHA256SUMS` so `twine` only sees distributions),
+   and publishes via `pypa/gh-action-pypi-publish` with OIDC attestations.
+
+### `rwml 0.3.0` editing and sdist build notes
+
+- **Source distribution (`sdist`) vs PyPI binary wheels:** PyPI binary wheels
+  enable `--features extension-module,render,bundled-fonts` (`has_render_support() == True`),
+  while source builds from `sdist` default to `extension-module` only (`render`
+  OFF, Rust MSRV 1.88).
+- **Package-preserving edit size ceilings:** Native `EditSession` operations
+  (`replace_body_text`, `set_table_cell_text`, `set_core_property`, `save`,
+  `save_path`, and `apply_edit_operations` batches using native operations) have
+  no 16 MiB cap. In `rwml 0.3.0`, `replace_body_substring`,
+  `set_body_paragraph_text`, and `apply_edit_operations` batches using those two
+  operations delegate through `rwml::wasm::edit_docx` (16 MiB saved `.docx`
+  ceiling).

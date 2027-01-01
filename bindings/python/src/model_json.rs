@@ -1,8 +1,15 @@
-//! Bounded, deterministic JSON serialization for `DocModel` and `EditCapability`.
+//! Streaming, depth-bounded, byte-bounded deterministic JSON serialization
+//! for `DocModel` and `EditCapability`.
+//!
+//! Serializes directly into a single bounded `Vec<u8>` buffer without ever
+//! constructing an intermediate `serde_json::Value` DOM, failing closed with
+//! `limit_exceeded` on the first write that would exceed the byte budget.
 
 #![deny(unsafe_code)]
 
-use serde_json::{json, Map, Value};
+use std::io::Write;
+
+use serde_json::{Map, Value};
 
 use crate::errors::{limit_exceeded_error, ClassifiedError};
 
@@ -34,37 +41,215 @@ pub(crate) fn read_only_reason_as_str(reason: &rwml::EditReadOnlyReason) -> &'st
     }
 }
 
+struct BoundedJsonWriter {
+    buf: Vec<u8>,
+    max: usize,
+    exceeded: bool,
+}
+
+impl BoundedJsonWriter {
+    fn new(max: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(max.min(8192)),
+            max,
+            exceeded: false,
+        }
+    }
+
+    fn limit_err(&self) -> ClassifiedError {
+        let mut details = Map::new();
+        details.insert("location".to_owned(), Value::String("output".to_owned()));
+        details.insert("limit".to_owned(), Value::from(self.max));
+        limit_exceeded_error(
+            format!("model_json output exceeds the {}-byte limit", self.max),
+            details,
+        )
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), ClassifiedError> {
+        if self.exceeded
+            || self
+                .buf
+                .len()
+                .checked_add(bytes.len())
+                .is_none_or(|n| n > self.max)
+        {
+            self.exceeded = true;
+            return Err(self.limit_err());
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_raw(&mut self, s: &str) -> Result<(), ClassifiedError> {
+        self.write_bytes(s.as_bytes())
+    }
+
+    fn write_escaped_str_inner(&mut self, s: &str) -> Result<(), ClassifiedError> {
+        let bytes = s.as_bytes();
+        let mut start = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            let esc: Option<&[u8]> = match b {
+                b'"' => Some(b"\\\""),
+                b'\\' => Some(b"\\\\"),
+                0x08 => Some(b"\\b"),
+                0x0C => Some(b"\\f"),
+                b'\n' => Some(b"\\n"),
+                b'\r' => Some(b"\\r"),
+                b'\t' => Some(b"\\t"),
+                0x00..=0x1F => None,
+                _ => continue,
+            };
+            if start < i {
+                self.write_bytes(&bytes[start..i])?;
+            }
+            if let Some(seq) = esc {
+                self.write_bytes(seq)?;
+            } else {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let seq = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0F) as usize],
+                ];
+                self.write_bytes(&seq)?;
+            }
+            start = i + 1;
+        }
+        if start < bytes.len() {
+            self.write_bytes(&bytes[start..])?;
+        }
+        Ok(())
+    }
+
+    fn write_str(&mut self, s: &str) -> Result<(), ClassifiedError> {
+        self.write_bytes(b"\"")?;
+        self.write_escaped_str_inner(s)?;
+        self.write_bytes(b"\"")
+    }
+
+    fn write_opt_str(&mut self, s: Option<&str>) -> Result<(), ClassifiedError> {
+        match s {
+            Some(v) => self.write_str(v),
+            None => self.write_raw("null"),
+        }
+    }
+
+    fn write_bool(&mut self, v: bool) -> Result<(), ClassifiedError> {
+        self.write_raw(if v { "true" } else { "false" })
+    }
+
+    fn write_opt_bool(&mut self, v: Option<bool>) -> Result<(), ClassifiedError> {
+        match v {
+            Some(b) => self.write_bool(b),
+            None => self.write_raw("null"),
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) -> Result<(), ClassifiedError> {
+        serde_json::to_writer(&mut *self, &v).map_err(|_| self.limit_err())
+    }
+
+    fn write_i64(&mut self, v: i64) -> Result<(), ClassifiedError> {
+        serde_json::to_writer(&mut *self, &v).map_err(|_| self.limit_err())
+    }
+
+    fn write_opt_u64(&mut self, v: Option<u64>) -> Result<(), ClassifiedError> {
+        match v {
+            Some(n) => self.write_u64(n),
+            None => self.write_raw("null"),
+        }
+    }
+
+    fn write_opt_i64(&mut self, v: Option<i64>) -> Result<(), ClassifiedError> {
+        match v {
+            Some(n) => self.write_i64(n),
+            None => self.write_raw("null"),
+        }
+    }
+
+    fn write_f32(&mut self, v: f32) -> Result<(), ClassifiedError> {
+        if v.is_finite() {
+            serde_json::to_writer(&mut *self, &v).map_err(|_| self.limit_err())
+        } else {
+            self.write_raw("null")
+        }
+    }
+
+    fn write_opt_f32(&mut self, v: Option<f32>) -> Result<(), ClassifiedError> {
+        match v {
+            Some(f) => self.write_f32(f),
+            None => self.write_raw("null"),
+        }
+    }
+
+    fn write_f64(&mut self, v: f64) -> Result<(), ClassifiedError> {
+        if v.is_finite() {
+            serde_json::to_writer(&mut *self, &v).map_err(|_| self.limit_err())
+        } else {
+            self.write_raw("null")
+        }
+    }
+
+    fn write_field_key(&mut self, first: &mut bool, key: &str) -> Result<(), ClassifiedError> {
+        if !*first {
+            self.write_bytes(b",")?;
+        }
+        *first = false;
+        self.write_str(key)?;
+        self.write_bytes(b":")
+    }
+
+    fn finish(self) -> Result<String, ClassifiedError> {
+        String::from_utf8(self.buf).map_err(|_| {
+            let mut details = Map::new();
+            details.insert("location".to_owned(), Value::String("output".to_owned()));
+            limit_exceeded_error("model_json produced invalid UTF-8".to_owned(), details)
+        })
+    }
+}
+
+impl Write for BoundedJsonWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.exceeded
+            || self
+                .buf
+                .len()
+                .checked_add(data.len())
+                .is_none_or(|n| n > self.max)
+        {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "model_json output limit exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) fn serialize_edit_capability(cap: &rwml::EditCapability) -> String {
-    let reasons: Vec<&'static str> = cap
-        .read_only_reasons
-        .iter()
-        .map(read_only_reason_as_str)
-        .collect();
-    json!({
-        "package_preserving": cap.package_preserving,
-        "read_only_reasons": reasons,
-    })
-    .to_string()
-}
-
-fn finite_f32(v: f32) -> Value {
-    if v.is_finite() {
-        json!(v)
-    } else {
-        Value::Null
+    let mut w = BoundedJsonWriter::new(64 * 1024);
+    let _ = w.write_raw("{\"package_preserving\":");
+    let _ = w.write_bool(cap.package_preserving);
+    let _ = w.write_raw(",\"read_only_reasons\":[");
+    for (idx, reason) in cap.read_only_reasons.iter().enumerate() {
+        if idx > 0 {
+            let _ = w.write_bytes(b",");
+        }
+        let _ = w.write_str(read_only_reason_as_str(reason));
     }
-}
-
-fn opt_finite_f32(v: Option<f32>) -> Value {
-    v.map_or(Value::Null, finite_f32)
-}
-
-fn finite_f64(v: f64) -> Value {
-    if v.is_finite() {
-        json!(v)
-    } else {
-        Value::Null
-    }
+    let _ = w.write_raw("]}");
+    w.finish()
+        .unwrap_or_else(|_| "{\"package_preserving\":false,\"read_only_reasons\":[]}".to_owned())
 }
 
 fn align_str(align: rwml::Align) -> &'static str {
@@ -92,111 +277,203 @@ fn vcell_str(vcell: rwml::VCell) -> &'static str {
     }
 }
 
-fn color_value(color: Option<rwml::Color>) -> Value {
+fn write_color(
+    w: &mut BoundedJsonWriter,
+    color: Option<rwml::Color>,
+) -> Result<(), ClassifiedError> {
     match color {
-        Some(c) => Value::String(format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)),
-        None => Value::Null,
-    }
-}
-
-fn serialize_image_meta(img: &rwml::Image) -> Value {
-    json!({
-        "alt": img.alt,
-        "mime": img.mime,
-        "width_px": img.width_px,
-        "height_px": img.height_px,
-        "has_bytes": img.bytes.is_some(),
-        "byte_length": img.bytes.as_ref().map_or(0, Vec::len),
-        "rotation_degrees": img.rotation_degrees,
-    })
-}
-
-fn serialize_field_role(role: &rwml::FieldRole) -> Value {
-    match role {
-        rwml::FieldRole::None => Value::Null,
-        rwml::FieldRole::Hyperlink { url } => json!({ "kind": "hyperlink", "url": url }),
-        rwml::FieldRole::Simple { instruction } => {
-            json!({ "kind": "simple", "instruction": instruction })
+        Some(c) => {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            let buf = [
+                b'"',
+                b'#',
+                HEX[(c.r >> 4) as usize],
+                HEX[(c.r & 0x0F) as usize],
+                HEX[(c.g >> 4) as usize],
+                HEX[(c.g & 0x0F) as usize],
+                HEX[(c.b >> 4) as usize],
+                HEX[(c.b & 0x0F) as usize],
+                b'"',
+            ];
+            w.write_bytes(&buf)
         }
-        rwml::FieldRole::Other => json!({ "kind": "other" }),
+        None => w.write_raw("null"),
     }
 }
 
-fn serialize_run(run: &rwml::Run) -> Value {
-    json!({
-        "text": run.text,
-        "props": {
-            "bold": run.props.bold,
-            "italic": run.props.italic,
-            "underline": run.props.underline,
-            "strike": run.props.strike,
-            "hidden": run.props.hidden,
-            "font": run.props.font,
-            "size_half_pt": run.props.size_half_pt,
-            "color": color_value(run.props.color),
-            "highlight": run.props.highlight,
-            "vert_align": vert_align_str(run.props.vert_align),
-            "small_caps": run.props.small_caps,
-            "caps": run.props.caps,
-            "rtl": run.props.rtl,
-        },
-        "field": serialize_field_role(&run.field),
-        "image": run.image.as_ref().map(serialize_image_meta),
-    })
+fn write_image_meta(
+    w: &mut BoundedJsonWriter,
+    img: &rwml::Image,
+    include_kind: bool,
+) -> Result<(), ClassifiedError> {
+    w.write_bytes(b"{")?;
+    let mut first = true;
+    if include_kind {
+        w.write_field_key(&mut first, "kind")?;
+        w.write_str("image")?;
+    }
+    w.write_field_key(&mut first, "alt")?;
+    w.write_opt_str(img.alt.as_deref())?;
+    w.write_field_key(&mut first, "mime")?;
+    w.write_opt_str(img.mime.as_deref())?;
+    w.write_field_key(&mut first, "width_px")?;
+    w.write_opt_u64(img.width_px.map(u64::from))?;
+    w.write_field_key(&mut first, "height_px")?;
+    w.write_opt_u64(img.height_px.map(u64::from))?;
+    w.write_field_key(&mut first, "has_bytes")?;
+    w.write_bool(img.bytes.is_some())?;
+    w.write_field_key(&mut first, "byte_length")?;
+    w.write_u64(img.bytes.as_ref().map_or(0, Vec::len) as u64)?;
+    w.write_field_key(&mut first, "rotation_degrees")?;
+    w.write_opt_i64(img.rotation_degrees.map(i64::from))?;
+    w.write_bytes(b"}")
 }
 
-fn serialize_paragraph(p: &rwml::Paragraph) -> Value {
-    let list = p.props.list.as_ref().map(|l| {
-        json!({
-            "level": l.level,
-            "ordered": l.ordered,
-            "label": l.label,
-        })
-    });
-    let runs: Vec<Value> = p.runs.iter().map(serialize_run).collect();
-    json!({
-        "kind": "paragraph",
-        "text": p.text(),
-        "props": {
-            "style_id": p.props.style_id,
-            "style_name": p.props.style_name,
-            "heading_level": p.props.heading_level,
-            "align": align_str(p.props.align),
-            "outline_level": p.props.outline_level,
-            "list": list,
-            "spacing": {
-                "before_pt": opt_finite_f32(p.props.spacing.before_pt),
-                "after_pt": opt_finite_f32(p.props.spacing.after_pt),
-                "line_pct": opt_finite_f32(p.props.spacing.line_pct),
-            },
-            "indent": {
-                "left_pt": opt_finite_f32(p.props.indent.left_pt),
-                "right_pt": opt_finite_f32(p.props.indent.right_pt),
-                "first_line_pt": opt_finite_f32(p.props.indent.first_line_pt),
-                "hanging_pt": opt_finite_f32(p.props.indent.hanging_pt),
-            },
-            "shading": color_value(p.props.shading),
-            "page_break_before": p.props.page_break_before,
-            "bidi": p.props.bidi,
-        },
-        "runs": runs,
-    })
+fn write_field_role(
+    w: &mut BoundedJsonWriter,
+    role: &rwml::FieldRole,
+) -> Result<(), ClassifiedError> {
+    match role {
+        rwml::FieldRole::None => w.write_raw("null"),
+        rwml::FieldRole::Hyperlink { url } => {
+            w.write_raw("{\"kind\":\"hyperlink\",\"url\":")?;
+            w.write_str(url)?;
+            w.write_bytes(b"}")
+        }
+        rwml::FieldRole::Simple { instruction } => {
+            w.write_raw("{\"kind\":\"simple\",\"instruction\":")?;
+            w.write_str(instruction)?;
+            w.write_bytes(b"}")
+        }
+        rwml::FieldRole::Other => w.write_raw("{\"kind\":\"other\"}"),
+    }
 }
 
-fn serialize_page_setup(page: &rwml::PageSetup) -> Value {
-    json!({
-        "width_pt": finite_f32(page.width_pt),
-        "height_pt": finite_f32(page.height_pt),
-        "margin_pt": finite_f32(page.margin_pt),
-        "margin_left_pt": opt_finite_f32(page.margin_left_pt),
-        "margin_right_pt": opt_finite_f32(page.margin_right_pt),
-        "margin_top_pt": opt_finite_f32(page.margin_top_pt),
-        "margin_bottom_pt": opt_finite_f32(page.margin_bottom_pt),
-        "landscape": page.landscape,
-    })
+fn write_run(w: &mut BoundedJsonWriter, run: &rwml::Run) -> Result<(), ClassifiedError> {
+    w.write_raw("{\"text\":")?;
+    w.write_str(&run.text)?;
+    w.write_raw(",\"props\":{\"bold\":")?;
+    w.write_bool(run.props.bold)?;
+    w.write_raw(",\"italic\":")?;
+    w.write_bool(run.props.italic)?;
+    w.write_raw(",\"underline\":")?;
+    w.write_bool(run.props.underline)?;
+    w.write_raw(",\"strike\":")?;
+    w.write_bool(run.props.strike)?;
+    w.write_raw(",\"hidden\":")?;
+    w.write_bool(run.props.hidden)?;
+    w.write_raw(",\"font\":")?;
+    w.write_opt_str(run.props.font.as_deref())?;
+    w.write_raw(",\"size_half_pt\":")?;
+    w.write_opt_u64(run.props.size_half_pt.map(u64::from))?;
+    w.write_raw(",\"color\":")?;
+    write_color(w, run.props.color)?;
+    w.write_raw(",\"highlight\":")?;
+    w.write_opt_str(run.props.highlight.as_deref())?;
+    w.write_raw(",\"vert_align\":")?;
+    w.write_str(vert_align_str(run.props.vert_align))?;
+    w.write_raw(",\"small_caps\":")?;
+    w.write_bool(run.props.small_caps)?;
+    w.write_raw(",\"caps\":")?;
+    w.write_bool(run.props.caps)?;
+    w.write_raw(",\"rtl\":")?;
+    w.write_bool(run.props.rtl)?;
+    w.write_raw("},\"field\":")?;
+    write_field_role(w, &run.field)?;
+    w.write_raw(",\"image\":")?;
+    match &run.image {
+        Some(img) => write_image_meta(w, img, false)?,
+        None => w.write_raw("null")?,
+    }
+    w.write_bytes(b"}")
 }
 
-fn serialize_blocks(blocks: &[rwml::Block], depth: usize) -> Result<Vec<Value>, ClassifiedError> {
+fn write_paragraph(w: &mut BoundedJsonWriter, p: &rwml::Paragraph) -> Result<(), ClassifiedError> {
+    w.write_raw("{\"kind\":\"paragraph\",\"text\":\"")?;
+    for run in &p.runs {
+        w.write_escaped_str_inner(&run.text)?;
+    }
+    w.write_raw("\",\"props\":{\"style_id\":")?;
+    w.write_opt_str(p.props.style_id.as_deref())?;
+    w.write_raw(",\"style_name\":")?;
+    w.write_opt_str(p.props.style_name.as_deref())?;
+    w.write_raw(",\"heading_level\":")?;
+    w.write_opt_u64(p.props.heading_level.map(u64::from))?;
+    w.write_raw(",\"align\":")?;
+    w.write_str(align_str(p.props.align))?;
+    w.write_raw(",\"outline_level\":")?;
+    w.write_opt_u64(p.props.outline_level.map(u64::from))?;
+    w.write_raw(",\"list\":")?;
+    match &p.props.list {
+        Some(l) => {
+            w.write_raw("{\"level\":")?;
+            w.write_u64(u64::from(l.level))?;
+            w.write_raw(",\"ordered\":")?;
+            w.write_bool(l.ordered)?;
+            w.write_raw(",\"label\":")?;
+            w.write_str(&l.label)?;
+            w.write_bytes(b"}")?;
+        }
+        None => w.write_raw("null")?,
+    }
+    w.write_raw(",\"spacing\":{\"before_pt\":")?;
+    w.write_opt_f32(p.props.spacing.before_pt)?;
+    w.write_raw(",\"after_pt\":")?;
+    w.write_opt_f32(p.props.spacing.after_pt)?;
+    w.write_raw(",\"line_pct\":")?;
+    w.write_opt_f32(p.props.spacing.line_pct)?;
+    w.write_raw("},\"indent\":{\"left_pt\":")?;
+    w.write_opt_f32(p.props.indent.left_pt)?;
+    w.write_raw(",\"right_pt\":")?;
+    w.write_opt_f32(p.props.indent.right_pt)?;
+    w.write_raw(",\"first_line_pt\":")?;
+    w.write_opt_f32(p.props.indent.first_line_pt)?;
+    w.write_raw(",\"hanging_pt\":")?;
+    w.write_opt_f32(p.props.indent.hanging_pt)?;
+    w.write_raw("},\"shading\":")?;
+    write_color(w, p.props.shading)?;
+    w.write_raw(",\"page_break_before\":")?;
+    w.write_bool(p.props.page_break_before)?;
+    w.write_raw(",\"bidi\":")?;
+    w.write_bool(p.props.bidi)?;
+    w.write_raw("},\"runs\":[")?;
+    for (idx, run) in p.runs.iter().enumerate() {
+        if idx > 0 {
+            w.write_bytes(b",")?;
+        }
+        write_run(w, run)?;
+    }
+    w.write_raw("]}")
+}
+
+fn write_page_setup(
+    w: &mut BoundedJsonWriter,
+    page: &rwml::PageSetup,
+) -> Result<(), ClassifiedError> {
+    w.write_raw("{\"width_pt\":")?;
+    w.write_f32(page.width_pt)?;
+    w.write_raw(",\"height_pt\":")?;
+    w.write_f32(page.height_pt)?;
+    w.write_raw(",\"margin_pt\":")?;
+    w.write_f32(page.margin_pt)?;
+    w.write_raw(",\"margin_left_pt\":")?;
+    w.write_opt_f32(page.margin_left_pt)?;
+    w.write_raw(",\"margin_right_pt\":")?;
+    w.write_opt_f32(page.margin_right_pt)?;
+    w.write_raw(",\"margin_top_pt\":")?;
+    w.write_opt_f32(page.margin_top_pt)?;
+    w.write_raw(",\"margin_bottom_pt\":")?;
+    w.write_opt_f32(page.margin_bottom_pt)?;
+    w.write_raw(",\"landscape\":")?;
+    w.write_bool(page.landscape)?;
+    w.write_bytes(b"}")
+}
+
+fn write_blocks(
+    w: &mut BoundedJsonWriter,
+    blocks: &[rwml::Block],
+    depth: usize,
+) -> Result<(), ClassifiedError> {
     if depth > MAX_MODEL_JSON_DEPTH {
         let mut details = Map::new();
         details.insert("location".to_owned(), Value::String("output".to_owned()));
@@ -207,105 +484,155 @@ fn serialize_blocks(blocks: &[rwml::Block], depth: usize) -> Result<Vec<Value>, 
         ));
     }
 
-    let mut out = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        let val = match block {
-            rwml::Block::Paragraph(p) => serialize_paragraph(p),
+    w.write_bytes(b"[")?;
+    for (idx, block) in blocks.iter().enumerate() {
+        if idx > 0 {
+            w.write_bytes(b",")?;
+        }
+        match block {
+            rwml::Block::Paragraph(p) => write_paragraph(w, p)?,
             rwml::Block::Table(t) => {
-                let mut rows = Vec::with_capacity(t.rows.len());
-                for row in &t.rows {
-                    let mut cells = Vec::with_capacity(row.cells.len());
-                    for cell in &row.cells {
-                        let cell_blocks = serialize_blocks(&cell.blocks, depth + 1)?;
-                        cells.push(json!({
-                            "blocks": cell_blocks,
-                            "row_span": cell.row_span,
-                            "col_span": cell.col_span,
-                            "is_header": cell.is_header,
-                            "shading": color_value(cell.shading),
-                            "valign": vcell_str(cell.valign),
-                            "width_pct": opt_finite_f32(cell.width_pct),
-                        }));
+                w.write_raw("{\"kind\":\"table\",\"header_rows\":")?;
+                w.write_u64(t.header_rows as u64)?;
+                w.write_raw(",\"col_widths_pct\":[")?;
+                for (cidx, &cw) in t.col_widths_pct.iter().enumerate() {
+                    if cidx > 0 {
+                        w.write_bytes(b",")?;
                     }
-                    rows.push(json!({ "cells": cells }));
+                    w.write_f32(cw)?;
                 }
-                let col_widths: Vec<Value> =
-                    t.col_widths_pct.iter().copied().map(finite_f32).collect();
-                json!({
-                    "kind": "table",
-                    "header_rows": t.header_rows,
-                    "col_widths_pct": col_widths,
-                    "width_pct": opt_finite_f32(t.width_pct),
-                    "fixed_layout": t.fixed_layout,
-                    "align": t.align.map(align_str),
-                    "bidi_visual": t.bidi_visual,
-                    "rows": rows,
-                })
-            }
-            rwml::Block::Image(img) => {
-                let mut obj = serialize_image_meta(img);
-                if let Value::Object(ref mut map) = obj {
-                    map.insert("kind".to_owned(), Value::String("image".to_owned()));
+                w.write_raw("],\"width_pct\":")?;
+                w.write_opt_f32(t.width_pct)?;
+                w.write_raw(",\"fixed_layout\":")?;
+                w.write_bool(t.fixed_layout)?;
+                w.write_raw(",\"align\":")?;
+                w.write_opt_str(t.align.map(align_str))?;
+                w.write_raw(",\"bidi_visual\":")?;
+                w.write_bool(t.bidi_visual)?;
+                w.write_raw(",\"rows\":[")?;
+                for (ridx, row) in t.rows.iter().enumerate() {
+                    if ridx > 0 {
+                        w.write_bytes(b",")?;
+                    }
+                    w.write_raw("{\"cells\":[")?;
+                    for (cell_idx, cell) in row.cells.iter().enumerate() {
+                        if cell_idx > 0 {
+                            w.write_bytes(b",")?;
+                        }
+                        w.write_raw("{\"blocks\":")?;
+                        write_blocks(w, &cell.blocks, depth + 1)?;
+                        w.write_raw(",\"row_span\":")?;
+                        w.write_u64(u64::from(cell.row_span))?;
+                        w.write_raw(",\"col_span\":")?;
+                        w.write_u64(u64::from(cell.col_span))?;
+                        w.write_raw(",\"is_header\":")?;
+                        w.write_bool(cell.is_header)?;
+                        w.write_raw(",\"shading\":")?;
+                        write_color(w, cell.shading)?;
+                        w.write_raw(",\"valign\":")?;
+                        w.write_str(vcell_str(cell.valign))?;
+                        w.write_raw(",\"width_pct\":")?;
+                        w.write_opt_f32(cell.width_pct)?;
+                        w.write_bytes(b"}")?;
+                    }
+                    w.write_raw("]}")?;
                 }
-                obj
+                w.write_raw("]}")?;
             }
+            rwml::Block::Image(img) => write_image_meta(w, img, true)?,
             rwml::Block::Chart(c) => {
-                let series: Vec<Value> = c
-                    .series
-                    .iter()
-                    .map(|s| {
-                        json!({
-                            "name": s.name,
-                            "values": s.values.iter().copied().map(finite_f64).collect::<Vec<_>>(),
-                            "bubble_sizes": s.bubble_sizes.iter().copied().map(finite_f64).collect::<Vec<_>>(),
-                        })
-                    })
-                    .collect();
-                json!({
-                    "kind": "chart",
-                    "chart_kind": format!("{:?}", c.kind),
-                    "title": c.title,
-                    "categories": c.categories,
-                    "series": series,
-                    "width_px": c.width_px,
-                    "height_px": c.height_px,
-                    "alt": c.alt,
-                })
+                w.write_raw("{\"kind\":\"chart\",\"chart_kind\":")?;
+                w.write_str(&format!("{:?}", c.kind))?;
+                w.write_raw(",\"title\":")?;
+                w.write_opt_str(c.title.as_deref())?;
+                w.write_raw(",\"categories\":[")?;
+                for (cidx, cat) in c.categories.iter().enumerate() {
+                    if cidx > 0 {
+                        w.write_bytes(b",")?;
+                    }
+                    w.write_str(cat)?;
+                }
+                w.write_raw("],\"series\":[")?;
+                for (sidx, s) in c.series.iter().enumerate() {
+                    if sidx > 0 {
+                        w.write_bytes(b",")?;
+                    }
+                    w.write_raw("{\"name\":")?;
+                    w.write_str(&s.name)?;
+                    w.write_raw(",\"values\":[")?;
+                    for (vidx, &v) in s.values.iter().enumerate() {
+                        if vidx > 0 {
+                            w.write_bytes(b",")?;
+                        }
+                        w.write_f64(v)?;
+                    }
+                    w.write_raw("],\"bubble_sizes\":[")?;
+                    for (bidx, &v) in s.bubble_sizes.iter().enumerate() {
+                        if bidx > 0 {
+                            w.write_bytes(b",")?;
+                        }
+                        w.write_f64(v)?;
+                    }
+                    w.write_raw("]}")?;
+                }
+                w.write_raw("],\"width_px\":")?;
+                w.write_opt_u64(c.width_px.map(u64::from))?;
+                w.write_raw(",\"height_px\":")?;
+                w.write_opt_u64(c.height_px.map(u64::from))?;
+                w.write_raw(",\"alt\":")?;
+                w.write_opt_str(c.alt.as_deref())?;
+                w.write_bytes(b"}")?;
             }
-            rwml::Block::PageBreak => json!({ "kind": "page_break" }),
-            rwml::Block::SectionBreak(s) => json!({
-                "kind": "section_break",
-                "section_break": s.section_break.map(|k| format!("{k:?}")),
-                "page": serialize_page_setup(&s.page),
-                "title_page": s.title_page,
-                "page_numbers": s.page_numbers,
-                "columns": s.columns,
-            }),
-        };
-        out.push(val);
+            rwml::Block::PageBreak => w.write_raw("{\"kind\":\"page_break\"}")?,
+            rwml::Block::SectionBreak(s) => {
+                w.write_raw("{\"kind\":\"section_break\",\"section_break\":")?;
+                match s.section_break {
+                    Some(k) => w.write_str(&format!("{k:?}"))?,
+                    None => w.write_raw("null")?,
+                }
+                w.write_raw(",\"page\":")?;
+                write_page_setup(w, &s.page)?;
+                w.write_raw(",\"title_page\":")?;
+                w.write_bool(s.title_page)?;
+                w.write_raw(",\"page_numbers\":")?;
+                w.write_bool(s.page_numbers)?;
+                w.write_raw(",\"columns\":")?;
+                w.write_opt_u64(s.columns.map(u64::from))?;
+                w.write_bytes(b"}")?;
+            }
+        }
     }
-    Ok(out)
+    w.write_bytes(b"]")
 }
 
-fn serialize_anchor(anchor: &Option<rwml::TextAnchor>) -> Value {
+fn write_anchor(
+    w: &mut BoundedJsonWriter,
+    anchor: &Option<rwml::TextAnchor>,
+) -> Result<(), ClassifiedError> {
     match anchor {
-        Some(a) => json!({ "id": a.id, "text": a.text }),
-        None => Value::Null,
+        Some(a) => {
+            w.write_raw("{\"id\":")?;
+            w.write_str(&a.id)?;
+            w.write_raw(",\"text\":")?;
+            w.write_str(&a.text)?;
+            w.write_bytes(b"}")
+        }
+        None => w.write_raw("null"),
     }
 }
 
-fn field_kind_string(kind: &rwml::FieldKind) -> String {
+fn field_kind_str(kind: &rwml::FieldKind) -> &str {
     match kind {
-        rwml::FieldKind::Hyperlink => "HYPERLINK".to_owned(),
-        rwml::FieldKind::Page => "PAGE".to_owned(),
-        rwml::FieldKind::Toc => "TOC".to_owned(),
-        rwml::FieldKind::Filename => "FILENAME".to_owned(),
-        rwml::FieldKind::MergeField => "MERGEFIELD".to_owned(),
-        rwml::FieldKind::Ref => "REF".to_owned(),
-        rwml::FieldKind::PageRef => "PAGEREF".to_owned(),
-        rwml::FieldKind::NoteRef => "NOTEREF".to_owned(),
-        rwml::FieldKind::TocEntry => "TC".to_owned(),
-        rwml::FieldKind::Sequence => "SEQ".to_owned(),
+        rwml::FieldKind::Hyperlink => "HYPERLINK",
+        rwml::FieldKind::Page => "PAGE",
+        rwml::FieldKind::Toc => "TOC",
+        rwml::FieldKind::Filename => "FILENAME",
+        rwml::FieldKind::MergeField => "MERGEFIELD",
+        rwml::FieldKind::Ref => "REF",
+        rwml::FieldKind::PageRef => "PAGEREF",
+        rwml::FieldKind::NoteRef => "NOTEREF",
+        rwml::FieldKind::TocEntry => "TC",
+        rwml::FieldKind::Sequence => "SEQ",
         rwml::FieldKind::DocumentInfo(name)
         | rwml::FieldKind::Dynamic(name)
         | rwml::FieldKind::InsertedContent(name)
@@ -318,7 +645,7 @@ fn field_kind_string(kind: &rwml::FieldKind) -> String {
         | rwml::FieldKind::Compatibility(name)
         | rwml::FieldKind::Barcode(name)
         | rwml::FieldKind::FormField(name)
-        | rwml::FieldKind::Unknown(name) => name.clone(),
+        | rwml::FieldKind::Unknown(name) => name.as_str(),
     }
 }
 
@@ -343,156 +670,201 @@ fn header_footer_kind_str(kind: rwml::HeaderFooterKind) -> &'static str {
     }
 }
 
-fn serialize_core_properties(core: &rwml::CoreProperties) -> Value {
-    json!({
-        "title": core.title,
-        "subject": core.subject,
-        "creator": core.creator,
-        "description": core.description,
-        "keywords": core.keywords,
-        "category": core.category,
-        "content_status": core.content_status,
-        "last_modified_by": core.last_modified_by,
-        "created": core.created,
-        "modified": core.modified,
-        "last_printed": core.last_printed,
-        "revision": core.revision,
-        "version": core.version,
-    })
+fn write_core_properties(
+    w: &mut BoundedJsonWriter,
+    core: &rwml::CoreProperties,
+) -> Result<(), ClassifiedError> {
+    let entries: [(&str, Option<&str>); 13] = [
+        ("title", core.title.as_deref()),
+        ("subject", core.subject.as_deref()),
+        ("creator", core.creator.as_deref()),
+        ("description", core.description.as_deref()),
+        ("keywords", core.keywords.as_deref()),
+        ("category", core.category.as_deref()),
+        ("content_status", core.content_status.as_deref()),
+        ("last_modified_by", core.last_modified_by.as_deref()),
+        ("created", core.created.as_deref()),
+        ("modified", core.modified.as_deref()),
+        ("last_printed", core.last_printed.as_deref()),
+        ("revision", core.revision.as_deref()),
+        ("version", core.version.as_deref()),
+    ];
+    w.write_bytes(b"{")?;
+    let mut first = true;
+    for (k, v) in entries {
+        w.write_field_key(&mut first, k)?;
+        w.write_opt_str(v)?;
+    }
+    w.write_bytes(b"}")
 }
 
 /// Serialize `DocModel` and document annotations into bounded, deterministic JSON.
 pub(crate) fn serialize_document_model(doc: &rwml::Document) -> Result<String, ClassifiedError> {
+    serialize_document_model_with_max_bytes(doc, MAX_MODEL_JSON_BYTES)
+}
+
+/// Serialize `DocModel` and document annotations with an explicit maximum UTF-8 byte ceiling.
+pub(crate) fn serialize_document_model_with_max_bytes(
+    doc: &rwml::Document,
+    max_bytes: usize,
+) -> Result<String, ClassifiedError> {
     let report = doc.report();
     let model = doc.model();
     let core = doc.core_properties();
-    let blocks = serialize_blocks(&model.blocks, 0)?;
 
-    let fields: Vec<Value> = doc
-        .fields()
-        .into_iter()
-        .map(|f| {
-            json!({
-                "kind": field_kind_string(&f.kind),
-                "instruction": f.instruction,
-                "result": f.result,
-                "computed_result": f.computed_result,
-            })
-        })
-        .collect();
+    let mut w = BoundedJsonWriter::new(max_bytes);
+    w.write_raw("{\"schema_version\":")?;
+    w.write_u64(u64::from(MODEL_JSON_SCHEMA_VERSION))?;
+    w.write_raw(",\"format\":")?;
+    w.write_str(format_as_str(report.format))?;
 
-    let notes: Vec<Value> = doc
-        .notes()
-        .into_iter()
-        .map(|n| {
-            json!({
-                "id": n.id,
-                "kind": note_kind_str(n.kind),
-                "text": n.text,
-                "anchor": serialize_anchor(&n.anchor),
-            })
-        })
-        .collect();
+    w.write_raw(",\"meta\":{\"codepage\":")?;
+    w.write_u64(u64::from(model.meta.codepage))?;
+    w.write_raw(",\"lid\":")?;
+    w.write_u64(u64::from(model.meta.lid))?;
+    w.write_raw(",\"stats\":{\"paragraphs\":")?;
+    w.write_u64(u64::from(model.meta.stats.paragraphs))?;
+    w.write_raw(",\"tables\":")?;
+    w.write_u64(u64::from(model.meta.stats.tables))?;
+    w.write_raw(",\"figures\":")?;
+    w.write_u64(u64::from(model.meta.stats.figures))?;
+    w.write_raw(",\"text_chars\":")?;
+    w.write_u64(model.meta.stats.text_chars as u64)?;
+    w.write_raw("}}")?;
 
-    let comments: Vec<Value> = doc
-        .comments()
-        .into_iter()
-        .map(|c| {
-            json!({
-                "id": c.id,
-                "author": c.author,
-                "initials": c.initials,
-                "date": c.date,
-                "parent_comment_id": c.parent_comment_id,
-                "text": c.text,
-                "anchor": serialize_anchor(&c.anchor),
-                "resolved": c.resolved,
-            })
-        })
-        .collect();
+    w.write_raw(",\"core_properties\":")?;
+    write_core_properties(&mut w, &core)?;
 
-    let header_footers: Vec<Value> = doc
-        .header_footers()
-        .into_iter()
-        .map(|hf| {
-            json!({
-                "id": hf.id,
-                "kind": header_footer_kind_str(hf.kind),
-                "section": hf.section,
-                "text": hf.text,
-            })
-        })
-        .collect();
-
-    let text_boxes: Vec<Value> = doc
-        .text_boxes()
-        .into_iter()
-        .map(|tb| {
-            json!({
-                "id": tb.id,
-                "text": tb.text,
-                "anchor": serialize_anchor(&tb.anchor),
-            })
-        })
-        .collect();
-
-    let images: Vec<Value> = doc
-        .images()
-        .iter()
-        .enumerate()
-        .map(|(index, img)| {
-            json!({
-                "index": index,
-                "alt": img.alt,
-                "mime": img.mime,
-                "width_px": img.width_px,
-                "height_px": img.height_px,
-                "byte_length": img.bytes.as_ref().map_or(0, Vec::len),
-            })
-        })
-        .collect();
-
-    let payload = json!({
-        "schema_version": MODEL_JSON_SCHEMA_VERSION,
-        "format": format_as_str(report.format),
-        "meta": {
-            "codepage": model.meta.codepage,
-            "lid": model.meta.lid,
-            "stats": {
-                "paragraphs": model.meta.stats.paragraphs,
-                "tables": model.meta.stats.tables,
-                "figures": model.meta.stats.figures,
-                "text_chars": model.meta.stats.text_chars,
-            },
-        },
-        "core_properties": serialize_core_properties(&core),
-        "custom_properties": model.custom_properties,
-        "page_setup": serialize_page_setup(&model.setup.page),
-        "blocks": blocks,
-        "fields": fields,
-        "notes": notes,
-        "comments": comments,
-        "header_footers": header_footers,
-        "text_boxes": text_boxes,
-        "images": images,
-    });
-
-    let serialized = payload.to_string();
-    if serialized.len() > MAX_MODEL_JSON_BYTES {
-        let mut details = Map::new();
-        details.insert("location".to_owned(), Value::String("output".to_owned()));
-        details.insert("limit".to_owned(), Value::from(MAX_MODEL_JSON_BYTES));
-        details.insert("actual".to_owned(), Value::from(serialized.len()));
-        return Err(limit_exceeded_error(
-            format!(
-                "model_json output ({} bytes) exceeds the {MAX_MODEL_JSON_BYTES}-byte limit",
-                serialized.len()
-            ),
-            details,
-        ));
+    w.write_raw(",\"custom_properties\":{")?;
+    for (idx, (k, v)) in model.custom_properties.iter().enumerate() {
+        if idx > 0 {
+            w.write_bytes(b",")?;
+        }
+        w.write_str(k)?;
+        w.write_bytes(b":")?;
+        w.write_str(v)?;
     }
+    w.write_bytes(b"}")?;
 
-    Ok(serialized)
+    w.write_raw(",\"page_setup\":")?;
+    write_page_setup(&mut w, &model.setup.page)?;
+
+    w.write_raw(",\"blocks\":")?;
+    write_blocks(&mut w, &model.blocks, 0)?;
+
+    w.write_raw(",\"fields\":[")?;
+    for (idx, f) in doc.fields().into_iter().enumerate() {
+        if idx > 0 {
+            w.write_bytes(b",")?;
+        }
+        w.write_raw("{\"kind\":")?;
+        w.write_str(field_kind_str(&f.kind))?;
+        w.write_raw(",\"instruction\":")?;
+        w.write_str(&f.instruction)?;
+        w.write_raw(",\"result\":")?;
+        w.write_str(&f.result)?;
+        w.write_raw(",\"computed_result\":")?;
+        w.write_opt_str(f.computed_result.as_deref())?;
+        w.write_bytes(b"}")?;
+    }
+    w.write_bytes(b"]")?;
+
+    w.write_raw(",\"notes\":[")?;
+    for (idx, n) in doc.notes().into_iter().enumerate() {
+        if idx > 0 {
+            w.write_bytes(b",")?;
+        }
+        w.write_raw("{\"id\":")?;
+        w.write_str(&n.id)?;
+        w.write_raw(",\"kind\":")?;
+        w.write_str(note_kind_str(n.kind))?;
+        w.write_raw(",\"text\":")?;
+        w.write_str(&n.text)?;
+        w.write_raw(",\"anchor\":")?;
+        write_anchor(&mut w, &n.anchor)?;
+        w.write_bytes(b"}")?;
+    }
+    w.write_bytes(b"]")?;
+
+    w.write_raw(",\"comments\":[")?;
+    for (idx, c) in doc.comments().into_iter().enumerate() {
+        if idx > 0 {
+            w.write_bytes(b",")?;
+        }
+        w.write_raw("{\"id\":")?;
+        w.write_str(&c.id)?;
+        w.write_raw(",\"author\":")?;
+        w.write_opt_str(c.author.as_deref())?;
+        w.write_raw(",\"initials\":")?;
+        w.write_opt_str(c.initials.as_deref())?;
+        w.write_raw(",\"date\":")?;
+        w.write_opt_str(c.date.as_deref())?;
+        w.write_raw(",\"parent_comment_id\":")?;
+        w.write_opt_str(c.parent_comment_id.as_deref())?;
+        w.write_raw(",\"text\":")?;
+        w.write_str(&c.text)?;
+        w.write_raw(",\"anchor\":")?;
+        write_anchor(&mut w, &c.anchor)?;
+        w.write_raw(",\"resolved\":")?;
+        w.write_opt_bool(c.resolved)?;
+        w.write_bytes(b"}")?;
+    }
+    w.write_bytes(b"]")?;
+
+    w.write_raw(",\"header_footers\":[")?;
+    for (idx, hf) in doc.header_footers().into_iter().enumerate() {
+        if idx > 0 {
+            w.write_bytes(b",")?;
+        }
+        w.write_raw("{\"id\":")?;
+        w.write_str(&hf.id)?;
+        w.write_raw(",\"kind\":")?;
+        w.write_str(header_footer_kind_str(hf.kind))?;
+        w.write_raw(",\"section\":")?;
+        w.write_opt_u64(hf.section.map(|s| s as u64))?;
+        w.write_raw(",\"text\":")?;
+        w.write_str(&hf.text)?;
+        w.write_bytes(b"}")?;
+    }
+    w.write_bytes(b"]")?;
+
+    w.write_raw(",\"text_boxes\":[")?;
+    for (idx, tb) in doc.text_boxes().into_iter().enumerate() {
+        if idx > 0 {
+            w.write_bytes(b",")?;
+        }
+        w.write_raw("{\"id\":")?;
+        w.write_str(&tb.id)?;
+        w.write_raw(",\"text\":")?;
+        w.write_str(&tb.text)?;
+        w.write_raw(",\"anchor\":")?;
+        write_anchor(&mut w, &tb.anchor)?;
+        w.write_bytes(b"}")?;
+    }
+    w.write_bytes(b"]")?;
+
+    w.write_raw(",\"images\":[")?;
+    for (idx, img) in doc.images().iter().enumerate() {
+        if idx > 0 {
+            w.write_bytes(b",")?;
+        }
+        w.write_raw("{\"index\":")?;
+        w.write_u64(idx as u64)?;
+        w.write_raw(",\"alt\":")?;
+        w.write_opt_str(img.alt.as_deref())?;
+        w.write_raw(",\"mime\":")?;
+        w.write_opt_str(img.mime.as_deref())?;
+        w.write_raw(",\"width_px\":")?;
+        w.write_opt_u64(img.width_px.map(u64::from))?;
+        w.write_raw(",\"height_px\":")?;
+        w.write_opt_u64(img.height_px.map(u64::from))?;
+        w.write_raw(",\"byte_length\":")?;
+        w.write_u64(img.bytes.as_ref().map_or(0, Vec::len) as u64)?;
+        w.write_bytes(b"}")?;
+    }
+    w.write_raw("]}")?;
+
+    w.finish()
 }
 
 #[cfg(test)]
@@ -501,9 +873,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serializes_authored_model_and_enforces_depth_limit() {
+    fn serializes_authored_model_and_enforces_depth_and_byte_limits() {
         let model = rwml::DocBuilder::new()
-            .title("Spec")
+            .title("Spec \"quoted\"\nline\t\\end")
             .paragraph("Hello world")
             .build();
         let bytes = rwml::try_write_docx(&model).unwrap();
@@ -512,9 +884,25 @@ mod tests {
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["format"], "docx");
-        assert_eq!(parsed["core_properties"]["title"], "Spec");
+        assert_eq!(
+            parsed["core_properties"]["title"],
+            "Spec \"quoted\"\nline\t\\end"
+        );
         assert_eq!(parsed["blocks"][0]["kind"], "paragraph");
         assert_eq!(parsed["blocks"][0]["text"], "Hello world");
+
+        // Verify control character JSON escaping directly on the streaming writer.
+        let mut esc_w = BoundedJsonWriter::new(1024);
+        esc_w.write_str("a\x01\x08\x0c\n\r\t\"\\b").unwrap();
+        let esc_json = esc_w.finish().unwrap();
+        assert_eq!(
+            serde_json::from_str::<String>(&esc_json).unwrap(),
+            "a\x01\x08\x0c\n\r\t\"\\b"
+        );
+
+        // Verify streaming byte limit aborts immediately without full allocation.
+        let small_err = serialize_document_model_with_max_bytes(&doc, 128).unwrap_err();
+        assert_eq!(small_err.kind, "limit_exceeded");
 
         // Verify depth limit fails closed.
         let mut block = rwml::Block::Paragraph(rwml::Paragraph::default());
@@ -529,7 +917,8 @@ mod tests {
                 ..Default::default()
             });
         }
-        let err = serialize_blocks(&[block], 0).unwrap_err();
+        let mut w = BoundedJsonWriter::new(MAX_MODEL_JSON_BYTES);
+        let err = write_blocks(&mut w, &[block], 0).unwrap_err();
         assert_eq!(err.kind, "limit_exceeded");
     }
 }

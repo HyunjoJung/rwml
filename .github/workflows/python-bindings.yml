@@ -139,6 +139,37 @@ jobs:
             RWML_PYTHON_PARITY_DIR="$PARITY_DIR" "$VENV_PY" -m unittest discover -s "$TEST_DIR" -v
           )
 
+      - name: Verify isolated sdist-to-wheel build in clean venv (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          maturin sdist -m bindings/python/Cargo.toml -o target/wheels-sdist
+          shopt -s nullglob
+          sdists=(target/wheels-sdist/*.tar.gz)
+          test "${#sdists[@]}" -eq 1
+          python3 scripts/public_hygiene_audit.py --archive "${sdists[0]}"
+          SDIST_DIR="$RUNNER_TEMP/rwml-py-sdist-isolated"
+          rm -rf "$SDIST_DIR"
+          mkdir -p "$SDIST_DIR"
+          tar -xzf "${sdists[0]}" -C "$SDIST_DIR"
+          EXTRACTED_DIR=$(find "$SDIST_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          (
+            cd "$EXTRACTED_DIR"
+            maturin build --release -o "$SDIST_DIR/wheels"
+          )
+          sdist_wheels=("$SDIST_DIR"/wheels/rwml_py-*.whl)
+          test "${#sdist_wheels[@]}" -eq 1
+          python3 scripts/check_python_package.py "${sdist_wheels[0]}"
+          python3 -m venv "$SDIST_DIR/venv"
+          "$SDIST_DIR/venv/bin/pip" install --no-deps --force-reinstall "${sdist_wheels[0]}"
+          TEST_DIR="$PWD/bindings/python/tests"
+          (
+            cd "$RUNNER_TEMP"
+            "$SDIST_DIR/venv/bin/python" -c "import rwml_py; assert rwml_py.has_render_support() is False"
+            "$SDIST_DIR/venv/bin/python" -m unittest "$TEST_DIR/test_bindings.py" -v
+          )
+          rm -rf "$SDIST_DIR"
+
       - name: Remove transient Python build outputs before cache save
         if: always()
-        run: rm -rf -- target/wheels-default target/wheels-render target/venv-default target/venv-render target/python-parity-fixtures
+        run: rm -rf -- target/wheels-default target/wheels-render target/wheels-sdist target/venv-default target/venv-render target/python-parity-fixtures

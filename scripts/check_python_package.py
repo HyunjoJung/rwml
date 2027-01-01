@@ -217,19 +217,45 @@ def validate_wheel(
                     and f"Version: {expected_version}\r\n" not in meta
                 ):
                     errors.append(f"wheel METADATA missing Version: {expected_version}")
+                if "# rwml-py" not in meta:
+                    errors.append(
+                        "wheel METADATA description must come from bindings/python/README.md (# rwml-py)"
+                    )
 
-            has_license = any(
-                m.endswith("/LICENSE") or m == "LICENSE" for m in members
-            )
-            if not has_license:
+            license_members = [
+                m for m in members if m.endswith("/LICENSE") or m == "LICENSE"
+            ]
+            if not license_members:
                 errors.append("wheel missing LICENSE file")
+            else:
+                expected_license = (
+                    ROOT / "bindings" / "python" / "LICENSE"
+                ).read_bytes()
+                for lm in license_members:
+                    if zf.read(lm).replace(b"\r\n", b"\n") != expected_license.replace(
+                        b"\r\n", b"\n"
+                    ):
+                        errors.append(
+                            f"wheel member {lm} differs from bindings/python/LICENSE"
+                        )
 
-            has_notices = any(
-                m.endswith("/THIRD_PARTY_NOTICES.txt") or m == "THIRD_PARTY_NOTICES.txt"
+            notice_members = [
+                m
                 for m in members
-            )
-            if not has_notices:
+                if m.endswith("/THIRD_PARTY_NOTICES.txt")
+                or m == "THIRD_PARTY_NOTICES.txt"
+            ]
+            if not notice_members:
                 errors.append("wheel missing THIRD_PARTY_NOTICES.txt")
+            else:
+                expected_notices = (
+                    ROOT / "bindings" / "python" / "THIRD_PARTY_NOTICES.txt"
+                ).read_bytes()
+                for nm in notice_members:
+                    if zf.read(nm) != expected_notices:
+                        errors.append(
+                            f"wheel member {nm} differs from bindings/python/THIRD_PARTY_NOTICES.txt"
+                        )
     except (OSError, zipfile.BadZipFile) as err:
         errors.append(f"invalid wheel archive {wheel.name}: {err}")
 

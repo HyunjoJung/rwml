@@ -7,6 +7,7 @@ license = "MIT"
 description = "Native Python bindings (PyO3 + maturin) for rwml — read, convert, edit, and preview Microsoft Word (.doc, .docx, .rtf) documents"
 repository = "https://github.com/HyunjoJung/rwml"
 homepage = "https://github.com/HyunjoJung/rwml"
+readme = "README.md"
 publish = false
 
 [lib]

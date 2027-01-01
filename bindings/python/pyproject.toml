@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "rwml-py"
 version = "0.3.0"
 description = "Native Python bindings for rwml — read, convert, edit, and preview Microsoft Word (.doc, .docx, .rtf) documents"
-readme = "README.md"
+dynamic = ["readme"]
 license = { text = "MIT" }
 requires-python = ">=3.9"
 authors = [{ name = "Hyunjo Jung", email = "mrjung0987@seoultech.ac.kr" }]
@@ -48,5 +48,4 @@ strip = true
 include = [
     { path = "LICENSE", format = ["wheel"] },
     { path = "THIRD_PARTY_NOTICES.txt", format = ["sdist", "wheel"] },
-    { path = "README.md", format = ["wheel"] },
 ]

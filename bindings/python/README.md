@@ -60,14 +60,24 @@ Common `.kind` values include:
 - `no_text` — `extract_text()` found no indexable text
 - `io_error` — filesystem read or write error in `open_path()` / `save_path()`
 
-## Building from source
+## Package-preserving editing and `rwml 0.3.0` limits
+
+- Native `EditSession` operations (`replace_body_text`, `set_table_cell_text`, `set_core_property`, `save`, `save_path`, and `apply_edit_operations` batches using native operations such as `replace_body_text`, `replace_header_footer_text`, `replace_note_text`, `set_core_property`, `insert_body_paragraph`, `remove_body_block`, `move_body_block`, `set_table_cell_text`, `accept_all_revisions`, `reject_all_revisions`, `set_hyperlink_target`, `set_comment_text`, and `fill_content_control_by_tag`) execute directly in memory against the retained OPC package with **no 16 MiB adapter cap**.
+- In `rwml 0.3.0`, `replace_body_substring`, `set_body_paragraph_text`, and `apply_edit_operations` batches containing `replace_body_substring` or `set_paragraph_text` delegate through `rwml::wasm::edit_docx`, which enforces a **16 MiB** saved `.docx` output ceiling. For larger `.docx` packages (`>16 MiB`), use the native methods above.
+- Legacy `.doc`, `.rtf`, and non-preservable `.docx` documents always fail closed with `RwmlError(kind="read_only_document")`.
+
+## Building from source (sdist vs prebuilt PyPI wheels)
+
+Prebuilt binary wheels published to PyPI are compiled with `--features extension-module,render,bundled-fonts` (so `has_render_support()` is `True` and `to_pdf()` works out of the box with bundled Noto Sans KR/Arabic/Hebrew subsets).
+
+Building directly from the source distribution (`sdist`) defaults to `extension-module` only (`render` OFF, Rust MSRV 1.88) to keep source builds lightweight. To enable PDF rendering when building from source (requires Rust 1.92+ and `fontconfig` headers on Linux), pass `--features extension-module,render,bundled-fonts`:
 
 ```sh
-# Default build (docx + doc + rtf, core MSRV 1.88)
-maturin build --release -m bindings/python/Cargo.toml
+# Default source build (docx + doc + rtf, core MSRV 1.88, render OFF)
+maturin build --release --locked -m bindings/python/Cargo.toml
 
 # Render-enabled build with bundled CJK/RTL fonts (requires Rust 1.92+)
-maturin build --release -m bindings/python/Cargo.toml --features extension-module,render,bundled-fonts
+maturin build --release --locked -m bindings/python/Cargo.toml --features extension-module,render,bundled-fonts
 ```
 
 See [`docs/python-release.md`](https://github.com/HyunjoJung/rwml/blob/main/docs/python-release.md) for wheel variants, verification, and PyPI OIDC Trusted Publishing details.

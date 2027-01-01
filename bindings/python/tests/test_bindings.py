@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import tempfile
 import unittest
 import zipfile
@@ -376,6 +377,136 @@ class TestRwmlPythonBindings(unittest.TestCase):
         for txt, md in results:
             self.assertEqual(txt, expected)
             self.assertTrue(md)
+
+    def test_top_level_limit_kwargs_and_memoryview_variants(self) -> None:
+        raw = COMMENTS_DOCX.read_bytes()
+        expected = rwml_py.extract_text(raw)
+
+        # Full contiguous memoryview over bytes & bytearray (single-copy fast path)
+        self.assertEqual(rwml_py.extract_text(memoryview(raw)), expected)
+        self.assertEqual(rwml_py.extract_text(memoryview(bytearray(raw))), expected)
+
+        # Sliced contiguous memoryview (fallback path)
+        padded = b"XX" + raw + b"YY"
+        sliced_mv = memoryview(padded)[2:-2]
+        self.assertEqual(rwml_py.extract_text(sliced_mv), expected)
+
+        # Limit kwargs on extract_text
+        with self.assertRaises(rwml_py.RwmlError) as ctx:
+            rwml_py.extract_text(raw, max_input_bytes=16)
+        self.assertEqual(ctx.exception.kind, "limit_exceeded")
+
+        with self.assertRaises(rwml_py.RwmlError) as ctx:
+            rwml_py.extract_text(raw, max_decompressed_bytes=32)
+        self.assertEqual(ctx.exception.kind, "limit_exceeded")
+
+        with self.assertRaises(rwml_py.RwmlError) as ctx:
+            rwml_py.extract_text(raw, max_text_bytes=4)
+        self.assertEqual(ctx.exception.kind, "limit_exceeded")
+
+        # Limit kwargs on top-level to_pdf
+        with self.assertRaises(rwml_py.RwmlError) as ctx:
+            rwml_py.to_pdf(raw, max_input_bytes=16)
+        self.assertEqual(ctx.exception.kind, "limit_exceeded")
+
+        if rwml_py.has_render_support():
+            with self.assertRaises(rwml_py.RwmlError) as ctx:
+                rwml_py.to_pdf(raw, max_pages=0)
+            self.assertEqual(ctx.exception.kind, "limit_exceeded")
+            with self.assertRaises(rwml_py.RwmlError) as ctx:
+                rwml_py.to_pdf(raw, max_decompressed_bytes=32)
+            self.assertEqual(ctx.exception.kind, "limit_exceeded")
+            with self.assertRaises(rwml_py.RwmlError) as ctx:
+                rwml_py.to_pdf(raw, max_text_bytes=4)
+            self.assertEqual(ctx.exception.kind, "limit_exceeded")
+
+    def test_large_17mib_docx_native_edits_succeed_and_wasm_ops_fail_closed(
+        self,
+    ) -> None:
+        # Build a valid >17 MiB .docx by adding an unreferenced 17.2 MiB stored media part
+        # to kitchen_sink.docx.
+        base_docx = (PUBLIC_CORPUS / "synthetic" / "kitchen_sink.docx").read_bytes()
+        # Deterministic incompressible payload (like embedded JPEG/PNG media) > 17 MiB.
+        payload = random.Random(333).randbytes(17 * 1024 * 1024 + 65536)
+        payload_sha = hashlib.sha256(payload).hexdigest()
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(base_docx), "r") as zin, zipfile.ZipFile(
+            buf, "w", compression=zipfile.ZIP_DEFLATED
+        ) as zout:
+            for item in zin.infolist():
+                zout.writestr(item, zin.read(item.filename))
+            zout.writestr(
+                zipfile.ZipInfo("word/media/large_payload.bin"),
+                payload,
+                compress_type=zipfile.ZIP_STORED,
+            )
+        big_bytes = buf.getvalue()
+        self.assertGreater(len(big_bytes), 17 * 1024 * 1024)
+
+        doc = rwml_py.open(big_bytes)
+        self.assertEqual(doc.format, "docx")
+
+        # Native EditSession methods & native apply_edit_operations batches must succeed
+        # on >16 MiB packages with untouched media preserved verbatim.
+        doc.set_core_property("title", "BigDoc Native Title")
+        edited_parts = doc.apply_edit_operations(
+            json.dumps(
+                [
+                    {
+                        "op": "set_core_property",
+                        "property": "subject",
+                        "value": "BigDoc Subject",
+                    }
+                ]
+            )
+        )
+        self.assertTrue(any("core.xml" in p for p in edited_parts))
+        saved = doc.save()
+        self.assertGreater(len(saved), 17 * 1024 * 1024)
+
+        saved_hashes = _zip_part_hashes(saved)
+        self.assertEqual(saved_hashes.get("word/media/large_payload.bin"), payload_sha)
+
+        reopened = rwml_py.open(saved)
+        props = json.loads(reopened.report_json())["core_properties"]
+        self.assertEqual(props["title"], "BigDoc Native Title")
+        self.assertEqual(props["subject"], "BigDoc Subject")
+
+        # rwml 0.3.0 wasm-delegated ops fail closed with limit_exceeded without mutating state.
+        with self.assertRaises(rwml_py.RwmlError) as ctx:
+            reopened.set_body_paragraph_text(0, "Should reject >16MiB")
+        self.assertEqual(ctx.exception.kind, "limit_exceeded")
+        self.assertEqual(
+            json.loads(reopened.report_json())["core_properties"]["title"],
+            "BigDoc Native Title",
+        )
+
+    def test_model_json_streaming_handles_many_runs(self) -> None:
+        # Build a valid .docx with 10,000 runs and verify streaming model_json parses cleanly.
+        base_docx = (PUBLIC_CORPUS / "synthetic" / "kitchen_sink.docx").read_bytes()
+        runs_xml = "".join("<w:r><w:t>a</w:t></w:r>" for _ in range(10_000))
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body><w:p>{runs_xml}</w:p></w:body></w:document>"
+        ).encode("utf-8")
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(base_docx), "r") as zin, zipfile.ZipFile(
+            buf, "w", compression=zipfile.ZIP_DEFLATED
+        ) as zout:
+            for item in zin.infolist():
+                if item.filename == "word/document.xml":
+                    zout.writestr(item.filename, doc_xml)
+                else:
+                    zout.writestr(item, zin.read(item.filename))
+
+        doc = rwml_py.open(buf.getvalue())
+        parsed = json.loads(doc.model_json())
+        self.assertEqual(parsed["schema_version"], 1)
+        self.assertEqual(len(parsed["blocks"][0]["runs"]), 10_000)
+        self.assertEqual(len(parsed["blocks"][0]["text"]), 10_000)
 
 
 if __name__ == "__main__":

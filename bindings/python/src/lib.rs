@@ -1,5 +1,8 @@
 //! Native Python bindings (`rwml_py`) over the public `rwml` Rust API.
 
+#![deny(unsafe_code)]
+
+mod edit_ops;
 mod errors;
 mod model_json;
 
@@ -14,6 +17,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList};
 use serde_json::{json, Map, Value};
 
+use crate::edit_ops::{
+    apply_native_operations, parse_core_property, parse_edit_operations, EditOp,
+};
 #[cfg(not(feature = "render"))]
 use crate::errors::unsupported_feature_error;
 use crate::errors::{
@@ -95,6 +101,34 @@ fn extract_input_bytes(
                 return Err(to_py_err(py, input_limit_error(nbytes, limit)));
             }
         }
+        // Single-copy fast path for full, contiguous 1D byte views over `bytes`/`bytearray`
+        // (avoids allocating an intermediate `PyBytes` via `memoryview.tobytes()`).
+        let is_c_contiguous: bool = data
+            .getattr("c_contiguous")
+            .and_then(|v| v.extract())
+            .unwrap_or(false);
+        let ndim: usize = data.getattr("ndim").and_then(|v| v.extract()).unwrap_or(0);
+        let itemsize: usize = data
+            .getattr("itemsize")
+            .and_then(|v| v.extract())
+            .unwrap_or(0);
+        let strides: Vec<isize> = data
+            .getattr("strides")
+            .and_then(|v| v.extract())
+            .unwrap_or_default();
+        if is_c_contiguous && ndim == 1 && itemsize == 1 && strides == [1] {
+            if let Ok(backing) = data.getattr("obj") {
+                if let Ok(bytes) = backing.cast::<PyBytes>() {
+                    if bytes.as_bytes().len() == nbytes {
+                        return Ok(bytes.as_bytes().to_vec());
+                    }
+                } else if let Ok(bytearray) = backing.cast::<PyByteArray>() {
+                    if bytearray.len() == nbytes {
+                        return Ok(bytearray.to_vec());
+                    }
+                }
+            }
+        }
         let raw_obj = data.call_method0("tobytes")?;
         let raw_bytes = raw_obj.cast::<PyBytes>()?;
         return Ok(raw_bytes.as_bytes().to_vec());
@@ -159,28 +193,6 @@ fn ensure_editable(doc: &rwml::Document) -> Result<(), ClassifiedError> {
         .map(read_only_reason_as_str)
         .collect();
     Err(read_only_error(format, &reasons))
-}
-
-fn parse_core_property(name: &str) -> Result<rwml::CoreProperty, ClassifiedError> {
-    match name {
-        "title" => Ok(rwml::CoreProperty::Title),
-        "subject" => Ok(rwml::CoreProperty::Subject),
-        "creator" => Ok(rwml::CoreProperty::Creator),
-        "description" => Ok(rwml::CoreProperty::Description),
-        "keywords" => Ok(rwml::CoreProperty::Keywords),
-        "last_modified_by" => Ok(rwml::CoreProperty::LastModifiedBy),
-        "category" => Ok(rwml::CoreProperty::Category),
-        "content_status" => Ok(rwml::CoreProperty::ContentStatus),
-        "created" => Ok(rwml::CoreProperty::Created),
-        "modified" => Ok(rwml::CoreProperty::Modified),
-        "last_printed" => Ok(rwml::CoreProperty::LastPrinted),
-        "revision" => Ok(rwml::CoreProperty::Revision),
-        "version" => Ok(rwml::CoreProperty::Version),
-        _ => Err(edit_rejected_error(
-            format!("unsupported core property: {name:?}"),
-            Some(format!("unsupported core property: {name:?}")),
-        )),
-    }
 }
 
 #[cfg(feature = "render")]
@@ -250,8 +262,16 @@ impl Document {
             .doc
             .save()
             .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
-        let edited = rwml::wasm::edit_docx(&current_bytes, ops_json)
-            .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
+        let edited = rwml::wasm::edit_docx(&current_bytes, ops_json).map_err(|err| {
+            let mut classified = classify_rwml_error(&err, ErrorContext::Edit);
+            if err.is_export_output_limit_exceeded() {
+                classified.message = format!(
+                    "{} (set_body_paragraph_text and replace_body_substring delegate via rwml 0.3.0's 16 MiB adapter; use native replace_body_text, set_table_cell_text, or set_core_property for >16 MiB packages)",
+                    classified.message
+                );
+            }
+            classified
+        })?;
         let reopened = rwml::Document::open_with_limits(&edited.bytes, &guard.limits)
             .map_err(|err| classify_rwml_error(&err, ErrorContext::Edit))?;
         guard.doc = reopened;
@@ -316,16 +336,54 @@ impl Document {
         })
     }
 
-    /// Convert the document to a fresh `.docx` byte buffer.
+    /// Convert the document to a fresh `.docx` byte buffer, bounded by `DEFAULT_MAX_EXPORT_BYTES`.
     fn to_docx<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let bytes = run_detached(py, || {
             let guard = self.inner.lock().map_err(|_| internal_lock_error())?;
             let out = guard.doc.to_docx();
             if out.is_empty() {
+                // Probe fallible writer to surface the true core error kind (e.g.
+                // table nesting `limit_exceeded` vs ZIP packaging failure).
+                let model = guard.doc.model();
+                return match rwml::try_write_docx(&model) {
+                    Ok(fallback) => {
+                        if fallback.len() > rwml::DEFAULT_MAX_EXPORT_BYTES {
+                            let mut details = Map::new();
+                            details
+                                .insert("location".to_owned(), Value::String("output".to_owned()));
+                            details.insert(
+                                "limit".to_owned(),
+                                Value::from(rwml::DEFAULT_MAX_EXPORT_BYTES),
+                            );
+                            details.insert("actual".to_owned(), Value::from(fallback.len()));
+                            return Err(limit_exceeded_error(
+                                format!(
+                                    "DOCX export output ({} bytes) exceeds the {}-byte limit",
+                                    fallback.len(),
+                                    rwml::DEFAULT_MAX_EXPORT_BYTES
+                                ),
+                                details,
+                            ));
+                        }
+                        Ok(fallback)
+                    }
+                    Err(err) => Err(classify_rwml_error(&err, ErrorContext::Export)),
+                };
+            }
+            if out.len() > rwml::DEFAULT_MAX_EXPORT_BYTES {
                 let mut details = Map::new();
                 details.insert("location".to_owned(), Value::String("output".to_owned()));
+                details.insert(
+                    "limit".to_owned(),
+                    Value::from(rwml::DEFAULT_MAX_EXPORT_BYTES),
+                );
+                details.insert("actual".to_owned(), Value::from(out.len()));
                 return Err(limit_exceeded_error(
-                    "failed to convert document to .docx (model exceeded table nesting limit or packaging failed)".to_owned(),
+                    format!(
+                        "DOCX export output ({} bytes) exceeds the {}-byte limit",
+                        out.len(),
+                        rwml::DEFAULT_MAX_EXPORT_BYTES
+                    ),
                     details,
                 ));
             }
@@ -442,6 +500,10 @@ impl Document {
     }
 
     /// Replace matching substrings inside body text runs while preserving untouched `.docx` parts.
+    ///
+    /// Note: in `rwml 0.3.0`, this operation delegates through `rwml::wasm::edit_docx`,
+    /// which enforces a 16 MiB saved `.docx` output ceiling. For larger `.docx` files,
+    /// use native `replace_body_text`, `set_table_cell_text`, or `set_core_property`.
     fn replace_body_substring(&self, py: Python<'_>, old: String, new: String) -> PyResult<usize> {
         run_detached(py, || {
             if old.is_empty() {
@@ -464,6 +526,10 @@ impl Document {
     }
 
     /// Set the text of a directly editable body paragraph by index.
+    ///
+    /// Note: in `rwml 0.3.0`, this operation delegates through `rwml::wasm::edit_docx`,
+    /// which enforces a 16 MiB saved `.docx` output ceiling. For larger `.docx` files,
+    /// use native `replace_body_text`, `set_table_cell_text`, or `set_core_property`.
     fn set_body_paragraph_text(&self, py: Python<'_>, index: usize, text: String) -> PyResult<()> {
         run_detached(py, || {
             let ops_json = json!([
@@ -526,8 +592,22 @@ impl Document {
     }
 
     /// Atomically apply a JSON array of package-preserving edit operations and return edited part paths.
+    ///
+    /// Batches using only native `rwml::EditSession` operations (`replace_body_text`,
+    /// `replace_header_footer_text`, `replace_note_text`, `set_core_property`,
+    /// `insert_body_paragraph`, `remove_body_block`, `move_body_block`, `set_table_cell_text`,
+    /// `accept_all_revisions`, `reject_all_revisions`, `set_hyperlink_target`,
+    /// `set_comment_text`, `fill_content_control_by_tag`) execute directly in memory with
+    /// no 16 MiB adapter cap. Batches containing `set_paragraph_text` or
+    /// `replace_body_substring` delegate through `rwml::wasm::edit_docx` (16 MiB cap).
     fn apply_edit_operations(&self, py: Python<'_>, ops_json: String) -> PyResult<Vec<String>> {
         run_detached(py, || {
+            let ops = parse_edit_operations(&ops_json)?;
+            if ops.iter().all(EditOp::is_native) {
+                let mut guard = self.inner.lock().map_err(|_| internal_lock_error())?;
+                ensure_editable(&guard.doc)?;
+                return apply_native_operations(&mut guard.doc, &ops);
+            }
             let (parts, _count) = self.apply_wasm_edit_batch(&ops_json)?;
             Ok(parts)
         })
@@ -618,21 +698,57 @@ fn open_path(
 
 /// Extract normalized plain text directly from `.docx`, `.doc`, or `.rtf` bytes.
 #[pyfunction]
-fn extract_text(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<String> {
-    let bytes = extract_input_bytes(py, data, None)?;
+#[pyo3(signature = (
+    data,
+    *,
+    max_input_bytes = None,
+    max_decompressed_bytes = None,
+    max_text_bytes = None
+))]
+fn extract_text(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    max_input_bytes: Option<usize>,
+    max_decompressed_bytes: Option<u64>,
+    max_text_bytes: Option<usize>,
+) -> PyResult<String> {
+    let bytes = extract_input_bytes(py, data, max_input_bytes)?;
     run_detached(py, move || {
-        rwml::extract_text(&bytes).map_err(|err| classify_rwml_error(&err, ErrorContext::Open))
+        if max_decompressed_bytes.is_none() && max_text_bytes.is_none() {
+            rwml::extract_text(&bytes).map_err(|err| classify_rwml_error(&err, ErrorContext::Open))
+        } else {
+            let limits = build_limits(max_decompressed_bytes, max_text_bytes);
+            rwml::OpenOptions::new()
+                .with_limits(limits)
+                .extract_text(&bytes)
+                .map_err(|err| classify_rwml_error(&err, ErrorContext::Open))
+        }
     })
 }
 
 /// Render `.docx`, `.doc`, or `.rtf` bytes directly to PDF bytes (requires `render` feature).
 #[pyfunction]
-fn to_pdf<'py>(py: Python<'py>, data: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyBytes>> {
-    let bytes = extract_input_bytes(py, data, None)?;
+#[pyo3(signature = (
+    data,
+    *,
+    max_input_bytes = None,
+    max_decompressed_bytes = None,
+    max_text_bytes = None,
+    max_pages = None
+))]
+fn to_pdf<'py>(
+    py: Python<'py>,
+    data: &Bound<'_, PyAny>,
+    max_input_bytes: Option<usize>,
+    max_decompressed_bytes: Option<u64>,
+    max_text_bytes: Option<usize>,
+    max_pages: Option<usize>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let bytes = extract_input_bytes(py, data, max_input_bytes)?;
     let pdf: Vec<u8> = run_detached(py, move || {
         #[cfg(not(feature = "render"))]
         {
-            let _ = bytes;
+            let _ = (bytes, max_decompressed_bytes, max_text_bytes, max_pages);
             Err(unsupported_feature_error(
                 "render",
                 "PDF rendering is not enabled in this rwml-py build (rebuild with the 'render' Cargo feature)",
@@ -640,9 +756,10 @@ fn to_pdf<'py>(py: Python<'py>, data: &Bound<'_, PyAny>) -> PyResult<Bound<'py, 
         }
         #[cfg(feature = "render")]
         {
-            let doc = rwml::Document::open(&bytes)
+            let limits = build_limits(max_decompressed_bytes, max_text_bytes);
+            let doc = rwml::Document::open_with_limits(&bytes, &limits)
                 .map_err(|err| classify_rwml_error(&err, ErrorContext::Open))?;
-            render_document_pdf(&doc, None)
+            render_document_pdf(&doc, max_pages)
         }
     })?;
     Ok(PyBytes::new(py, &pdf))
