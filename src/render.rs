@@ -566,6 +566,10 @@ struct CellBox {
     shading: Option<rgb::Color>,
     valign: VCell,
     border_edges: CellBorderEdges,
+    /// Total height of a vertically merged (`vMerge`) span starting in this cell,
+    /// used so `exact`-height clipping spans the merged rows rather than truncating
+    /// at the first row's height.
+    vmerge_span_height: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -592,6 +596,9 @@ impl CellInsets {
 #[derive(Clone)]
 struct RowLayout {
     height: f32,
+    /// Minimum authored height from `w:trHeight w:hRule="atLeast"` (or positive
+    /// legacy `dyaRowHeight`), preserved across row fragmentation and nesting.
+    min_height: f32,
     cells: Vec<CellBox>,
     cant_split: bool,
     /// Fixed `w:trHeight w:hRule="exact"` (or negative legacy `dyaRowHeight`) row
@@ -3085,15 +3092,16 @@ fn draw_table_cell_underlay(
     row_height: f32,
     clip_to_height: bool,
 ) -> Result<()> {
+    let clip_height = cell.vmerge_span_height.unwrap_or(row_height);
     let row_clip = if clip_to_height {
-        if !push_page_scene_clip(scene, x, top, row_height, cell.width)? {
+        if !push_page_scene_clip(scene, x, top, clip_height, cell.width)? {
             return Ok(());
         }
         true
     } else {
         false
     };
-    let row_bottom = top + row_height;
+    let row_bottom = top + clip_height;
     let offset = cell_vertical_offset(cell, row_height);
     let mut line_top = top + cell.insets.top + offset;
     for line in &cell.lines {
@@ -3173,21 +3181,16 @@ fn draw_table_cell_content(
     page_context: PageRenderContext,
     cx: &mut TextCx<'_>,
 ) -> Result<()> {
+    let clip_height = cell.vmerge_span_height.unwrap_or(placement.row_height);
     let row_clip = if placement.clip_to_height {
-        if !push_page_scene_clip(
-            scene,
-            placement.x,
-            placement.top,
-            placement.row_height,
-            cell.width,
-        )? {
+        if !push_page_scene_clip(scene, placement.x, placement.top, clip_height, cell.width)? {
             return Ok(());
         }
         true
     } else {
         false
     };
-    let row_bottom = placement.top + placement.row_height;
+    let row_bottom = placement.top + clip_height;
     let effective_link_clip = if placement.clip_to_height {
         placement.link_clip.intersect_ltrb([
             placement.x,
@@ -3271,19 +3274,21 @@ fn draw_table_cell_content(
             }
             None => {
                 previous_nested_borders = None;
+                let mut x_shift = 0.0_f32;
                 for run in line.runs {
+                    let run_x0 = line_x + x_shift;
                     if let Some(url) = run.link.clone() {
-                        let left = line_x + run.x;
+                        let left = run_x0 + run.x;
                         scene.push_link_ltrb(
                             [left, line_top, left + run.width(), line_top + line_height],
                             url,
                             effective_link_clip,
                         )?;
                     }
-                    project_page_scene_run_with_page_context(
+                    x_shift += project_page_scene_run_with_page_context(
                         scene,
                         run,
-                        line_x,
+                        run_x0,
                         baseline,
                         page_context,
                         cx,
@@ -3556,14 +3561,17 @@ fn project_page_scene_run_with_page_context(
     baseline_y: f32,
     page_context: PageRenderContext,
     tcx: &mut TextCx<'_>,
-) -> Result<()> {
+) -> Result<f32> {
     let Some(dynamic) = run.dynamic.clone() else {
-        return project_page_scene_glyph_run(scene, run, x_abs, baseline_y);
+        project_page_scene_glyph_run(scene, run, x_abs, baseline_y)?;
+        return Ok(0.0);
     };
 
     let Some(text) = dynamic_page_context_text(&dynamic, page_context) else {
-        return project_page_scene_glyph_run(scene, run, x_abs, baseline_y);
+        project_page_scene_glyph_run(scene, run, x_abs, baseline_y)?;
+        return Ok(0.0);
     };
+    let orig_width = run.width();
     let Some(line) = shape(
         &text,
         StyledText::plain(&[(0, text.len(), dynamic.props)]),
@@ -3574,13 +3582,82 @@ fn project_page_scene_run_with_page_context(
     )
     .into_iter()
     .next() else {
-        return project_page_scene_glyph_run(scene, run, x_abs, baseline_y);
+        project_page_scene_glyph_run(scene, run, x_abs, baseline_y)?;
+        return Ok(0.0);
     };
 
+    let new_width = line
+        .runs
+        .iter()
+        .map(|replacement| replacement.x + replacement.width())
+        .fold(0.0_f32, f32::max);
     for replacement in line.runs {
         project_page_scene_glyph_run(scene, replacement, x_abs + run.x, baseline_y)?;
     }
-    Ok(())
+    Ok(new_width - orig_width)
+}
+
+fn clamp_page_row_vmerge_spans(items: &mut [PlacedItem]) {
+    for i in 0..items.len() {
+        let Some((table_id, base_x, base_top, base_height)) = (match &items[i].item {
+            FlowItem::Row(row)
+                if row
+                    .cells
+                    .iter()
+                    .any(|cell| cell.vmerge_span_height.is_some()) =>
+            {
+                Some((row.table_id, items[i].x, items[i].top, row.height))
+            }
+            _ => None,
+        }) else {
+            continue;
+        };
+        let cell_spans: Vec<Option<(f32, f32)>> = match &items[i].item {
+            FlowItem::Row(row) => row
+                .cells
+                .iter()
+                .map(|cell| cell.vmerge_span_height.map(|_| (cell.x, cell.width)))
+                .collect(),
+            _ => continue,
+        };
+        let mut computed = vec![None; cell_spans.len()];
+        for (cell_idx, target) in cell_spans.into_iter().enumerate() {
+            let Some((cx, cw)) = target else {
+                continue;
+            };
+            let mut total_h = base_height;
+            let mut expected_top = base_top + base_height;
+            for next in items.iter().skip(i + 1) {
+                let FlowItem::Row(next_row) = &next.item else {
+                    break;
+                };
+                if next_row.table_id != table_id
+                    || (next.x - base_x).abs() > 0.1
+                    || (next.top - expected_top).abs() > 0.1
+                {
+                    break;
+                }
+                let continues = next_row.cells.iter().any(|cell| {
+                    (cell.x - cx).abs() < 0.1
+                        && (cell.width - cw).abs() < 0.1
+                        && cell.border_edges.top.is_none()
+                });
+                if !continues {
+                    break;
+                }
+                total_h += next_row.height;
+                expected_top += next_row.height;
+            }
+            computed[cell_idx] = Some(total_h);
+        }
+        if let FlowItem::Row(row) = &mut items[i].item {
+            for (cell, span_h) in row.cells.iter_mut().zip(computed) {
+                if span_h.is_some() {
+                    cell.vmerge_span_height = span_h;
+                }
+            }
+        }
+    }
 }
 
 struct PlacedItem {
@@ -5087,6 +5164,8 @@ fn render_pdf_with_font_context(
             &page_section.setup,
             column_paint_hints,
         )?;
+        let mut page_items = page_items;
+        clamp_page_row_vmerge_spans(&mut page_items);
         let mut previous_row_borders: Option<RenderedRowBorders> = None;
         for placed in page_items {
             let top = placed.top;
@@ -5129,19 +5208,21 @@ fn render_pdf_with_font_context(
                         false
                     };
                     project_page_scene_line_paint(&mut page_scene, &line, x0, top, baseline)?;
+                    let mut x_shift = 0.0_f32;
                     for run in line.runs {
+                        let run_x0 = x0 + x_shift;
                         if let Some(url) = run.link.clone() {
-                            let l = x0 + run.x;
+                            let l = run_x0 + run.x;
                             page_scene.push_link_ltrb(
                                 [l, top, l + run.width(), top + lh],
                                 url,
                                 LinkClip::Unbounded,
                             )?;
                         }
-                        project_page_scene_run_with_page_context(
+                        x_shift += project_page_scene_run_with_page_context(
                             &mut page_scene,
                             run,
-                            x0,
+                            run_x0,
                             baseline,
                             page_context,
                             &mut tcx,

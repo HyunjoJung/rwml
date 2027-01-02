@@ -44,10 +44,10 @@ use crate::model::{
     LineSpacingHint, ListInfo, PageNumberFormat, PageSetup, PaginationHint, ParaProps, Paragraph,
     Row, Run, SectionBreakKind, SectionColumnHint, SectionColumnLayoutHints, SectionSetup,
     TabAlignment, TabStop, Table, TableBorderColors, TableBorderSide, TableBorderSizes,
-    TableBorderStyle, TableBorderStyles, TableCellColumnBreakHints, TableCellLineSpacingHints,
-    TableCellNestedPaginationHints, TableCellPaginationHints, TableCellTabStopHints,
-    TablePaginationHints, TableRowHeightHint, TableRowPaginationHint, TextDirection, VCell,
-    MAX_TAB_STOPS,
+    TableBorderStyle, TableBorderStyles, TableCellBlankParagraphHints, TableCellColumnBreakHints,
+    TableCellLineSpacingHints, TableCellNestedPaginationHints, TableCellPaginationHints,
+    TableCellTabStopHints, TablePaginationHints, TableRowHeightHint, TableRowPaginationHint,
+    TextDirection, VCell, MAX_TAB_STOPS,
 };
 use crate::text;
 use crate::CoreProperties;
@@ -100,6 +100,7 @@ pub(super) struct PaginationCapture {
     table_cell_pagination: Vec<TableCellPaginationHints>,
     table_cell_line_spacing: Vec<TableCellLineSpacingHints>,
     table_cell_column_breaks: Vec<TableCellColumnBreakHints>,
+    table_cell_blank_paragraphs: Vec<TableCellBlankParagraphHints>,
     table_nested_pagination: Vec<TableCellNestedPaginationHints>,
     table_cell_tab_stops: Vec<TableCellTabStopHints>,
     source_block_anchors: Vec<Option<usize>>,
@@ -137,6 +138,7 @@ pub(crate) struct BodyLayoutHints {
     pub(crate) table_cells: Vec<TableCellPaginationHints>,
     pub(crate) table_cell_line_spacing: Vec<TableCellLineSpacingHints>,
     pub(super) table_cell_column_breaks: Vec<TableCellColumnBreakHints>,
+    pub(super) table_cell_blank_paragraphs: Vec<TableCellBlankParagraphHints>,
     pub(crate) table_nested: Vec<TableCellNestedPaginationHints>,
     pub(crate) table_cell_tabs: Vec<TableCellTabStopHints>,
     pub(super) source_block_anchors: Vec<Option<usize>>,
@@ -157,6 +159,7 @@ impl BodyLayoutHints {
             table_cells,
             table_cell_line_spacing,
             table_cell_column_breaks,
+            table_cell_blank_paragraphs,
             table_nested,
             table_cell_tabs,
             source_block_anchors,
@@ -174,6 +177,8 @@ impl BodyLayoutHints {
             .extend_from_slice(table_cell_line_spacing);
         self.table_cell_column_breaks
             .extend_from_slice(table_cell_column_breaks);
+        self.table_cell_blank_paragraphs
+            .extend_from_slice(table_cell_blank_paragraphs);
         self.table_nested.extend_from_slice(table_nested);
         self.table_cell_tabs.extend_from_slice(table_cell_tabs);
         self.source_block_anchors
@@ -398,6 +403,7 @@ impl Ctx<'_> {
                 table_cells: capture.table_cell_pagination,
                 table_cell_line_spacing: capture.table_cell_line_spacing,
                 table_cell_column_breaks: capture.table_cell_column_breaks,
+                table_cell_blank_paragraphs: capture.table_cell_blank_paragraphs,
                 table_nested: capture.table_nested_pagination,
                 table_cell_tabs: capture.table_cell_tab_stops,
                 source_block_anchors: capture.source_block_anchors,
@@ -608,6 +614,7 @@ impl Ctx<'_> {
                 capture.table_cell_pagination.push(Vec::new());
                 capture.table_cell_line_spacing.push(Vec::new());
                 capture.table_cell_column_breaks.push(Vec::new());
+                capture.table_cell_blank_paragraphs.push(Vec::new());
                 capture.tab_stops.push(_tab_stops.to_vec());
                 capture.table_cell_tab_stops.push(Vec::new());
                 capture
@@ -648,6 +655,9 @@ impl Ctx<'_> {
                 capture
                     .table_cell_column_breaks
                     .push(table.cell_column_breaks);
+                capture
+                    .table_cell_blank_paragraphs
+                    .push(table.cell_blank_paragraphs);
                 capture.tab_stops.push(Vec::new());
                 capture.table_cell_tab_stops.push(table.cell_tabs);
                 capture.column_break_offsets.push(Vec::new());
@@ -706,6 +716,15 @@ impl Ctx<'_> {
         if let Some(capture) = self.pagination_capture.borrow_mut().as_mut() {
             if capture.suspended == 0 {
                 capture.source_block_anchors.push(None);
+            }
+        }
+    }
+
+    pub(super) fn capture_empty_table_block(&self) {
+        if let Some(capture) = self.pagination_capture.borrow_mut().as_mut() {
+            if capture.suspended == 0 {
+                capture.source_block_anchors.push(None);
+                capture.note_ref_block_anchors.push(None);
             }
         }
     }
@@ -928,6 +947,9 @@ pub(crate) fn parse_note_entries(
     tag: &[u8],
 ) -> Vec<(String, Vec<Block>)> {
     parse_note_entries_with_well_formed(xml, ctx, tag, false)
+        .into_iter()
+        .map(|(id, blocks, _)| (id, blocks))
+        .collect()
 }
 
 /// Parse `word/footnotes.xml` / `endnotes.xml` into individual real note
@@ -937,7 +959,7 @@ pub(crate) fn parse_note_entries_with_well_formed(
     ctx: &Ctx<'_>,
     tag: &[u8],
     well_formed: bool,
-) -> Vec<(String, Vec<Block>)> {
+) -> Vec<(String, Vec<Block>, Vec<BlankParagraphWriteHint>)> {
     let prev = ctx.well_formed_xml.replace(well_formed);
     let mut r = super::xml_text::xml_reader(xml, well_formed);
     let mut entries = Vec::new();
@@ -953,7 +975,7 @@ pub(crate) fn parse_note_entries_with_well_formed(
             }
             Ok(Event::Empty(e)) if local(e.name().as_ref()) == tag => {
                 if let Some(id) = note_entry_id(&e) {
-                    entries.push((id, Vec::new()));
+                    entries.push((id, Vec::new(), Vec::new()));
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -968,7 +990,7 @@ fn read_note_entries_alternate_content(
     r: &mut Xml<'_>,
     ctx: &Ctx<'_>,
     tag: &[u8],
-    entries: &mut Vec<(String, Vec<Block>)>,
+    entries: &mut Vec<(String, Vec<Block>, Vec<BlankParagraphWriteHint>)>,
 ) {
     let mut took = false;
     loop {
@@ -995,7 +1017,7 @@ fn read_note_entries_alternate_content_branch(
     r: &mut Xml<'_>,
     ctx: &Ctx<'_>,
     tag: &[u8],
-    entries: &mut Vec<(String, Vec<Block>)>,
+    entries: &mut Vec<(String, Vec<Block>, Vec<BlankParagraphWriteHint>)>,
     branch: &[u8],
 ) {
     loop {
@@ -1010,7 +1032,7 @@ fn read_note_entries_alternate_content_branch(
             }
             Ok(Event::Empty(e)) if local(e.name().as_ref()) == tag => {
                 if let Some(id) = note_entry_id(&e) {
-                    entries.push((id, Vec::new()));
+                    entries.push((id, Vec::new(), Vec::new()));
                 }
             }
             Ok(Event::Start(_)) => skip_subtree(r),
@@ -1036,11 +1058,16 @@ fn read_note_entry(
     r: &mut Xml<'_>,
     ctx: &Ctx<'_>,
     e: &BytesStart<'_>,
-) -> Option<(String, Vec<Block>)> {
+) -> Option<(String, Vec<Block>, Vec<BlankParagraphWriteHint>)> {
     let Some(id) = note_entry_id(e) else {
         skip_subtree(r);
         return None;
     };
+    let (block_start, blank_start) = ctx
+        .pagination_capture
+        .borrow()
+        .as_ref()
+        .map_or((0, 0), |c| (c.hints.len(), c.blank_paragraphs.len()));
     #[cfg(feature = "render")]
     let previous = ctx
         .render_note_entry
@@ -1048,7 +1075,24 @@ fn read_note_entry(
     let blocks = read_blocks(r, ctx, 0);
     #[cfg(feature = "render")]
     ctx.render_note_entry.replace(previous);
-    Some((id, blocks))
+    let note_blanks = ctx
+        .pagination_capture
+        .borrow()
+        .as_ref()
+        .map(|c| {
+            c.blank_paragraphs
+                .get(blank_start..)
+                .unwrap_or(&[])
+                .iter()
+                .cloned()
+                .map(|mut hint| {
+                    hint.before_block = hint.before_block.saturating_sub(block_start);
+                    hint
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((id, blocks, note_blanks))
 }
 
 /// Build note-reference anchor map (`id -> finalized block text`) from a
@@ -1813,6 +1857,7 @@ struct BlockBatch {
     nested_tables: Vec<Option<TablePaginationHints>>,
     tab_stops: Vec<Vec<TabStop>>,
     column_break_offsets: Vec<Vec<usize>>,
+    blank_paragraphs: Vec<BlankParagraphWriteHint>,
     /// `w:keepNext` of the first source paragraph, kept even when that paragraph
     /// is empty and leaves no block.
     leading_keep_next: Option<bool>,
@@ -1834,6 +1879,32 @@ impl BlockBatch {
     fn push_empty_paragraph(&mut self) {
         self.leading_keep_next.get_or_insert(false);
         self.unkept_blank = true;
+        self.blank_paragraphs.push(BlankParagraphWriteHint {
+            before_block: self.blocks.len(),
+            props: ParaProps::default(),
+            line_spacing: None,
+            pagination: PaginationHint {
+                widow_control: true,
+                ..PaginationHint::default()
+            },
+            tab_stops: Vec::new(),
+        });
+    }
+
+    fn push_dropped_blank_paragraph(
+        &mut self,
+        props: &ParaProps,
+        pagination: PaginationHint,
+        line_spacing: Option<LineSpacingHint>,
+        tab_stops: &[TabStop],
+    ) {
+        self.blank_paragraphs.push(BlankParagraphWriteHint {
+            before_block: self.blocks.len(),
+            props: props.clone(),
+            line_spacing,
+            pagination,
+            tab_stops: tab_stops.to_vec(),
+        });
     }
 
     fn push_lazy_opt<T: Clone>(vec: &mut Vec<Option<T>>, prior_len: usize, val: Option<T>) {
@@ -1978,6 +2049,12 @@ impl BlockBatch {
     }
 
     fn extend(&mut self, mut other: Self) {
+        let base_blocks = self.blocks.len();
+        self.blank_paragraphs
+            .extend(other.blank_paragraphs.into_iter().map(|mut hint| {
+                hint.before_block = hint.before_block.saturating_add(base_blocks);
+                hint
+            }));
         if other.blocks.is_empty() {
             self.unkept_blank |= other.unkept_blank;
         } else {
@@ -2646,8 +2723,18 @@ fn read_paragraph_into_batch(
                 },
                 collect_hints,
             );
-        } else if !pagination.keep_next {
-            batch.unkept_blank = true;
+        } else {
+            if collect_hints {
+                batch.push_dropped_blank_paragraph(
+                    &paragraph.props,
+                    pagination,
+                    line_spacing,
+                    &tab_stops,
+                );
+            }
+            if !pagination.keep_next {
+                batch.unkept_blank = true;
+            }
         }
         return;
     }
@@ -2696,6 +2783,14 @@ fn read_paragraph_into_batch(
             data.line_spacing,
             &data.tab_stops,
         );
+        if collect_hints {
+            batch.push_dropped_blank_paragraph(
+                &blank_props,
+                data.pagination,
+                data.line_spacing,
+                &data.tab_stops,
+            );
+        }
     }
     let unkept_blank = data.blocks.is_empty() && !data.pagination.keep_next;
     if data.blocks.is_empty() {
@@ -2966,6 +3061,17 @@ impl ComplexFieldTracker {
             }
             return;
         }
+        let collapse_dynamic_page = computed.text.is_none()
+            && computed.result_runs.len() > 1
+            && is_dynamic_page_field_instruction(&computed.instruction);
+        let merged_dynamic_text = collapse_dynamic_page.then(|| {
+            computed
+                .result_runs
+                .iter()
+                .filter_map(|result_run| runs.get(result_run.index))
+                .map(|run| run.text.as_str())
+                .collect::<String>()
+        });
         for (offset, result_run) in computed.result_runs.iter().copied().enumerate() {
             let Some(run) = runs.get_mut(result_run.index) else {
                 continue;
@@ -2983,6 +3089,23 @@ impl ComplexFieldTracker {
                     FieldRole::Other
                 };
                 run.field_unsupported_reason = None;
+            } else if collapse_dynamic_page {
+                if offset == 0 {
+                    run.field = FieldRole::Simple {
+                        instruction: computed.instruction.clone(),
+                    };
+                    run.field_unsupported_reason = computed.unsupported_reason;
+                    if let Some(merged) = merged_dynamic_text.as_deref() {
+                        run.text = merged.to_string();
+                    }
+                } else if run.image.is_none() && run.note.is_none() {
+                    run.field = FieldRole::Other;
+                    run.field_unsupported_reason = None;
+                    run.text.clear();
+                } else {
+                    run.field = FieldRole::Other;
+                    run.field_unsupported_reason = None;
+                }
             } else {
                 run.field = FieldRole::Simple {
                     instruction: computed.instruction.clone(),
@@ -3070,6 +3193,11 @@ fn preserves_context_free_computed_field_instruction(instruction: &str) -> bool 
         || super::fields::supports_context_free_formula_field_syntax(instruction)
         || super::fields::supports_context_free_fill_in_field_syntax(instruction)
         || super::fields::supports_context_free_display_field_syntax(instruction)
+}
+
+pub(super) fn is_dynamic_page_field_instruction(instruction: &str) -> bool {
+    matches!(FieldKind::from_instruction(instruction), FieldKind::Page)
+        || preserves_dynamic_page_field_instruction(instruction)
 }
 
 fn preserves_dynamic_page_field_instruction(instruction: &str) -> bool {
@@ -4590,6 +4718,7 @@ struct CellRaw {
     nested_tables: Vec<Option<TablePaginationHints>>,
     tab_stops: Vec<Vec<TabStop>>,
     column_break_offsets: Vec<Vec<usize>>,
+    blank_paragraphs: Vec<BlankParagraphWriteHint>,
     col_span: u16,
     vmerge: VMerge,
     shading: Option<Color>,

@@ -17,22 +17,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `atLeast`, negative `exact`, zero `auto`) through `DocModel` hints to both
     PDF layout and `Document::to_docx()`.
   - Honor `atLeast` (with cell `vAlign` top/center/bottom positioning inside
-    the expanded band) and `exact` (fixed height bounded to page height,
-    non-splitting, with cell content/underlay/hyperlink clipping) across normal
-    and `vMerge` tables without breaking row splitting or panicking on extreme
-    values.
+    the expanded band, including nested tables and page-bottom breaks) and
+    `exact` (fixed height bounded to page height, non-splitting, with full
+    `vMerge` span height clipping and giant repeating-header fallback) without
+    breaking row splitting or panicking on extreme values.
   - Render `NUMPAGES` and `SECTIONPAGES` fields using actual post-pagination
     PDF total and per-section page counts rather than stale cached values or
-    `docProps/app.xml` counts.
+    `docProps/app.xml` counts, deduplicating multi-run cached dynamic fields
+    and shifting following inline runs horizontally when expanded counts widen.
   - Suppress inactive `w:type="first"` header/footer references when a DOCX
-    section has `w:titlePg` disabled (absent or `0`/`false`/`off`) across PDF
+    section has `w:titlePg` disabled and inactive `w:type="even"` references
+    when `word/settings.xml` has `w:evenAndOddHeaders` disabled across PDF
     output, `Document::to_docx()`, `Document::text()`, and `extract_text()`
-    while preserving `evenAndOddHeaders`, active `titlePg`, and multi-section
-    inheritance/reset semantics.
-  - Preserve intentional top-level empty paragraphs (count, position, and
-    paragraph properties) when saving opened `.docx` documents via
-    `Document::to_docx()` without conflicting with footnote/endnote or
-    running-surface reset parts.
+    while preserving active variants and multi-section inheritance/reset
+    semantics.
+  - Preserve intentional empty paragraphs (count, position, and paragraph
+    properties) in top-level body, table cells, headers/footers, and
+    footnotes/endnotes when saving opened `.docx` documents via
+    `Document::to_docx()` without conflicting with footnote/endnote anchors
+    (including empty `<w:tbl></w:tbl>` blocks) or running-surface reset parts.
 - DOCX corrupt/missing auxiliary part diagnostics and legacy `.doc` header
   symbol-warning accounting:
   - Emit structured `ContentWarning` (`TruncatedPart`, `MalformedPart`,

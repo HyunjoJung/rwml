@@ -5654,6 +5654,7 @@ fn table_cell_paint_projects_ordered_backend_neutral_scene_operations() {
         shading: Some(shading),
         valign: VCell::Top,
         border_edges: super::CellBorderEdges::outer(),
+        vmerge_span_height: None,
     };
     let borders = super::TableBorderPaints {
         top,
@@ -6572,6 +6573,8 @@ fn table_cell_absolute_line_spacing_reaches_direct_and_nested_paragraphs() {
             cell_line_spacing: vec![vec![vec![Some(LineSpacingHint::AtLeast(40.0))]]],
             #[cfg(feature = "docx")]
             cell_column_breaks: Vec::new(),
+            #[cfg(feature = "docx")]
+            cell_blank_paragraphs: Vec::new(),
             nested: vec![vec![vec![None]]],
             cell_tabs: vec![vec![vec![Vec::new()]]],
         }),
@@ -7394,6 +7397,8 @@ fn nested_cell_row_with_pagination_at_height(
             .collect()],
         #[cfg(feature = "docx")]
         cell_column_breaks: Vec::new(),
+        #[cfg(feature = "docx")]
+        cell_blank_paragraphs: Vec::new(),
         nested: vec![nested_cells
             .iter()
             .map(|paragraphs| vec![None; paragraphs.len()])
@@ -7462,6 +7467,8 @@ fn deeply_nested_cell_row(depth: u32) -> super::RowLayout {
             cell_line_spacing: vec![vec![vec![None]]],
             #[cfg(feature = "docx")]
             cell_column_breaks: Vec::new(),
+            #[cfg(feature = "docx")]
+            cell_blank_paragraphs: Vec::new(),
             nested: vec![vec![nested_hints]],
             cell_tabs: vec![vec![vec![Vec::new()]]],
         };
@@ -7928,6 +7935,7 @@ fn table_cells_choose_independent_legal_split_points() {
     let row = super::RowLayout {
         height: protected.height.max(plain.height),
         cells: vec![protected.cells.remove(0), plain.cells.remove(0)],
+        min_height: 0.0,
         cant_split: false,
         clip_to_height: false,
         keep_next: false,
@@ -10170,7 +10178,9 @@ fn pagination_table_row(cant_split: bool, line_count: usize) -> super::RowLayout
             shading: None,
             valign: crate::model::VCell::Top,
             border_edges: super::CellBorderEdges::outer(),
+            vmerge_span_height: None,
         }],
+        min_height: 0.0,
         cant_split,
         clip_to_height: false,
         keep_next: false,

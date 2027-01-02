@@ -1751,6 +1751,7 @@ fn raw_merge_cell(vmerge: VMerge) -> CellRaw {
         nested_tables: Vec::new(),
         tab_stops: Vec::new(),
         column_break_offsets: Vec::new(),
+        blank_paragraphs: Vec::new(),
         col_span: 1,
         vmerge,
         shading: None,

@@ -1214,6 +1214,8 @@ fn legacy_running_pagination_from_regions(
             paragraphs,
             table_rows,
             table_cells,
+            #[cfg(feature = "docx")]
+            blank_paragraphs: Vec::new(),
         };
 
         if section_count == 1 {

@@ -181,7 +181,9 @@ pub(super) fn row_fragment_height(row: &RowLayout, least: f32) -> f32 {
     if row.clip_to_height {
         return row.height;
     }
-    row.cells
+    let mut all_complete = true;
+    let natural = row
+        .cells
         .iter()
         .map(|cell| {
             let mut extent = 0.0_f32;
@@ -192,6 +194,9 @@ pub(super) fn row_fragment_height(row: &RowLayout, least: f32) -> f32 {
                         || (extent >= least && legal_cell_split(&cell.lines, *cut))
                 })
                 .unwrap_or(0);
+            if cut < cell.lines.len() {
+                all_complete = false;
+            }
             cell.insets.top
                 + extent
                 + if cut == cell.lines.len() {
@@ -201,8 +206,12 @@ pub(super) fn row_fragment_height(row: &RowLayout, least: f32) -> f32 {
                 }
         })
         .fold(0.0_f32, f32::max)
-        .max(14.0)
-        .min(row.height)
+        .max(14.0);
+    if all_complete {
+        natural.max(row.min_height).min(row.height)
+    } else {
+        natural.min(row.height)
+    }
 }
 
 /// How many rows from the start are each kept with the next one.
@@ -980,6 +989,7 @@ fn table_flow_items_equivalent(left: &FlowItem, right: &FlowItem) -> bool {
 
 fn row_layouts_equivalent(left: &RowLayout, right: &RowLayout) -> bool {
     same_f32(left.height, right.height)
+        && same_f32(left.min_height, right.min_height)
         && left.cant_split == right.cant_split
         && left.clip_to_height == right.clip_to_height
         && left.keep_next == right.keep_next

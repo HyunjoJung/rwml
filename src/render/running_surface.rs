@@ -36,19 +36,21 @@ pub(super) fn draw_running_surface_items(
                     false
                 };
                 project_page_scene_line_paint(scene, &line, x0, y, baseline)?;
+                let mut x_shift = 0.0_f32;
                 for run in line.runs {
+                    let run_x0 = x0 + x_shift;
                     if let Some(url) = run.link.clone() {
-                        let left = x0 + run.x;
+                        let left = run_x0 + run.x;
                         scene.push_link_ltrb(
                             [left, y, left + run.width(), y + line.height],
                             url,
                             LinkClip::from_ltrb([0.0, y, geom.page_w, limit_y]),
                         )?;
                     }
-                    project_page_scene_run_with_page_context(
+                    x_shift += project_page_scene_run_with_page_context(
                         scene,
                         run,
-                        x0,
+                        run_x0,
                         baseline,
                         page_context,
                         cx,

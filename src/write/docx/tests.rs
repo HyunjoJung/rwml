@@ -613,6 +613,7 @@ fn source_note_table_formulas_require_one_exact_span_free_owned_matrix() {
         tab_stops: Vec::new(),
         column_break_offsets: Vec::new(),
         table_pagination: Vec::new(),
+        blank_paragraphs: Vec::new(),
     };
     assert!(source_note_payload_is_supported(&note, &payload));
 
@@ -759,6 +760,7 @@ fn source_note_local_ref_fields_require_one_stable_same_payload_target() {
             tab_stops: vec![Vec::new()],
             column_break_offsets: vec![Vec::new()],
             table_pagination: vec![None],
+            blank_paragraphs: Vec::new(),
         };
         source_note_payload_is_supported(&note, &payload)
     };
@@ -906,7 +908,9 @@ fn source_section_distance_writer_rejects_misaligned_vector() {
             table_cell_line_spacing: &[],
             table_nested_pagination: &[],
             table_cell_tab_stops: &[],
+            table_cell_blank_paragraphs: &[],
             blank_paragraphs: &[],
+            blank_paragraphs_source_blocks: 0,
         }),
     );
     let document_xml = String::from_utf8(rendered.document_xml).unwrap();
@@ -965,7 +969,9 @@ fn source_paragraph_spacing_writer_rejects_misaligned_vector() {
             table_cell_line_spacing: &[],
             table_nested_pagination: &[],
             table_cell_tab_stops: &[],
+            table_cell_blank_paragraphs: &[],
             blank_paragraphs: &[],
+            blank_paragraphs_source_blocks: 0,
         }),
     );
     let document_xml = String::from_utf8(rendered.document_xml).unwrap();
@@ -1085,7 +1091,9 @@ fn source_paragraph_tab_writer_rejects_misalignment_independently() {
                     table_cell_line_spacing: &[],
                     table_nested_pagination: &[],
                     table_cell_tab_stops: &[],
+                    table_cell_blank_paragraphs: &[],
                     blank_paragraphs: &[],
+                    blank_paragraphs_source_blocks: 0,
                 }),
             )
             .document_xml,
@@ -1242,7 +1250,9 @@ fn source_running_line_spacing_writer_aligns_sections_and_isolates_variants() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                table_cell_blank_paragraphs: &[],
                 blank_paragraphs: &[],
+                blank_paragraphs_source_blocks: 0,
             }),
         )
     };
@@ -1355,6 +1365,7 @@ fn source_running_pagination_writer_rejects_misaligned_aggregate() {
                     ..PaginationHint::default()
                 })]]],
             ],
+            blank_paragraphs: Vec::new(),
         },
         ..RunningSurfacePaginationHints::default()
     }];
@@ -1389,7 +1400,9 @@ fn source_running_pagination_writer_rejects_misaligned_aggregate() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                table_cell_blank_paragraphs: &[],
                 blank_paragraphs: &[],
+                blank_paragraphs_source_blocks: 0,
             }),
         )
     };
@@ -1521,7 +1534,9 @@ fn source_running_tab_writer_aligns_sections_and_isolates_variants() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                table_cell_blank_paragraphs: &[],
                 blank_paragraphs: &[],
+                blank_paragraphs_source_blocks: 0,
             }),
         )
     };
@@ -1844,7 +1859,9 @@ fn source_running_table_cell_writer_aligns_sections_and_isolates_tables() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                table_cell_blank_paragraphs: &[],
                 blank_paragraphs: &[],
+                blank_paragraphs_source_blocks: 0,
             }),
         )
     };
@@ -2157,6 +2174,7 @@ fn source_note_payloads_validate_alignment_components_and_siblings() {
             ],
             column_break_offsets: vec![vec![4], Vec::new()],
             table_pagination: vec![None, None],
+            blank_paragraphs: Vec::new(),
         }),
         Some(NoteWritePayload {
             kind: NoteKind::Endnote,
@@ -2170,6 +2188,7 @@ fn source_note_payloads_validate_alignment_components_and_siblings() {
             tab_stops: vec![Vec::new()],
             column_break_offsets: vec![Vec::new()],
             table_pagination: vec![None],
+            blank_paragraphs: Vec::new(),
         }),
     ]];
     let render = |note_payloads: &[Vec<Option<NoteWritePayload>>]| {
@@ -2203,7 +2222,9 @@ fn source_note_payloads_validate_alignment_components_and_siblings() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                table_cell_blank_paragraphs: &[],
                 blank_paragraphs: &[],
+                blank_paragraphs_source_blocks: 0,
             }),
         );
         (
@@ -2567,6 +2588,7 @@ fn source_note_table_payloads_validate_components_leaves_and_siblings() {
         ]]],
         cell_line_spacing: vec![vec![vec![Some(LineSpacingHint::Exact(15.0)), None]]],
         cell_column_breaks: vec![vec![vec![vec![6], Vec::new()]]],
+        cell_blank_paragraphs: Vec::new(),
         nested: vec![vec![vec![None, None]]],
         cell_tabs: vec![vec![vec![
             vec![tab(48.0, TabAlignment::Right, TabLeader::Hyphen)],
@@ -2596,6 +2618,7 @@ fn source_note_table_payloads_validate_components_leaves_and_siblings() {
                 ]]],
                 cell_line_spacing: vec![vec![vec![Some(LineSpacingHint::Exact(12.0)), None, None]]],
                 cell_column_breaks: vec![vec![vec![vec![5], Vec::new(), Vec::new()]]],
+                cell_blank_paragraphs: Vec::new(),
                 nested: vec![vec![vec![None, None, Some(nested_hints)]]],
                 cell_tabs: vec![vec![vec![
                     vec![tab(36.0, TabAlignment::Center, TabLeader::Dot)],
@@ -2603,6 +2626,7 @@ fn source_note_table_payloads_validate_components_leaves_and_siblings() {
                     Vec::new(),
                 ]]],
             })],
+            blank_paragraphs: Vec::new(),
         }),
         Some(NoteWritePayload {
             kind: NoteKind::Endnote,
@@ -2613,6 +2637,7 @@ fn source_note_table_payloads_validate_components_leaves_and_siblings() {
             tab_stops: vec![Vec::new()],
             column_break_offsets: vec![Vec::new()],
             table_pagination: vec![None],
+            blank_paragraphs: Vec::new(),
         }),
     ]];
     let render = |note_payloads: &[Vec<Option<NoteWritePayload>>]| {
@@ -2646,7 +2671,9 @@ fn source_note_table_payloads_validate_components_leaves_and_siblings() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                table_cell_blank_paragraphs: &[],
                 blank_paragraphs: &[],
+                blank_paragraphs_source_blocks: 0,
             }),
         );
         (
@@ -2871,7 +2898,9 @@ fn source_column_break_writer_validates_offsets_and_preserves_wrappers() {
                     table_cell_line_spacing: &[],
                     table_nested_pagination: &[],
                     table_cell_tab_stops: &[],
+                    table_cell_blank_paragraphs: &[],
                     blank_paragraphs: &[],
+                    blank_paragraphs_source_blocks: 0,
                 }),
             )
             .document_xml,
@@ -3034,7 +3063,9 @@ fn source_table_cell_column_break_writer_validates_tree_and_leaves_independently
                     table_cell_line_spacing: &line_spacing,
                     table_nested_pagination: &[],
                     table_cell_tab_stops: &[],
+                    table_cell_blank_paragraphs: &[],
                     blank_paragraphs: &[],
+                    blank_paragraphs_source_blocks: 0,
                 }),
             )
             .document_xml,
@@ -3140,7 +3171,9 @@ fn source_paragraph_pagination_writer_rejects_misalignment_and_orders_controls()
                     table_cell_line_spacing: &[],
                     table_nested_pagination: &[],
                     table_cell_tab_stops: &[],
+                    table_cell_blank_paragraphs: &[],
                     blank_paragraphs: &[],
+                    blank_paragraphs_source_blocks: 0,
                 }),
             )
             .document_xml,
@@ -3210,7 +3243,9 @@ fn source_body_paragraph_hints_exclude_running_surfaces() {
             table_cell_line_spacing: &[],
             table_nested_pagination: &[],
             table_cell_tab_stops: &[],
+            table_cell_blank_paragraphs: &[],
             blank_paragraphs: &[],
+            blank_paragraphs_source_blocks: 0,
         }),
     );
     let document_xml = String::from_utf8(rendered.document_xml).unwrap();
@@ -3290,7 +3325,9 @@ fn source_table_row_pagination_writer_rejects_misalignment_and_orders_controls()
                     table_cell_line_spacing: &[],
                     table_nested_pagination: &[],
                     table_cell_tab_stops: &[],
+                    table_cell_blank_paragraphs: &[],
                     blank_paragraphs: &[],
+                    blank_paragraphs_source_blocks: 0,
                 }),
             )
             .document_xml,
@@ -3372,7 +3409,9 @@ fn source_table_cell_line_writer_rejects_misalignment_and_non_paragraph_hints() 
                     table_cell_line_spacing,
                     table_nested_pagination: &[],
                     table_cell_tab_stops: &[],
+                    table_cell_blank_paragraphs: &[],
                     blank_paragraphs: &[],
+                    blank_paragraphs_source_blocks: 0,
                 }),
             )
             .document_xml,
@@ -3466,7 +3505,9 @@ fn source_table_cell_pagination_writer_rejects_misalignment_independently() {
                     table_cell_line_spacing,
                     table_nested_pagination: &[],
                     table_cell_tab_stops: &[],
+                    table_cell_blank_paragraphs: &[],
                     blank_paragraphs: &[],
+                    blank_paragraphs_source_blocks: 0,
                 }),
             )
             .document_xml,
@@ -3594,7 +3635,9 @@ fn source_table_cell_tab_writer_rejects_misalignment_independently() {
                     table_cell_line_spacing: &cell_line_spacing,
                     table_nested_pagination: &[],
                     table_cell_tab_stops,
+                    table_cell_blank_paragraphs: &[],
                     blank_paragraphs: &[],
+                    blank_paragraphs_source_blocks: 0,
                 }),
             )
             .document_xml,
@@ -3711,7 +3754,9 @@ fn source_table_cell_line_writer_tracks_surviving_vertical_merge_cells() {
                 table_cell_line_spacing: &table_cell_line_spacing,
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                table_cell_blank_paragraphs: &[],
                 blank_paragraphs: &[],
+                blank_paragraphs_source_blocks: 0,
             }),
         )
         .document_xml,
@@ -3797,7 +3842,9 @@ fn source_table_cell_pagination_writer_tracks_surviving_vertical_merge_cells() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                table_cell_blank_paragraphs: &[],
                 blank_paragraphs: &[],
+                blank_paragraphs_source_blocks: 0,
             }),
         )
         .document_xml,
@@ -3885,7 +3932,9 @@ fn source_table_cell_tab_writer_tracks_surviving_vertical_merge_cells() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &table_cell_tab_stops,
+                table_cell_blank_paragraphs: &[],
                 blank_paragraphs: &[],
+                blank_paragraphs_source_blocks: 0,
             }),
         )
         .document_xml,
@@ -3976,6 +4025,7 @@ fn source_table_cell_hints_include_nested_but_exclude_running_surface_tables() {
             })]]],
             cell_line_spacing: vec![vec![vec![Some(LineSpacingHint::Exact(7.0))]]],
             cell_column_breaks: vec![vec![vec![vec![8]]]],
+            cell_blank_paragraphs: Vec::new(),
             nested: vec![vec![vec![None]]],
             cell_tabs: vec![vec![vec![vec![tab(
                 18.0,
@@ -4014,7 +4064,9 @@ fn source_table_cell_hints_include_nested_but_exclude_running_surface_tables() {
             table_cell_line_spacing: &table_cell_line_spacing,
             table_nested_pagination: &table_nested_pagination,
             table_cell_tab_stops: &table_cell_tab_stops,
+            table_cell_blank_paragraphs: &[],
             blank_paragraphs: &[],
+            blank_paragraphs_source_blocks: 0,
         }),
     );
     let document_xml = String::from_utf8(rendered.document_xml).unwrap();
@@ -4087,6 +4139,7 @@ fn source_running_column_break_hints_validate_sections_variants_and_leaves() {
     let table_layout = [RunningSurfaceTableLayoutHints {
         header: RunningTableLayoutHints {
             cell_column_breaks: vec![Vec::new(), Vec::new(), vec![vec![vec![vec![5]]]]],
+            cell_blank_paragraphs: Vec::new(),
             nested_tables: vec![Vec::new(), Vec::new(), vec![vec![vec![None]]]],
         },
         ..RunningSurfaceTableLayoutHints::default()
@@ -4122,7 +4175,9 @@ fn source_running_column_break_hints_validate_sections_variants_and_leaves() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                table_cell_blank_paragraphs: &[],
                 blank_paragraphs: &[],
+                blank_paragraphs_source_blocks: 0,
             }),
         )
     };
@@ -4203,6 +4258,7 @@ fn source_running_nested_table_hints_validate_slots_and_components_independently
         })]]],
         cell_line_spacing: vec![vec![vec![Some(LineSpacingHint::Exact(7.0))]]],
         cell_column_breaks: vec![vec![vec![vec![2]]]],
+        cell_blank_paragraphs: Vec::new(),
         nested: vec![vec![vec![None]]],
         cell_tabs: vec![vec![vec![vec![tab(
             18.0,
@@ -4214,6 +4270,7 @@ fn source_running_nested_table_hints_validate_slots_and_components_independently
     let direct_breaks = || vec![vec![vec![vec![2], Vec::new()]]];
     let valid_header = RunningTableLayoutHints {
         cell_column_breaks: vec![Vec::new(), direct_breaks(), direct_breaks()],
+        cell_blank_paragraphs: Vec::new(),
         nested_tables: vec![
             Vec::new(),
             nested_tree(nested_hint()),
@@ -4251,7 +4308,9 @@ fn source_running_nested_table_hints_validate_slots_and_components_independently
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                table_cell_blank_paragraphs: &[],
                 blank_paragraphs: &[],
+                blank_paragraphs_source_blocks: 0,
             }),
         );
         generated_running_part(&rendered, "D1").1.to_string()
@@ -4351,6 +4410,7 @@ fn source_nested_table_hints_validate_trees_and_components_independently() {
         })]]],
         cell_line_spacing: vec![vec![vec![Some(LineSpacingHint::Exact(7.0))]]],
         cell_column_breaks: vec![vec![vec![vec![1]]]],
+        cell_blank_paragraphs: Vec::new(),
         nested: vec![vec![vec![None]]],
         cell_tabs: vec![vec![vec![vec![tab(
             18.0,
@@ -4391,7 +4451,9 @@ fn source_nested_table_hints_validate_trees_and_components_independently() {
                     table_cell_line_spacing: &outer_lines,
                     table_nested_pagination: nested,
                     table_cell_tab_stops: &outer_tabs,
+                    table_cell_blank_paragraphs: &[],
                     blank_paragraphs: &[],
+                    blank_paragraphs_source_blocks: 0,
                 }),
             )
             .document_xml,
@@ -4782,4 +4844,67 @@ fn emits_header_footer_and_page_numbers() {
     assert!(full.contains("본문"), "body lost: {full:?}");
     assert!(full.contains("러닝 헤더"), "header not read back: {full:?}");
     assert!(full.contains("푸터"), "footer not read back: {full:?}");
+}
+
+#[test]
+fn source_blank_paragraph_hints_require_block_count_and_bounds_alignment() {
+    use crate::model::BlankParagraphWriteHint;
+
+    let valid_hint = BlankParagraphWriteHint {
+        before_block: 1,
+        props: ParaProps::default(),
+        line_spacing: None,
+        pagination: PaginationHint::default(),
+        tab_stops: Vec::new(),
+    };
+    let out_of_range = BlankParagraphWriteHint {
+        before_block: 3,
+        ..valid_hint.clone()
+    };
+    let base = SourceWriteHints {
+        gaps: &[],
+        layouts: &[],
+        separators: &[],
+        rtl: &[],
+        final_gap: None,
+        final_layout: None,
+        final_separator: false,
+        final_rtl: false,
+        running_surface_parts: &[],
+        running_surface_distances: &[],
+        running_line_spacing: &[],
+        running_pagination: &[],
+        running_tab_stops: &[],
+        running_table_cell_tab_stops: &[],
+        running_table_layout: &[],
+        running_column_break_offsets: &[],
+        note_payloads: &[],
+        paragraph_line_spacing: &[],
+        paragraph_pagination: &[],
+        paragraph_tab_stops: &[],
+        column_break_offsets: &[],
+        table_cell_column_break_offsets: &[],
+        table_row_pagination: &[],
+        table_cell_pagination: &[],
+        table_cell_line_spacing: &[],
+        table_nested_pagination: &[],
+        table_cell_tab_stops: &[],
+        table_cell_blank_paragraphs: &[],
+        blank_paragraphs: std::slice::from_ref(&valid_hint),
+        blank_paragraphs_source_blocks: 2,
+    };
+    assert_eq!(base.aligned_blank_paragraphs(2).map(<[_]>::len), Some(1));
+    assert!(
+        base.aligned_blank_paragraphs(1).is_none(),
+        "mismatched block count must suppress blank paragraph hints"
+    );
+    let misaligned_bounds = SourceWriteHints {
+        blank_paragraphs: std::slice::from_ref(&out_of_range),
+        blank_paragraphs_source_blocks: 2,
+        ..base
+    };
+    assert!(
+        misaligned_bounds.aligned_blank_paragraphs(2).is_none(),
+        "out-of-range before_block must suppress blank paragraph hints"
+    );
 }

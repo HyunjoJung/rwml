@@ -40,10 +40,10 @@ use crate::model::{
     RunningSurfacePaginationHints, RunningSurfaceParts, RunningSurfaceTabStopHints,
     RunningSurfaceTableCellTabStopHints, RunningSurfaceTableLayoutHints, RunningTableLayoutHints,
     SectionBreakKind, SectionColumnLayoutHints, SectionSetup, Spacing, TabAlignment, TabLeader,
-    TabStop, Table, TableBorderSide, TableBorderStyle, TableCellColumnBreakHints,
-    TableCellLineSpacingHints, TableCellNestedPaginationHints, TableCellPaginationHints,
-    TableCellTabStopHints, TablePaginationHints, TableRowHeightHint, TableRowHeightRule,
-    TableRowPaginationHint, VertAlign, WebExtensionTaskPane, MAX_TAB_STOPS,
+    TabStop, Table, TableBorderSide, TableBorderStyle, TableCellBlankParagraphHints,
+    TableCellColumnBreakHints, TableCellLineSpacingHints, TableCellNestedPaginationHints,
+    TableCellPaginationHints, TableCellTabStopHints, TablePaginationHints, TableRowHeightHint,
+    TableRowHeightRule, TableRowPaginationHint, VertAlign, WebExtensionTaskPane, MAX_TAB_STOPS,
 };
 use crate::{FieldKind, NoteKind, RevisionKind};
 
@@ -162,6 +162,7 @@ struct RunningBlockSlotWriteHints<'a> {
     table_cell_line_spacing: Option<&'a TableCellLineSpacingHints>,
     table_cell_tab_stops: Option<&'a TableCellTabStopHints>,
     table_cell_column_breaks: Option<&'a TableCellColumnBreakHints>,
+    table_cell_blank_paragraphs: Option<&'a TableCellBlankParagraphHints>,
     table_nested: Option<&'a TableCellNestedPaginationHints>,
     column_break_offsets: Option<&'a [usize]>,
 }
@@ -181,6 +182,7 @@ struct TableWriteHints<'a> {
     cell_pagination: Option<&'a TableCellPaginationHints>,
     cell_line_spacing: Option<&'a TableCellLineSpacingHints>,
     cell_column_breaks: Option<&'a TableCellColumnBreakHints>,
+    cell_blank_paragraphs: Option<&'a TableCellBlankParagraphHints>,
     nested_tables: Option<&'a TableCellNestedPaginationHints>,
     cell_tab_stops: Option<&'a TableCellTabStopHints>,
 }
@@ -192,6 +194,7 @@ struct CellWriteHints<'a> {
     column_break_offsets: Option<&'a [Vec<usize>]>,
     nested_tables: Option<&'a [Option<TablePaginationHints>]>,
     tab_stops: Option<&'a [Vec<TabStop>]>,
+    blank_paragraphs: Option<&'a [BlankParagraphWriteHint]>,
 }
 
 #[derive(Clone, Copy)]
@@ -223,7 +226,9 @@ pub(crate) struct SourceWriteHints<'a> {
     pub(crate) table_cell_line_spacing: &'a [TableCellLineSpacingHints],
     pub(crate) table_nested_pagination: &'a [TableCellNestedPaginationHints],
     pub(crate) table_cell_tab_stops: &'a [TableCellTabStopHints],
+    pub(crate) table_cell_blank_paragraphs: &'a [TableCellBlankParagraphHints],
     pub(crate) blank_paragraphs: &'a [BlankParagraphWriteHint],
+    pub(crate) blank_paragraphs_source_blocks: usize,
 }
 
 impl<'a> SourceWriteHints<'a> {
@@ -364,6 +369,23 @@ impl<'a> SourceWriteHints<'a> {
         block_count: usize,
     ) -> Option<&'a [TableCellTabStopHints]> {
         (self.table_cell_tab_stops.len() == block_count).then_some(self.table_cell_tab_stops)
+    }
+
+    fn aligned_table_cell_blank_paragraphs(
+        self,
+        block_count: usize,
+    ) -> Option<&'a [TableCellBlankParagraphHints]> {
+        (self.table_cell_blank_paragraphs.len() == block_count)
+            .then_some(self.table_cell_blank_paragraphs)
+    }
+
+    fn aligned_blank_paragraphs(self, block_count: usize) -> Option<&'a [BlankParagraphWriteHint]> {
+        (self.blank_paragraphs_source_blocks == block_count
+            && self
+                .blank_paragraphs
+                .iter()
+                .all(|blank| blank.before_block <= block_count))
+        .then_some(self.blank_paragraphs)
     }
 
     fn for_block(
@@ -723,6 +745,10 @@ fn render_hf_body(
         .table_layout
         .map(|hints| hints.cell_column_breaks.as_slice())
         .filter(|hints| hints.len() == blocks.len());
+    let table_cell_blank_paragraphs = hints
+        .table_layout
+        .map(|hints| hints.cell_blank_paragraphs.as_slice())
+        .filter(|hints| hints.len() == blocks.len());
     let table_nested = hints
         .table_layout
         .map(|hints| hints.nested_tables.as_slice())
@@ -730,7 +756,19 @@ fn render_hf_body(
     let column_break_offsets = hints
         .column_break_offsets
         .filter(|hints| hints.len() == blocks.len());
+    let blank_paragraphs = pagination
+        .map(|hints| hints.blank_paragraphs.as_slice())
+        .filter(|blanks| blanks.iter().all(|b| b.before_block <= blocks.len()))
+        .unwrap_or(&[]);
+    let mut blank_cursor = 0usize;
     for (index, block) in blocks.iter().enumerate() {
+        while let Some(blank) = blank_paragraphs
+            .get(blank_cursor)
+            .filter(|blank| blank.before_block <= index)
+        {
+            ctx.write_blank_paragraph_hint(&mut out, blank);
+            blank_cursor += 1;
+        }
         ctx.write_hf_block(
             &mut out,
             block,
@@ -754,12 +792,18 @@ fn render_hf_body(
                 table_cell_tab_stops: table_cell_tab_stops.and_then(|hints| hints.get(index)),
                 table_cell_column_breaks: table_cell_column_breaks
                     .and_then(|hints| hints.get(index)),
+                table_cell_blank_paragraphs: table_cell_blank_paragraphs
+                    .and_then(|hints| hints.get(index)),
                 table_nested: table_nested.and_then(|hints| hints.get(index)),
                 column_break_offsets: column_break_offsets
                     .and_then(|hints| hints.get(index))
                     .map(Vec::as_slice),
             },
         );
+    }
+    while let Some(blank) = blank_paragraphs.get(blank_cursor) {
+        ctx.write_blank_paragraph_hint(&mut out, blank);
+        blank_cursor += 1;
     }
     if page_numbers {
         out.push_str(
@@ -1489,6 +1533,9 @@ impl Ctx {
                 let cell_column_breaks = hints
                     .table_cell_column_breaks
                     .filter(|hints| Self::table_cell_column_break_hints_align(t, hints));
+                let cell_blank_paragraphs = hints
+                    .table_cell_blank_paragraphs
+                    .filter(|hints| Self::table_cell_blank_paragraphs_align(t, hints));
                 let nested_tables = hints
                     .table_nested
                     .filter(|hints| Self::table_cell_nested_hints_align(t, hints));
@@ -1501,6 +1548,7 @@ impl Ctx {
                         cell_pagination,
                         cell_line_spacing,
                         cell_column_breaks,
+                        cell_blank_paragraphs,
                         nested_tables,
                         cell_tab_stops,
                     },
@@ -2149,8 +2197,26 @@ impl Ctx {
             .then_some(payload.column_break_offsets.as_slice());
         let table_pagination = (payload.table_pagination.len() == block_count)
             .then_some(payload.table_pagination.as_slice());
+        let blank_paragraphs = if payload.blocks.len() == block_count
+            && payload
+                .blank_paragraphs
+                .iter()
+                .all(|blank| blank.before_block <= block_count)
+        {
+            payload.blank_paragraphs.as_slice()
+        } else {
+            &[]
+        };
+        let mut blank_cursor = 0usize;
         let mut body = String::new();
         for (index, block) in blocks.iter().enumerate() {
+            while let Some(blank) = blank_paragraphs
+                .get(blank_cursor)
+                .filter(|blank| blank.before_block <= index)
+            {
+                self.write_blank_paragraph_hint(&mut body, blank);
+                blank_cursor += 1;
+            }
             let table_hints = table_pagination
                 .and_then(|hints| hints.get(index))
                 .and_then(Option::as_ref);
@@ -2172,12 +2238,18 @@ impl Ctx {
                     table_cell_line_spacing: table_hints.map(|hints| &hints.cell_line_spacing),
                     table_cell_tab_stops: table_hints.map(|hints| &hints.cell_tabs),
                     table_cell_column_breaks: table_hints.map(|hints| &hints.cell_column_breaks),
+                    table_cell_blank_paragraphs: table_hints
+                        .map(|hints| &hints.cell_blank_paragraphs),
                     table_nested: table_hints.map(|hints| &hints.nested),
                     column_break_offsets: column_break_offsets
                         .and_then(|hints| hints.get(index))
                         .map(Vec::as_slice),
                 },
             );
+        }
+        while let Some(blank) = blank_paragraphs.get(blank_cursor) {
+            self.write_blank_paragraph_hint(&mut body, blank);
+            blank_cursor += 1;
         }
         (!body.is_empty()).then_some(body)
     }
@@ -2492,11 +2564,26 @@ impl Ctx {
         blocks: &[Block],
         hints: CellWriteHints<'_>,
     ) {
+        let blank_paragraphs = hints.blank_paragraphs.unwrap_or(&[]);
         if blocks.is_empty() {
-            out.push_str("<w:p/>");
+            if blank_paragraphs.is_empty() {
+                out.push_str("<w:p/>");
+            } else {
+                for blank in blank_paragraphs {
+                    self.write_blank_paragraph_hint(out, blank);
+                }
+            }
             return;
         }
+        let mut blank_cursor = 0usize;
         for (index, block) in blocks.iter().enumerate() {
+            while let Some(blank) = blank_paragraphs
+                .get(blank_cursor)
+                .filter(|blank| blank.before_block <= index)
+            {
+                self.write_blank_paragraph_hint(out, blank);
+                blank_cursor += 1;
+            }
             match block {
                 Block::Paragraph(paragraph) => self.write_paragraph_with_source_hints(
                     out,
@@ -2537,6 +2624,7 @@ impl Ctx {
                                 cell_pagination: Some(&nested.cells),
                                 cell_line_spacing: Some(&nested.cell_line_spacing),
                                 cell_column_breaks: Some(&nested.cell_column_breaks),
+                                cell_blank_paragraphs: Some(&nested.cell_blank_paragraphs),
                                 nested_tables: Some(&nested.nested),
                                 cell_tab_stops: Some(&nested.cell_tabs),
                             },
@@ -2548,7 +2636,15 @@ impl Ctx {
                 _ => self.write_block(out, block),
             }
         }
-        if matches!(blocks.last(), Some(Block::Table(_))) {
+        let mut emitted_trailing_blank = false;
+        while let Some(blank) = blank_paragraphs.get(blank_cursor) {
+            if blank.before_block <= blocks.len() {
+                self.write_blank_paragraph_hint(out, blank);
+                emitted_trailing_blank = true;
+            }
+            blank_cursor += 1;
+        }
+        if matches!(blocks.last(), Some(Block::Table(_))) && !emitted_trailing_blank {
             out.push_str("<w:p/>");
         }
     }
@@ -2560,11 +2656,26 @@ impl Ctx {
         rels: &mut Vec<Rel>,
         hints: CellWriteHints<'_>,
     ) {
+        let blank_paragraphs = hints.blank_paragraphs.unwrap_or(&[]);
         if blocks.is_empty() {
-            out.push_str("<w:p/>");
+            if blank_paragraphs.is_empty() {
+                out.push_str("<w:p/>");
+            } else {
+                for blank in blank_paragraphs {
+                    self.write_blank_paragraph_hint(out, blank);
+                }
+            }
             return;
         }
+        let mut blank_cursor = 0usize;
         for (index, block) in blocks.iter().enumerate() {
+            while let Some(blank) = blank_paragraphs
+                .get(blank_cursor)
+                .filter(|blank| blank.before_block <= index)
+            {
+                self.write_blank_paragraph_hint(out, blank);
+                blank_cursor += 1;
+            }
             let nested = hints
                 .nested_tables
                 .and_then(|hints| hints.get(index))
@@ -2593,6 +2704,7 @@ impl Ctx {
                     table_cell_line_spacing: nested.map(|hints| &hints.cell_line_spacing),
                     table_cell_tab_stops: nested.map(|hints| &hints.cell_tabs),
                     table_cell_column_breaks: nested.map(|hints| &hints.cell_column_breaks),
+                    table_cell_blank_paragraphs: nested.map(|hints| &hints.cell_blank_paragraphs),
                     table_nested: nested.map(|hints| &hints.nested),
                     column_break_offsets: hints
                         .column_break_offsets
@@ -2601,7 +2713,15 @@ impl Ctx {
                 },
             );
         }
-        if matches!(blocks.last(), Some(Block::Table(_))) {
+        let mut emitted_trailing_blank = false;
+        while let Some(blank) = blank_paragraphs.get(blank_cursor) {
+            if blank.before_block <= blocks.len() {
+                self.write_blank_paragraph_hint(out, blank);
+                emitted_trailing_blank = true;
+            }
+            blank_cursor += 1;
+        }
+        if matches!(blocks.last(), Some(Block::Table(_))) && !emitted_trailing_blank {
             out.push_str("<w:p/>");
         }
     }
@@ -2647,6 +2767,9 @@ impl Ctx {
         let cell_column_breaks = hints
             .cell_column_breaks
             .filter(|hints| Self::table_cell_column_break_hints_align(table, hints));
+        let cell_blank_paragraphs = hints
+            .cell_blank_paragraphs
+            .filter(|hints| Self::table_cell_blank_paragraphs_align(table, hints));
         let nested_tables = hints
             .nested_tables
             .filter(|hints| Self::table_cell_nested_hints_align(table, hints));
@@ -2662,10 +2785,34 @@ impl Ctx {
                 cell_pagination,
                 cell_line_spacing,
                 cell_column_breaks,
+                cell_blank_paragraphs,
                 nested_tables,
                 cell_tab_stops,
             },
         );
+    }
+
+    fn table_cell_blank_paragraphs_align(
+        table: &Table,
+        hints: &TableCellBlankParagraphHints,
+    ) -> bool {
+        if hints.len() != table.rows.len() {
+            return false;
+        }
+        for (row, row_hints) in table.rows.iter().zip(hints) {
+            if row_hints.len() != row.cells.len() {
+                return false;
+            }
+            for (cell, cell_hints) in row.cells.iter().zip(row_hints) {
+                if cell_hints
+                    .iter()
+                    .any(|blank| blank.before_block > cell.blocks.len())
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn table_cell_paragraph_hints_align<T>(table: &Table, hints: &[Vec<Vec<Option<T>>>]) -> bool {
@@ -2823,6 +2970,11 @@ impl Ctx {
                         .and_then(|rows| rows.get(ri))
                         .and_then(|row| row.get(ci))
                         .map(Vec::as_slice);
+                    let source_blank_paragraphs = hints
+                        .cell_blank_paragraphs
+                        .and_then(|rows| rows.get(ri))
+                        .and_then(|row| row.get(ci))
+                        .map(Vec::as_slice);
                     let source_nested_tables = hints
                         .nested_tables
                         .and_then(|rows| rows.get(ri))
@@ -2878,6 +3030,7 @@ impl Ctx {
                                 column_break_offsets: source_column_breaks,
                                 nested_tables: source_nested_tables,
                                 tab_stops: source_tab_stops,
+                                blank_paragraphs: source_blank_paragraphs,
                             },
                         );
                     } else {
@@ -2890,6 +3043,7 @@ impl Ctx {
                                 column_break_offsets: source_column_breaks,
                                 nested_tables: source_nested_tables,
                                 tab_stops: source_tab_stops,
+                                blank_paragraphs: source_blank_paragraphs,
                             },
                         );
                     }
@@ -4839,7 +4993,11 @@ fn render_body(model: &crate::DocModel, source_hints: Option<SourceWriteHints<'_
         source_hints.and_then(|hints| hints.aligned_table_nested_pagination(model.blocks.len()));
     let table_cell_tab_stops =
         source_hints.and_then(|hints| hints.aligned_table_cell_tab_stops(model.blocks.len()));
-    let blank_paragraphs = source_hints.map_or(&[][..], |hints| hints.blank_paragraphs);
+    let table_cell_blank_paragraphs = source_hints
+        .and_then(|hints| hints.aligned_table_cell_blank_paragraphs(model.blocks.len()));
+    let blank_paragraphs = source_hints
+        .and_then(|hints| hints.aligned_blank_paragraphs(model.blocks.len()))
+        .unwrap_or(&[]);
     let mut blank_cursor = 0usize;
     let mut section_index = 0;
     for (index, block) in model.blocks.iter().enumerate() {
@@ -4881,6 +5039,8 @@ fn render_body(model: &crate::DocModel, source_hints: Option<SourceWriteHints<'_
                 cell_pagination: table_cell_pagination.and_then(|hints| hints.get(index)),
                 cell_line_spacing: table_cell_line_spacing.and_then(|hints| hints.get(index)),
                 cell_column_breaks: table_cell_column_break_offsets
+                    .and_then(|hints| hints.get(index)),
+                cell_blank_paragraphs: table_cell_blank_paragraphs
                     .and_then(|hints| hints.get(index)),
                 nested_tables: table_nested_pagination.and_then(|hints| hints.get(index)),
                 cell_tab_stops: table_cell_tab_stops.and_then(|hints| hints.get(index)),

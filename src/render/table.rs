@@ -814,14 +814,19 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
     for (row_index, placed_row) in grid.into_iter().enumerate() {
         let mut cells = Vec::with_capacity(placed_row.len());
         let mut row_h = 0.0_f32;
+        let page_height = (geom.bottom() - geom.top()).max(14.0);
         let fresh_height = pagination.fresh_height.unwrap_or_else(|| {
             let repeated = if row_index < header_rows {
                 &[]
             } else {
                 &rows[..header_rows]
             };
-            let top = repeated.iter().fold(geom.top(), |y, row| y + row.height);
-            geom.bottom() - top
+            let repeated_height: f32 = repeated.iter().map(|row| row.height).sum();
+            if repeated_height >= page_height {
+                page_height
+            } else {
+                page_height - repeated_height
+            }
         });
         let row_cell_pagination = pagination.cells.and_then(|rows| rows.get(row_index));
         let row_cell_line_spacing = pagination
@@ -941,6 +946,7 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
                 shading,
                 valign,
                 border_edges,
+                vmerge_span_height: None,
             });
         }
         let row_pagination = pagination.rows.and_then(|rows| rows.get(row_index));
@@ -950,6 +956,7 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
         } else {
             (geom.bottom() - geom.top()).max(14.0)
         };
+        let mut min_height = 0.0_f32;
         let mut clip_to_height = false;
         let mut cant_split = row_pagination.is_none_or(|row| row.cant_split);
         match row_height_hint {
@@ -958,7 +965,8 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
                 rule: TableRowHeightRule::AtLeast,
             }) => {
                 let min_h = (twips as f32 / 20.0).min(max_hint_h);
-                row_h = row_h.max(min_h).max(14.0);
+                min_height = min_h.max(14.0);
+                row_h = row_h.max(min_height);
             }
             Some(TableRowHeightHint {
                 twips,
@@ -978,6 +986,7 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
             pagination.depth == 0 && row_pagination.is_some_and(|row| row.keep_next);
         rows.push(RowLayout {
             height: row_h,
+            min_height,
             cells,
             cant_split,
             clip_to_height,
@@ -991,6 +1000,7 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
             table_id: Some(table_id),
         });
     }
+    populate_vmerge_span_heights(&mut rows);
     let border = bound_table_border_paints_to_rows(border, &rows);
     for row in &mut rows {
         row.border = border;
@@ -1118,12 +1128,56 @@ fn fit_forced_cell_visual_to_budget(lines: &mut [LineLayout], budget: f32) {
     line.cell_spacing.before = before;
 }
 
+fn populate_vmerge_span_heights(rows: &mut [RowLayout]) {
+    for row_index in 0..rows.len() {
+        let base_height = rows[row_index].height;
+        let candidates: Vec<Option<(f32, f32)>> = rows[row_index]
+            .cells
+            .iter()
+            .map(|cell| {
+                cell.border_edges
+                    .bottom
+                    .is_none()
+                    .then_some((cell.x, cell.width))
+            })
+            .collect();
+        if candidates.iter().all(Option::is_none) {
+            continue;
+        }
+        let mut computed = vec![None; candidates.len()];
+        for (cell_idx, candidate) in candidates.into_iter().enumerate() {
+            let Some((cx, cw)) = candidate else {
+                continue;
+            };
+            let mut total_h = base_height;
+            for next_row in rows.iter().skip(row_index + 1) {
+                let continues = next_row.cells.iter().any(|cell| {
+                    (cell.x - cx).abs() < 0.1
+                        && (cell.width - cw).abs() < 0.1
+                        && cell.border_edges.top.is_none()
+                });
+                if !continues {
+                    break;
+                }
+                total_h += next_row.height;
+            }
+            if total_h > base_height {
+                computed[cell_idx] = Some(total_h);
+            }
+        }
+        for (cell, span_h) in rows[row_index].cells.iter_mut().zip(computed) {
+            cell.vmerge_span_height = span_h;
+        }
+    }
+}
+
 pub(super) fn split_row(row: RowLayout, avail: f32) -> (RowLayout, Option<RowLayout>) {
     if row.clip_to_height {
         let mut frag = row;
         frag.height = frag.height.min(avail.max(1.0));
         return (frag, None);
     }
+    let min_height = row.min_height;
     let cant_split = row.cant_split;
     let keep_next = row.keep_next;
     let border = row.border;
@@ -1141,6 +1195,7 @@ pub(super) fn split_row(row: RowLayout, avail: f32) -> (RowLayout, Option<RowLay
             lines,
             insets,
             border_edges,
+            vmerge_span_height,
         } = cell;
         let content_budget = (avail - insets.top).max(0.0);
         let cut = if cell_lines_extent(&lines) + insets.bottom <= content_budget {
@@ -1180,6 +1235,7 @@ pub(super) fn split_row(row: RowLayout, avail: f32) -> (RowLayout, Option<RowLay
             },
             lines: head,
             border_edges,
+            vmerge_span_height: (!has_tail).then_some(vmerge_span_height).flatten(),
         });
         rest_cells.push(CellBox {
             x,
@@ -1194,6 +1250,7 @@ pub(super) fn split_row(row: RowLayout, avail: f32) -> (RowLayout, Option<RowLay
             },
             lines: tail,
             border_edges,
+            vmerge_span_height: None,
         });
     }
     if any_rest {
@@ -1206,6 +1263,7 @@ pub(super) fn split_row(row: RowLayout, avail: f32) -> (RowLayout, Option<RowLay
     }
     let frag = RowLayout {
         height: avail,
+        min_height: min_height.min(avail),
         cells: frag_cells,
         cant_split,
         clip_to_height: false,
@@ -1214,12 +1272,14 @@ pub(super) fn split_row(row: RowLayout, avail: f32) -> (RowLayout, Option<RowLay
         table_id,
     };
     if any_rest {
+        let rest_min_height = (min_height - avail).max(0.0);
         let rest_h = rest_cells
             .iter()
             .map(|c| cell_lines_extent(&c.lines) + c.insets.top + c.insets.bottom)
             .fold(0.0_f32, f32::max);
         let rest = RowLayout {
-            height: rest_h.max(14.0),
+            height: rest_h.max(rest_min_height).max(14.0),
+            min_height: rest_min_height,
             cells: rest_cells,
             cant_split,
             clip_to_height: false,

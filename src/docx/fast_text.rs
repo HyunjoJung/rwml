@@ -321,6 +321,44 @@ fn try_extract_text_fast_inner(
 
     // 3. Referenced headers and footers in section order.
     if !hf_ref_sections.is_empty() {
+        let has_any_even_ref = hf_ref_sections.iter().any(|refs| {
+            refs.headers
+                .iter()
+                .chain(&refs.footers)
+                .any(|reference| normalized_header_footer_type(&reference.type_name) == "even")
+        });
+        let even_and_odd_headers = if has_any_even_ref {
+            let settings_path = resolve_related_part(
+                &main_document_path,
+                &typed_main_rels,
+                &[
+                    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings",
+                    "http://purl.oclc.org/ooxml/officeDocument/relationships/settings",
+                ],
+                "word/settings.xml",
+            );
+            match read_referenced_xml_part(
+                &mut zip,
+                &index,
+                &settings_path,
+                &mut decomp,
+                limits.max_xml_general_refs,
+                &mut read_indices,
+            )? {
+                RefXmlPart::Xml(xml) => super::parse_even_and_odd_headers(&xml),
+                RefXmlPart::Missing => false,
+                RefXmlPart::Fallback => {
+                    return Ok(FastExtractInternal::Fallback(Some(
+                        super::PreloadedMainPart {
+                            path: main_document_path,
+                            xml: doc_xml,
+                        },
+                    )));
+                }
+            }
+        } else {
+            false
+        };
         let rels = main_rels_xml.as_deref().map(parse_rels).unwrap_or_default();
         let mut hf_cache: HashMap<String, Option<FastHfPart>> = HashMap::new();
         let mut sections_surfaces: Vec<[Vec<String>; 6]> =
@@ -340,7 +378,9 @@ fn try_extract_text_fast_inner(
                     };
                     let path = normalize_part_from(&main_document_path, target);
                     let type_name = normalized_header_footer_type(&reference.type_name);
-                    if type_name == "first" && !title_page {
+                    if (type_name == "first" && !title_page)
+                        || (type_name == "even" && !even_and_odd_headers)
+                    {
                         continue;
                     }
                     if !seen.insert((path.clone(), type_name)) {

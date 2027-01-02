@@ -638,6 +638,8 @@ pub(crate) struct RunningBlockPaginationHints {
     pub(crate) paragraphs: Vec<PaginationHint>,
     pub(crate) table_rows: Vec<Vec<TableRowPaginationHint>>,
     pub(crate) table_cells: Vec<TableCellPaginationHints>,
+    #[cfg(feature = "docx")]
+    pub(crate) blank_paragraphs: Vec<BlankParagraphWriteHint>,
 }
 
 #[cfg(any(feature = "docx", feature = "render"))]
@@ -667,6 +669,8 @@ pub(crate) struct TablePaginationHints {
     pub(crate) cell_line_spacing: TableCellLineSpacingHints,
     #[cfg(feature = "docx")]
     pub(crate) cell_column_breaks: TableCellColumnBreakHints,
+    #[cfg(feature = "docx")]
+    pub(crate) cell_blank_paragraphs: TableCellBlankParagraphHints,
     pub(crate) nested: TableCellNestedPaginationHints,
     pub(crate) cell_tabs: TableCellTabStopHints,
     /// Like [`PaginationHint::after_blank`], for a table inside a cell. A paragraph
@@ -769,6 +773,9 @@ pub(crate) struct RunningSurfaceColumnBreakHints {
 }
 
 #[cfg(feature = "docx")]
+pub(crate) type TableCellBlankParagraphHints = Vec<Vec<Vec<BlankParagraphWriteHint>>>;
+
+#[cfg(feature = "docx")]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NoteWritePayload {
     pub(crate) kind: NoteKind,
@@ -779,12 +786,14 @@ pub(crate) struct NoteWritePayload {
     pub(crate) tab_stops: Vec<Vec<TabStop>>,
     pub(crate) column_break_offsets: Vec<Vec<usize>>,
     pub(crate) table_pagination: Vec<Option<TablePaginationHints>>,
+    pub(crate) blank_paragraphs: Vec<BlankParagraphWriteHint>,
 }
 
 #[cfg(feature = "docx")]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct RunningTableLayoutHints {
     pub(crate) cell_column_breaks: Vec<TableCellColumnBreakHints>,
+    pub(crate) cell_blank_paragraphs: Vec<TableCellBlankParagraphHints>,
     pub(crate) nested_tables: Vec<TableCellNestedPaginationHints>,
 }
 

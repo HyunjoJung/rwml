@@ -1455,7 +1455,9 @@ impl Document {
                         table_cell_line_spacing: &assembled.table_cell_line_spacing,
                         table_nested_pagination: &[],
                         table_cell_tab_stops: &assembled.table_cell_tab_stops,
+                        table_cell_blank_paragraphs: &[],
                         blank_paragraphs: &[],
+                        blank_paragraphs_source_blocks: 0,
                     }),
                 )
             }
@@ -1502,7 +1504,9 @@ impl Document {
                         table_cell_line_spacing: &state.table_cell_line_spacing,
                         table_nested_pagination: &state.table_nested_pagination,
                         table_cell_tab_stops: &state.table_cell_tab_stops,
+                        table_cell_blank_paragraphs: &state.table_cell_blank_paragraphs,
                         blank_paragraphs: &state.blank_paragraphs,
+                        blank_paragraphs_source_blocks: state.model.blocks.len(),
                     }),
                 )
             }

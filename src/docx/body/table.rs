@@ -15,7 +15,7 @@ pub(super) fn read_table_block(
     let (table, pagination) = read_table(r, ctx, depth);
     ctx.resume_block_captures();
     if table.rows.is_empty() {
-        ctx.capture_empty_source_block();
+        ctx.capture_empty_table_block();
         None
     } else {
         let returned = if need_return_hints {
@@ -147,6 +147,7 @@ pub(super) fn read_table(
         cell_pagination,
         cell_line_spacing,
         cell_column_breaks,
+        cell_blank_paragraphs,
         nested_pagination,
         cell_tab_stops,
     ) = build_table(
@@ -165,6 +166,7 @@ pub(super) fn read_table(
             cells: cell_pagination,
             cell_line_spacing,
             cell_column_breaks,
+            cell_blank_paragraphs,
             nested: nested_pagination,
             cell_tabs: cell_tab_stops,
             after_blank: false,
@@ -1482,6 +1484,7 @@ pub(super) fn read_cell(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> CellRaw {
             nested_tables: Vec::new(),
             tab_stops: Vec::new(),
             column_break_offsets: Vec::new(),
+            blank_paragraphs: Vec::new(),
             col_span: 1,
             vmerge: VMerge::None,
             shading: None,
@@ -1541,6 +1544,7 @@ pub(super) fn read_cell(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> CellRaw {
         nested_tables: batch.nested_tables,
         tab_stops: batch.tab_stops,
         column_break_offsets: batch.column_break_offsets,
+        blank_paragraphs: batch.blank_paragraphs,
         col_span: tc.gs,
         vmerge: tc.vm,
         shading: tc.shading,
@@ -2044,6 +2048,7 @@ pub(super) fn build_table(
     TableCellPaginationHints,
     TableCellLineSpacingHints,
     TableCellColumnBreakHints,
+    TableCellBlankParagraphHints,
     TableCellNestedPaginationHints,
     TableCellTabStopHints,
 ) {
@@ -2057,6 +2062,7 @@ pub(super) fn build_table(
         pagination: Vec<Option<PaginationHint>>,
         line_spacing: Vec<Option<LineSpacingHint>>,
         column_break_offsets: Vec<Vec<usize>>,
+        blank_paragraphs: Vec<BlankParagraphWriteHint>,
         nested_tables: Vec<Option<TablePaginationHints>>,
         tab_stops: Vec<Vec<TabStop>>,
         col: usize,
@@ -2090,6 +2096,7 @@ pub(super) fn build_table(
                 pagination: c.pagination,
                 line_spacing: c.line_spacing,
                 column_break_offsets: c.column_break_offsets,
+                blank_paragraphs: c.blank_paragraphs,
                 nested_tables: c.nested_tables,
                 tab_stops: c.tab_stops,
                 col,
@@ -2142,12 +2149,14 @@ pub(super) fn build_table(
     let row_count = grid.len();
     let mut any_line_spacing = false;
     let mut any_column_breaks = false;
+    let mut any_blank_paragraphs = false;
     let mut any_nested = false;
     let mut any_tab_stops = false;
     for row in &grid {
         for p in row.iter().filter(|p| !p.dropped) {
             any_line_spacing |= !p.line_spacing.is_empty();
             any_column_breaks |= !p.column_break_offsets.is_empty();
+            any_blank_paragraphs |= !p.blank_paragraphs.is_empty();
             any_nested |= !p.nested_tables.is_empty();
             any_tab_stops |= !p.tab_stops.is_empty();
         }
@@ -2161,6 +2170,11 @@ pub(super) fn build_table(
         Vec::new()
     };
     let mut table_cell_column_breaks = if any_column_breaks {
+        Vec::with_capacity(row_count)
+    } else {
+        Vec::new()
+    };
+    let mut table_cell_blank_paragraphs = if any_blank_paragraphs {
         Vec::with_capacity(row_count)
     } else {
         Vec::new()
@@ -2186,6 +2200,11 @@ pub(super) fn build_table(
             Vec::new()
         };
         let mut cell_column_breaks = if any_column_breaks {
+            Vec::with_capacity(surviving)
+        } else {
+            Vec::new()
+        };
+        let mut cell_blank_paragraphs = if any_blank_paragraphs {
             Vec::with_capacity(surviving)
         } else {
             Vec::new()
@@ -2227,6 +2246,9 @@ pub(super) fn build_table(
                     p.column_break_offsets.resize_with(block_len, Vec::new);
                 }
                 cell_column_breaks.push(p.column_break_offsets);
+            }
+            if any_blank_paragraphs {
+                cell_blank_paragraphs.push(p.blank_paragraphs);
             }
             if any_nested {
                 while p.nested_tables.len() < block_len {
@@ -2278,6 +2300,9 @@ pub(super) fn build_table(
         if any_column_breaks {
             table_cell_column_breaks.push(cell_column_breaks);
         }
+        if any_blank_paragraphs {
+            table_cell_blank_paragraphs.push(cell_blank_paragraphs);
+        }
         if any_nested {
             table_nested_pagination.push(cell_nested_pagination);
         }
@@ -2305,6 +2330,7 @@ pub(super) fn build_table(
         table_cell_pagination,
         table_cell_line_spacing,
         table_cell_column_breaks,
+        table_cell_blank_paragraphs,
         table_nested_pagination,
         table_cell_tab_stops,
     )
