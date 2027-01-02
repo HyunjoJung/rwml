@@ -4069,6 +4069,9 @@ fn report_exposes_metafile_metadata() {
     assert_eq!(wmf.width_px, Some(96));
     assert_eq!(wmf.height_px, Some(48));
 
+    let expected_emz_bytes = sample_compressed_emf().len();
+    let expected_wmz_bytes = sample_compressed_placeable_wmf().len();
+
     let emz = report
         .features
         .metafiles
@@ -4077,7 +4080,7 @@ fn report_exposes_metafile_metadata() {
         .expect("compressed EMF metadata");
     assert_eq!(emz.format, MetafileFormat::Emf);
     assert!(emz.compressed);
-    assert_eq!(emz.bytes, 51);
+    assert_eq!(emz.bytes, expected_emz_bytes);
     assert_eq!(emz.width_px, Some(320));
     assert_eq!(emz.height_px, Some(240));
 
@@ -4089,7 +4092,7 @@ fn report_exposes_metafile_metadata() {
         .expect("compressed WMF metadata");
     assert_eq!(wmz.format, MetafileFormat::Wmf);
     assert!(wmz.compressed);
-    assert_eq!(wmz.bytes, 45);
+    assert_eq!(wmz.bytes, expected_wmz_bytes);
     assert_eq!(wmz.width_px, Some(192));
     assert_eq!(wmz.height_px, Some(96));
 
@@ -4103,11 +4106,15 @@ fn report_exposes_metafile_metadata() {
         "{json}"
     );
     assert!(
-        json.contains(r#"{"path":"word/media/pic3.emz","format":"EMF","bytes":51,"compressed":true,"width_px":320,"height_px":240}"#),
+        json.contains(&format!(
+            r#"{{"path":"word/media/pic3.emz","format":"EMF","bytes":{expected_emz_bytes},"compressed":true,"width_px":320,"height_px":240}}"#
+        )),
         "{json}"
     );
     assert!(
-        json.contains(r#"{"path":"word/media/pic4.wmz","format":"WMF","bytes":45,"compressed":true,"width_px":192,"height_px":96}"#),
+        json.contains(&format!(
+            r#"{{"path":"word/media/pic4.wmz","format":"WMF","bytes":{expected_wmz_bytes},"compressed":true,"width_px":192,"height_px":96}}"#
+        )),
         "{json}"
     );
 }

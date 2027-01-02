@@ -1,5 +1,166 @@
 use super::*;
 
+/// Maximum cumulative non-whitespace UTF-8 bytes expanded by fields
+/// (`DOCVARIABLE`, `DOCPROPERTY`, `REF`, etc.) during `.docx` pre-expansion
+/// and budget preflight (16 MiB). Tighter caller-configured
+/// [`crate::DocumentLimits::max_text_bytes`] always takes precedence.
+pub(crate) const MAX_FIELD_PREEXPANSION_BYTES: usize = 16 << 20;
+
+/// Maximum cumulative raw UTF-8 bytes (including whitespace) expanded by
+/// fields or stored across bookmark targets from field expansions during
+/// pre-expansion (32 MiB).
+const MAX_BOOKMARK_PREEXPANSION_RAW_BYTES: usize = 32 << 20;
+
+/// Maximum cumulative raw UTF-8 bytes stored across all bookmark targets
+/// (including overlapping literal bookmark ranges and in-flight complex field
+/// results) during pre-expansion (64 MiB).
+const MAX_BOOKMARK_LITERAL_STORAGE_BYTES: usize = 64 << 20;
+
+#[derive(Debug)]
+struct BookmarkExpansionBudget {
+    max_text_bytes: usize,
+    raw_text_ceiling: usize,
+    max_field_non_ws: usize,
+    max_field_raw: usize,
+    max_literal_storage: usize,
+    field_expanded_non_ws: usize,
+    field_expanded_raw: usize,
+    field_bookmark_storage: usize,
+    total_storage: usize,
+    doc_info_size_cache: HashMap<super::document_info::DocumentInfoCacheKey, (usize, usize)>,
+    error: Option<crate::error::Error>,
+}
+
+impl BookmarkExpansionBudget {
+    fn new(max_text_bytes: usize) -> Self {
+        let raw_text_ceiling = crate::limits::raw_text_ceiling(max_text_bytes);
+        Self {
+            max_text_bytes,
+            raw_text_ceiling,
+            max_field_non_ws: max_text_bytes.min(MAX_FIELD_PREEXPANSION_BYTES),
+            max_field_raw: raw_text_ceiling.min(MAX_BOOKMARK_PREEXPANSION_RAW_BYTES),
+            max_literal_storage: raw_text_ceiling.min(MAX_BOOKMARK_LITERAL_STORAGE_BYTES),
+            field_expanded_non_ws: 0,
+            field_expanded_raw: 0,
+            field_bookmark_storage: 0,
+            total_storage: 0,
+            doc_info_size_cache: HashMap::new(),
+            error: None,
+        }
+    }
+
+    fn is_exceeded(&self) -> bool {
+        self.error.is_some()
+    }
+
+    fn take_error(&mut self) -> Option<crate::error::Error> {
+        self.error.take()
+    }
+
+    fn set_error_once(&mut self, err: crate::error::Error) {
+        if self.error.is_none() {
+            self.error = Some(err);
+        }
+    }
+
+    fn charge_field_sizes(&mut self, non_ws: usize, raw: usize, copies: usize) -> bool {
+        if self.is_exceeded() {
+            return false;
+        }
+        self.field_expanded_non_ws = self.field_expanded_non_ws.saturating_add(non_ws);
+        self.field_expanded_raw = self.field_expanded_raw.saturating_add(raw);
+        let stored = raw.saturating_mul(copies);
+        self.field_bookmark_storage = self.field_bookmark_storage.saturating_add(stored);
+        self.total_storage = self.total_storage.saturating_add(stored);
+        if self.field_expanded_non_ws > self.max_text_bytes
+            || self.field_expanded_raw > self.raw_text_ceiling
+        {
+            self.set_error_once(crate::Error::Docx(format!(
+                "extracted text exceeds limit ({} bytes)",
+                self.max_text_bytes
+            )));
+            return false;
+        }
+        if self.field_expanded_non_ws > self.max_field_non_ws
+            || self.field_expanded_raw > self.max_field_raw
+        {
+            self.set_error_once(crate::Error::Docx(format!(
+                "field pre-expansion exceeds limit ({} bytes)",
+                self.max_field_non_ws
+            )));
+            return false;
+        }
+        if self.field_bookmark_storage > self.max_field_raw {
+            self.set_error_once(crate::Error::Docx(format!(
+                "bookmark pre-expansion exceeds limit ({} bytes)",
+                self.max_field_raw
+            )));
+            return false;
+        }
+        if self.total_storage > self.max_literal_storage {
+            self.set_error_once(crate::Error::Docx(format!(
+                "bookmark pre-expansion exceeds limit ({} bytes)",
+                self.max_literal_storage
+            )));
+            return false;
+        }
+        true
+    }
+
+    fn charge_field_str(&mut self, text: &str, copies: usize) -> bool {
+        if self.is_exceeded() {
+            return false;
+        }
+        let raw = text.len();
+        let next_raw = self.field_expanded_raw.saturating_add(raw);
+        let next_stored = self
+            .field_bookmark_storage
+            .saturating_add(raw.saturating_mul(copies));
+        // Avoid scanning `chars()` over huge buffers when raw length alone trips the limit.
+        let non_ws = if next_raw > self.raw_text_ceiling
+            || next_raw > self.max_field_raw
+            || next_stored > self.max_field_raw
+        {
+            0
+        } else {
+            crate::limits::count_non_ws_bytes(text)
+        };
+        self.charge_field_sizes(non_ws, raw, copies)
+    }
+
+    fn charge_doc_info_source(
+        &mut self,
+        key: super::document_info::DocumentInfoCacheKey,
+        value: &str,
+        copies: usize,
+    ) -> bool {
+        if self.is_exceeded() {
+            return false;
+        }
+        let (non_ws, raw) = *self
+            .doc_info_size_cache
+            .entry(key)
+            .or_insert_with(|| (crate::limits::count_non_ws_bytes(value), value.len()));
+        self.charge_field_sizes(non_ws, raw, copies)
+    }
+
+    fn charge_literal(&mut self, byte_len: usize, copies: usize) -> bool {
+        if self.is_exceeded() || byte_len == 0 || copies == 0 {
+            return !self.is_exceeded();
+        }
+        let stored = byte_len.saturating_mul(copies);
+        self.total_storage = self.total_storage.saturating_add(stored);
+        if self.total_storage > self.max_literal_storage {
+            self.set_error_once(crate::Error::Docx(format!(
+                "bookmark pre-expansion exceeds limit ({} bytes)",
+                self.max_literal_storage
+            )));
+            return false;
+        }
+        true
+    }
+}
+
 pub(crate) fn ref_targets(xml: &str) -> HashMap<String, String> {
     let core_properties = CoreProperties::default();
     let empty_properties = HashMap::new();
@@ -22,7 +183,23 @@ pub(crate) fn ref_targets_with_properties(
     properties: FieldDocumentProperties<'_>,
     legacy_forms: &LegacyFormContext,
 ) -> HashMap<String, String> {
-    ref_targets_with_optional_note_context(xml, properties, legacy_forms, None)
+    ref_targets_with_optional_note_context(xml, properties, legacy_forms, None, None)
+        .unwrap_or_default()
+}
+
+pub(crate) fn ref_targets_with_properties_budgeted(
+    xml: &str,
+    properties: FieldDocumentProperties<'_>,
+    legacy_forms: &LegacyFormContext,
+    max_text_bytes: usize,
+) -> crate::error::Result<HashMap<String, String>> {
+    ref_targets_with_optional_note_context(
+        xml,
+        properties,
+        legacy_forms,
+        None,
+        Some(BookmarkExpansionBudget::new(max_text_bytes)),
+    )
 }
 
 pub(crate) fn ref_targets_with_note_context(
@@ -31,7 +208,24 @@ pub(crate) fn ref_targets_with_note_context(
     legacy_forms: &LegacyFormContext,
     note_refs: &NoteRefContext,
 ) -> HashMap<String, String> {
-    ref_targets_with_optional_note_context(xml, properties, legacy_forms, Some(note_refs))
+    ref_targets_with_optional_note_context(xml, properties, legacy_forms, Some(note_refs), None)
+        .unwrap_or_default()
+}
+
+pub(crate) fn ref_targets_with_note_context_budgeted(
+    xml: &str,
+    properties: FieldDocumentProperties<'_>,
+    legacy_forms: &LegacyFormContext,
+    note_refs: &NoteRefContext,
+    max_text_bytes: usize,
+) -> crate::error::Result<HashMap<String, String>> {
+    ref_targets_with_optional_note_context(
+        xml,
+        properties,
+        legacy_forms,
+        Some(note_refs),
+        Some(BookmarkExpansionBudget::new(max_text_bytes)),
+    )
 }
 
 fn ref_targets_with_optional_note_context(
@@ -39,7 +233,8 @@ fn ref_targets_with_optional_note_context(
     properties: FieldDocumentProperties<'_>,
     legacy_forms: &LegacyFormContext,
     note_refs: Option<&NoteRefContext>,
-) -> HashMap<String, String> {
+    mut budget: Option<BookmarkExpansionBudget>,
+) -> crate::error::Result<HashMap<String, String>> {
     let mut r = Reader::from_str(xml);
     let mut active: Vec<(String, String)> = Vec::new();
     let mut out: HashMap<String, String> = HashMap::new();
@@ -54,6 +249,12 @@ fn ref_targets_with_optional_note_context(
     let mut ref_field_index = 0usize;
     let mut note_ref_field_index = 0usize;
     loop {
+        if let Some(err) = budget
+            .as_mut()
+            .and_then(BookmarkExpansionBudget::take_error)
+        {
+            return Err(err);
+        }
         match r.read_event() {
             Ok(Event::Start(e)) => {
                 let qname = e.name();
@@ -89,6 +290,7 @@ fn ref_targets_with_optional_note_context(
                                 form_field_index: &mut form_field_index,
                                 ref_field_index: &mut ref_field_index,
                                 note_ref_field_index: &mut note_ref_field_index,
+                                budget: budget.as_mut(),
                             },
                             &mut r,
                             &e,
@@ -111,6 +313,7 @@ fn ref_targets_with_optional_note_context(
                                 form_field_index: &mut form_field_index,
                                 ref_field_index: &mut ref_field_index,
                                 note_ref_field_index: &mut note_ref_field_index,
+                                budget: budget.as_mut(),
                             },
                             &mut r,
                             &e,
@@ -160,9 +363,11 @@ fn ref_targets_with_optional_note_context(
                                 form_field_index: &mut form_field_index,
                                 ref_field_index: &mut ref_field_index,
                                 note_ref_field_index: &mut note_ref_field_index,
+                                budget: budget.as_mut(),
                             },
                             None,
                             &field.result,
+                            0,
                         )
                         .unwrap_or(field.result);
                         continue;
@@ -188,9 +393,11 @@ fn ref_targets_with_optional_note_context(
                                 form_field_index: &mut form_field_index,
                                 ref_field_index: &mut ref_field_index,
                                 note_ref_field_index: &mut note_ref_field_index,
+                                budget: budget.as_mut(),
                             },
                             None,
                             &field.result,
+                            0,
                         );
                         continue;
                     }
@@ -211,10 +418,16 @@ fn ref_targets_with_optional_note_context(
                                 form_field_index: &mut form_field_index,
                                 ref_field_index: &mut ref_field_index,
                                 note_ref_field_index: &mut note_ref_field_index,
+                                budget: budget.as_mut(),
                             },
                         );
                     }
-                    b"p" => append_ref_target_paragraph_breaks(&active, &mut current, &mut out),
+                    b"p" => append_ref_target_paragraph_breaks(
+                        &active,
+                        &mut current,
+                        &mut out,
+                        budget.as_mut(),
+                    ),
                     b"bookmarkStart" => {
                         if let Some((id, name)) = bookmark_start(&e) {
                             out.entry(name.clone()).or_default();
@@ -229,7 +442,13 @@ fn ref_targets_with_optional_note_context(
                     b"t" => {
                         let text = read_text(&mut r);
                         if !text.is_empty() {
-                            append_ref_target_text(&active, &mut current, &mut out, &text);
+                            append_ref_target_text(
+                                &active,
+                                &mut current,
+                                &mut out,
+                                &text,
+                                budget.as_mut(),
+                            );
                         }
                         continue;
                     }
@@ -242,22 +461,60 @@ fn ref_targets_with_optional_note_context(
                         }
                         continue;
                     }
-                    b"tab" => append_ref_target_text(&active, &mut current, &mut out, "\t"),
+                    b"tab" => append_ref_target_text(
+                        &active,
+                        &mut current,
+                        &mut out,
+                        "\t",
+                        budget.as_mut(),
+                    ),
                     b"br" => {
                         if is_page_break_type(&e) {
-                            append_ref_target_text(&active, &mut current, &mut out, "\u{000C}");
+                            append_ref_target_text(
+                                &active,
+                                &mut current,
+                                &mut out,
+                                "\u{000C}",
+                                budget.as_mut(),
+                            );
                         } else {
-                            append_ref_target_text(&active, &mut current, &mut out, "\n");
+                            append_ref_target_text(
+                                &active,
+                                &mut current,
+                                &mut out,
+                                "\n",
+                                budget.as_mut(),
+                            );
                         }
                     }
-                    b"cr" => append_ref_target_text(&active, &mut current, &mut out, "\n"),
-                    b"noBreakHyphen" => {
-                        append_ref_target_text(&active, &mut current, &mut out, "-")
-                    }
-                    b"softHyphen" => {
-                        append_ref_target_text(&active, &mut current, &mut out, "\u{00ad}")
-                    }
-                    b"sym" => append_ref_target_symbol(&active, &mut current, &mut out, &e),
+                    b"cr" => append_ref_target_text(
+                        &active,
+                        &mut current,
+                        &mut out,
+                        "\n",
+                        budget.as_mut(),
+                    ),
+                    b"noBreakHyphen" => append_ref_target_text(
+                        &active,
+                        &mut current,
+                        &mut out,
+                        "-",
+                        budget.as_mut(),
+                    ),
+                    b"softHyphen" => append_ref_target_text(
+                        &active,
+                        &mut current,
+                        &mut out,
+                        "\u{00ad}",
+                        budget.as_mut(),
+                    ),
+                    b"sym" => append_ref_target_symbol(
+                        &active,
+                        &mut current,
+                        &mut out,
+                        &e,
+                        budget.as_mut(),
+                    ),
                     _ => {}
                 }
                 xml_depth = xml_depth.saturating_add(1);
@@ -299,6 +556,7 @@ fn ref_targets_with_optional_note_context(
                                 form_field_index: &mut form_field_index,
                                 ref_field_index: &mut ref_field_index,
                                 note_ref_field_index: &mut note_ref_field_index,
+                                budget: budget.as_mut(),
                             },
                         );
                     }
@@ -345,9 +603,11 @@ fn ref_targets_with_optional_note_context(
                                 form_field_index: &mut form_field_index,
                                 ref_field_index: &mut ref_field_index,
                                 note_ref_field_index: &mut note_ref_field_index,
+                                budget: budget.as_mut(),
                             },
                             None,
                             "",
+                            0,
                         );
                     }
                     b"fldSimple"
@@ -370,9 +630,11 @@ fn ref_targets_with_optional_note_context(
                                 form_field_index: &mut form_field_index,
                                 ref_field_index: &mut ref_field_index,
                                 note_ref_field_index: &mut note_ref_field_index,
+                                budget: budget.as_mut(),
                             },
                             None,
                             "",
+                            0,
                         );
                     }
                     b"fldChar" => {
@@ -392,25 +654,64 @@ fn ref_targets_with_optional_note_context(
                                 form_field_index: &mut form_field_index,
                                 ref_field_index: &mut ref_field_index,
                                 note_ref_field_index: &mut note_ref_field_index,
+                                budget: budget.as_mut(),
                             },
                         );
                     }
-                    b"tab" => append_ref_target_text(&active, &mut current, &mut out, "\t"),
+                    b"tab" => append_ref_target_text(
+                        &active,
+                        &mut current,
+                        &mut out,
+                        "\t",
+                        budget.as_mut(),
+                    ),
                     b"br" => {
                         if is_page_break_type(&e) {
-                            append_ref_target_text(&active, &mut current, &mut out, "\u{000C}");
+                            append_ref_target_text(
+                                &active,
+                                &mut current,
+                                &mut out,
+                                "\u{000C}",
+                                budget.as_mut(),
+                            );
                         } else {
-                            append_ref_target_text(&active, &mut current, &mut out, "\n");
+                            append_ref_target_text(
+                                &active,
+                                &mut current,
+                                &mut out,
+                                "\n",
+                                budget.as_mut(),
+                            );
                         }
                     }
-                    b"cr" => append_ref_target_text(&active, &mut current, &mut out, "\n"),
-                    b"noBreakHyphen" => {
-                        append_ref_target_text(&active, &mut current, &mut out, "-")
-                    }
-                    b"softHyphen" => {
-                        append_ref_target_text(&active, &mut current, &mut out, "\u{00ad}")
-                    }
-                    b"sym" => append_ref_target_symbol(&active, &mut current, &mut out, &e),
+                    b"cr" => append_ref_target_text(
+                        &active,
+                        &mut current,
+                        &mut out,
+                        "\n",
+                        budget.as_mut(),
+                    ),
+                    b"noBreakHyphen" => append_ref_target_text(
+                        &active,
+                        &mut current,
+                        &mut out,
+                        "-",
+                        budget.as_mut(),
+                    ),
+                    b"softHyphen" => append_ref_target_text(
+                        &active,
+                        &mut current,
+                        &mut out,
+                        "\u{00ad}",
+                        budget.as_mut(),
+                    ),
+                    b"sym" => append_ref_target_symbol(
+                        &active,
+                        &mut current,
+                        &mut out,
+                        &e,
+                        budget.as_mut(),
+                    ),
                     _ => {}
                 }
             }
@@ -424,7 +725,13 @@ fn ref_targets_with_optional_note_context(
             _ => {}
         }
     }
-    out
+    if let Some(err) = budget
+        .as_mut()
+        .and_then(BookmarkExpansionBudget::take_error)
+    {
+        return Err(err);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -449,6 +756,7 @@ struct RefTargetCtx<'a> {
     form_field_index: &'a mut usize,
     ref_field_index: &'a mut usize,
     note_ref_field_index: &'a mut usize,
+    budget: Option<&'a mut BookmarkExpansionBudget>,
 }
 
 fn apply_ref_target_fld_char(
@@ -501,20 +809,50 @@ fn apply_ref_target_fld_char(
             let Some(field) = current.pop() else {
                 return;
             };
-            let text = computed_ref_target_field_result(
+            let copies = if current.is_empty() {
+                field.active.len()
+            } else {
+                1
+            };
+            let computed = computed_ref_target_field_result(
                 &field.instruction,
                 out,
                 &field.active,
                 ctx,
                 field.note_ref_field_position,
                 &field.result,
-            )
-            .unwrap_or(field.result);
+                copies,
+            );
+            if ctx
+                .budget
+                .as_deref()
+                .is_some_and(BookmarkExpansionBudget::is_exceeded)
+            {
+                return;
+            }
+            let (text, from_computed) = match computed {
+                Some(text) => (text, true),
+                None => (field.result, false),
+            };
             if let Some(parent) = current.last_mut() {
                 if parent.phase == FieldPhase::Result {
+                    if !from_computed {
+                        if let Some(budget) = ctx.budget.as_deref_mut() {
+                            if !budget.charge_literal(text.len(), 1) {
+                                return;
+                            }
+                        }
+                    }
                     parent.result.push_str(&text);
                 }
             } else {
+                if !from_computed {
+                    if let Some(budget) = ctx.budget.as_deref_mut() {
+                        if !budget.charge_literal(text.len(), field.active.len()) {
+                            return;
+                        }
+                    }
+                }
                 append_ref_text(&field.active, out, &text);
             }
         }
@@ -526,12 +864,23 @@ fn append_ref_target_paragraph_breaks(
     active: &[(String, String)],
     current: &mut [RefTargetComplexField],
     out: &mut HashMap<String, String>,
+    budget: Option<&mut BookmarkExpansionBudget>,
 ) {
     if let Some(field) = current.last_mut() {
         if field.phase == FieldPhase::Result && !field.result.is_empty() {
+            if let Some(budget) = budget {
+                if !budget.charge_literal(1, 1) {
+                    return;
+                }
+            }
             field.result.push('\n');
         }
         return;
+    }
+    if let Some(budget) = budget {
+        if !budget.charge_literal(1, active.len()) {
+            return;
+        }
     }
     append_ref_paragraph_breaks(active, out);
 }
@@ -541,12 +890,23 @@ fn append_ref_target_text(
     current: &mut [RefTargetComplexField],
     out: &mut HashMap<String, String>,
     text: &str,
+    budget: Option<&mut BookmarkExpansionBudget>,
 ) {
     if let Some(field) = current.last_mut() {
         if field.phase == FieldPhase::Result {
+            if let Some(budget) = budget {
+                if !budget.charge_literal(text.len(), 1) {
+                    return;
+                }
+            }
             field.result.push_str(text);
         }
         return;
+    }
+    if let Some(budget) = budget {
+        if !budget.charge_literal(text.len(), active.len()) {
+            return;
+        }
     }
     append_ref_text(active, out, text);
 }
@@ -556,6 +916,7 @@ fn append_ref_target_symbol(
     current: &mut [RefTargetComplexField],
     out: &mut HashMap<String, String>,
     e: &BytesStart<'_>,
+    budget: Option<&mut BookmarkExpansionBudget>,
 ) {
     let font = attr_local_trimmed(e, b"font");
     let Some(value) = attr_local_trimmed(e, b"char") else {
@@ -564,7 +925,7 @@ fn append_ref_target_symbol(
     let Some(ch) = super::display::computed_run_symbol_char(font.as_deref(), &value) else {
         return;
     };
-    append_ref_target_text(active, current, out, &ch.to_string());
+    append_ref_target_text(active, current, out, &ch.to_string(), budget);
 }
 
 fn append_ref_simple_field_result(
@@ -576,7 +937,15 @@ fn append_ref_simple_field_result(
     e: &BytesStart<'_>,
 ) {
     let excluded = ref_target_excluded_bookmarks(active, current);
+    let copies = if current.is_empty() { active.len() } else { 1 };
     let (instruction, result) = read_simple_field_result(r, e, |instruction, result| {
+        if ctx
+            .budget
+            .as_deref()
+            .is_some_and(BookmarkExpansionBudget::is_exceeded)
+        {
+            return Some(String::new());
+        }
         let note_ref_field_position =
             ref_target_note_ref_field_position(instruction, ctx.note_refs, ctx.ref_field_index);
         computed_ref_target_field_result(
@@ -586,20 +955,38 @@ fn append_ref_simple_field_result(
             ctx,
             note_ref_field_position,
             result,
+            1,
         )
     });
+    if ctx
+        .budget
+        .as_deref()
+        .is_some_and(BookmarkExpansionBudget::is_exceeded)
+    {
+        return;
+    }
     let note_ref_field_position =
         ref_target_note_ref_field_position(&instruction, ctx.note_refs, ctx.ref_field_index);
-    let text = computed_ref_target_field_result(
+    let computed = computed_ref_target_field_result(
         &instruction,
         out,
         excluded,
         ctx,
         note_ref_field_position,
         &result,
-    )
-    .unwrap_or(result);
-    append_ref_target_text(active, current, out, &text);
+        copies,
+    );
+    if ctx
+        .budget
+        .as_deref()
+        .is_some_and(BookmarkExpansionBudget::is_exceeded)
+    {
+        return;
+    }
+    match computed {
+        Some(text) => append_ref_target_text(active, current, out, &text, None),
+        None => append_ref_target_text(active, current, out, &result, ctx.budget.as_deref_mut()),
+    }
 }
 
 fn append_ref_empty_simple_field_result(
@@ -609,8 +996,16 @@ fn append_ref_empty_simple_field_result(
     out: &mut HashMap<String, String>,
     ctx: &mut RefTargetCtx<'_>,
 ) {
+    if ctx
+        .budget
+        .as_deref()
+        .is_some_and(BookmarkExpansionBudget::is_exceeded)
+    {
+        return;
+    }
     let instruction = instruction.unwrap_or_default();
     let excluded = ref_target_excluded_bookmarks(active, current);
+    let copies = if current.is_empty() { active.len() } else { 1 };
     let note_ref_field_position =
         ref_target_note_ref_field_position(instruction, ctx.note_refs, ctx.ref_field_index);
     let text = computed_ref_target_field_result(
@@ -620,9 +1015,17 @@ fn append_ref_empty_simple_field_result(
         ctx,
         note_ref_field_position,
         "",
+        copies,
     )
     .unwrap_or_default();
-    append_ref_target_text(active, current, out, &text);
+    if ctx
+        .budget
+        .as_deref()
+        .is_some_and(BookmarkExpansionBudget::is_exceeded)
+    {
+        return;
+    }
+    append_ref_target_text(active, current, out, &text, None);
 }
 
 fn computed_ref_target_field_result(
@@ -632,7 +1035,15 @@ fn computed_ref_target_field_result(
     ctx: &mut RefTargetCtx<'_>,
     note_ref_field_position: Option<NoteRefFieldPosition>,
     current_result: &str,
+    target_copies: usize,
 ) -> Option<String> {
+    if ctx
+        .budget
+        .as_deref()
+        .is_some_and(BookmarkExpansionBudget::is_exceeded)
+    {
+        return None;
+    }
     let legacy_forms = ctx.legacy_forms;
     let properties = ctx.properties;
     let note_refs = ctx.note_refs;
@@ -642,62 +1053,218 @@ fn computed_ref_target_field_result(
     let field_bookmarks = &mut *ctx.field_bookmarks;
     let form_field_index = &mut *ctx.form_field_index;
     let note_ref_field_index = &mut *ctx.note_ref_field_index;
-    let available_bookmarks = ref_target_available_bookmarks(bookmarks, excluded);
     let instruction = normalize_instruction(instruction);
-    match FieldKind::from_instruction(&instruction) {
-        FieldKind::Dynamic(kind) if kind == "ASK" => {
-            return computed_ask_result(&instruction, field_bookmarks);
+    let kind = FieldKind::from_instruction(&instruction);
+    match &kind {
+        FieldKind::Dynamic(dyn_kind) if dyn_kind == "ASK" => {
+            let res = computed_ask_result(&instruction, field_bookmarks);
+            if res.is_some() {
+                if let Some(budget) = ctx.budget.as_deref_mut() {
+                    if let Some(spec) = ask_instruction(&instruction) {
+                        if let Some(val) = spec.default {
+                            let _ = budget.charge_literal(val.len(), 1);
+                        }
+                    }
+                }
+            }
+            return res;
         }
-        FieldKind::Dynamic(kind) if kind == "SET" => {
-            return computed_set_result(&instruction, field_bookmarks);
+        FieldKind::Dynamic(dyn_kind) if dyn_kind == "SET" => {
+            let res = computed_set_result(&instruction, field_bookmarks);
+            if res.is_some() {
+                if let Some(budget) = ctx.budget.as_deref_mut() {
+                    if let Some(spec) = set_instruction(&instruction) {
+                        let _ = budget.charge_literal(spec.value.len(), 1);
+                    }
+                }
+            }
+            return res;
         }
         FieldKind::FormField(_) => {
             let index = *form_field_index;
             *form_field_index += 1;
-            return computed_legacy_form_result(&instruction, current_result, legacy_forms, index);
+            let result =
+                computed_legacy_form_result(&instruction, current_result, legacy_forms, index);
+            if let (Some(text), Some(budget)) = (result.as_deref(), ctx.budget.as_deref_mut()) {
+                if !budget.charge_field_str(text, target_copies) {
+                    return None;
+                }
+            }
+            return result;
         }
         _ => {}
     }
-    let bookmarks = ref_target_merged_bookmarks(&available_bookmarks, field_bookmarks);
     let direct_note_ref_field_position =
         ref_target_direct_note_ref_field_position(&instruction, note_refs, note_ref_field_index);
-    computed_ref_target_ref_result(&instruction, &bookmarks)
-        .or_else(|| {
-            computed_ref_target_ref_note_reference_result(
-                &instruction,
-                note_refs,
-                note_ref_field_position,
-            )
+
+    // Pre-check `REF` / direct bookmark refs without cloning the bookmark map.
+    if let Some(result) = computed_ref_target_ref_result(
+        &instruction,
+        bookmarks,
+        excluded,
+        field_bookmarks,
+        ctx.budget.as_deref_mut(),
+        target_copies,
+    ) {
+        return Some(result);
+    }
+    if ctx
+        .budget
+        .as_deref()
+        .is_some_and(BookmarkExpansionBudget::is_exceeded)
+    {
+        return None;
+    }
+
+    // Pre-check `DOCVARIABLE` / `DOCPROPERTY` / core+extended properties before
+    // cloning potentially megabyte-sized property values.
+    if matches!(kind, FieldKind::DocumentInfo(_)) {
+        let precharged = if let Some(budget) = ctx.budget.as_deref_mut() {
+            if let Some((key, raw_value)) =
+                super::document_info::document_info_budget_source(&instruction, properties)
+            {
+                if !budget.charge_doc_info_source(key, raw_value, target_copies) {
+                    return None;
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let result = computed_document_info_result(
+            &instruction,
+            properties.core,
+            properties.custom,
+            properties.variables,
+            properties.extended,
+            properties.file_size_bytes,
+        );
+        if !precharged {
+            if let (Some(text), Some(budget)) = (result.as_deref(), ctx.budget.as_deref_mut()) {
+                if !budget.charge_field_str(text, target_copies) {
+                    return None;
+                }
+            }
+        }
+        return result;
+    }
+
+    let result = computed_ref_target_ref_note_reference_result(
+        &instruction,
+        note_refs,
+        note_ref_field_position,
+    )
+    .or_else(|| {
+        note_refs.and_then(|note_refs| {
+            computed_note_ref_result(&instruction, note_refs, direct_note_ref_field_position)
         })
-        .or_else(|| {
-            note_refs.and_then(|note_refs| {
-                computed_note_ref_result(&instruction, note_refs, direct_note_ref_field_position)
-            })
-        })
-        .or_else(|| computed_numbering_result(&instruction, autonum_counter))
-        .or_else(|| computed_listnum_result(&instruction, listnum_counter))
-        .or_else(|| computed_sequence_result(&instruction, sequence_counters))
-        .or_else(|| computed_toc_entry_result(&instruction))
-        .or_else(|| computed_dynamic_result_with_bookmarks(&instruction, &bookmarks))
-        .or_else(|| computed_revision_number_result(&instruction, properties.core))
-        .or_else(|| {
-            computed_document_info_result(
-                &instruction,
-                properties.core,
-                properties.custom,
-                properties.variables,
-                properties.extended,
-                properties.file_size_bytes,
-            )
-        })
-        .or_else(|| computed_display_result(&instruction))
-        .or_else(|| computed_action_result(&instruction))
-        .or_else(|| computed_reference_index_result(&instruction))
+    })
+    .or_else(|| computed_numbering_result(&instruction, autonum_counter))
+    .or_else(|| computed_listnum_result(&instruction, listnum_counter))
+    .or_else(|| computed_sequence_result(&instruction, sequence_counters))
+    .or_else(|| computed_toc_entry_result(&instruction))
+    .or_else(|| {
+        computed_ref_target_dynamic_result(
+            &instruction,
+            &kind,
+            bookmarks,
+            excluded,
+            field_bookmarks,
+        )
+    })
+    .or_else(|| computed_revision_number_result(&instruction, properties.core))
+    .or_else(|| {
+        computed_document_info_result(
+            &instruction,
+            properties.core,
+            properties.custom,
+            properties.variables,
+            properties.extended,
+            properties.file_size_bytes,
+        )
+    })
+    .or_else(|| computed_display_result(&instruction))
+    .or_else(|| computed_action_result(&instruction))
+    .or_else(|| computed_reference_index_result(&instruction));
+
+    if let (Some(text), Some(budget)) = (result.as_deref(), ctx.budget.as_deref_mut()) {
+        if !budget.charge_field_str(text, target_copies) {
+            return None;
+        }
+    }
+    result
+}
+
+fn ref_target_lookup<'a>(
+    name: &str,
+    bookmarks: &'a HashMap<String, String>,
+    excluded: &[(String, String)],
+    field_bookmarks: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    if let Some(value) = field_bookmarks.get(name) {
+        return Some(value.as_str());
+    }
+    if excluded.iter().any(|(_, active_name)| active_name == name) {
+        return None;
+    }
+    bookmarks.get(name).map(String::as_str)
+}
+
+fn computed_ref_target_dynamic_result(
+    instruction: &str,
+    kind: &FieldKind,
+    bookmarks: &HashMap<String, String>,
+    excluded: &[(String, String)],
+    field_bookmarks: &HashMap<String, String>,
+) -> Option<String> {
+    match kind {
+        FieldKind::Dynamic(dyn_kind) if dyn_kind == "QUOTE" => computed_quote_result(instruction),
+        FieldKind::Dynamic(dyn_kind) if dyn_kind == "FILLIN" => {
+            computed_fill_in_result(instruction)
+        }
+        FieldKind::Dynamic(dyn_kind) if dyn_kind == "NEXT" => {
+            computed_merge_control_result_with_bookmarks(instruction, field_bookmarks)
+        }
+        FieldKind::Dynamic(dyn_kind)
+            if matches!(
+                dyn_kind.as_str(),
+                "=" | "IF" | "COMPARE" | "NEXTIF" | "SKIPIF"
+            ) =>
+        {
+            if excluded.is_empty() && field_bookmarks.is_empty() {
+                computed_dynamic_result_with_bookmarks(instruction, bookmarks)
+            } else if bookmarks.is_empty() {
+                computed_dynamic_result_with_bookmarks(instruction, field_bookmarks)
+            } else {
+                let available = ref_target_available_bookmarks(bookmarks, excluded);
+                let merged = ref_target_merged_bookmarks(&available, field_bookmarks);
+                computed_dynamic_result_with_bookmarks(instruction, &merged)
+            }
+        }
+        FieldKind::Unknown(token) if token.starts_with('=') => {
+            if excluded.is_empty() && field_bookmarks.is_empty() {
+                computed_formula_result_with_bookmarks(instruction, Some(bookmarks))
+            } else if bookmarks.is_empty() {
+                computed_formula_result_with_bookmarks(instruction, Some(field_bookmarks))
+            } else {
+                let available = ref_target_available_bookmarks(bookmarks, excluded);
+                let merged = ref_target_merged_bookmarks(&available, field_bookmarks);
+                computed_formula_result_with_bookmarks(instruction, Some(&merged))
+            }
+        }
+        _ => None,
+    }
 }
 
 fn computed_ref_target_ref_result(
     instruction: &str,
     bookmarks: &HashMap<String, String>,
+    excluded: &[(String, String)],
+    field_bookmarks: &HashMap<String, String>,
+    budget: Option<&mut BookmarkExpansionBudget>,
+    target_copies: usize,
 ) -> Option<String> {
     let spec = ref_or_unknown_direct_bookmark_instruction(instruction)?;
     if spec.note_reference
@@ -711,13 +1278,20 @@ fn computed_ref_target_ref_result(
     if spec.sequence_separator {
         spec.sequence_separator_value.as_deref()?;
     }
-    let text = bookmarks.get(&spec.target)?;
-    let text = computed_ref_bookmark_text_result(
+    let text = ref_target_lookup(&spec.target, bookmarks, excluded, field_bookmarks)?;
+    if spec.number_format.is_none() && spec.number_picture.is_none() {
+        if let Some(budget) = budget {
+            if !budget.charge_field_str(text, target_copies) {
+                return None;
+            }
+        }
+    }
+    let result = computed_ref_bookmark_text_result(
         text,
         spec.number_format,
         spec.number_picture.as_deref(),
     )?;
-    Some(apply_field_text_format(text, spec.text_format))
+    Some(apply_field_text_format(result, spec.text_format))
 }
 
 fn computed_ref_target_ref_note_reference_result(
@@ -1558,49 +2132,266 @@ pub(super) fn computed_ref_bookmark_text_result(
     Some(text.to_string())
 }
 
+/// Fast zero-clone preflight over `xml` that detects when `DOCVARIABLE`,
+/// `DOCPROPERTY`, or core/extended document-info fields would exceed
+/// `max_text_bytes` or the built-in field pre-expansion ceiling before any
+/// bookmark or field pre-pass clones those property strings.
+pub(crate) fn check_doc_info_field_expansion_budget(
+    xml: &str,
+    properties: FieldDocumentProperties<'_>,
+    max_text_bytes: usize,
+) -> crate::error::Result<()> {
+    if !properties.has_value_exceeding(256) && max_text_bytes >= 65_536 {
+        return Ok(());
+    }
+    if !properties.has_value_exceeding(0) {
+        return Ok(());
+    }
+    let raw_ceiling = crate::limits::raw_text_ceiling(max_text_bytes);
+    let max_field_non_ws = max_text_bytes.min(MAX_FIELD_PREEXPANSION_BYTES);
+    let max_field_raw = raw_ceiling.min(MAX_BOOKMARK_PREEXPANSION_RAW_BYTES);
+    let mut size_cache: HashMap<super::document_info::DocumentInfoCacheKey, (usize, usize)> =
+        HashMap::new();
+    let mut expanded_non_ws = 0usize;
+    let mut expanded_raw = 0usize;
+    let mut check_instruction = |instruction: &str| -> crate::error::Result<()> {
+        let normalized = normalize_instruction(instruction);
+        let Some((key, value)) =
+            super::document_info::document_info_budget_source(&normalized, properties)
+        else {
+            return Ok(());
+        };
+        let (non_ws, raw) = *size_cache
+            .entry(key)
+            .or_insert_with(|| (crate::limits::count_non_ws_bytes(value), value.len()));
+        expanded_non_ws = expanded_non_ws.saturating_add(non_ws);
+        expanded_raw = expanded_raw.saturating_add(raw);
+        if expanded_non_ws > max_text_bytes || expanded_raw > raw_ceiling {
+            return Err(crate::Error::Docx(format!(
+                "extracted text exceeds limit ({max_text_bytes} bytes)"
+            )));
+        }
+        if expanded_non_ws > max_field_non_ws || expanded_raw > max_field_raw {
+            return Err(crate::Error::Docx(format!(
+                "field pre-expansion exceeds limit ({max_field_non_ws} bytes)"
+            )));
+        }
+        Ok(())
+    };
+
+    let mut r = Reader::from_str(xml);
+    let mut xml_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut alternate_content_stack: Vec<AlternateContentBranchState> = Vec::new();
+    let mut field_stack: Vec<(bool, String)> = Vec::new();
+    let mut del_field_stack: Vec<(bool, String)> = Vec::new();
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                if should_skip_alternate_branch(&mut alternate_content_stack, xml_depth, name) {
+                    skip_subtree(&mut r);
+                    continue;
+                }
+                match name {
+                    b"del" | b"moveFrom" => {
+                        del_depth += 1;
+                    }
+                    b"AlternateContent" => {
+                        alternate_content_stack.push(AlternateContentBranchState {
+                            branch_depth: xml_depth + 1,
+                            took_branch: false,
+                        });
+                    }
+                    b"fldSimple" => {
+                        if let Some(instr) = attr_local_trimmed(&e, b"instr") {
+                            check_instruction(&instr)?;
+                        }
+                    }
+                    b"fldChar" => {
+                        let stack = if del_depth > 0 {
+                            &mut del_field_stack
+                        } else {
+                            &mut field_stack
+                        };
+                        if let Some(kind) = field_char_type(&e) {
+                            match kind.as_ref() {
+                                "begin" => stack.push((true, String::new())),
+                                "separate" => {
+                                    if let Some((in_instr, _)) = stack.last_mut() {
+                                        *in_instr = false;
+                                    }
+                                }
+                                "end" => {
+                                    if let Some((_, instr)) = stack.pop() {
+                                        check_instruction(&instr)?;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        skip_subtree(&mut r);
+                        continue;
+                    }
+                    b"instrText" => {
+                        let text = read_text(&mut r);
+                        let stack = if del_depth > 0 {
+                            &mut del_field_stack
+                        } else {
+                            &mut field_stack
+                        };
+                        if let Some((true, instr)) = stack.last_mut() {
+                            instr.push_str(&text);
+                        }
+                        continue;
+                    }
+                    b"delInstrText" if del_depth > 0 => {
+                        let text = read_text(&mut r);
+                        if let Some((true, instr)) = del_field_stack.last_mut() {
+                            instr.push_str(&text);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                xml_depth += 1;
+            }
+            Ok(Event::Empty(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                if should_skip_alternate_branch(&mut alternate_content_stack, xml_depth, name) {
+                    continue;
+                }
+                match name {
+                    b"fldSimple" => {
+                        if let Some(instr) = attr_local_trimmed(&e, b"instr") {
+                            check_instruction(&instr)?;
+                        }
+                    }
+                    b"fldChar" => {
+                        let stack = if del_depth > 0 {
+                            &mut del_field_stack
+                        } else {
+                            &mut field_stack
+                        };
+                        if let Some(kind) = field_char_type(&e) {
+                            match kind.as_ref() {
+                                "begin" => stack.push((true, String::new())),
+                                "separate" => {
+                                    if let Some((in_instr, _)) = stack.last_mut() {
+                                        *in_instr = false;
+                                    }
+                                }
+                                "end" => {
+                                    if let Some((_, instr)) = stack.pop() {
+                                        check_instruction(&instr)?;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                if matches!(name, b"del" | b"moveFrom") {
+                    del_depth = del_depth.saturating_sub(1);
+                }
+                xml_depth = xml_depth.saturating_sub(1);
+                if alternate_content_stack
+                    .last()
+                    .is_some_and(|state| xml_depth < state.branch_depth)
+                {
+                    alternate_content_stack.pop();
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Fast linear preflight over `xml` that detects when `REF` / direct bookmark
-/// fields expanding raw bookmark text would exceed `max_text_bytes`, before
-/// any field pre-pass or body parser clones those bookmark strings.
+/// fields (combined with any `DOCVARIABLE` / `DOCPROPERTY` / core+extended
+/// document-info fields) would exceed `max_text_bytes` or the field
+/// pre-expansion ceiling before any field pre-pass or body parser clones those
+/// strings.
 pub(crate) fn check_ref_expansion_budget(
     xml: &str,
     bookmarks: &HashMap<String, String>,
+    properties: FieldDocumentProperties<'_>,
     max_text_bytes: usize,
 ) -> crate::error::Result<()> {
     if bookmarks.is_empty() {
         return Ok(());
     }
     let raw_ceiling = crate::limits::raw_text_ceiling(max_text_bytes);
+    let max_field_non_ws = max_text_bytes.min(MAX_FIELD_PREEXPANSION_BYTES);
+    let max_field_raw = raw_ceiling.min(MAX_BOOKMARK_PREEXPANSION_RAW_BYTES);
     let bookmark_sizes: HashMap<&str, (usize, usize)> = bookmarks
         .iter()
         .map(|(k, v)| (k.as_str(), (crate::limits::count_non_ws_bytes(v), v.len())))
         .collect();
+    let mut doc_info_sizes: HashMap<super::document_info::DocumentInfoCacheKey, (usize, usize)> =
+        HashMap::new();
+    let check_doc_info = properties.has_value_exceeding(256) || max_text_bytes < 65_536;
     let mut expanded_non_ws = 0usize;
     let mut expanded_raw = 0usize;
     let mut check_instruction = |instruction: &str| -> crate::error::Result<()> {
         let normalized = normalize_instruction(instruction);
-        let Some(spec) =
+        if let Some(spec) =
             ref_instruction(&normalized).or_else(|| direct_bookmark_ref_instruction(&normalized))
-        else {
-            return Ok(());
-        };
-        if spec.note_reference
-            || spec.relative
-            || spec.paragraph_number
-            || spec.full_context_number
-            || spec.relative_context_number
-            || spec.sequence_separator
-            || spec.number_format.is_some()
-            || spec.number_picture.is_some()
         {
-            return Ok(());
+            if !(spec.note_reference
+                || spec.relative
+                || spec.paragraph_number
+                || spec.full_context_number
+                || spec.relative_context_number
+                || spec.sequence_separator
+                || spec.number_format.is_some()
+                || spec.number_picture.is_some())
+            {
+                if let Some(&(non_ws, raw)) = bookmark_sizes.get(spec.target.as_str()) {
+                    expanded_non_ws = expanded_non_ws.saturating_add(non_ws);
+                    expanded_raw = expanded_raw.saturating_add(raw);
+                    if expanded_non_ws > max_text_bytes || expanded_raw > raw_ceiling {
+                        return Err(crate::Error::Docx(format!(
+                            "extracted text exceeds limit ({max_text_bytes} bytes)"
+                        )));
+                    }
+                    if expanded_non_ws > max_field_non_ws || expanded_raw > max_field_raw {
+                        return Err(crate::Error::Docx(format!(
+                            "field pre-expansion exceeds limit ({max_field_non_ws} bytes)"
+                        )));
+                    }
+                }
+                return Ok(());
+            }
         }
-        if let Some(&(non_ws, raw)) = bookmark_sizes.get(spec.target.as_str()) {
-            expanded_non_ws = expanded_non_ws.saturating_add(non_ws);
-            expanded_raw = expanded_raw.saturating_add(raw);
-            if expanded_non_ws > max_text_bytes || expanded_raw > raw_ceiling {
-                return Err(crate::Error::Docx(format!(
-                    "extracted text exceeds limit ({max_text_bytes} bytes)"
-                )));
+        if check_doc_info {
+            if let Some((key, value)) =
+                super::document_info::document_info_budget_source(&normalized, properties)
+            {
+                let (non_ws, raw) = *doc_info_sizes
+                    .entry(key)
+                    .or_insert_with(|| (crate::limits::count_non_ws_bytes(value), value.len()));
+                expanded_non_ws = expanded_non_ws.saturating_add(non_ws);
+                expanded_raw = expanded_raw.saturating_add(raw);
+                if expanded_non_ws > max_text_bytes || expanded_raw > raw_ceiling {
+                    return Err(crate::Error::Docx(format!(
+                        "extracted text exceeds limit ({max_text_bytes} bytes)"
+                    )));
+                }
+                if expanded_non_ws > max_field_non_ws || expanded_raw > max_field_raw {
+                    return Err(crate::Error::Docx(format!(
+                        "field pre-expansion exceeds limit ({max_field_non_ws} bytes)"
+                    )));
+                }
             }
         }
         Ok(())

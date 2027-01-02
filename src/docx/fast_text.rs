@@ -562,7 +562,7 @@ fn try_extract_text_fast_inner(
                 },
             )));
         };
-        let Some(upper_bound) =
+        let Some((upper_bound, has_fields)) =
             comments_xml_text_upper_bound(&comments_xml, index.xml_declared_bytes)
         else {
             return Ok(FastExtractInternal::Fallback(Some(
@@ -572,7 +572,11 @@ fn try_extract_text_fast_inner(
                 },
             )));
         };
+        let field_budget_cap = limits
+            .max_text_bytes
+            .min(super::fields::MAX_FIELD_PREEXPANSION_BYTES);
         if finalized.len().saturating_add(upper_bound) > limits.max_text_bytes
+            || (has_fields && upper_bound > field_budget_cap)
             || !text_budget.charge_raw_bytes(upper_bound)
         {
             return Ok(FastExtractInternal::Fallback(Some(
@@ -948,7 +952,10 @@ fn scan_doc_xml_tags(xml: &[u8]) -> DocTagScan {
 /// nested fields, local `bookmarkStart` definitions, `SET`/`ASK` instructions,
 /// or malformed XML. Otherwise each flat field can expand to at most
 /// `2 * xml_declared_bytes + 4096` bytes across all XML parts in the archive.
-fn comments_xml_text_upper_bound(comments_xml: &str, xml_declared_bytes: usize) -> Option<usize> {
+fn comments_xml_text_upper_bound(
+    comments_xml: &str,
+    xml_declared_bytes: usize,
+) -> Option<(usize, bool)> {
     let mut r = Reader::from_str(comments_xml);
     let mut fld_depth = 0usize;
     let mut field_count = 0usize;
@@ -1042,11 +1049,7 @@ fn comments_xml_text_upper_bound(comments_xml: &str, xml_declared_bytes: usize) 
                 }
             }
             Ok(Event::Text(t)) if in_instr => {
-                if let Ok(s) = t.decode() {
-                    instr_buf.push_str(&s);
-                } else {
-                    return None;
-                }
+                instr_buf.push_str(t.as_ref());
                 if instr_buf.len() > 512 {
                     return None;
                 }
@@ -1072,11 +1075,12 @@ fn comments_xml_text_upper_bound(comments_xml: &str, xml_declared_bytes: usize) 
         return None;
     }
     let per_field = xml_declared_bytes.saturating_mul(2).saturating_add(4096);
-    Some(
+    Some((
         comments_xml
             .len()
             .saturating_add(field_count.saturating_mul(per_field)),
-    )
+        field_count > 0,
+    ))
 }
 
 fn contains_set_or_ask_word(s: &str) -> bool {
@@ -2639,23 +2643,15 @@ impl<'a> StoryStreamer<'a> {
         // Read instruction text without charging TextBudget (instruction text is never visible).
         loop {
             match r.read_event() {
-                Ok(Event::Text(t)) => match t.decode() {
-                    Ok(c) => self.hf_field_instr.push_str(&c),
-                    Err(_) => self
-                        .hf_field_instr
-                        .push_str(&String::from_utf8_lossy(t.into_inner().as_ref())),
-                },
+                Ok(Event::Text(t)) => self.hf_field_instr.push_str(t.as_ref()),
                 Ok(Event::GeneralRef(reference))
                     if !push_resolved_reference(&reference, &mut self.hf_field_instr) =>
                 {
                     self.hf_field_instr.push('&');
-                    self.hf_field_instr
-                        .push_str(&String::from_utf8_lossy(reference.as_ref()));
+                    self.hf_field_instr.push_str(reference.as_ref());
                     self.hf_field_instr.push(';');
                 }
-                Ok(Event::CData(t)) => self
-                    .hf_field_instr
-                    .push_str(&String::from_utf8_lossy(t.into_inner().as_ref())),
+                Ok(Event::CData(t)) => self.hf_field_instr.push_str(t.as_ref()),
                 Ok(Event::Start(_)) => return Err(StreamStop::Fallback),
                 Ok(Event::Empty(_)) => self.on_empty()?,
                 Ok(Event::End(_)) => {
@@ -2721,38 +2717,30 @@ impl<'a> StoryStreamer<'a> {
         }
         loop {
             match r.read_event() {
-                Ok(Event::Text(t)) => match t.decode() {
-                    Ok(c) => {
-                        self.charge_run_str(&c)?;
-                        dst.push_str(&c);
-                    }
-                    Err(_) => {
-                        let raw = t.into_inner();
-                        let s = String::from_utf8_lossy(raw.as_ref());
-                        self.charge_run_str(&s)?;
-                        dst.push_str(&s);
-                    }
-                },
+                Ok(Event::Text(t)) => {
+                    let s = t.as_ref();
+                    self.charge_run_str(s)?;
+                    dst.push_str(s);
+                }
                 Ok(Event::GeneralRef(reference)) => {
                     let mut resolved = String::new();
                     if push_resolved_reference(&reference, &mut resolved) {
                         self.charge_run_str(&resolved)?;
                         dst.push_str(&resolved);
                     } else {
-                        let raw_ref = String::from_utf8_lossy(reference.as_ref());
+                        let raw_ref = reference.as_ref();
                         self.charge_run_str("&")?;
-                        self.charge_run_str(&raw_ref)?;
+                        self.charge_run_str(raw_ref)?;
                         self.charge_run_str(";")?;
                         dst.push('&');
-                        dst.push_str(&raw_ref);
+                        dst.push_str(raw_ref);
                         dst.push(';');
                     }
                 }
                 Ok(Event::CData(t)) => {
-                    let raw = t.into_inner();
-                    let s = String::from_utf8_lossy(raw.as_ref());
-                    self.charge_run_str(&s)?;
-                    dst.push_str(&s);
+                    let s = t.as_ref();
+                    self.charge_run_str(s)?;
+                    dst.push_str(s);
                 }
                 Ok(Event::Start(_)) => return Err(StreamStop::Fallback),
                 Ok(Event::Empty(_)) => self.on_empty()?,

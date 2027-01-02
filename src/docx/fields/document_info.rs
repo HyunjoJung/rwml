@@ -42,6 +42,100 @@ enum FileSizeUnit {
     Megabytes,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum DocumentInfoCacheKey {
+    Core(&'static str),
+    Custom(String),
+    Variable(String),
+    Extended(String),
+}
+
+/// Resolve a `DOCVARIABLE` / `DOCPROPERTY` / core+extended property field's
+/// raw source value without cloning it, for pre-expansion budget accounting.
+///
+/// Returns `None` for syntax errors, missing properties, numeric/date-formatted
+/// fields (whose outputs are short), or literal user-info overrides.
+pub(super) fn document_info_budget_source<'a>(
+    instruction: &str,
+    properties: FieldDocumentProperties<'a>,
+) -> Option<(DocumentInfoCacheKey, &'a str)> {
+    let spec = document_info_instruction(instruction)?;
+    if spec.date_format.is_some() || spec.number_format.is_some() {
+        return None;
+    }
+    match spec.property {
+        DocumentInfoProperty::Title => Some((
+            DocumentInfoCacheKey::Core("TITLE"),
+            properties.core.title.as_deref()?,
+        )),
+        DocumentInfoProperty::Subject => Some((
+            DocumentInfoCacheKey::Core("SUBJECT"),
+            properties.core.subject.as_deref()?,
+        )),
+        DocumentInfoProperty::Creator => Some((
+            DocumentInfoCacheKey::Core("CREATOR"),
+            properties.core.creator.as_deref()?,
+        )),
+        DocumentInfoProperty::Description => Some((
+            DocumentInfoCacheKey::Core("DESCRIPTION"),
+            properties.core.description.as_deref()?,
+        )),
+        DocumentInfoProperty::Keywords => Some((
+            DocumentInfoCacheKey::Core("KEYWORDS"),
+            properties.core.keywords.as_deref()?,
+        )),
+        DocumentInfoProperty::Category => Some((
+            DocumentInfoCacheKey::Core("CATEGORY"),
+            properties.core.category.as_deref()?,
+        )),
+        DocumentInfoProperty::ContentStatus => Some((
+            DocumentInfoCacheKey::Core("CONTENTSTATUS"),
+            properties.core.content_status.as_deref()?,
+        )),
+        DocumentInfoProperty::LastModifiedBy => Some((
+            DocumentInfoCacheKey::Core("LASTMODIFIEDBY"),
+            properties.core.last_modified_by.as_deref()?,
+        )),
+        DocumentInfoProperty::CreatedDate => Some((
+            DocumentInfoCacheKey::Core("CREATED"),
+            properties.core.created.as_deref()?,
+        )),
+        DocumentInfoProperty::SavedDate => Some((
+            DocumentInfoCacheKey::Core("MODIFIED"),
+            properties.core.modified.as_deref()?,
+        )),
+        DocumentInfoProperty::PrintDate => Some((
+            DocumentInfoCacheKey::Core("LASTPRINTED"),
+            properties.core.last_printed.as_deref()?,
+        )),
+        DocumentInfoProperty::Version => Some((
+            DocumentInfoCacheKey::Core("VERSION"),
+            properties.core.version.as_deref()?,
+        )),
+        DocumentInfoProperty::Revision => Some((
+            DocumentInfoCacheKey::Core("REVISION"),
+            properties.core.revision.as_deref()?,
+        )),
+        DocumentInfoProperty::Custom(key) => {
+            let value = properties.custom.get(&key)?.as_str();
+            Some((DocumentInfoCacheKey::Custom(key), value))
+        }
+        DocumentInfoProperty::Variable(key) => {
+            let value = properties.variables.get(&key)?.as_str();
+            Some((DocumentInfoCacheKey::Variable(key), value))
+        }
+        DocumentInfoProperty::Extended(key) => {
+            let value = properties.extended.get(&key)?.as_str();
+            Some((DocumentInfoCacheKey::Extended(key), value))
+        }
+        DocumentInfoProperty::FileSize
+        | DocumentInfoProperty::UserName
+        | DocumentInfoProperty::UserInitials
+        | DocumentInfoProperty::UserAddress
+        | DocumentInfoProperty::DisplayOnly => None,
+    }
+}
+
 pub(crate) fn computed_document_info_result(
     instruction: &str,
     core_properties: &CoreProperties,

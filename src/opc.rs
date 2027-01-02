@@ -1962,8 +1962,8 @@ fn is_xml_legal_char(c: char) -> bool {
         )
 }
 
-fn is_xml_whitespace(bytes: &[u8]) -> bool {
-    bytes
+fn is_xml_whitespace(s: &str) -> bool {
+    s.as_bytes()
         .iter()
         .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
 }
@@ -1971,10 +1971,11 @@ fn is_xml_whitespace(bytes: &[u8]) -> bool {
 /// Local name of a possibly-prefixed qualified name (`ct:Default` or `Default`). OPC
 /// vocabularies may be namespace-prefixed, so element matching must be local-name
 /// based (the OPC attributes themselves are always unprefixed / in no namespace).
-fn local(name: &[u8]) -> &[u8] {
-    match name.iter().position(|&b| b == b':') {
-        Some(i) => &name[i + 1..],
-        None => name,
+fn local<T: AsRef<[u8]> + ?Sized>(name: &T) -> &[u8] {
+    let bytes = name.as_ref();
+    match bytes.iter().position(|&b| b == b':') {
+        Some(i) => &bytes[i + 1..],
+        None => bytes,
     }
 }
 
@@ -1992,7 +1993,7 @@ fn attrs_of(e: &quick_xml::events::BytesStart<'_>) -> Result<Vec<(Vec<u8>, Strin
         // Propagate (not swallow) a bad entity reference / non-UTF-8 value: malformed
         // metadata must fail cleanly, never parse to a lossy partial graph.
         let v = a
-            .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .map_err(|err| Error::Docx(format!("opc attr value: {err}")))?
             .into_owned();
         if v.chars().any(|c| !is_xml_legal_char(c)) {
@@ -2000,7 +2001,7 @@ fn attrs_of(e: &quick_xml::events::BytesStart<'_>) -> Result<Vec<(Vec<u8>, Strin
                 "opc attr value contains an XML-illegal character".into(),
             ));
         }
-        out.push((a.key.as_ref().to_vec(), v));
+        out.push((a.key.as_ref().as_bytes().to_vec(), v));
     }
     Ok(out)
 }
@@ -2208,7 +2209,7 @@ fn eocd_entry_count(bytes: &[u8]) -> Option<u64> {
 }
 
 /// Whether `name`'s local part is a `[Content_Types]` record element (`Default`/`Override`).
-fn is_ct_record_name(name: &[u8]) -> bool {
+fn is_ct_record_name(name: &str) -> bool {
     matches!(local(name), b"Default" | b"Override")
 }
 
@@ -2414,7 +2415,7 @@ fn valid_override_part_name(name: &str) -> bool {
 /// metadata records are only valid in their own namespace, so a foreign-namespace
 /// `<x:Override>`/`<x:Relationship>` must NOT be treated as real metadata.
 fn ns_is(ns: &ResolveResult<'_>, want: &str) -> bool {
-    matches!(ns, ResolveResult::Bound(Namespace(uri)) if *uri == want.as_bytes())
+    matches!(ns, ResolveResult::Bound(Namespace(uri)) if *uri == want)
 }
 
 /// Validate the single top-level element of an OPC metadata part: it must resolve to the
@@ -2452,7 +2453,7 @@ fn parse_content_types_with_ref_limit(xml: &[u8], max_refs: usize) -> Result<Con
     let mut r = NsReader::from_reader(xml);
     r.config_mut().check_end_names = true; // reject mismatched end tags
     r.resolver_mut()
-        .set_max_declarations_per_element(MAX_NAMESPACE_DECLARATIONS_PER_ELEMENT);
+        .set_max_namespace_bindings(MAX_NAMESPACE_DECLARATIONS_PER_ELEMENT);
     let mut ct = ContentTypes::default();
     let mut buf = Vec::new();
     let mut depth: i32 = 0;
@@ -2580,7 +2581,12 @@ fn parse_content_types_with_ref_limit(xml: &[u8], max_refs: usize) -> Result<Con
                 }
                 break;
             }
-            Err(e) => return Err(Error::Docx(format!("[Content_Types].xml parse: {e}"))),
+            Err(e) => {
+                return Err(Error::Docx(format!(
+                    "[Content_Types].xml parse: {}",
+                    format_xml_error(&e)
+                )));
+            }
             _ => {}
         }
         buf.clear();
@@ -2786,7 +2792,7 @@ fn parse_rels_with_ref_limit(xml: &[u8], max_refs: usize) -> Result<Vec<Rel>> {
     let mut r = NsReader::from_reader(xml);
     r.config_mut().check_end_names = true;
     r.resolver_mut()
-        .set_max_declarations_per_element(MAX_NAMESPACE_DECLARATIONS_PER_ELEMENT);
+        .set_max_namespace_bindings(MAX_NAMESPACE_DECLARATIONS_PER_ELEMENT);
     let mut out = Vec::new();
     let mut buf = Vec::new();
     let mut depth: i32 = 0;
@@ -2898,7 +2904,12 @@ fn parse_rels_with_ref_limit(xml: &[u8], max_refs: usize) -> Result<Vec<Rel>> {
                 }
                 break;
             }
-            Err(e) => return Err(Error::Docx(format!(".rels parse: {e}"))),
+            Err(e) => {
+                return Err(Error::Docx(format!(
+                    ".rels parse: {}",
+                    format_xml_error(&e)
+                )))
+            }
             _ => {}
         }
         buf.clear();
@@ -2915,6 +2926,13 @@ fn parse_rels_with_ref_limit(xml: &[u8], max_refs: usize) -> Result<Vec<Rel>> {
         }
     }
     Ok(out)
+}
+
+fn format_xml_error(err: &quick_xml::Error) -> String {
+    match std::error::Error::source(err) {
+        Some(source) => format!("{err}: {source}"),
+        None => err.to_string(),
+    }
 }
 
 #[cfg(test)]

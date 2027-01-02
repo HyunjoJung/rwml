@@ -82,6 +82,8 @@ impl Error {
             Error::Docx(message) => {
                 message.starts_with("decompressed package bytes exceed limit")
                     || message.starts_with("extracted text exceeds limit")
+                    || message.starts_with("field pre-expansion exceeds limit")
+                    || message.starts_with("bookmark pre-expansion exceeds limit")
                     || message.starts_with("package has too many entries")
                     || message.starts_with("package declares too many entries")
                     || message.starts_with("package exceeds the total size budget")
@@ -191,6 +193,8 @@ mod tests {
         for err in [
             Error::Docx("decompressed package bytes exceed limit (1024 bytes)".into()),
             Error::Docx("extracted text exceeds limit (1000 bytes)".into()),
+            Error::Docx("field pre-expansion exceeds limit (16777216 bytes)".into()),
+            Error::Docx("bookmark pre-expansion exceeds limit (33554432 bytes)".into()),
             Error::Docx("package has too many entries (70000 > 65536)".into()),
             Error::Docx(
                 "word/_rels/document.xml.rels: XML entity/character references exceed limit (10)"

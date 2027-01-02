@@ -846,7 +846,7 @@ pub(crate) fn preflight_wml(
                     return Err(xml_depth_reason());
                 }
                 let qname = e.name();
-                let qname_bytes = qname.as_ref();
+                let qname_bytes = qname.as_ref().as_bytes();
                 let name = local(qname_bytes);
                 root_seen = true;
                 let parent_depth = depth;
@@ -1748,17 +1748,9 @@ pub(crate) fn preflight_wml(
                     }
                 }
                 if instr_text_depth.is_some() && bm_skip_depth.is_none() {
-                    match t.decode() {
-                        Ok(s) => fld_tracker.push_instr_str(&s),
-                        Err(_) => fld_tracker
-                            .push_instr_str(&String::from_utf8_lossy(t.into_inner().as_ref())),
-                    }
+                    fld_tracker.push_instr_str(t.as_ref());
                 } else if del_instr_text_depth.is_some() {
-                    match t.decode() {
-                        Ok(s) => del_fld_tracker.push_instr_str(&s),
-                        Err(_) => del_fld_tracker
-                            .push_instr_str(&String::from_utf8_lossy(t.into_inner().as_ref())),
-                    }
+                    del_fld_tracker.push_instr_str(t.as_ref());
                 }
             }
             Ok(Event::GeneralRef(reference)) => {
@@ -1796,10 +1788,9 @@ pub(crate) fn preflight_wml(
                     }
                 }
                 if instr_text_depth.is_some() && bm_skip_depth.is_none() {
-                    fld_tracker.push_instr_str(&String::from_utf8_lossy(t.into_inner().as_ref()));
+                    fld_tracker.push_instr_str(t.as_ref());
                 } else if del_instr_text_depth.is_some() {
-                    del_fld_tracker
-                        .push_instr_str(&String::from_utf8_lossy(t.into_inner().as_ref()));
+                    del_fld_tracker.push_instr_str(t.as_ref());
                 }
             }
             Ok(Event::End(e)) => {
@@ -2346,18 +2337,15 @@ pub(crate) fn read_text_has_content(r: &mut Reader<&[u8]>) -> bool {
 pub(crate) fn read_text_into(r: &mut Reader<&[u8]>, s: &mut String) {
     loop {
         match r.read_event() {
-            Ok(Event::Text(t)) => match t.decode() {
-                Ok(c) => s.push_str(&c),
-                Err(_) => s.push_str(&String::from_utf8_lossy(t.into_inner().as_ref())),
-            },
+            Ok(Event::Text(t)) => s.push_str(t.as_ref()),
             Ok(Event::GeneralRef(reference)) if !push_resolved_reference(&reference, s) => {
                 // Preserve unknown general entities exactly as the pre-0.41 text
                 // unescape fallback did; never attempt external entity resolution.
                 s.push('&');
-                s.push_str(&String::from_utf8_lossy(reference.as_ref()));
+                s.push_str(reference.as_ref());
                 s.push(';');
             }
-            Ok(Event::CData(t)) => s.push_str(&String::from_utf8_lossy(t.into_inner().as_ref())),
+            Ok(Event::CData(t)) => s.push_str(t.as_ref()),
             Ok(Event::End(_)) | Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
@@ -2382,11 +2370,9 @@ pub(crate) fn push_resolved_reference(reference: &BytesRef<'_>, out: &mut String
         out.push(character);
         return true;
     }
-    if let Ok(name) = reference.decode() {
-        if let Some(entity) = quick_xml::escape::resolve_predefined_entity(&name) {
-            out.push_str(entity);
-            return true;
-        }
+    if let Some(entity) = quick_xml::escape::resolve_predefined_entity(reference.as_ref()) {
+        out.push_str(entity);
+        return true;
     }
     false
 }
@@ -2397,8 +2383,7 @@ pub(crate) fn resolve_reference(reference: &BytesRef<'_>) -> Option<String> {
     if let Some(character) = reference.resolve_char_ref().ok()? {
         return Some(character.to_string());
     }
-    let name = reference.decode().ok()?;
-    quick_xml::escape::resolve_predefined_entity(&name).map(str::to_owned)
+    quick_xml::escape::resolve_predefined_entity(reference.as_ref()).map(str::to_owned)
 }
 
 pub(crate) fn read_i64_text(r: &mut Reader<&[u8]>) -> Option<i64> {

@@ -772,9 +772,7 @@ fn paragraph_spacing(props: &mut ParagraphLayoutProps, e: &BytesStart<'_>) {
     let mut line_rule_value = None;
     for attr in e.attributes().with_checks(false).flatten() {
         let key = local(attr.key.as_ref());
-        let Ok(val) =
-            attr.decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
-        else {
+        let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
             continue;
         };
         match key {
@@ -848,9 +846,7 @@ fn paragraph_first_line_indent(props: &mut ParagraphLayoutProps, e: &BytesStart<
     let mut first_line = None;
     for attr in e.attributes().with_checks(false).flatten() {
         let key = local(attr.key.as_ref());
-        let Ok(val) =
-            attr.decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
-        else {
+        let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
             continue;
         };
         match key {
@@ -879,19 +875,19 @@ fn paragraph_shading(e: &BytesStart<'_>) -> CascadedValue<Color> {
         match key {
             b"themeFill" | b"themeFillTint" | b"themeFillShade"
                 if attr
-                    .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                     .is_ok() =>
             {
                 unsupported_theme = true;
             }
             b"val" if val.is_none() => {
                 val = attr
-                    .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                     .ok();
             }
             b"fill" if fill.is_none() => {
                 fill = attr
-                    .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                     .ok();
             }
             _ => {}
@@ -925,9 +921,7 @@ pub(super) fn tab_stop(e: &BytesStart<'_>) -> Option<TabStop> {
     let mut leader_val = None;
     for attr in e.attributes().with_checks(false).flatten() {
         let key = local(attr.key.as_ref());
-        let Ok(v) =
-            attr.decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
-        else {
+        let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
             continue;
         };
         match key {
@@ -990,9 +984,7 @@ fn apply_paragraph_props_child(props: &mut ParagraphProps, e: &BytesStart<'_>) {
             let mut first_line = None;
             for attr in e.attributes().with_checks(false).flatten() {
                 let key = local(attr.key.as_ref());
-                let Ok(val) = attr
-                    .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
-                else {
+                let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
                     continue;
                 };
                 match key {
@@ -1215,10 +1207,7 @@ pub(crate) fn apply_direct_run_props_child(props: &mut DirectRunPropsValues, e: 
                 match key {
                     b"eastAsia" if !east_asia_seen => {
                         east_asia_seen = true;
-                        if let Ok(v) = attr.decoded_and_normalized_value(
-                            quick_xml::XmlVersion::Implicit1_0,
-                            e.decoder(),
-                        ) {
+                        if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                             if !v.trim().is_empty() {
                                 east_asia = Some(v);
                             }
@@ -1227,10 +1216,8 @@ pub(crate) fn apply_direct_run_props_child(props: &mut DirectRunPropsValues, e: 
                     b"ascii" if !ascii_seen => {
                         ascii_seen = true;
                         if east_asia.is_none() {
-                            if let Ok(v) = attr.decoded_and_normalized_value(
-                                quick_xml::XmlVersion::Implicit1_0,
-                                e.decoder(),
-                            ) {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            {
                                 if !v.trim().is_empty() {
                                     ascii = Some(v);
                                 }
@@ -1239,10 +1226,7 @@ pub(crate) fn apply_direct_run_props_child(props: &mut DirectRunPropsValues, e: 
                     }
                     b"cs" if !cs_seen => {
                         cs_seen = true;
-                        if let Ok(v) = attr.decoded_and_normalized_value(
-                            quick_xml::XmlVersion::Implicit1_0,
-                            e.decoder(),
-                        ) {
+                        if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                             if !v.trim().is_empty() {
                                 cs = Some(v);
                             }
@@ -1314,10 +1298,7 @@ pub(crate) fn apply_run_props_child(props: &mut RunProps, e: &BytesStart<'_>) {
                 match key {
                     b"eastAsia" if !east_asia_seen => {
                         east_asia_seen = true;
-                        if let Ok(v) = attr.decoded_and_normalized_value(
-                            quick_xml::XmlVersion::Implicit1_0,
-                            e.decoder(),
-                        ) {
+                        if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                             if !v.trim().is_empty() {
                                 east_asia = Some(v);
                             }
@@ -1326,10 +1307,8 @@ pub(crate) fn apply_run_props_child(props: &mut RunProps, e: &BytesStart<'_>) {
                     b"ascii" if !ascii_seen => {
                         ascii_seen = true;
                         if east_asia.is_none() {
-                            if let Ok(v) = attr.decoded_and_normalized_value(
-                                quick_xml::XmlVersion::Implicit1_0,
-                                e.decoder(),
-                            ) {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            {
                                 if !v.trim().is_empty() {
                                     ascii = Some(v);
                                 }
@@ -1338,10 +1317,7 @@ pub(crate) fn apply_run_props_child(props: &mut RunProps, e: &BytesStart<'_>) {
                     }
                     b"cs" if !cs_seen => {
                         cs_seen = true;
-                        if let Ok(v) = attr.decoded_and_normalized_value(
-                            quick_xml::XmlVersion::Implicit1_0,
-                            e.decoder(),
-                        ) {
+                        if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                             if !v.trim().is_empty() {
                                 cs = Some(v);
                             }
@@ -1494,19 +1470,15 @@ impl<'a> StylesXmlReader<'a> {
                 }
             }
             Ok(Event::Text(e)) => {
-                let raw: &[u8] = e.as_ref();
+                let value = e.as_ref();
+                let raw = value.as_bytes();
                 if !raw
                     .iter()
                     .all(|&b| (0x20..0x7F).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'))
+                    && !valid_xml_chars(value)
                 {
-                    let Ok(value) = e.decode() else {
-                        self.valid = false;
-                        return;
-                    };
-                    if !valid_xml_chars(&value) {
-                        self.valid = false;
-                        return;
-                    }
+                    self.valid = false;
+                    return;
                 }
                 if self.depth == 0 {
                     if !raw.iter().all(u8::is_ascii_whitespace) {
@@ -1527,14 +1499,8 @@ impl<'a> StylesXmlReader<'a> {
                     self.valid = false;
                 }
             }
-            Ok(Event::CData(e)) => {
-                let Ok(value) = std::str::from_utf8(e.as_ref()) else {
-                    self.valid = false;
-                    return;
-                };
-                if self.depth == 0 || !valid_xml_chars(value) {
-                    self.valid = false;
-                }
+            Ok(Event::CData(e)) if self.depth == 0 || !valid_xml_chars(e.as_ref()) => {
+                self.valid = false;
             }
             Ok(Event::Decl(e)) => {
                 if self.declaration_seen
@@ -1672,11 +1638,12 @@ impl<'a> StylesXmlReader<'a> {
                         self.valid = false;
                         return;
                     }
-                    let raw: &[u8] = e.as_ref();
+                    let value = e.as_ref();
+                    let raw = value.as_bytes();
                     if !raw
                         .iter()
                         .all(|&b| (0x20..0x7F).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'))
-                        && e.decode().ok().is_none_or(|v| !valid_xml_chars(&v))
+                        && !valid_xml_chars(value)
                     {
                         self.valid = false;
                         return;
@@ -1691,11 +1658,7 @@ impl<'a> StylesXmlReader<'a> {
                     }
                 }
                 Ok(Event::CData(e)) => {
-                    if elem_closed
-                        || std::str::from_utf8(e.as_ref())
-                            .ok()
-                            .is_none_or(|v| !valid_xml_chars(v))
-                    {
+                    if elem_closed || !valid_xml_chars(e.as_ref()) {
                         self.valid = false;
                         return;
                     }
@@ -1724,9 +1687,9 @@ fn valid_xml_attributes(e: &BytesStart<'_>) -> bool {
     if e.attributes_raw().is_empty() {
         return true;
     }
-    let mut inline_keys: [&[u8]; 8] = [&[]; 8];
+    let mut inline_keys: [&str; 8] = [""; 8];
     let mut inline_len = 0usize;
-    let mut overflow_keys: Vec<&[u8]> = Vec::new();
+    let mut overflow_keys: Vec<&str> = Vec::new();
     for attribute in e.attributes().with_checks(false) {
         let Ok(attribute) = attribute else {
             return false;
@@ -1743,7 +1706,7 @@ fn valid_xml_attributes(e: &BytesStart<'_>) -> bool {
         }
         // Fast path: printable ASCII without `&` is guaranteed valid XML 1.0 text
         // with no entity references or invalid control scalars.
-        let raw_val = attribute.value.as_ref();
+        let raw_val = attribute.value.as_ref().as_bytes();
         if raw_val
             .iter()
             .all(|&b| (0x20..0x7F).contains(&b) && b != b'&')
@@ -1751,7 +1714,7 @@ fn valid_xml_attributes(e: &BytesStart<'_>) -> bool {
             continue;
         }
         if !attribute
-            .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .ok()
             .is_some_and(|value| valid_xml_chars(&value))
         {
@@ -1771,18 +1734,16 @@ fn valid_xml_chars(value: &str) -> bool {
 }
 
 fn valid_xml_declaration(declaration: &BytesDecl<'_>) -> bool {
-    let Ok(content) = std::str::from_utf8(declaration.as_ref()) else {
-        return false;
-    };
+    let content = declaration.as_ref();
     let start = BytesStart::from_content(content, 3);
     let mut attributes = start.attributes();
     let Some(Ok(version)) = attributes.next() else {
         return false;
     };
-    if version.key.as_ref() != b"version" {
+    if version.key.as_ref() != "version" {
         return false;
     }
-    if !matches!(version.value.as_ref(), b"1.0" | b"1.1") {
+    if !matches!(version.value.as_ref(), "1.0" | "1.1") {
         return false;
     }
 
@@ -1794,12 +1755,12 @@ fn valid_xml_declaration(declaration: &BytesDecl<'_>) -> bool {
         };
         let value = attribute.value.as_ref();
         match attribute.key.as_ref() {
-            b"encoding"
-                if !encoding_seen && !standalone_seen && value.eq_ignore_ascii_case(b"UTF-8") =>
+            "encoding"
+                if !encoding_seen && !standalone_seen && value.eq_ignore_ascii_case("UTF-8") =>
             {
                 encoding_seen = true;
             }
-            b"standalone" if !standalone_seen && matches!(value, b"yes" | b"no") => {
+            "standalone" if !standalone_seen && matches!(value, "yes" | "no") => {
                 standalone_seen = true;
             }
             _ => return false,

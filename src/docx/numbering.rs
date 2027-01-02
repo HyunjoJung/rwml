@@ -327,10 +327,9 @@ pub(crate) fn parse(xml: &str) -> Numbering {
                             match local(attr.key.as_ref()) {
                                 b"ascii" if !ascii_seen => {
                                     ascii_seen = true;
-                                    if let Ok(v) = attr.decoded_and_normalized_value(
-                                        quick_xml::XmlVersion::Implicit1_0,
-                                        e.decoder(),
-                                    ) {
+                                    if let Ok(v) =
+                                        attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                    {
                                         let trimmed = v.trim();
                                         if !trimmed.is_empty() {
                                             ascii = Some(trimmed.to_owned());
@@ -339,10 +338,9 @@ pub(crate) fn parse(xml: &str) -> Numbering {
                                 }
                                 b"hAnsi" if !h_ansi_seen => {
                                     h_ansi_seen = true;
-                                    if let Ok(v) = attr.decoded_and_normalized_value(
-                                        quick_xml::XmlVersion::Implicit1_0,
-                                        e.decoder(),
-                                    ) {
+                                    if let Ok(v) =
+                                        attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                    {
                                         let trimmed = v.trim();
                                         if !trimmed.is_empty() {
                                             h_ansi = Some(trimmed.to_owned());
