@@ -61,6 +61,208 @@ pub(crate) fn dims(bytes: &[u8], mime: &str) -> Option<(u32, u32)> {
     }
 }
 
+/// Detect the actual raster MIME type from leading magic bytes when a package
+/// part's extension disagrees with its payload (for example a JPEG stored as
+/// `.png`).
+#[cfg(feature = "docx")]
+fn detect_raster_mime(b: &[u8]) -> Option<&'static str> {
+    if b.len() >= 8 && b[0..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+        Some("image/png")
+    } else if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xD8 {
+        Some("image/jpeg")
+    } else if b.len() >= 6 && (&b[0..6] == b"GIF87a" || &b[0..6] == b"GIF89a") {
+        Some("image/gif")
+    } else if b.len() >= 2 && &b[0..2] == b"BM" {
+        Some("image/bmp")
+    } else if b.len() >= 4
+        && ((&b[0..2] == b"II" && u16::from_le_bytes([b[2], b[3]]) == 42)
+            || (&b[0..2] == b"MM" && u16::from_be_bytes([b[2], b[3]]) == 42))
+    {
+        Some("image/tiff")
+    } else if b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Validate a PNG stream's chunk framing and CRC-32 checksums through `IEND`
+/// (allowing harmless trailing padding bytes after `IEND`).
+#[cfg(feature = "docx")]
+fn validate_png_chunks(b: &[u8]) -> bool {
+    if png_dims(b).is_none() {
+        return false;
+    }
+    let mut pos = 8usize;
+    let mut first = true;
+    let mut saw_idat = false;
+    while pos.checked_add(12).is_some_and(|end| end <= b.len()) {
+        let len = u32::from_be_bytes([b[pos], b[pos + 1], b[pos + 2], b[pos + 3]]) as usize;
+        let kind = &b[pos + 4..pos + 8];
+        let Some(data_end) = pos.checked_add(8).and_then(|base| base.checked_add(len)) else {
+            return false;
+        };
+        let Some(chunk_end) = data_end.checked_add(4) else {
+            return false;
+        };
+        if chunk_end > b.len() {
+            return false;
+        }
+        let expected_crc = u32::from_be_bytes([
+            b[data_end],
+            b[data_end + 1],
+            b[data_end + 2],
+            b[data_end + 3],
+        ]);
+        let mut crc = flate2::Crc::new();
+        crc.update(&b[pos + 4..data_end]);
+        if crc.sum() != expected_crc {
+            return false;
+        }
+        if first {
+            if kind != b"IHDR" || len != 13 {
+                return false;
+            }
+            first = false;
+        } else if kind == b"IDAT" {
+            saw_idat = true;
+        } else if kind == b"IEND" {
+            return len == 0 && saw_idat;
+        }
+        pos = chunk_end;
+    }
+    false
+}
+
+/// Validate a JPEG stream by walking ITU-T T.81 marker segments: skips
+/// arbitrary `0xFF` fill bytes and 2-byte standalone markers (`0xFF 0x01` TEM,
+/// `RST0..7`), skips `APPn`/metadata segments by their declared length (so an
+/// embedded EXIF thumbnail `0xFF 0xD9` cannot masquerade as the image EOI),
+/// scans entropy-coded data after `SOS` (`0xFF 0xDA`) while ignoring `0xFF 0x00`
+/// byte stuffing and `RST0..7`, and requires valid `SOFn` dimensions plus a
+/// genuine top-level `EOI` (`0xFF 0xD9`).
+#[cfg(feature = "docx")]
+fn validate_jpeg(b: &[u8]) -> bool {
+    if b.len() < 4 || b[0] != 0xFF || b[1] != 0xD8 {
+        return false;
+    }
+    let mut i = 2usize;
+    let mut saw_sof = false;
+    let mut pending_marker: Option<u8> = None;
+    loop {
+        let marker = if let Some(m) = pending_marker.take() {
+            m
+        } else {
+            if i >= b.len() || b[i] != 0xFF {
+                return false;
+            }
+            while i < b.len() && b[i] == 0xFF {
+                i += 1;
+            }
+            if i >= b.len() {
+                return false;
+            }
+            let m = b[i];
+            i += 1;
+            m
+        };
+        match marker {
+            // Standalone markers with no payload length (ITU-T T.81 Table B.1).
+            0x01 | 0xD0..=0xD7 => continue,
+            // EOI: valid only if we parsed at least one SOFn with positive dimensions.
+            0xD9 => return saw_sof,
+            // Stuffed byte or duplicate SOI outside entropy data is invalid.
+            0x00 | 0xD8 => return false,
+            // Start of Scan: skip SOS header, then scan entropy data to next real marker.
+            0xDA => {
+                if i + 2 > b.len() {
+                    return false;
+                }
+                let seg_len = u16::from_be_bytes([b[i], b[i + 1]]) as usize;
+                if seg_len < 2 || i.checked_add(seg_len).is_none_or(|end| end > b.len()) {
+                    return false;
+                }
+                i += seg_len;
+                let next_marker = loop {
+                    while i < b.len() && b[i] != 0xFF {
+                        i += 1;
+                    }
+                    if i >= b.len() {
+                        return false;
+                    }
+                    while i < b.len() && b[i] == 0xFF {
+                        i += 1;
+                    }
+                    if i >= b.len() {
+                        return false;
+                    }
+                    let m = b[i];
+                    i += 1;
+                    if m == 0x00 || (0xD0..=0xD7).contains(&m) {
+                        continue;
+                    }
+                    break m;
+                };
+                pending_marker = Some(next_marker);
+            }
+            // Parameterized segment (including SOFn, APPn, DQT, DHT, DRI, COM).
+            _ => {
+                if i + 2 > b.len() {
+                    return false;
+                }
+                let seg_len = u16::from_be_bytes([b[i], b[i + 1]]) as usize;
+                if seg_len < 2 || i.checked_add(seg_len).is_none_or(|end| end > b.len()) {
+                    return false;
+                }
+                if (0xC0..=0xCF).contains(&marker)
+                    && marker != 0xC4
+                    && marker != 0xC8
+                    && marker != 0xCC
+                {
+                    if seg_len < 7 {
+                        return false;
+                    }
+                    let h = u16::from_be_bytes([b[i + 3], b[i + 4]]) as u32;
+                    let w = u16::from_be_bytes([b[i + 5], b[i + 6]]) as u32;
+                    if w == 0 || h == 0 {
+                        return false;
+                    }
+                    saw_sof = true;
+                }
+                i += seg_len;
+            }
+        }
+    }
+}
+
+/// Verify that an embedded raster image payload is structurally decodable
+/// (non-empty, valid format signature and dimensions, and intact PNG chunk
+/// framing). Tolerates extension/payload mismatches among supported rasters.
+#[cfg(feature = "docx")]
+pub(crate) fn validate_raster(
+    bytes: &[u8],
+    declared_mime: &str,
+) -> std::result::Result<(), &'static str> {
+    if bytes.is_empty() {
+        return Err("image data is empty");
+    }
+    let effective_mime = detect_raster_mime(bytes).unwrap_or(declared_mime);
+    let ok = match effective_mime {
+        "image/png" => validate_png_chunks(bytes),
+        "image/jpeg" => validate_jpeg(bytes),
+        "image/gif" => gif_dims(bytes).is_some(),
+        "image/bmp" => bmp_dims(bytes).is_some(),
+        "image/tiff" => tiff_dims(bytes).is_some(),
+        "image/webp" => webp_dims(bytes).is_some(),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("corrupt or undecodable image data")
+    }
+}
+
 fn png_dims(b: &[u8]) -> Option<(u32, u32)> {
     // 8-byte signature, then IHDR: len(4)+"IHDR"(4)+width(4 BE)+height(4 BE).
     if b.len() < 24 || b[0..8] != [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
@@ -150,33 +352,52 @@ fn tiff_u32(b: &[u8], off: usize, little: bool) -> Option<u32> {
 }
 
 fn jpeg_dims(b: &[u8]) -> Option<(u32, u32)> {
-    // SOI then segment scan; a SOFn marker (C0..CF except C4/C8/CC) carries
-    // height@+5 (2 BE) and width@+7 (2 BE).
+    // SOI then segment scan (ITU-T T.81): skip consecutive 0xFF fill bytes and
+    // 2-byte standalone markers (TEM 0x01, SOI/EOI/RSTn); a SOFn marker
+    // (C0..CF except C4/C8/CC) carries height@+3 (2 BE) and width@+5 (2 BE)
+    // relative to the 2-byte length field.
     if b.len() < 4 || b[0] != 0xFF || b[1] != 0xD8 {
         return None;
     }
     let mut i = 2usize;
-    while i + 9 < b.len() {
+    while i < b.len() {
         if b[i] != 0xFF {
             i += 1;
             continue;
         }
-        let marker = b[i + 1];
-        if (0xC0..=0xCF).contains(&marker) && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
-            let h = u16::from_be_bytes([b[i + 5], b[i + 6]]) as u32;
-            let w = u16::from_be_bytes([b[i + 7], b[i + 8]]) as u32;
-            return (w > 0 && h > 0).then_some((w, h));
+        while i < b.len() && b[i] == 0xFF {
+            i += 1;
         }
-        // Standalone markers (SOI/EOI/RSTn) have no length; others do.
-        if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) {
-            i += 2;
+        if i >= b.len() {
+            return None;
+        }
+        let marker = b[i];
+        i += 1;
+        // Standalone / stuffed markers have no length field.
+        if marker == 0x00
+            || marker == 0x01
+            || marker == 0xD8
+            || marker == 0xD9
+            || (0xD0..=0xD7).contains(&marker)
+        {
             continue;
         }
-        let seg_len = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
+        if i + 2 > b.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([b[i], b[i + 1]]) as usize;
         if seg_len < 2 {
             return None;
         }
-        i += 2 + seg_len;
+        if (0xC0..=0xCF).contains(&marker) && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+            if i + 7 > b.len() {
+                return None;
+            }
+            let h = u16::from_be_bytes([b[i + 3], b[i + 4]]) as u32;
+            let w = u16::from_be_bytes([b[i + 5], b[i + 6]]) as u32;
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        i = i.checked_add(seg_len)?;
     }
     None
 }
@@ -466,5 +687,32 @@ mod tests {
         let img = extract_bytes(&data, 0).unwrap();
         assert_eq!(img.mime.as_deref(), Some("image/png"));
         assert!(img.bytes.unwrap().starts_with(&png));
+    }
+
+    #[cfg(feature = "docx")]
+    #[test]
+    fn jpeg_dims_and_validate_handle_t81_fill_tem_and_exif_truncation() {
+        let with_fill = [
+            0xFF, 0xD8, 0xFF, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 0x08,
+            0x00, 0x08, 0x00, 0x09, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01,
+            0x00, 0x00, 0x3F, 0x00, 0xFF, 0x00, 0xFF, 0xD1, 0xFF, 0xFF, 0xD9,
+        ];
+        assert_eq!(dims(&with_fill, "image/jpeg"), Some((9, 8)));
+        assert!(validate_raster(&with_fill, "image/jpeg").is_ok());
+
+        let with_tem = [
+            0xFF, 0xD8, 0xFF, 0x01, 0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x03, 0x00, 0x04, 0x01,
+            0x01, 0x11, 0x00, 0xFF, 0xD9,
+        ];
+        assert_eq!(dims(&with_tem, "image/jpeg"), Some((4, 3)));
+        assert!(validate_raster(&with_tem, "image/jpeg").is_ok());
+
+        let exif_truncated = [
+            0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x06, 0xFF, 0xD8, 0xFF, 0xD9, 0xFF, 0xC0, 0x00, 0x0B,
+            0x08, 0x00, 0x03, 0x00, 0x04, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01,
+            0x01, 0x00, 0x00, 0x3F, 0x00, 0x11, 0x22,
+        ];
+        assert_eq!(dims(&exif_truncated, "image/jpeg"), Some((4, 3)));
+        assert!(validate_raster(&exif_truncated, "image/jpeg").is_err());
     }
 }

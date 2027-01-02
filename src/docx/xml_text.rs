@@ -204,6 +204,13 @@ pub(crate) struct XmlFeatureFlags {
     pub(crate) has_bookmark: bool,
     pub(crate) has_footnote_ref: bool,
     pub(crate) has_endnote_ref: bool,
+    /// `true` when an accepted-current `<w:footnoteReference>` with a non-separator
+    /// `w:id` (neither `"-1"` nor `"0"`) was observed. Kept `false` on conservative
+    /// fallback so malformed documents without footnotes do not false-positive.
+    pub(crate) has_non_separator_footnote_ref: bool,
+    /// `true` when an accepted-current `<w:endnoteReference>` with a non-separator
+    /// `w:id` (neither `"-1"` nor `"0"`) was observed.
+    pub(crate) has_non_separator_endnote_ref: bool,
     pub(crate) has_revision: bool,
     pub(crate) has_comment_range: bool,
     pub(crate) has_wp_anchor: bool,
@@ -229,6 +236,8 @@ impl XmlFeatureFlags {
             has_bookmark: true,
             has_footnote_ref: true,
             has_endnote_ref: true,
+            has_non_separator_footnote_ref: false,
+            has_non_separator_endnote_ref: false,
             has_revision: true,
             has_comment_range: true,
             has_wp_anchor: true,
@@ -1227,6 +1236,9 @@ pub(crate) fn preflight_wml(
                     }
                     b"footnoteReference" => {
                         features.has_footnote_ref = true;
+                        if bm_skip_depth.is_none() && is_non_separator_note_ref(&e) {
+                            features.has_non_separator_footnote_ref = true;
+                        }
                         if let Some(block) = active_body_block.as_mut() {
                             block.has_note_ref = true;
                             if need_next_visible_block_for_page_ref
@@ -1243,6 +1255,9 @@ pub(crate) fn preflight_wml(
                     }
                     b"endnoteReference" => {
                         features.has_endnote_ref = true;
+                        if bm_skip_depth.is_none() && is_non_separator_note_ref(&e) {
+                            features.has_non_separator_endnote_ref = true;
+                        }
                         if let Some(block) = active_body_block.as_mut() {
                             block.has_note_ref = true;
                             if need_next_visible_block_for_page_ref
@@ -1579,6 +1594,9 @@ pub(crate) fn preflight_wml(
                     }
                     b"footnoteReference" => {
                         features.has_footnote_ref = true;
+                        if bm_skip_depth.is_none() && is_non_separator_note_ref(&e) {
+                            features.has_non_separator_footnote_ref = true;
+                        }
                         if let Some(block) = active_body_block.as_mut() {
                             block.has_note_ref = true;
                             if need_next_visible_block_for_page_ref
@@ -1595,6 +1613,9 @@ pub(crate) fn preflight_wml(
                     }
                     b"endnoteReference" => {
                         features.has_endnote_ref = true;
+                        if bm_skip_depth.is_none() && is_non_separator_note_ref(&e) {
+                            features.has_non_separator_endnote_ref = true;
+                        }
                         if let Some(block) = active_body_block.as_mut() {
                             block.has_note_ref = true;
                             if need_next_visible_block_for_page_ref
@@ -2055,6 +2076,56 @@ fn preflight_fallback(part: &str, xml: &str) -> std::result::Result<WmlPreflight
         warnings,
         bookmark_names,
     ))
+}
+
+fn is_non_separator_note_ref(e: &BytesStart<'_>) -> bool {
+    attr_local_trimmed(e, b"id").is_some_and(|id| !id.is_empty() && id != "-1" && id != "0")
+}
+
+/// Fallback scan for accepted-current non-separator `<w:footnoteReference>` or
+/// `<w:endnoteReference>` elements when `preflight_wml` fell back on a
+/// malformed or truncated main document part.
+pub(crate) fn has_non_separator_note_ref(xml: &str, tag: &[u8]) -> bool {
+    let mut reader = Reader::from_str(xml);
+    let mut alternate_content_stack = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e))
+                if skip_alternate_content_branch(
+                    &mut alternate_content_stack,
+                    local(e.name().as_ref()),
+                ) =>
+            {
+                skip_subtree(&mut reader);
+            }
+            Ok(Event::Empty(e))
+                if skip_alternate_content_branch(
+                    &mut alternate_content_stack,
+                    local(e.name().as_ref()),
+                ) => {}
+            Ok(Event::Start(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                if name == b"AlternateContent" {
+                    alternate_content_stack.push(AlternateContentBranchState::default());
+                } else if matches!(name, b"del" | b"moveFrom") {
+                    skip_subtree(&mut reader);
+                } else if name == tag && is_non_separator_note_ref(&e) {
+                    return true;
+                }
+            }
+            Ok(Event::Empty(e))
+                if local(e.name().as_ref()) == tag && is_non_separator_note_ref(&e) =>
+            {
+                return true;
+            }
+            Ok(Event::End(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
+                alternate_content_stack.pop();
+            }
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+    }
 }
 
 pub(crate) fn skip_alternate_content_branch(

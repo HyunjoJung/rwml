@@ -1143,6 +1143,9 @@ fn read_optional_xml_part(
     if let Some(s) = &xml {
         check_xml_general_refs(s.as_bytes(), max_xml_general_refs)
             .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
+        if super::xml_text::check_xml_depth(s).is_err() {
+            return Ok(None);
+        }
     }
     Ok(xml)
 }
@@ -1212,7 +1215,18 @@ fn read_xml_entry_lenient(
     if bytes.len() as u64 > budget.max_part() {
         return None;
     }
-    String::from_utf8(bytes).ok()
+    String::from_utf8(bytes)
+        .or_else(|error| {
+            let utf8 = error.utf8_error();
+            if utf8.error_len().is_some() {
+                return Err(error);
+            }
+            let valid = utf8.valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes)
+        })
+        .ok()
 }
 
 fn read_content_part_bounded(

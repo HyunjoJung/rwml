@@ -1151,7 +1151,11 @@ pub(super) fn blip_image(e: &BytesStart<'_>, ctx: &Ctx<'_>) -> Option<Image> {
         b"imagedata" => attr_local(e, b"id")?,
         _ => return None,
     };
-    ctx.media.get(id.trim()).cloned()
+    let trimmed = id.trim();
+    if !trimmed.is_empty() {
+        ctx.seen_image_rids.borrow_mut().insert(trimmed.to_owned());
+    }
+    ctx.media.get(trimmed).cloned()
 }
 
 /// Read `<w:hyperlink>`: resolve its target (external `r:id` rel, or `#anchor`)

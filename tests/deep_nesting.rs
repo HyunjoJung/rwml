@@ -285,10 +285,25 @@ fn over_depth_content_other_than_text_is_reported_too() {
         r#"<w:footnoteReference w:id="1"/>"#,
         r#"<w:endnoteReference w:id="1"/>"#,
     ] {
+        let extra: Vec<(&str, &str, String)> = match content {
+            r#"<w:footnoteReference w:id="1"/>"# => vec![(
+                "footnotes.xml",
+                "footnotes",
+                format!(
+                    r#"<w:footnotes {NS}><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#
+                ),
+            )],
+            r#"<w:endnoteReference w:id="1"/>"# => vec![(
+                "endnotes.xml",
+                "endnotes",
+                format!(r#"<w:endnotes {NS}><w:endnote w:id="1"><w:p/></w:endnote></w:endnotes>"#),
+            )],
+            _ => Vec::new(),
+        };
         let run = |n| para(&format!("<w:r>{}</w:r>", nest(CHOICE, n, content)));
-        let (_, parts) = text_and_warnings(package(&run(20), &[]));
+        let (_, parts) = text_and_warnings(package(&run(20), &extra));
         assert!(parts.is_empty(), "{content}");
-        let (text, parts) = text_and_warnings(package(&run(150), &[]));
+        let (text, parts) = text_and_warnings(package(&run(150), &extra));
         assert_eq!(text.trim(), "after", "{content}");
         assert_eq!(parts, ["word/document.xml"], "{content}");
     }

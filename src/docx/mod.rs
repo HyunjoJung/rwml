@@ -18,7 +18,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::rc::Rc;
 
-use quick_xml::errors::IllFormedError;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
@@ -38,10 +37,10 @@ use crate::text;
 use crate::CoreProperties;
 
 use self::fields::TableFormulaResult;
+use self::part_warnings::{markup_warnings, markup_warnings_inner, ContentParts};
 pub(crate) use self::xml_text::skip_subtree as skip_xml_subtree;
 use self::xml_text::{
-    check_xml_depth, inline_marker_text, preflight_wml, read_i64_text, read_text, skip_subtree,
-    WmlPreflight,
+    check_xml_depth, inline_marker_text, read_i64_text, read_text, skip_subtree, WmlPreflight,
 };
 
 mod altchunk;
@@ -52,6 +51,7 @@ mod fast_text;
 pub(crate) mod fields;
 mod floating;
 mod numbering;
+mod part_warnings;
 mod pictures;
 mod revisions;
 mod styles;
@@ -626,18 +626,15 @@ fn open_from_source(
 
     // Resolve the main document part per ECMA-376 OPC: prefer `_rels/.rels`
     // `officeDocument` (Transitional or Strict) and fall back to `word/document.xml`.
-    let main_document_path =
-        resolve_main_document_path(source, content_parts.decomp, limits.max_xml_general_refs)?;
+    let main_document_path = resolve_main_document_path(source, &mut content_parts)?;
 
     // Supplementary parts are best-effort when absent or malformed, while explicit
     // caller resource limits (`max_decompressed_bytes`, `max_xml_general_refs`)
     // always propagate as errors rather than silently dropping content.
     let main_rels_path = part_rels_path(&main_document_path);
-    let main_rels_xml = source.part_str_ci(
-        &main_rels_path,
-        content_parts.decomp,
-        limits.max_xml_general_refs,
-    )?;
+    let warnings_before_main_rels = content_parts.warnings.len();
+    let main_rels_xml = content_parts.optional_xml_part(source, &main_rels_path, false)?;
+    let main_rels_damaged = content_parts.warnings.len() > warnings_before_main_rels;
     let rels = main_rels_xml.as_deref().map(parse_rels).unwrap_or_default();
     let typed_main_rels = main_rels_xml
         .as_deref()
@@ -703,21 +700,37 @@ fn open_from_source(
         ],
         "word/endnotes.xml",
     );
-    let styles = match source.part_str_ci(
-        &styles_path,
-        content_parts.decomp,
-        limits.max_xml_general_refs,
-    )? {
-        Some(s) => styles::parse_with_depth_limit(&s)
-            .map_err(|reason| Error::Docx(format!("{styles_path}: {reason}")))?,
-        None => styles::Styles::default(),
+    let styles = if source.has_entry_or_error_ci(&styles_path) {
+        let raw = source.content_part_str(&styles_path, content_parts.decomp);
+        content_parts.decomp.ensure_within_limit()?;
+        match raw {
+            Ok(xml) => {
+                check_xml_general_refs(xml.as_bytes(), limits.max_xml_general_refs)
+                    .map_err(|reason| Error::Docx(format!("{styles_path}: {reason}")))?;
+                let (parsed, malformed_offset) = styles::parse_with_depth_limit_and_status(&xml)
+                    .map_err(|reason| Error::Docx(format!("{styles_path}: {reason}")))?;
+                if let Some(offset) = malformed_offset {
+                    let mut warnings = markup_warnings_inner(&styles_path, &xml, false);
+                    if warnings.is_empty() {
+                        warnings.push(ContentWarning::MalformedPart {
+                            part: styles_path.clone(),
+                            byte_offset: offset,
+                        });
+                    }
+                    content_parts.record_warnings_for_part(&styles_path, warnings);
+                }
+                parsed
+            }
+            Err(reason) => {
+                content_parts.record_unreadable(&styles_path, reason);
+                styles::Styles::default()
+            }
+        }
+    } else {
+        styles::Styles::default()
     };
-    let numbering = source
-        .wml_part_str(
-            &numbering_path,
-            content_parts.decomp,
-            limits.max_xml_general_refs,
-        )?
+    let numbering = content_parts
+        .optional_xml_part(source, &numbering_path, true)?
         .map(|s| numbering::parse(&s))
         .unwrap_or_default();
     let mut store =
@@ -737,9 +750,10 @@ fn open_from_source(
         source_part: &main_document_path,
         chart_rids: &main_chart_rids,
         rels: &rels,
+        rels_damaged: main_rels_damaged,
         max_xml_general_refs: limits.max_xml_general_refs,
     };
-    let charts = store.read_charts(source, main_chart_source, content_parts.decomp, text_budget)?;
+    let charts = store.read_charts(source, main_chart_source, &mut content_parts, text_budget)?;
     let alt_chunks = if doc_preflight.features.has_alt_chunk
         && !altchunk::scan_altchunk_rids(&doc_xml).is_empty()
     {
@@ -769,13 +783,8 @@ fn open_from_source(
     } else {
         HashMap::new()
     };
-    let mut chart_text_raw = store.read_story_chart_text(
-        source,
-        main_chart_source,
-        content_parts.decomp,
-        text_budget,
-        &mut content_parts.warnings,
-    )?;
+    let mut chart_text_raw =
+        store.read_story_chart_text(source, main_chart_source, &mut content_parts, text_budget)?;
     let core_properties = source
         .part_str(
             "docProps/core.xml",
@@ -885,6 +894,7 @@ fn open_from_source(
         charts: &charts,
         alt_chunks: &alt_chunks,
         seen_altchunk_rids: Default::default(),
+        seen_image_rids: Default::default(),
         ref_targets: &ref_targets,
         ref_position_context: &ref_position_context,
         ref_number_context: &ref_number_context,
@@ -987,6 +997,12 @@ fn open_from_source(
     // Footnotes/endnotes live in their own parts. Keep them SEPARATE from the body
     // (not appended into `model.blocks`); their parts are preserved verbatim on save.
     // They are re-joined for the read/text views below and in `Document::model()`.
+    let footnotes_required = doc_preflight.features.has_non_separator_footnote_ref
+        || (!doc_preflight.well_formed
+            && xml_text::has_non_separator_note_ref(&doc_xml, b"footnoteReference"));
+    let endnotes_required = doc_preflight.features.has_non_separator_endnote_ref
+        || (!doc_preflight.well_formed
+            && xml_text::has_non_separator_note_ref(&doc_xml, b"endnoteReference"));
     let part_env = PartParseEnv {
         styles: &styles,
         numbering: &numbering,
@@ -998,6 +1014,8 @@ fn open_from_source(
         main_document_path: &main_document_path,
         footnotes_path: &footnotes_path,
         endnotes_path: &endnotes_path,
+        footnotes_required,
+        endnotes_required,
     };
     let mut note_part = read_notes(
         source,
@@ -1177,11 +1195,22 @@ fn open_from_source(
         if text_box_ctx.content_too_deep.get() {
             ctx.content_too_deep.set(true);
         }
+        ctx.seen_image_rids
+            .borrow_mut()
+            .extend(text_box_ctx.seen_image_rids.into_inner());
         boxes
     } else {
         Vec::new()
     };
     content_parts.record_depth(&main_document_path, &ctx);
+    content_parts.record_media_warnings(
+        source,
+        &main_document_path,
+        &rels,
+        main_rels_damaged,
+        &store,
+        &ctx.seen_image_rids.borrow(),
+    )?;
     text_boxes.extend(note_part.text_boxes);
     // Running headers/footers referenced by the body's sectPr(s). `ctx` only holds
     // shared (&) borrows of rels/styles/numbering, so the &mut zip pass is fine.
@@ -1810,10 +1839,10 @@ struct HeaderFooterPart {
 }
 
 /// Accounts for the copies that sections make of shared headers and footers.
-struct HeaderFooterCopies {
+pub(super) struct HeaderFooterCopies {
     left: usize,
     /// Sections that lack a header, a footer or its fields because the limit was reached.
-    omitted_sections: HashSet<usize>,
+    pub(super) omitted_sections: HashSet<usize>,
 }
 
 impl HeaderFooterCopies {
@@ -2059,6 +2088,8 @@ struct PartParseEnv<'a> {
     main_document_path: &'a str,
     footnotes_path: &'a str,
     endnotes_path: &'a str,
+    footnotes_required: bool,
+    endnotes_required: bool,
 }
 
 struct StoryFieldBuildEnv<'a> {
@@ -2490,20 +2521,21 @@ fn read_header_footer_part(
         main_document_path: _,
         footnotes_path: _,
         endnotes_path: _,
+        footnotes_required: _,
+        endnotes_required: _,
     } = env;
     let Some((xml, mut part_preflight)) = content_parts.referenced(source, path)? else {
         return Ok(None);
     };
     #[cfg(test)]
     crate::util::work::add(crate::util::work::Work::HeaderFooterParts, 1);
-    let part_rels = source
-        .part_str_ci(
-            &part_rels_path(path),
-            content_parts.decomp,
-            max_xml_general_refs,
-        )?
+    let hf_rels_path = part_rels_path(path);
+    let warnings_before_hf_rels = content_parts.warnings.len();
+    let part_rels = content_parts
+        .optional_xml_part(source, &hf_rels_path, false)?
         .map(|s| parse_rels(&s))
         .unwrap_or_default();
+    let hf_rels_damaged = content_parts.warnings.len() > warnings_before_hf_rels;
     let part_media = store.read(source, path, &part_rels, content_parts.decomp);
     content_parts.decomp.ensure_within_limit()?;
     let part_chart_rids = if part_preflight.features.has_chart {
@@ -2515,17 +2547,12 @@ fn read_header_footer_part(
         source_part: path,
         chart_rids: &part_chart_rids,
         rels: &part_rels,
+        rels_damaged: hf_rels_damaged,
         max_xml_general_refs,
     };
-    let part_charts =
-        store.read_charts(source, part_chart_source, content_parts.decomp, text_budget)?;
-    let part_chart_text = store.read_story_chart_text(
-        source,
-        part_chart_source,
-        content_parts.decomp,
-        text_budget,
-        &mut content_parts.warnings,
-    )?;
+    let part_charts = store.read_charts(source, part_chart_source, content_parts, text_budget)?;
+    let part_chart_text =
+        store.read_story_chart_text(source, part_chart_source, content_parts, text_budget)?;
     let empty_alt_chunks = HashMap::new();
     let field_properties = fields::FieldDocumentProperties {
         core: properties.core,
@@ -2579,6 +2606,7 @@ fn read_header_footer_part(
         charts: &part_charts,
         alt_chunks: &empty_alt_chunks,
         seen_altchunk_rids: Default::default(),
+        seen_image_rids: Default::default(),
         ref_targets: &ref_targets,
         ref_position_context: &ref_position_context,
         ref_number_context: &ref_number_context,
@@ -2637,6 +2665,10 @@ fn read_header_footer_part(
         if hf_text_box_ctx.content_too_deep.get() {
             hf_ctx.content_too_deep.set(true);
         }
+        hf_ctx
+            .seen_image_rids
+            .borrow_mut()
+            .extend(hf_text_box_ctx.seen_image_rids.into_inner());
         boxes
     } else {
         Vec::new()
@@ -2701,6 +2733,14 @@ fn read_header_footer_part(
     let blocks = body::parse_hdrftr_with_well_formed(&xml, &hf_ctx, part_preflight.well_formed);
     text_budget.ensure_within_limit()?;
     content_parts.record_depth(path, &hf_ctx);
+    content_parts.record_media_warnings(
+        source,
+        path,
+        &part_rels,
+        hf_rels_damaged,
+        store,
+        &hf_ctx.seen_image_rids.borrow(),
+    )?;
     let comment_anchors = if part_preflight.features.has_comment_range {
         comments::parse_anchors_with_preflight(&xml, &part_preflight, &field_resolution_context)
     } else {
@@ -2824,22 +2864,28 @@ fn read_notes(
         main_document_path: _,
         footnotes_path,
         endnotes_path,
+        footnotes_required,
+        endnotes_required,
     } = env;
-    let (name, tag): (&str, &[u8]) = match kind {
-        NoteKind::Footnote => (footnotes_path, b"footnote"),
-        NoteKind::Endnote => (endnotes_path, b"endnote"),
+    let (name, tag, required): (&str, &[u8], bool) = match kind {
+        NoteKind::Footnote => (footnotes_path, b"footnote", footnotes_required),
+        NoteKind::Endnote => (endnotes_path, b"endnote", endnotes_required),
     };
-    let Some((xml, mut part_preflight)) = content_parts.optional(source, name)? else {
+    let part = if required {
+        content_parts.referenced(source, name)?
+    } else {
+        content_parts.optional(source, name)?
+    };
+    let Some((xml, mut part_preflight)) = part else {
         return Ok(NotePartRead::default());
     };
-    let part_rels = source
-        .part_str_ci(
-            &part_rels_path(name),
-            content_parts.decomp,
-            max_xml_general_refs,
-        )?
+    let note_rels_path = part_rels_path(name);
+    let warnings_before_note_rels = content_parts.warnings.len();
+    let part_rels = content_parts
+        .optional_xml_part(source, &note_rels_path, false)?
         .map(|s| parse_rels(&s))
         .unwrap_or_default();
+    let note_rels_damaged = content_parts.warnings.len() > warnings_before_note_rels;
     let part_media = store.read(source, name, &part_rels, content_parts.decomp);
     content_parts.decomp.ensure_within_limit()?;
     let part_chart_rids = if part_preflight.features.has_chart {
@@ -2851,17 +2897,12 @@ fn read_notes(
         source_part: name,
         chart_rids: &part_chart_rids,
         rels: &part_rels,
+        rels_damaged: note_rels_damaged,
         max_xml_general_refs,
     };
-    let part_charts =
-        store.read_charts(source, part_chart_source, content_parts.decomp, text_budget)?;
-    let part_chart_text = store.read_story_chart_text(
-        source,
-        part_chart_source,
-        content_parts.decomp,
-        text_budget,
-        &mut content_parts.warnings,
-    )?;
+    let part_charts = store.read_charts(source, part_chart_source, content_parts, text_budget)?;
+    let part_chart_text =
+        store.read_story_chart_text(source, part_chart_source, content_parts, text_budget)?;
     let empty_alt_chunks = HashMap::new();
     let field_properties = fields::FieldDocumentProperties {
         core: properties.core,
@@ -2915,6 +2956,7 @@ fn read_notes(
         charts: &part_charts,
         alt_chunks: &empty_alt_chunks,
         seen_altchunk_rids: Default::default(),
+        seen_image_rids: Default::default(),
         ref_targets: &ref_targets,
         ref_position_context: &ref_position_context,
         ref_number_context: &ref_number_context,
@@ -3020,6 +3062,9 @@ fn read_notes(
         if note_text_box_ctx.content_too_deep.get() {
             ctx.content_too_deep.set(true);
         }
+        ctx.seen_image_rids
+            .borrow_mut()
+            .extend(note_text_box_ctx.seen_image_rids.into_inner());
         boxes
     } else {
         Vec::new()
@@ -3067,6 +3112,14 @@ fn read_notes(
         body::parse_note_entries_with_well_formed(&xml, &ctx, tag, part_preflight.well_formed);
     text_budget.ensure_within_limit()?;
     content_parts.record_depth(name, &ctx);
+    content_parts.record_media_warnings(
+        source,
+        name,
+        &part_rels,
+        note_rels_damaged,
+        store,
+        &ctx.seen_image_rids.borrow(),
+    )?;
     let layout_hints = ctx.take_layout_hints();
     blocks.reserve(note_entries.len());
     records.reserve(note_entries.len());
@@ -3673,6 +3726,16 @@ fn canonical_zip_name_ci(
     }
 }
 
+/// Outcome of loading raw bytes of a binary part (such as an image) from a
+/// [`DocxSource`], distinguishing missing entries from read/CRC errors and
+/// resource-limit rejections.
+pub(super) enum PartBytesLoad<'a> {
+    Bytes(std::borrow::Cow<'a, [u8]>),
+    Missing,
+    ReadError(String),
+    LimitExceeded,
+}
+
 /// Part data source for `.docx` reading: zero-copy borrows from the already-loaded
 /// OPC [`crate::opc::Package`] on top-level opens, or streaming reads from a raw
 /// [`zip::ZipArchive`] on nested `<w:altChunk>` `.docx` opens.
@@ -3682,7 +3745,7 @@ pub(super) enum DocxSource<'a> {
 }
 
 impl<'a> DocxSource<'a> {
-    fn take_preloaded_main(&mut self, name: &str) -> Option<String> {
+    pub(super) fn take_preloaded_main(&mut self, name: &str) -> Option<String> {
         let Self::Package(_, preloaded) = self else {
             return None;
         };
@@ -3703,10 +3766,17 @@ impl<'a> DocxSource<'a> {
         }
     }
 
-    fn has_entry_or_error_ci(&self, name: &str) -> bool {
+    pub(super) fn has_entry_or_error_ci(&self, name: &str) -> bool {
         match self {
             Self::Package(pkg, _) => pkg.has_entry_or_error_ci(name),
             Self::Zip(zip) => entry_index_ci(zip, name).is_some(),
+        }
+    }
+
+    pub(super) fn read_error_ci(&self, name: &str) -> Option<&str> {
+        match self {
+            Self::Package(pkg, _) => pkg.read_error_ci(name),
+            Self::Zip(_) => None,
         }
     }
 
@@ -3798,7 +3868,7 @@ impl<'a> DocxSource<'a> {
         Ok(xml)
     }
 
-    fn content_part_str(
+    pub(super) fn content_part_str(
         &mut self,
         name: &str,
         budget: &mut DecompressionBudget,
@@ -3839,57 +3909,96 @@ impl<'a> DocxSource<'a> {
         }
     }
 
-    pub(super) fn part_bytes_ci(
+    pub(super) fn load_part_bytes_checked(
         &mut self,
         name: &str,
         budget: &mut DecompressionBudget,
-    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+    ) -> PartBytesLoad<'a> {
         match self {
             Self::Package(pkg, _) => {
                 let before = pkg.decompressed_bytes();
                 let loaded = pkg.load_part_ci(name);
                 charge_pkg_delta(pkg, before, budget);
                 match loaded {
-                    crate::opc::PartLoad::Bytes(b) => Some(std::borrow::Cow::Borrowed(b)),
+                    crate::opc::PartLoad::Bytes(b) => {
+                        PartBytesLoad::Bytes(std::borrow::Cow::Borrowed(b))
+                    }
                     crate::opc::PartLoad::LimitError(_) => {
                         budget.charge(u64::MAX);
-                        None
+                        PartBytesLoad::LimitExceeded
                     }
-                    crate::opc::PartLoad::Missing | crate::opc::PartLoad::ReadError(_) => None,
+                    crate::opc::PartLoad::ReadError(reason) => {
+                        PartBytesLoad::ReadError(reason.to_owned())
+                    }
+                    crate::opc::PartLoad::Missing => PartBytesLoad::Missing,
                 }
             }
             Self::Zip(zip) => {
-                part_bytes_with_budget(zip, name, budget).map(std::borrow::Cow::Owned)
+                let Some(index) = entry_index_ci(zip, name) else {
+                    return PartBytesLoad::Missing;
+                };
+                let f = match zip.by_index(index) {
+                    Ok(f) => f,
+                    Err(err) => return PartBytesLoad::ReadError(err.to_string()),
+                };
+                if f.size() > budget.max_part() || !budget.check_declared_total(f.size()) {
+                    budget.charge(u64::MAX);
+                    return PartBytesLoad::LimitExceeded;
+                }
+                let take_limit = budget.take_limit();
+                let mut v = Vec::with_capacity(crate::opc::safe_zip_capacity_hint(
+                    f.size(),
+                    f.compressed_size(),
+                    take_limit,
+                ));
+                let read_res = f.take(take_limit).read_to_end(&mut v);
+                if !budget.charge(v.len() as u64) || v.len() as u64 > budget.max_part() {
+                    return PartBytesLoad::LimitExceeded;
+                }
+                match read_res {
+                    Ok(_) => PartBytesLoad::Bytes(std::borrow::Cow::Owned(v)),
+                    Err(err) => PartBytesLoad::ReadError(err.to_string()),
+                }
             }
         }
     }
 
-    pub(super) fn part_header_bytes_ci(
+    pub(super) fn load_part_header_bytes_checked(
         &mut self,
         name: &str,
         max_len: u64,
         budget: &mut DecompressionBudget,
-    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+    ) -> PartBytesLoad<'a> {
         match self {
             Self::Package(pkg, _) => {
                 let before = pkg.decompressed_bytes();
                 let loaded = pkg.load_part_ci(name);
                 charge_pkg_delta(pkg, before, budget);
-                let bytes = match loaded {
-                    crate::opc::PartLoad::Bytes(b) => b,
+                match loaded {
+                    crate::opc::PartLoad::Bytes(bytes) => {
+                        let cap = usize::try_from(max_len).unwrap_or(bytes.len());
+                        PartBytesLoad::Bytes(std::borrow::Cow::Borrowed(
+                            &bytes[..bytes.len().min(cap)],
+                        ))
+                    }
                     crate::opc::PartLoad::LimitError(_) => {
                         budget.charge(u64::MAX);
-                        return None;
+                        PartBytesLoad::LimitExceeded
                     }
-                    crate::opc::PartLoad::Missing | crate::opc::PartLoad::ReadError(_) => {
-                        return None;
+                    crate::opc::PartLoad::ReadError(reason) => {
+                        PartBytesLoad::ReadError(reason.to_owned())
                     }
-                };
-                let cap = usize::try_from(max_len).unwrap_or(bytes.len());
-                Some(std::borrow::Cow::Borrowed(&bytes[..bytes.len().min(cap)]))
+                    crate::opc::PartLoad::Missing => PartBytesLoad::Missing,
+                }
             }
             Self::Zip(zip) => {
-                let file = zip.by_index(entry_index_ci(zip, name)?).ok()?;
+                let Some(index) = entry_index_ci(zip, name) else {
+                    return PartBytesLoad::Missing;
+                };
+                let file = match zip.by_index(index) {
+                    Ok(f) => f,
+                    Err(err) => return PartBytesLoad::ReadError(err.to_string()),
+                };
                 let cap = max_len.min(budget.remaining().saturating_add(1));
                 let mut start = Vec::with_capacity(crate::opc::safe_zip_capacity_hint(
                     file.size(),
@@ -3898,10 +4007,12 @@ impl<'a> DocxSource<'a> {
                 ));
                 let read_res = file.take(cap).read_to_end(&mut start);
                 if !budget.charge(start.len() as u64) {
-                    return None;
+                    return PartBytesLoad::LimitExceeded;
                 }
-                read_res.ok()?;
-                Some(std::borrow::Cow::Owned(start))
+                match read_res {
+                    Ok(_) => PartBytesLoad::Bytes(std::borrow::Cow::Owned(start)),
+                    Err(err) => PartBytesLoad::ReadError(err.to_string()),
+                }
             }
         }
     }
@@ -4061,10 +4172,9 @@ fn part_with_budget_ci(
 
 fn resolve_main_document_path(
     source: &mut DocxSource<'_>,
-    budget: &mut DecompressionBudget,
-    max_xml_general_refs: usize,
+    content_parts: &mut ContentParts<'_>,
 ) -> Result<String> {
-    if let Some(root_rels_xml) = source.part_str_ci("_rels/.rels", budget, max_xml_general_refs)? {
+    if let Some(root_rels_xml) = content_parts.optional_xml_part(source, "_rels/.rels", false)? {
         for (_, rel_type, target, external) in parse_typed_rels(&root_rels_xml) {
             if external {
                 continue;
@@ -4162,6 +4272,7 @@ fn content_part_with_budget(
     let file = zip.by_index(index).map_err(|error| error.to_string())?;
     let max_part = budget.max_part();
     if file.size() > max_part {
+        budget.charge(u64::MAX);
         return Err(format!(
             "too large: {} bytes uncompressed, limit {max_part}",
             file.size()
@@ -4183,6 +4294,7 @@ fn content_part_with_budget(
     }
     read_res.map_err(|error| error.to_string())?;
     if bytes.len() as u64 > max_part {
+        budget.charge(u64::MAX);
         return Err(format!(
             "too large: {} bytes uncompressed, limit {max_part}",
             bytes.len()
@@ -4202,194 +4314,8 @@ fn content_part_with_budget(
     })
 }
 
-/// Reads the parts that hold document content and collects one set of warnings
-/// per damaged part, however many sections refer to it.
-struct ContentParts<'a> {
-    checked: HashSet<String>,
-    warnings: Vec<ContentWarning>,
-    decomp: &'a mut DecompressionBudget,
-    max_xml_general_refs: usize,
-}
-
-impl<'a> ContentParts<'a> {
-    fn new(decomp: &'a mut DecompressionBudget, max_xml_general_refs: usize) -> Self {
-        Self {
-            checked: HashSet::new(),
-            warnings: Vec::new(),
-            decomp,
-            max_xml_general_refs,
-        }
-    }
-
-    /// The one required part: without it there is no document to return.
-    fn main<'s>(
-        &mut self,
-        source: &mut DocxSource<'s>,
-        name: &str,
-    ) -> Result<(std::borrow::Cow<'s, str>, WmlPreflight)> {
-        if !source.has_entry_or_error_ci(name) {
-            return Err(Error::Docx(format!("missing {name}")));
-        }
-        if let Some(xml) = source.take_preloaded_main(name) {
-            self.decomp.charge(xml.len() as u64);
-            self.decomp.ensure_within_limit()?;
-            let mut preflight = preflight_wml(name, &xml, true)
-                .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
-            self.warnings.append(&mut preflight.warnings);
-            return Ok((std::borrow::Cow::Owned(xml), preflight));
-        }
-        let xml = source
-            .content_part_str(name, self.decomp)
-            .map_err(|reason| Error::Docx(format!("cannot read {name}: {reason}")))?;
-        self.decomp.ensure_within_limit()?;
-        check_xml_general_refs(xml.as_bytes(), self.max_xml_general_refs)
-            .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
-        let mut preflight = preflight_wml(name, &xml, true)
-            .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
-        self.warnings.append(&mut preflight.warnings);
-        Ok((xml, preflight))
-    }
-
-    /// A part found by its conventional name; its absence is normal.
-    fn optional<'s>(
-        &mut self,
-        source: &mut DocxSource<'s>,
-        name: &str,
-    ) -> Result<Option<(std::borrow::Cow<'s, str>, WmlPreflight)>> {
-        if !source.has_entry_or_error_ci(name) {
-            return Ok(None);
-        }
-        self.referenced(source, name)
-    }
-
-    /// A part the document points to; its absence is reported. So is element nesting
-    /// the recursive readers cannot follow: the part is left out, and the body, which
-    /// does not depend on it, is still read. Caller-configured decompression and XML
-    /// general-reference budgets always propagate as explicit errors.
-    fn referenced<'s>(
-        &mut self,
-        source: &mut DocxSource<'s>,
-        name: &str,
-    ) -> Result<Option<(std::borrow::Cow<'s, str>, WmlPreflight)>> {
-        let raw = source.content_part_str(name, self.decomp);
-        self.decomp.ensure_within_limit()?;
-        let mut read = match raw {
-            Ok(xml) => {
-                check_xml_general_refs(xml.as_bytes(), self.max_xml_general_refs)
-                    .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
-                preflight_wml(name, &xml, false).map(|preflight| (xml, preflight))
-            }
-            Err(reason) => Err(reason),
-        };
-        if self.checked.insert(name.to_string()) {
-            match &mut read {
-                Ok((_, preflight)) => self.warnings.append(&mut preflight.warnings),
-                Err(reason) => self.warnings.push(ContentWarning::UnreadablePart {
-                    part: name.to_string(),
-                    reason: reason.clone(),
-                }),
-            }
-        }
-        Ok(read.ok())
-    }
-
-    /// Warn when a limit on repeated content left some of it out.
-    fn record_copies(&mut self, copies: &HeaderFooterCopies, placer: &pictures::PicturePlacer) {
-        let sections = copies.omitted_sections.len();
-        if sections > 0 {
-            self.warnings
-                .push(ContentWarning::OmittedRepeatedHeadersFooters { sections });
-        }
-        if placer.omitted > 0 {
-            self.warnings.push(ContentWarning::OmittedPictures {
-                count: placer.omitted,
-            });
-        }
-        if placer.omitted_charts > 0 {
-            self.warnings.push(ContentWarning::OmittedCharts {
-                count: placer.omitted_charts,
-            });
-        }
-    }
-
-    /// Warn once about `part` when a reader using `ctx` skipped content in it that
-    /// nests too deep.
-    fn record_depth(&mut self, part: &str, ctx: &body::Ctx<'_>) {
-        let warning = ContentWarning::TooDeepPart {
-            part: part.to_string(),
-        };
-        if ctx.content_too_deep.get() && !self.warnings.contains(&warning) {
-            self.warnings.push(warning);
-        }
-    }
-}
-
-/// Damage in a content part's XML. The readers stop quietly at the end of input
-/// and at syntax errors, so later text is absent from the model. They carry on
-/// after ill-formed markup such as a mismatched end tag, where text can still be
-/// lost depending on the nesting. Damage after `w:body` or the root element
-/// closes affects no content.
-fn markup_warnings(part: &str, xml: &str) -> Vec<ContentWarning> {
-    let mut reader = Reader::from_str(xml);
-    let mut root: Option<Vec<u8>> = None;
-    let mut depth = 0usize;
-    let mut warnings = Vec::new();
-    loop {
-        let event = reader.read_event();
-        let (byte_offset, closed) = match &event {
-            Ok(Event::Start(start)) => {
-                root.get_or_insert_with(|| start.name().as_ref().to_vec());
-                depth += 1;
-                continue;
-            }
-            Ok(Event::Empty(_)) if root.is_none() => break,
-            Ok(Event::End(end)) => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 || (depth == 1 && local(end.name().as_ref()) == b"body") {
-                    break;
-                }
-                continue;
-            }
-            Ok(Event::Eof) => (xml.len(), None),
-            Ok(_) => continue,
-            Err(quick_xml::Error::IllFormed(error)) => {
-                let name = match error {
-                    IllFormedError::MismatchedEndTag { found, .. } => {
-                        depth = depth.saturating_sub(1);
-                        found.as_bytes()
-                    }
-                    IllFormedError::UnmatchedEndTag(found) => found.as_bytes(),
-                    _ => b"",
-                };
-                let closed = local(name) == b"body" || root.as_deref() == Some(name);
-                (error_offset(&reader), Some(closed))
-            }
-            Err(_) => (error_offset(&reader), None),
-        };
-        let part = part.to_string();
-        match closed {
-            None => {
-                warnings.push(ContentWarning::TruncatedPart { part, byte_offset });
-                break;
-            }
-            Some(closed) => {
-                if warnings.is_empty() {
-                    warnings.push(ContentWarning::MalformedPart { part, byte_offset });
-                }
-                if closed {
-                    break;
-                }
-            }
-        }
-    }
-    warnings
-}
-
-fn error_offset(reader: &Reader<&[u8]>) -> usize {
-    usize::try_from(reader.error_position()).unwrap_or(usize::MAX)
-}
-
 /// Read a ZIP entry to raw bytes (for media), bounded by `budget`.
+#[cfg(test)]
 fn part_bytes_with_budget(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     name: &str,

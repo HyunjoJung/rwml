@@ -265,6 +265,7 @@ pub(crate) struct Ctx<'a> {
     pub charts: &'a HashMap<String, Chart>,
     pub alt_chunks: &'a HashMap<String, Vec<Block>>,
     pub seen_altchunk_rids: std::cell::RefCell<HashSet<String>>,
+    pub seen_image_rids: std::cell::RefCell<HashSet<String>>,
     pub ref_targets: &'a HashMap<String, String>,
     pub ref_position_context: &'a super::fields::RefPositionContext,
     pub ref_number_context: &'a super::fields::RefNumberContext,

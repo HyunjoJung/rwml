@@ -1008,3 +1008,656 @@ fn intentionally_empty_first_and_even_headers_and_footers_do_not_resurrect() {
         }
     }
 }
+
+fn valid_1x1_png() -> Vec<u8> {
+    vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ]
+}
+
+fn package_custom_raw(parts: &[(&str, &[u8])], method: zip::CompressionMethod) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default().compression_method(method);
+    for (name, body) in parts {
+        zip.start_file(*name, options).unwrap();
+        zip.write_all(body).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn has_part_warning(doc: &Document, part_name: &str) -> bool {
+    doc.content_warnings().iter().any(|w| match w {
+        ContentWarning::TruncatedPart { part, .. }
+        | ContentWarning::MalformedPart { part, .. }
+        | ContentWarning::UnreadablePart { part, .. } => part == part_name,
+        _ => false,
+    })
+}
+
+#[test]
+fn corrupt_rels_parts_report_their_exact_path_without_panicking() {
+    let root_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let content_types = br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let body = format!(
+        r#"{}<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p><w:p><w:r><w:endnoteReference w:id="1"/></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/><w:footerReference w:type="default" r:id="rIdF"/></w:sectPr>"#,
+        paragraph("Main body")
+    );
+    let doc_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rIdF" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/><Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/></Relationships>"#;
+    let side_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdL" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/한글" TargetMode="External"/></Relationships>"#;
+    let header_xml = format!("<w:hdr {W} {R}>{}</w:hdr>", paragraph("Header text"));
+    let footer_xml = format!("<w:ftr {W} {R}>{}</w:ftr>", paragraph("Footer text"));
+    let fn_xml = format!(
+        r#"<w:footnotes {W} {R}><w:footnote w:id="1">{}</w:footnote></w:footnotes>"#,
+        paragraph("Footnote text")
+    );
+    let en_xml = format!(
+        r#"<w:endnotes {W} {R}><w:endnote w:id="1">{}</w:endnote></w:endnotes>"#,
+        paragraph("Endnote text")
+    );
+
+    let clean_parts: Vec<(&str, &[u8])> = vec![
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", root_rels),
+        ("word/document.xml", body.as_bytes()),
+        ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+        ("word/header1.xml", header_xml.as_bytes()),
+        ("word/_rels/header1.xml.rels", side_rels.as_bytes()),
+        ("word/footer1.xml", footer_xml.as_bytes()),
+        ("word/_rels/footer1.xml.rels", side_rels.as_bytes()),
+        ("word/footnotes.xml", fn_xml.as_bytes()),
+        ("word/_rels/footnotes.xml.rels", side_rels.as_bytes()),
+        ("word/endnotes.xml", en_xml.as_bytes()),
+        ("word/_rels/endnotes.xml.rels", side_rels.as_bytes()),
+    ];
+    let doc_xml = document(&body);
+    let clean_parts: Vec<(&str, &[u8])> = clean_parts
+        .into_iter()
+        .map(|(k, v)| {
+            if k == "word/document.xml" {
+                (k, doc_xml.as_bytes())
+            } else {
+                (k, v)
+            }
+        })
+        .collect();
+
+    let clean_bytes = package_custom_raw(&clean_parts, zip::CompressionMethod::Deflated);
+    let clean_doc = Document::open(&clean_bytes).unwrap();
+    assert_eq!(clean_doc.content_warnings(), []);
+    assert_eq!(rwml::extract_text(&clean_bytes).unwrap(), clean_doc.text());
+
+    // Corrupt each `.rels` file individually (truncated, mid-UTF-8 cut, malformed, invalid UTF-8).
+    for target_rels in [
+        "_rels/.rels",
+        "word/_rels/document.xml.rels",
+        "word/_rels/header1.xml.rels",
+        "word/_rels/footer1.xml.rels",
+        "word/_rels/footnotes.xml.rels",
+        "word/_rels/endnotes.xml.rels",
+    ] {
+        let orig = clean_parts
+            .iter()
+            .find(|(k, _)| *k == target_rels)
+            .unwrap()
+            .1;
+        let variants: Vec<(&str, Vec<u8>)> = vec![
+            ("truncated", orig[..orig.len() / 2].to_vec()),
+            (
+                "malformed",
+                [orig, b"</Wrong>"]
+                    .concat()
+                    .replacen(b"</Relationships>", b"</Wrong>"),
+            ),
+            ("invalid_utf8", b"\xFF\xFE\x00\x01".to_vec()),
+        ];
+        for (kind, corrupt_payload) in variants {
+            let mut mutated = clean_parts.clone();
+            for (k, v) in &mut mutated {
+                if *k == target_rels {
+                    *v = corrupt_payload.as_slice();
+                }
+            }
+            let bytes = package_custom_raw(&mutated, zip::CompressionMethod::Deflated);
+            let doc = Document::open(&bytes).unwrap();
+            assert!(
+                doc.text().contains("Main body"),
+                "{target_rels} ({kind}) lost main body"
+            );
+            assert!(
+                has_part_warning(&doc, target_rels),
+                "{target_rels} ({kind}) expected warning naming {target_rels}, got {:?}",
+                doc.content_warnings()
+            );
+            assert_eq!(
+                rwml::extract_text(&bytes).unwrap(),
+                doc.text(),
+                "{target_rels} ({kind}) fast_text parity"
+            );
+        }
+    }
+
+    // Mid-UTF-8 cut inside `word/_rels/document.xml.rels`: fast_text and open must stay equal.
+    let utf8_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rIdU" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/한글" TargetMode="External"/></Relationships>"#;
+    let cut = utf8_rels.find('한').unwrap() + 1;
+    let mut mutated = clean_parts.clone();
+    for (k, v) in &mut mutated {
+        if *k == "word/_rels/document.xml.rels" {
+            *v = &utf8_rels.as_bytes()[..cut];
+        }
+    }
+    let bytes = package_custom_raw(&mutated, zip::CompressionMethod::Deflated);
+    let doc = Document::open(&bytes).unwrap();
+    assert!(doc.text().contains("Header text"));
+    assert!(has_part_warning(&doc, "word/_rels/document.xml.rels"));
+    assert_eq!(rwml::extract_text(&bytes).unwrap(), doc.text());
+}
+
+trait ByteReplaceOnce {
+    fn replacen(&self, from: &[u8], to: &[u8]) -> Vec<u8>;
+}
+
+impl ByteReplaceOnce for Vec<u8> {
+    fn replacen(&self, from: &[u8], to: &[u8]) -> Vec<u8> {
+        if let Some(pos) = self.windows(from.len()).position(|w| w == from) {
+            let mut out = Vec::with_capacity(self.len() - from.len() + to.len());
+            out.extend_from_slice(&self[..pos]);
+            out.extend_from_slice(to);
+            out.extend_from_slice(&self[pos + from.len()..]);
+            out
+        } else {
+            self.clone()
+        }
+    }
+}
+
+#[test]
+fn corrupt_styles_and_numbering_parts_are_reported_while_absent_parts_stay_clean() {
+    let body = r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Title</w:t></w:r></w:p><w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Item</w:t></w:r></w:p>"#;
+    let valid_styles = format!(
+        r#"<w:styles {W}><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style></w:styles>"#
+    );
+    let valid_numbering = format!(
+        r#"<w:numbering {W}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+    );
+
+    // Absent optional styles.xml and numbering.xml -> zero warnings.
+    let minimal = package(&[("word/document.xml", document(body))]);
+    assert_eq!(Document::open(&minimal).unwrap().content_warnings(), []);
+
+    // Valid styles.xml and numbering.xml -> zero warnings.
+    let clean = package(&[
+        ("word/document.xml", document(body)),
+        ("word/styles.xml", valid_styles.clone()),
+        ("word/numbering.xml", valid_numbering.clone()),
+    ]);
+    assert_eq!(Document::open(&clean).unwrap().content_warnings(), []);
+
+    // Corrupt styles.xml (truncated, malformed, invalid UTF-8).
+    for bad_styles in [
+        valid_styles.as_bytes()[..valid_styles.len() / 2].to_vec(),
+        valid_styles
+            .replace("</w:styles>", "</w:wrong>")
+            .into_bytes(),
+        b"\xFF\xFE\x00".to_vec(),
+    ] {
+        let bytes = package_bytes(&[
+            ("word/document.xml", document(body).as_bytes()),
+            ("word/styles.xml", &bad_styles),
+            ("word/numbering.xml", valid_numbering.as_bytes()),
+        ]);
+        let doc = Document::open(&bytes).unwrap();
+        assert_eq!(doc.text(), "Title\nItem");
+        assert!(
+            has_part_warning(&doc, "word/styles.xml"),
+            "expected word/styles.xml warning, got {:?}",
+            doc.content_warnings()
+        );
+        assert!(!has_part_warning(&doc, "word/numbering.xml"));
+        assert_eq!(rwml::extract_text(&bytes).unwrap(), doc.text());
+    }
+
+    // Corrupt numbering.xml (truncated, malformed, invalid UTF-8).
+    for bad_num in [
+        valid_numbering.as_bytes()[..valid_numbering.len() / 2].to_vec(),
+        valid_numbering
+            .replace("</w:numbering>", "</w:wrong>")
+            .into_bytes(),
+        b"\xFF\xFE\x00".to_vec(),
+    ] {
+        let bytes = package_bytes(&[
+            ("word/document.xml", document(body).as_bytes()),
+            ("word/styles.xml", valid_styles.as_bytes()),
+            ("word/numbering.xml", &bad_num),
+        ]);
+        let doc = Document::open(&bytes).unwrap();
+        assert_eq!(doc.text(), "Title\nItem");
+        assert!(
+            has_part_warning(&doc, "word/numbering.xml"),
+            "expected word/numbering.xml warning, got {:?}",
+            doc.content_warnings()
+        );
+        assert!(!has_part_warning(&doc, "word/styles.xml"));
+        assert_eq!(rwml::extract_text(&bytes).unwrap(), doc.text());
+    }
+}
+
+#[test]
+fn missing_or_corrupt_chart_and_image_parts_are_reported_excluding_skip_image_bytes() {
+    let ns = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#;
+    let doc_xml = format!(
+        r#"<w:document {ns}><w:body><w:p><w:r><w:t>Before</w:t></w:r></w:p><w:p><w:r><w:drawing><wp:inline><wp:extent cx="9525" cy="9525"/><a:graphic><a:graphicData><c:chart r:id="rIdChart"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:p><w:r><w:drawing><wp:inline><wp:extent cx="9525" cy="9525"/><a:graphic><a:blip r:embed="rIdImg"/></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#
+    );
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdChart" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/><Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/></Relationships>"#;
+    let valid_chart = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>Sales</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:ser><c:tx><c:v>S1</c:v></c:tx><c:cat><c:strLit><c:ptCount val="1"/><c:pt idx="0"><c:v>Q1</c:v></c:pt></c:strLit></c:cat><c:val><c:numLit><c:ptCount val="1"/><c:pt idx="0"><c:v>10</c:v></c:pt></c:numLit></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+    let png = valid_1x1_png();
+
+    // Clean document: zero warnings, both default open and skip_image_bytes = true.
+    let clean = package_bytes(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/_rels/document.xml.rels", rels.as_bytes()),
+        ("word/charts/chart1.xml", valid_chart.as_bytes()),
+        ("word/media/image1.png", &png),
+    ]);
+    let clean_doc = Document::open(&clean).unwrap();
+    assert_eq!(clean_doc.content_warnings(), []);
+    let skipped_doc = rwml::OpenOptions::new()
+        .with_skip_image_bytes(true)
+        .open(&clean)
+        .unwrap();
+    assert_eq!(
+        skipped_doc.content_warnings(),
+        [],
+        "skip_image_bytes=true must not produce false-positive image warnings"
+    );
+
+    // 1. Missing chart part.
+    let missing_chart = package_bytes(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/_rels/document.xml.rels", rels.as_bytes()),
+        ("word/media/image1.png", &png),
+    ]);
+    let doc = Document::open(&missing_chart).unwrap();
+    assert!(doc.text().contains("Before"));
+    assert_eq!(
+        doc.content_warnings(),
+        [ContentWarning::UnreadablePart {
+            part: "word/charts/chart1.xml".into(),
+            reason: "the part is missing from the file".into(),
+        }]
+    );
+
+    // 2. Truncated chart part.
+    let trunc_chart = package_bytes(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/_rels/document.xml.rels", rels.as_bytes()),
+        (
+            "word/charts/chart1.xml",
+            &valid_chart.as_bytes()[..valid_chart.len() / 2],
+        ),
+        ("word/media/image1.png", &png),
+    ]);
+    let doc = Document::open(&trunc_chart).unwrap();
+    assert!(has_part_warning(&doc, "word/charts/chart1.xml"));
+    assert!(!has_part_warning(&doc, "word/media/image1.png"));
+
+    // 3. Missing image part.
+    let missing_img = package_bytes(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/_rels/document.xml.rels", rels.as_bytes()),
+        ("word/charts/chart1.xml", valid_chart.as_bytes()),
+    ]);
+    let doc = Document::open(&missing_img).unwrap();
+    assert_eq!(
+        doc.content_warnings(),
+        [ContentWarning::UnreadablePart {
+            part: "word/media/image1.png".into(),
+            reason: "the part is missing from the file".into(),
+        }]
+    );
+
+    // 4. Corrupted image bytes (garbage and single-byte bit-flip inside IDAT).
+    let mut flipped_png = png.clone();
+    let idat_pos = flipped_png.windows(4).position(|w| w == b"IDAT").unwrap();
+    flipped_png[idat_pos + 5] ^= 0xFF;
+    for bad_png in [b"not-a-png".to_vec(), flipped_png] {
+        let corrupt_img = package_bytes(&[
+            ("word/document.xml", doc_xml.as_bytes()),
+            ("word/_rels/document.xml.rels", rels.as_bytes()),
+            ("word/charts/chart1.xml", valid_chart.as_bytes()),
+            ("word/media/image1.png", &bad_png),
+        ]);
+        let doc = Document::open(&corrupt_img).unwrap();
+        assert!(
+            has_part_warning(&doc, "word/media/image1.png"),
+            "expected word/media/image1.png warning, got {:?}",
+            doc.content_warnings()
+        );
+    }
+}
+
+#[test]
+fn missing_or_corrupt_referenced_footnotes_and_endnotes_are_reported_ignoring_separators() {
+    // Separator-only references (-1, 0) with absent footnotes/endnotes parts -> zero warnings.
+    let sep_only = document(
+        r#"<w:p><w:r><w:t>Body</w:t><w:footnoteReference w:id="-1"/><w:footnoteReference w:id="0"/><w:endnoteReference w:id="-1"/><w:endnoteReference w:id="0"/></w:r></w:p>"#,
+    );
+    let sep_bytes = package(&[("word/document.xml", sep_only)]);
+    assert_eq!(Document::open(&sep_bytes).unwrap().content_warnings(), []);
+
+    // Referenced footnote + endnote with missing parts -> both reported with exact part paths.
+    let with_refs = document(
+        r#"<w:p><w:r><w:t>Body</w:t><w:footnoteReference w:id="1"/><w:endnoteReference w:id="2"/></w:r></w:p>"#,
+    );
+    let missing_both = package(&[("word/document.xml", with_refs.clone())]);
+    let doc = Document::open(&missing_both).unwrap();
+    assert_eq!(doc.text(), "Body");
+    assert_eq!(
+        doc.content_warnings(),
+        [
+            ContentWarning::UnreadablePart {
+                part: "word/footnotes.xml".into(),
+                reason: "the part is missing from the file".into(),
+            },
+            ContentWarning::UnreadablePart {
+                part: "word/endnotes.xml".into(),
+                reason: "the part is missing from the file".into(),
+            },
+        ]
+    );
+    assert_eq!(rwml::extract_text(&missing_both).unwrap(), doc.text());
+
+    // Valid footnotes + missing endnotes -> only word/endnotes.xml reported.
+    let valid_fn = format!(
+        r#"<w:footnotes {W}><w:footnote w:id="1">{}</w:footnote></w:footnotes>"#,
+        paragraph("Fn body")
+    );
+    let missing_en = package(&[
+        ("word/document.xml", with_refs.clone()),
+        ("word/footnotes.xml", valid_fn.clone()),
+    ]);
+    let doc = Document::open(&missing_en).unwrap();
+    assert_eq!(doc.text(), "Body\nFn body");
+    assert_eq!(
+        doc.content_warnings(),
+        [ContentWarning::UnreadablePart {
+            part: "word/endnotes.xml".into(),
+            reason: "the part is missing from the file".into(),
+        }]
+    );
+
+    // Valid endnotes + missing footnotes -> only word/footnotes.xml reported.
+    let valid_en = format!(
+        r#"<w:endnotes {W}><w:endnote w:id="2">{}</w:endnote></w:endnotes>"#,
+        paragraph("En body")
+    );
+    let missing_fn = package(&[
+        ("word/document.xml", with_refs),
+        ("word/endnotes.xml", valid_en),
+    ]);
+    let doc = Document::open(&missing_fn).unwrap();
+    assert_eq!(doc.text(), "Body\nEn body");
+    assert_eq!(
+        doc.content_warnings(),
+        [ContentWarning::UnreadablePart {
+            part: "word/footnotes.xml".into(),
+            reason: "the part is missing from the file".into(),
+        }]
+    );
+}
+
+#[test]
+fn over_depth_rels_match_between_open_and_extract_text() {
+    let ct = br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let normal_root_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+
+    // 1. 520-deep `word/_rels/document.xml.rels`: header relationship must be dropped
+    //    identically by both `Document::open` and `extract_text`.
+    let deep_doc_rels = format!(
+        r#"{}<Relationship Id="rIdH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>{}"#,
+        "<x>".repeat(520),
+        "</x>".repeat(520)
+    );
+    let body_with_hdr = document(&format!(
+        r#"{}<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>"#,
+        paragraph("BodyText")
+    ));
+    let header_xml = format!("<w:hdr {W}>{}</w:hdr>", paragraph("HeaderText"));
+    let bytes_doc_rels = package_custom_raw(
+        &[
+            ("[Content_Types].xml", ct),
+            ("_rels/.rels", normal_root_rels),
+            ("word/document.xml", body_with_hdr.as_bytes()),
+            ("word/_rels/document.xml.rels", deep_doc_rels.as_bytes()),
+            ("word/header1.xml", header_xml.as_bytes()),
+        ],
+        zip::CompressionMethod::Deflated,
+    );
+    let doc = Document::open(&bytes_doc_rels).unwrap();
+    assert_eq!(doc.text(), "BodyText");
+    assert_eq!(rwml::extract_text(&bytes_doc_rels).unwrap(), doc.text());
+    assert!(doc.content_warnings().iter().any(|w| matches!(
+        w,
+        ContentWarning::UnreadablePart { part, reason }
+            if part == "word/_rels/document.xml.rels" && reason.contains("512")
+    )));
+
+    // 2. 520-deep `_rels/.rels` pointing to `word/doc2.xml`: both paths fall back to
+    //    `word/document.xml` ("Doc1").
+    let deep_root_rels = format!(
+        r#"{}<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/doc2.xml"/>{}"#,
+        "<x>".repeat(520),
+        "</x>".repeat(520)
+    );
+    let doc1 = document(&paragraph("Doc1"));
+    let doc2 = document(&paragraph("Doc2"));
+    let bytes_root_rels = package_custom_raw(
+        &[
+            ("[Content_Types].xml", ct),
+            ("_rels/.rels", deep_root_rels.as_bytes()),
+            ("word/document.xml", doc1.as_bytes()),
+            ("word/doc2.xml", doc2.as_bytes()),
+        ],
+        zip::CompressionMethod::Deflated,
+    );
+    let doc = Document::open(&bytes_root_rels).unwrap();
+    assert_eq!(doc.text(), "Doc1");
+    assert_eq!(rwml::extract_text(&bytes_root_rels).unwrap(), doc.text());
+    assert!(doc.content_warnings().iter().any(|w| matches!(
+        w,
+        ContentWarning::UnreadablePart { part, reason }
+            if part == "_rels/.rels" && reason.contains("512")
+    )));
+}
+
+#[test]
+fn numbering_over_depth_empty_leaf_and_trailing_nesting_are_rejected() {
+    let body = document(&paragraph("Body"));
+
+    // 1. 512 open elements containing a self-closing leaf (depth 513).
+    let deep_leaf = format!("{}<leaf/>{}", "<a>".repeat(512), "</a>".repeat(512));
+    let bytes_leaf = package(&[
+        ("word/document.xml", body.clone()),
+        ("word/numbering.xml", deep_leaf),
+    ]);
+    let err = Document::open(&bytes_leaf).unwrap_err().to_string();
+    assert!(
+        err.contains("word/numbering.xml") && err.contains("512"),
+        "expected 512-depth rejection for 512+<leaf/>, got: {err}"
+    );
+
+    // 2. Self-closing root `<w:numbering/>` followed by 600-deep trailing markup.
+    let trailing_deep = format!(
+        r#"<w:numbering {W}/>{}{}"#,
+        "<a>".repeat(600),
+        "</a>".repeat(600)
+    );
+    let bytes_trailing = package(&[
+        ("word/document.xml", body),
+        ("word/numbering.xml", trailing_deep),
+    ]);
+    let err = Document::open(&bytes_trailing).unwrap_err().to_string();
+    assert!(
+        err.contains("word/numbering.xml") && err.contains("512"),
+        "expected 512-depth rejection for trailing deep markup, got: {err}"
+    );
+}
+
+#[test]
+fn jpeg_validation_accepts_t81_fill_and_tem_and_rejects_exif_truncated_scan() {
+    let ns = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing""#;
+    let doc_xml = format!(
+        r#"<w:document {ns}><w:body><w:p><w:r><w:t>Img</w:t></w:r></w:p><w:p><w:r><w:drawing><wp:inline><wp:extent cx="9525" cy="9525"/><a:graphic><a:blip r:embed="rIdImg"/></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#
+    );
+    let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/photo.jpg"/></Relationships>"#;
+
+    // 1. Valid baseline JPEG with ITU-T T.81 `0xFF` fill byte before APP0, byte-stuffed
+    //    `0xFF 0x00` and `RST0` (`0xFF 0xD0`) inside scan, and valid `EOI` (`0xFF 0xD9`).
+    let jpeg_with_fill: Vec<u8> = vec![
+        0xFF, 0xD8, // SOI
+        0xFF, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+        0x00, 0x01, 0x00, 0x00, // APP0 preceded by legal 0xFF fill byte
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x04, 0x00, 0x05, 0x01, 0x01, 0x11,
+        0x00, // SOF0 5x4
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, // SOS
+        0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0x56, // entropy data with stuffed FF and RST0
+        0xFF, 0xD9, // EOI
+    ];
+    let bytes_fill = package_bytes(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/_rels/document.xml.rels", rels),
+        ("word/media/photo.jpg", &jpeg_with_fill),
+    ]);
+    let doc = Document::open(&bytes_fill).unwrap();
+    assert_eq!(doc.content_warnings(), []);
+    let imgs = doc.images();
+    assert_eq!(imgs.len(), 1);
+    assert_eq!((imgs[0].width_px, imgs[0].height_px), (Some(5), Some(4)));
+
+    // 2. Valid progressive JPEG with standalone `0xFF 0x01` (TEM) marker and `SOF2`.
+    let jpeg_with_tem: Vec<u8> = vec![
+        0xFF, 0xD8, // SOI
+        0xFF, 0x01, // TEM (2-byte standalone marker)
+        0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x06, 0x00, 0x07, 0x01, 0x01, 0x11,
+        0x00, // SOF2 7x6
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, // SOS #1
+        0xAA, 0xBB, // scan #1
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3F, 0x00, // SOS #2
+        0xCC, 0xDD, // scan #2
+        0xFF, 0xD9, // EOI
+    ];
+    let bytes_tem = package_bytes(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/_rels/document.xml.rels", rels),
+        ("word/media/photo.jpg", &jpeg_with_tem),
+    ]);
+    let doc = Document::open(&bytes_tem).unwrap();
+    assert_eq!(doc.content_warnings(), []);
+    let imgs = doc.images();
+    assert_eq!(imgs.len(), 1);
+    assert_eq!((imgs[0].width_px, imgs[0].height_px), (Some(7), Some(6)));
+
+    // 3. Truncated JPEG containing an embedded EXIF thumbnail `0xFF 0xD9` inside `APP1`,
+    //    followed by `SOF0` + `SOS` + truncated scan data without a real top-level `EOI`.
+    let jpeg_exif_truncated: Vec<u8> = vec![
+        0xFF, 0xD8, // SOI
+        0xFF, 0xE1, 0x00, 0x0C, b'E', b'x', b'i', b'f', 0x00, 0x00, 0xFF, 0xD8, 0xFF,
+        0xD9, // APP1 containing thumbnail SOI+EOI
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x04, 0x00, 0x05, 0x01, 0x01, 0x11, 0x00, // SOF0
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, // SOS
+        0x12, 0xFF, 0x00, 0xD9, 0x34, // truncated scan (no real EOI)
+    ];
+    let bytes_trunc = package_bytes(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/_rels/document.xml.rels", rels),
+        ("word/media/photo.jpg", &jpeg_exif_truncated),
+    ]);
+    let doc = Document::open(&bytes_trunc).unwrap();
+    assert_eq!(
+        doc.content_warnings(),
+        [ContentWarning::UnreadablePart {
+            part: "word/media/photo.jpg".into(),
+            reason: "corrupt or undecodable image data".into(),
+        }]
+    );
+}
+
+#[test]
+fn nested_altchunk_part_over_max_part_bytes_propagates_limit_error() {
+    let big_numbering = format!(
+        r#"<w:numbering {W}><!-- {} --></w:numbering>"#,
+        "x".repeat(4096)
+    );
+    let inner_docx = package(&[
+        ("word/document.xml", document(&paragraph("Inner"))),
+        ("word/numbering.xml", big_numbering),
+    ]);
+    let outer_ct = br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/chunk.docx" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"/></Types>"#;
+    let outer_root_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let outer_doc =
+        document(r#"<w:p><w:r><w:t>Outer</w:t></w:r></w:p><w:altChunk r:id="rIdAlt"/>"#);
+    let outer_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdAlt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk" Target="chunk.docx"/></Relationships>"#;
+    let outer_bytes = package_custom_raw(
+        &[
+            ("[Content_Types].xml", outer_ct),
+            ("_rels/.rels", outer_root_rels),
+            ("word/document.xml", outer_doc.as_bytes()),
+            ("word/_rels/document.xml.rels", outer_rels),
+            ("word/chunk.docx", &inner_docx),
+        ],
+        zip::CompressionMethod::Deflated,
+    );
+
+    let limits = rwml::DocumentLimits::new().with_max_part_bytes(2048);
+    let err = Document::open_with_limits(&outer_bytes, &limits)
+        .expect_err("nested altChunk part exceeding max_part_bytes must return Err, not warning");
+    assert!(err.is_limit_exceeded(), "expected limit error, got: {err}");
+}
+
+#[test]
+fn corrupt_crc_deferred_svg_emits_unreadable_part_unless_skip_image_bytes() {
+    let ns = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing""#;
+    let doc_xml = format!(
+        r#"<w:document {ns}><w:body><w:p><w:r><w:t>Svg</w:t></w:r></w:p><w:p><w:r><w:drawing><wp:inline><wp:extent cx="9525" cy="9525"/><a:graphic><a:blip r:embed="rIdSvg"/></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#
+    );
+    let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdSvg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/diagram.svg"/></Relationships>"#;
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>"#;
+
+    let clean = package_with(
+        &[
+            ("word/document.xml", doc_xml.as_bytes()),
+            ("word/_rels/document.xml.rels", rels),
+            ("word/media/diagram.svg", svg),
+        ],
+        zip::CompressionMethod::Stored,
+    );
+    assert_eq!(Document::open(&clean).unwrap().content_warnings(), []);
+
+    // Flip 1 byte in the stored SVG entry payload to invalidate its ZIP CRC-32.
+    let mut corrupt = clean.clone();
+    let pos = corrupt
+        .windows(svg.len())
+        .position(|w| w == svg)
+        .expect("stored SVG payload");
+    corrupt[pos + 1] ^= 0x01;
+
+    let doc = Document::open(&corrupt).unwrap();
+    assert!(
+        doc.content_warnings().iter().any(|w| matches!(
+            w,
+            ContentWarning::UnreadablePart { part, .. } if part == "word/media/diagram.svg"
+        )),
+        "expected UnreadablePart for CRC-corrupted deferred SVG, got {:?}",
+        doc.content_warnings()
+    );
+
+    // With skip_image_bytes = true, the SVG part is intentionally skipped without warning.
+    let skipped = rwml::OpenOptions::new()
+        .with_skip_image_bytes(true)
+        .open(&corrupt)
+        .unwrap();
+    assert_eq!(skipped.content_warnings(), []);
+}
