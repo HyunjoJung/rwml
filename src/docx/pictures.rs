@@ -123,6 +123,10 @@ impl PictureStore {
             .map(String::as_str)
     }
 
+    pub(super) fn skip_image_bytes(&self) -> bool {
+        self.skip_image_bytes
+    }
+
     fn record_media_error(&mut self, path: &str, reason: impl Into<String>) {
         self.media_errors
             .entry(path.to_ascii_lowercase())

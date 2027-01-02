@@ -1143,6 +1143,9 @@ fn read_optional_xml_part(
     if let Some(s) = &xml {
         check_xml_general_refs(s.as_bytes(), max_xml_general_refs)
             .map_err(|reason| Error::Docx(format!("{name}: {reason}")))?;
+        if super::xml_text::check_xml_depth(s).is_err() {
+            return Ok(None);
+        }
     }
     Ok(xml)
 }
