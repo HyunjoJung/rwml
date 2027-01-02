@@ -1882,16 +1882,26 @@ fn read_paragraph_tabs(r: &mut StylesXmlReader<'_>, props: &mut ParagraphProps) 
 /// Returns `Err(reason)` when nesting exceeds [`MAX_WML_XML_DEPTH`], and
 /// `Ok(Styles::default())` on malformed XML (preserving the exact semantics of
 /// `check_xml_depth` followed by `styles::parse`).
+#[cfg(test)]
 pub(crate) fn parse_with_depth_limit(xml: &str) -> std::result::Result<Styles, String> {
+    parse_with_depth_limit_and_status(xml).map(|(styles, _)| styles)
+}
+
+/// Parse `word/styles.xml`, enforcing [`MAX_WML_XML_DEPTH`] and reporting the
+/// byte offset of the first XML validation failure when malformation forced an
+/// empty fallback sheet.
+pub(crate) fn parse_with_depth_limit_and_status(
+    xml: &str,
+) -> std::result::Result<(Styles, Option<usize>), String> {
     match parse_inner(xml, true) {
-        Ok(styles) => Ok(styles),
+        Ok(styles) => Ok((styles, None)),
         Err(ParseFail::DepthExceeded) => {
             Err(format!("XML nesting exceeds {MAX_WML_XML_DEPTH} elements"))
         }
-        Err(ParseFail::Malformed) => {
+        Err(ParseFail::Malformed(offset)) => {
             // Match `check_xml_depth` even on malformed XML (e.g. deep + mismatched end tags).
             check_xml_depth(xml)?;
-            Ok(Styles::default())
+            Ok((Styles::default(), Some(offset)))
         }
     }
 }
@@ -1904,7 +1914,7 @@ pub(crate) fn parse(xml: &str) -> Styles {
 
 enum ParseFail {
     DepthExceeded,
-    Malformed,
+    Malformed(usize),
 }
 
 fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styles, ParseFail> {
@@ -1923,7 +1933,7 @@ fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styl
             return Err(if r.depth_exceeded {
                 ParseFail::DepthExceeded
             } else {
-                ParseFail::Malformed
+                ParseFail::Malformed(r.last_event_start)
             });
         }
         match r.read_event() {
@@ -2268,7 +2278,7 @@ fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styl
         return Err(if r.depth_exceeded {
             ParseFail::DepthExceeded
         } else {
-            ParseFail::Malformed
+            ParseFail::Malformed(r.last_event_start)
         });
     }
     styles.name.reserve(raw_styles.len());

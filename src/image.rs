@@ -61,6 +61,107 @@ pub(crate) fn dims(bytes: &[u8], mime: &str) -> Option<(u32, u32)> {
     }
 }
 
+/// Detect the actual raster MIME type from leading magic bytes when a package
+/// part's extension disagrees with its payload (for example a JPEG stored as
+/// `.png`).
+#[cfg(feature = "docx")]
+fn detect_raster_mime(b: &[u8]) -> Option<&'static str> {
+    if b.len() >= 8 && b[0..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+        Some("image/png")
+    } else if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xD8 {
+        Some("image/jpeg")
+    } else if b.len() >= 6 && (&b[0..6] == b"GIF87a" || &b[0..6] == b"GIF89a") {
+        Some("image/gif")
+    } else if b.len() >= 2 && &b[0..2] == b"BM" {
+        Some("image/bmp")
+    } else if b.len() >= 4
+        && ((&b[0..2] == b"II" && u16::from_le_bytes([b[2], b[3]]) == 42)
+            || (&b[0..2] == b"MM" && u16::from_be_bytes([b[2], b[3]]) == 42))
+    {
+        Some("image/tiff")
+    } else if b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Validate a PNG stream's chunk framing and CRC-32 checksums through `IEND`
+/// (allowing harmless trailing padding bytes after `IEND`).
+#[cfg(feature = "docx")]
+fn validate_png_chunks(b: &[u8]) -> bool {
+    if png_dims(b).is_none() {
+        return false;
+    }
+    let mut pos = 8usize;
+    let mut first = true;
+    let mut saw_idat = false;
+    while pos.checked_add(12).is_some_and(|end| end <= b.len()) {
+        let len = u32::from_be_bytes([b[pos], b[pos + 1], b[pos + 2], b[pos + 3]]) as usize;
+        let kind = &b[pos + 4..pos + 8];
+        let Some(data_end) = pos.checked_add(8).and_then(|base| base.checked_add(len)) else {
+            return false;
+        };
+        let Some(chunk_end) = data_end.checked_add(4) else {
+            return false;
+        };
+        if chunk_end > b.len() {
+            return false;
+        }
+        let expected_crc = u32::from_be_bytes([
+            b[data_end],
+            b[data_end + 1],
+            b[data_end + 2],
+            b[data_end + 3],
+        ]);
+        let mut crc = flate2::Crc::new();
+        crc.update(&b[pos + 4..data_end]);
+        if crc.sum() != expected_crc {
+            return false;
+        }
+        if first {
+            if kind != b"IHDR" || len != 13 {
+                return false;
+            }
+            first = false;
+        } else if kind == b"IDAT" {
+            saw_idat = true;
+        } else if kind == b"IEND" {
+            return len == 0 && saw_idat;
+        }
+        pos = chunk_end;
+    }
+    false
+}
+
+/// Verify that an embedded raster image payload is structurally decodable
+/// (non-empty, valid format signature and dimensions, and intact PNG chunk
+/// framing). Tolerates extension/payload mismatches among supported rasters.
+#[cfg(feature = "docx")]
+pub(crate) fn validate_raster(
+    bytes: &[u8],
+    declared_mime: &str,
+) -> std::result::Result<(), &'static str> {
+    if bytes.is_empty() {
+        return Err("image data is empty");
+    }
+    let effective_mime = detect_raster_mime(bytes).unwrap_or(declared_mime);
+    let ok = match effective_mime {
+        "image/png" => validate_png_chunks(bytes),
+        "image/jpeg" => jpeg_dims(bytes).is_some() && bytes.windows(2).any(|w| w == [0xFF, 0xD9]),
+        "image/gif" => gif_dims(bytes).is_some(),
+        "image/bmp" => bmp_dims(bytes).is_some(),
+        "image/tiff" => tiff_dims(bytes).is_some(),
+        "image/webp" => webp_dims(bytes).is_some(),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("corrupt or undecodable image data")
+    }
+}
+
 fn png_dims(b: &[u8]) -> Option<(u32, u32)> {
     // 8-byte signature, then IHDR: len(4)+"IHDR"(4)+width(4 BE)+height(4 BE).
     if b.len() < 24 || b[0..8] != [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {

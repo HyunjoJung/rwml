@@ -8,7 +8,10 @@
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
-use super::{chart, is_authored_chart_part, mime_for, normalize_part_from, DocxSource, Rels};
+use super::{
+    chart, is_authored_chart_part, mime_for, normalize_part_from, ContentParts, DocxSource,
+    PartBytesLoad, Rels,
+};
 use crate::limits::{DecompressionBudget, TextBudget};
 use crate::model::{for_each_large_mut, Block, Chart, Image, LargeContent};
 use crate::report::ContentWarning;
@@ -40,6 +43,10 @@ pub(super) struct PictureStore {
     skip_image_bytes: bool,
     /// `None` for a part that is missing or holds no extractable raster.
     by_path: HashMap<String, Option<Image>>,
+    /// Lowercased media path → human-readable reason when a media part was
+    /// missing, unreadable, or failed image validation (excluding intentional
+    /// `skip_image_bytes` skips and `max_total_media` budget omissions).
+    media_errors: HashMap<String, String>,
     /// Bytes by key, `None` when `max_total_media` was reached or `skip_image_bytes` is set.
     bytes: Vec<Option<Vec<u8>>>,
     total: u64,
@@ -63,6 +70,7 @@ impl PictureStore {
             max_total_media,
             skip_image_bytes,
             by_path: HashMap::new(),
+            media_errors: HashMap::new(),
             bytes: Vec::new(),
             total: 0,
             checked: 0,
@@ -109,6 +117,18 @@ impl PictureStore {
         media
     }
 
+    pub(super) fn media_error(&self, path: &str) -> Option<&str> {
+        self.media_errors
+            .get(&path.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    fn record_media_error(&mut self, path: &str, reason: impl Into<String>) {
+        self.media_errors
+            .entry(path.to_ascii_lowercase())
+            .or_insert_with(|| reason.into());
+    }
+
     fn load(
         &mut self,
         source: &mut DocxSource<'_>,
@@ -117,6 +137,10 @@ impl PictureStore {
     ) -> Option<Image> {
         if self.skip_image_bytes {
             if !source.has_entry_ci(path) {
+                let reason = source
+                    .read_error_ci(path)
+                    .unwrap_or("the part is missing from the file");
+                self.record_media_error(path, reason);
                 return None;
             }
             let mime = mime_for(path).map(str::to_string).or_else(|| {
@@ -134,7 +158,19 @@ impl PictureStore {
         let full = self.total >= self.max_total_media;
         let (image, bytes) = if let Some(mime) = mime_for(path) {
             if full {
-                let start = source.part_header_bytes_ci(path, PICTURE_HEADER_LEN, budget)?;
+                let start =
+                    match source.load_part_header_bytes_checked(path, PICTURE_HEADER_LEN, budget) {
+                        PartBytesLoad::Bytes(b) => b,
+                        PartBytesLoad::Missing => {
+                            self.record_media_error(path, "the part is missing from the file");
+                            return None;
+                        }
+                        PartBytesLoad::ReadError(reason) => {
+                            self.record_media_error(path, reason);
+                            return None;
+                        }
+                        PartBytesLoad::LimitExceeded => return None,
+                    };
                 let (width_px, height_px) = crate::image::dims(&start, mime).unzip();
                 let image = Image {
                     mime: Some(mime.to_string()),
@@ -145,7 +181,21 @@ impl PictureStore {
                 self.total = u64::MAX;
                 return Some(self.keep(image, None));
             }
-            let bytes = source.part_bytes_ci(path, budget)?;
+            let bytes = match source.load_part_bytes_checked(path, budget) {
+                PartBytesLoad::Bytes(b) => b,
+                PartBytesLoad::Missing => {
+                    self.record_media_error(path, "the part is missing from the file");
+                    return None;
+                }
+                PartBytesLoad::ReadError(reason) => {
+                    self.record_media_error(path, reason);
+                    return None;
+                }
+                PartBytesLoad::LimitExceeded => return None,
+            };
+            if let Err(reason) = crate::image::validate_raster(&bytes, mime) {
+                self.record_media_error(path, reason);
+            }
             let (width_px, height_px) = crate::image::dims(&bytes, mime).unzip();
             let image = Image {
                 mime: Some(mime.to_string()),
@@ -162,15 +212,36 @@ impl PictureStore {
             return Some(self.keep(image, Some(bytes.into_owned())));
         } else {
             if full && self.checked >= self.max_total_media {
-                return source
-                    .has_entry_ci(path)
-                    .then(|| self.keep(Image::default(), None));
+                if !source.has_entry_ci(path) {
+                    let reason = source
+                        .read_error_ci(path)
+                        .unwrap_or("the part is missing from the file");
+                    self.record_media_error(path, reason);
+                    return None;
+                }
+                return Some(self.keep(Image::default(), None));
             }
-            let bytes = source.part_bytes_ci(path, budget)?;
+            let bytes = match source.load_part_bytes_checked(path, budget) {
+                PartBytesLoad::Bytes(b) => b,
+                PartBytesLoad::Missing => {
+                    self.record_media_error(path, "the part is missing from the file");
+                    return None;
+                }
+                PartBytesLoad::ReadError(reason) => {
+                    self.record_media_error(path, reason);
+                    return None;
+                }
+                PartBytesLoad::LimitExceeded => return None,
+            };
             if full {
                 self.checked = self.checked.saturating_add(bytes.len() as u64);
             }
             let (kind, compressed_by_extension) = crate::metafile::format_for_part(path)?;
+            if let Err(reason) =
+                crate::metafile::validate_metafile(kind, &bytes, compressed_by_extension)
+            {
+                self.record_media_error(path, reason);
+            }
             let compressed = compressed_by_extension || crate::metafile::is_gzip_payload(&bytes);
             let raster = crate::metafile::extract_raster(kind, &bytes, compressed)?;
             let image = Image {
@@ -251,13 +322,14 @@ impl PictureStore {
         &mut self,
         source: &mut DocxSource<'_>,
         story: StoryChartSource<'_>,
-        budget: &mut DecompressionBudget,
+        content_parts: &mut ContentParts<'_>,
         text_budget: &TextBudget,
     ) -> crate::error::Result<HashMap<String, Chart>> {
         let StoryChartSource {
             source_part,
             chart_rids,
             rels,
+            rels_damaged: _,
             max_xml_general_refs,
         } = story;
         let referenced_paths: HashSet<String> = chart_rids
@@ -280,17 +352,28 @@ impl PictureStore {
         targets.truncate(MAX_CHARTS_PER_STORY);
         let mut charts = HashMap::new();
         for (id, path) in targets {
-            budget.ensure_within_limit()?;
+            content_parts.decomp.ensure_within_limit()?;
             let key = match self.charts_by_path.get(&path) {
                 Some(key) => *key,
                 None => {
-                    let xml = source.part_str_ci(&path, budget, max_xml_general_refs)?;
                     let path_key = path.to_ascii_lowercase();
-                    if referenced_paths.contains(&path_key) {
-                        if let Some(xml_ref) = xml.as_deref() {
-                            let extracted = chart::extract_text(xml_ref, text_budget);
-                            text_budget.ensure_within_limit()?;
-                            self.chart_text_by_path.insert(path_key, (extracted, false));
+                    let is_referenced = referenced_paths.contains(&path_key);
+                    let xml = if is_referenced {
+                        content_parts.referenced_xml_part(source, &path, false)?
+                    } else {
+                        source.part_str_ci(&path, content_parts.decomp, max_xml_general_refs)?
+                    };
+                    if is_referenced {
+                        match xml.as_deref() {
+                            Some(xml_ref) => {
+                                let extracted = chart::extract_text(xml_ref, text_budget);
+                                text_budget.ensure_within_limit()?;
+                                self.chart_text_by_path.insert(path_key, (extracted, false));
+                            }
+                            None => {
+                                self.chart_text_by_path
+                                    .insert(path_key, (String::new(), true));
+                            }
                         }
                     }
                     let chart = xml.as_deref().and_then(chart::parse);
@@ -326,15 +409,15 @@ impl PictureStore {
         &mut self,
         source: &mut DocxSource<'_>,
         story: StoryChartSource<'_>,
-        budget: &mut DecompressionBudget,
+        content_parts: &mut ContentParts<'_>,
         text_budget: &TextBudget,
-        warnings: &mut Vec<ContentWarning>,
     ) -> crate::error::Result<String> {
         let StoryChartSource {
             source_part,
             chart_rids,
             rels,
-            max_xml_general_refs,
+            rels_damaged,
+            max_xml_general_refs: _,
         } = story;
         if chart_rids.is_empty() {
             return Ok(String::new());
@@ -352,9 +435,21 @@ impl PictureStore {
             }
             seen.insert(rid.as_str());
             let Some((target, false)) = rels.get(rid) else {
+                if !rels_damaged {
+                    content_parts.warnings.push(ContentWarning::UnreadablePart {
+                        part: source_part.to_string(),
+                        reason: format!("missing relationship {rid} for chart"),
+                    });
+                }
                 continue;
             };
             let Some(path) = crate::opc::resolve_rel_target_checked(source_part, target) else {
+                if !rels_damaged {
+                    content_parts.warnings.push(ContentWarning::UnreadablePart {
+                        part: source_part.to_string(),
+                        reason: format!("invalid chart relationship target for {rid}"),
+                    });
+                }
                 continue;
             };
             let key = path.to_ascii_lowercase();
@@ -369,9 +464,9 @@ impl PictureStore {
                 }
                 cached.clone()
             } else {
-                budget.ensure_within_limit()?;
-                let extracted = source
-                    .part_str_ci(&path, budget, max_xml_general_refs)?
+                content_parts.decomp.ensure_within_limit()?;
+                let extracted = content_parts
+                    .referenced_xml_part(source, &path, false)?
                     .map(|xml| chart::extract_text(&xml, text_budget))
                     .unwrap_or_default();
                 text_budget.ensure_within_limit()?;
@@ -387,7 +482,7 @@ impl PictureStore {
             }
         }
         if truncated {
-            warnings.push(ContentWarning::UnreadablePart {
+            content_parts.warnings.push(ContentWarning::UnreadablePart {
                 part: source_part.to_string(),
                 reason: format!(
                     "story references more than {MAX_CHARTS_PER_STORY} chart parts; remaining charts were skipped"
@@ -404,6 +499,7 @@ pub(super) struct StoryChartSource<'a> {
     pub(super) source_part: &'a str,
     pub(super) chart_rids: &'a [String],
     pub(super) rels: &'a Rels,
+    pub(super) rels_damaged: bool,
     pub(super) max_xml_general_refs: usize,
 }
 

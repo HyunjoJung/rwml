@@ -564,9 +564,9 @@ fn legacy_doc_content_warnings_build_the_model_only_when_needed() {
         ),
         ("8-bit piece", gb18030(""), 1, 1),
         ("second of two pieces", gb18030("Plain\r"), 1, 1),
-        // The model of a `.doc` holds a header both as blocks and as the running
-        // surface, so one lost character has always counted twice.
-        ("header", header, 2, 1),
+        // Promoted legacy `.doc` headers live in both `model.blocks` and the running
+        // surface; each unmapped symbol character must count once, not twice.
+        ("header", header, 1, 1),
         // A symbol whose equivalent is known needs no model, wherever it is stored.
         (
             "inserted symbol",
@@ -624,14 +624,108 @@ fn legacy_doc_content_warnings_build_the_model_only_when_needed() {
         let (again, built) = count_during(&MODEL_BUILDS, || unmapped_symbols(&opened));
         assert_eq!((again, built), (expected, 0), "{name}");
 
-        // The model is the reference, and converting first makes the count free.
+        // Building the model populates the cached count so a subsequent warning check is free.
         let opened = Document::open(&bytes).unwrap();
-        let model = opened.model();
-        let reference = report::unmapped_symbol_characters(&[&model.blocks], &model.setup);
+        let _model = opened.model();
         let (count, built) = count_during(&MODEL_BUILDS, || unmapped_symbols(&opened));
-        assert_eq!((count, built), (reference, 0), "{name}");
-        assert_eq!(reference, expected, "{name}");
+        assert_eq!((count, built), (expected, 0), "{name}");
     }
+}
+
+#[test]
+fn legacy_doc_header_unmapped_symbols_are_counted_once_each() {
+    let make = |body: &str, header: &str| {
+        let body_len = body.encode_utf16().count() as u32;
+        let head_len = header.encode_utf16().count() as u32;
+        let text = format!("{body}{header}");
+        synth_doc_with_ccp_and_plcfhdd(
+            &text,
+            "",
+            0x00C1,
+            0,
+            0,
+            [body_len, 0, head_len, 0, 0, 0],
+            Some(&[
+                0, 0, 0, 0, 0, 0, 0, 0, head_len, head_len, head_len, head_len, head_len, head_len,
+            ]),
+        )
+    };
+
+    for (label, body, header, expected) in [
+        ("0 in header, 0 in body", "Body\r", "Head\r", 0usize),
+        ("1 in header, 0 in body", "Body\r", "Head \u{F0B7}\r", 1),
+        (
+            "2 in header, 0 in body",
+            "Body\r",
+            "Head \u{F0B7}\u{F0A7}\r",
+            2,
+        ),
+        (
+            "1 in header, 1 in body (same char)",
+            "Body \u{F0B7}\r",
+            "Head \u{F0B7}\r",
+            2,
+        ),
+        (
+            "1 in header, 1 in body (distinct chars)",
+            "Body \u{F0A7}\r",
+            "Head \u{F0B7}\r",
+            2,
+        ),
+        (
+            "2 in header, 1 in body",
+            "Body \u{F061}\r",
+            "Head \u{F0B7}\u{F0A7}\r",
+            3,
+        ),
+    ] {
+        let bytes = make(body, header);
+        let doc = Document::open(&bytes).unwrap();
+        assert_eq!(unmapped_symbols(&doc), expected, "{label}");
+        // Verify JSON output also reports the exact count.
+        let json = doc
+            .report()
+            .to_json_with_content_warnings(&doc.content_warnings());
+        if expected == 0 {
+            assert!(
+                !json.contains("UnmappedSymbolCharacters"),
+                "{label}: {json}"
+            );
+        } else {
+            assert!(
+                json.contains(&format!(
+                    r#"{{"kind":"UnmappedSymbolCharacters","count":{expected}}}"#
+                )),
+                "{label}: {json}"
+            );
+        }
+    }
+
+    // Two sections sharing one legacy header story with 1 unmapped symbol must still count 1.
+    let shared_body = "Sec1\x0CSec2\r";
+    let shared_head = "Shared \u{F0B7}\r";
+    let shared_bytes = synth_doc_with_ccp_and_plcfhdd(
+        &format!("{shared_body}{shared_head}"),
+        "",
+        0x00C1,
+        0,
+        0,
+        [
+            shared_body.encode_utf16().count() as u32,
+            0,
+            shared_head.encode_utf16().count() as u32,
+            0,
+            0,
+            0,
+        ],
+        None,
+    );
+    let shared_doc = Document::open(&shared_bytes).unwrap();
+    assert_eq!(
+        unmapped_symbols(&shared_doc),
+        1,
+        "shared multi-section header"
+    );
 }
 
 /// `sprmCSymbol` as Word writes it, without `sprmCFSpec`.

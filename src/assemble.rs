@@ -92,7 +92,6 @@ pub(crate) struct BuildInputs<'a> {
 
 pub(crate) struct LegacyBuildOutput {
     pub(crate) model: DocModel,
-    #[cfg(feature = "docx")]
     pub(crate) promoted_running_block_ranges: Vec<(usize, usize)>,
     pub(crate) pagination_hints: Vec<PaginationHint>,
     pub(crate) line_spacing_hints: Vec<Option<LineSpacingHint>>,
@@ -283,8 +282,6 @@ pub(crate) fn build_model_with_render_hints(
     let stats = compute_stats(&blocks);
     let (setup, promoted_running_block_ranges) =
         legacy_doc_setup_from_regions(&mut blocks, &regions, &section_spans, shared_header);
-    #[cfg(not(feature = "docx"))]
-    let _ = promoted_running_block_ranges;
     let (section_column_gap_pt, final_section_column_gap_pt) =
         legacy_section_column_gap_hints(&blocks, &section_spans);
     let (section_column_layouts, final_section_column_layout) =
@@ -312,7 +309,6 @@ pub(crate) fn build_model_with_render_hints(
             custom_xml_items: Vec::new(),
             setup,
         },
-        #[cfg(feature = "docx")]
         promoted_running_block_ranges,
         pagination_hints,
         line_spacing_hints,

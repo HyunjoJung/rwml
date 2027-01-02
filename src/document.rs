@@ -352,8 +352,7 @@ pub(crate) struct DocState {
 fn doc_model_from_doc_state(state: &DocState) -> DocModel {
     let assemble::LegacyBuildOutput {
         model,
-        #[cfg(feature = "docx")]
-            promoted_running_block_ranges: _promoted_running_block_ranges,
+        promoted_running_block_ranges: _promoted_running_block_ranges,
         pagination_hints: _pagination_hints,
         line_spacing_hints: _line_spacing_hints,
         #[cfg(any(feature = "docx", feature = "render"))]
@@ -419,7 +418,11 @@ pub(crate) fn legacy_build_output_from_doc_state(state: &DocState) -> assemble::
         &mut numberer,
     );
     let unmapped = state.unmapped_symbols.get_or_init(|| {
-        report::unmapped_symbol_characters(&[&output.model.blocks], &output.model.setup)
+        report::unmapped_symbol_characters_excluding(
+            &output.model.blocks,
+            &output.promoted_running_block_ranges,
+            &output.model.setup,
+        )
     });
     debug_assert!(
         *unmapped == 0 || may_have_unmapped_symbols(state),

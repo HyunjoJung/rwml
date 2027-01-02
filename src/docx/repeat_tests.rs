@@ -277,7 +277,17 @@ fn pictures_after_the_document_total_are_told_apart() {
     TEST_MAX_TOTAL_MEDIA.set(before);
     assert_eq!(
         document.content_warnings(),
-        [ContentWarning::OmittedPictures { count: 2 }]
+        [
+            ContentWarning::UnreadablePart {
+                part: "word/media/c.png".into(),
+                reason: "the part is missing from the file".into(),
+            },
+            ContentWarning::UnreadablePart {
+                part: "word/media/e.wmf".into(),
+                reason: "corrupt or undecodable metafile data".into(),
+            },
+            ContentWarning::OmittedPictures { count: 2 },
+        ]
     );
     let mut described = model.blocks.clone();
     for (index, (block, limited)) in described

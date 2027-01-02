@@ -8,6 +8,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- DOCX corrupt/missing auxiliary part diagnostics and legacy `.doc` header
+  symbol-warning accounting:
+  - Emit structured `ContentWarning` (`TruncatedPart`, `MalformedPart`,
+    `UnreadablePart`) with exact OPC part paths when `.rels` (`_rels/.rels`,
+    `word/_rels/document.xml.rels`, header/footer/footnote/endnote `.rels`),
+    `word/styles.xml`, `word/numbering.xml`, referenced chart parts
+    (`word/charts/chart*.xml`), referenced image parts (`word/media/*`,
+    excluding intentional `skip_image_bytes` skips), or referenced
+    `word/footnotes.xml` / `word/endnotes.xml` (excluding separator IDs
+    `-1`/`0`) are missing, truncated, malformed, or undecodable, with zero
+    false positives when optional parts are absent.
+  - Exclude promoted legacy `.doc` running-surface block ranges when counting
+    body unmapped symbol-font characters so each unmapped symbol in a legacy
+    `.doc` header/footer is counted once instead of twice.
 - `Document::to_docx()` footnote and endnote fidelity, legacy `.doc` note
   extraction, and multi-section header/footer inheritance:
   - Emit standard OOXML superscript `FootnoteReference` / `EndnoteReference`

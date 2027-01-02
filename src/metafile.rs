@@ -51,6 +51,52 @@ pub(crate) fn is_gzip_payload(bytes: &[u8]) -> bool {
     bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
 }
 
+/// Basic structural check for a metafile part (`.emf`/`.wmf`/`.emz`/`.wmz`).
+/// Accepts valid vector metafiles without a single-DIB raster fallback, and
+/// rejects empty payloads, unreadable gzip wrappers, or unrecognizable headers.
+#[cfg(feature = "docx")]
+pub(crate) fn validate_metafile(
+    kind: MetafileKind,
+    bytes: &[u8],
+    compressed_by_extension: bool,
+) -> std::result::Result<(), &'static str> {
+    if bytes.is_empty() {
+        return Err("image data is empty");
+    }
+    let compressed = compressed_by_extension || is_gzip_payload(bytes);
+    let inflated = if compressed {
+        if !is_gzip_payload(bytes) {
+            return Err("corrupt compressed metafile data");
+        }
+        Some(inflate_gzip_metafile(bytes).ok_or("corrupt compressed metafile data")?)
+    } else {
+        None
+    };
+    let payload = inflated.as_deref().unwrap_or(bytes);
+    let valid_header = match kind {
+        MetafileKind::Emf => {
+            payload.len() >= 88
+                && read_u32le(payload, 0) == Some(1)
+                && read_u32le(payload, 4)
+                    .is_some_and(|hdr| (hdr as usize) >= 88 && (hdr as usize) <= payload.len())
+                && payload.get(40..44) == Some(b" EMF")
+        }
+        MetafileKind::Wmf => {
+            let placeable = payload.len() >= 22 && read_u32le(payload, 0) == Some(0x9AC6_CDD7);
+            let standard = payload.len() >= 18
+                && matches!(read_u16le(payload, 0), Some(1 | 2))
+                && read_u16le(payload, 2) == Some(9)
+                && matches!(read_u16le(payload, 4), Some(0x0100 | 0x0300));
+            placeable || standard
+        }
+    };
+    if valid_header {
+        Ok(())
+    } else {
+        Err("corrupt or undecodable metafile data")
+    }
+}
+
 pub(crate) fn dimensions(
     kind: MetafileKind,
     bytes: &[u8],

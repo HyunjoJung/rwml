@@ -759,6 +759,44 @@ pub(crate) fn unmapped_symbol_characters(body: &[&[Block]], setup: &DocSetup) ->
     total
 }
 
+/// Like [`unmapped_symbol_characters`], skipping half-open block index ranges in
+/// `blocks` that have already been promoted into running surfaces on `setup` or on
+/// section breaks (so legacy `.doc` header/footer blocks are counted once instead
+/// of twice).
+pub(crate) fn unmapped_symbol_characters_excluding(
+    blocks: &[Block],
+    excluded_ranges: &[(usize, usize)],
+    setup: &DocSetup,
+) -> usize {
+    if excluded_ranges.is_empty() {
+        return unmapped_symbol_characters(&[blocks], setup);
+    }
+    let mut ranges: Vec<(usize, usize)> = excluded_ranges
+        .iter()
+        .filter_map(|&(start, end)| {
+            let start = start.min(blocks.len());
+            let end = end.min(blocks.len());
+            (start < end).then_some((start, end))
+        })
+        .collect();
+    if ranges.is_empty() {
+        return unmapped_symbol_characters(&[blocks], setup);
+    }
+    ranges.sort_unstable();
+    let mut slices: Vec<&[Block]> = Vec::with_capacity(ranges.len() + 1);
+    let mut cursor = 0usize;
+    for (start, end) in ranges {
+        if start > cursor {
+            slices.push(&blocks[cursor..start]);
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < blocks.len() {
+        slices.push(&blocks[cursor..]);
+    }
+    unmapped_symbol_characters(&slices, setup)
+}
+
 pub(crate) fn warnings_for(
     features: &FeatureInventory,
     edit: &EditCapability,
