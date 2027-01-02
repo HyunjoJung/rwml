@@ -5,7 +5,7 @@ Scope: bindings/python/Cargo.toml (--all-features, all target platforms);
 normal and build dependency edges, including proc-macro support and
 optional bundled font subsets; zero Python runtime dependencies.
 Legal texts are deduplicated by raw SHA-256 and displayed with LF newlines.
-Cargo.lock SHA-256: 725ce41ce2f9719e918905d79dc3f3221e55d22f7b4e632a2756592d3f39443c
+Cargo.lock SHA-256: a46b1ae668fab8866fb77d1b03b37d674e1235274f4894d965bbf1edee1b1fe9
 Third-party packages: 176; unique legal texts: 129
 
 
@@ -743,9 +743,9 @@ Legal files:
 - LICENSE-MIT: 058f01fe181608d027fcde7e528fc03ea3cf90f30903c407644b0a9bbc54f500
 
 ===============================================================================
-PACKAGE: quick-xml 0.41.0
+PACKAGE: quick-xml 0.43.0
 Declared license: MIT
-Registry archive SHA-256: e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1
+Registry archive SHA-256: d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7
 Legal files:
 - LICENSE-MIT.md: 5b2c207dcf571267ebe0bbdd5bf321f561ddc22ff597e7b363e96f4539507a29
 

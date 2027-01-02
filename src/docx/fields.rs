@@ -98,12 +98,14 @@ pub(crate) use self::page_ref::{
     PageRefContext, PageRefPosition,
 };
 pub(crate) use self::reference::{
-    check_ref_expansion_budget, computed_direct_bookmark_ref_result,
-    computed_preserved_note_local_ref_result, computed_ref_result,
-    is_direct_bookmark_ref_field_instruction, is_ref_position_field_instruction,
-    preserved_note_local_ref_target, ref_number_context, ref_position_context, ref_targets,
-    ref_targets_with_note_context, ref_targets_with_properties, RefFieldPosition, RefNumberContext,
-    RefPositionContext, RefResultContext,
+    check_doc_info_field_expansion_budget, check_ref_expansion_budget,
+    computed_direct_bookmark_ref_result, computed_preserved_note_local_ref_result,
+    computed_ref_result, is_direct_bookmark_ref_field_instruction,
+    is_ref_position_field_instruction, preserved_note_local_ref_target, ref_number_context,
+    ref_position_context, ref_targets, ref_targets_with_note_context,
+    ref_targets_with_note_context_budgeted, ref_targets_with_properties,
+    ref_targets_with_properties_budgeted, RefFieldPosition, RefNumberContext, RefPositionContext,
+    RefResultContext, MAX_FIELD_PREEXPANSION_BYTES,
 };
 use self::reference::{
     computed_ref_instruction_result, direct_bookmark_ref_instruction, ref_instruction,
@@ -548,6 +550,31 @@ pub(crate) struct FieldDocumentProperties<'a> {
     pub(crate) variables: &'a HashMap<String, String>,
     pub(crate) extended: &'a HashMap<String, String>,
     pub(crate) file_size_bytes: Option<usize>,
+}
+
+impl FieldDocumentProperties<'_> {
+    pub(crate) fn has_value_exceeding(&self, threshold: usize) -> bool {
+        self.variables.values().any(|v| v.len() > threshold)
+            || self.custom.values().any(|v| v.len() > threshold)
+            || self.extended.values().any(|v| v.len() > threshold)
+            || [
+                &self.core.title,
+                &self.core.subject,
+                &self.core.creator,
+                &self.core.description,
+                &self.core.keywords,
+                &self.core.category,
+                &self.core.content_status,
+                &self.core.last_modified_by,
+                &self.core.created,
+                &self.core.modified,
+                &self.core.last_printed,
+                &self.core.version,
+                &self.core.revision,
+            ]
+            .into_iter()
+            .any(|opt| opt.as_ref().is_some_and(|v| v.len() > threshold))
+    }
 }
 
 /// Fully-assembled field-resolution context threaded into the marker/anchor

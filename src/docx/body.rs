@@ -3878,9 +3878,7 @@ fn read_ppr_item(pp: &mut PPr, e: &BytesStart<'_>, num_id: &mut Option<String>, 
             let mut first_line = None;
             for attr in e.attributes().with_checks(false).flatten() {
                 let key = local(attr.key.as_ref());
-                let Ok(val) = attr
-                    .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
-                else {
+                let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
                     continue;
                 };
                 match key {

@@ -235,9 +235,13 @@ impl XmlTree {
             if tree.nodes.len() > node_budget() {
                 return Err(Error::Docx("xml has too many nodes".into()));
             }
-            let ev = reader
-                .read_event_into(&mut buf)
-                .map_err(|e| Error::Docx(format!("xml parse: {e}")))?;
+            let ev = reader.read_event_into(&mut buf).map_err(|e| {
+                let detail = match std::error::Error::source(&e) {
+                    Some(source) => format!("{e}: {source}"),
+                    None => e.to_string(),
+                };
+                Error::Docx(format!("xml parse: {detail}"))
+            })?;
             match ev {
                 Event::Start(e) => {
                     if stack.len() >= MAX_DEPTH {
@@ -267,13 +271,13 @@ impl XmlTree {
                     match stack.last().copied() {
                         // Element content: store unescaped (re-escaped on write).
                         Some(parent) => {
-                            tree.push_text(unescape_bytes(&raw)?, parent)?;
+                            tree.push_text(unescape_str(&raw)?, parent)?;
                         }
                         // Prolog/epilog text (e.g. the `\r\n` between the XML
                         // declaration and the root element) is whitespace where
                         // character references are NOT allowed — keep it verbatim.
                         None => {
-                            tree.push(Node::Raw(raw.into_owned()), None)?;
+                            tree.push(Node::Raw(raw.into_owned().into_bytes()), None)?;
                         }
                     }
                 }
@@ -288,19 +292,19 @@ impl XmlTree {
                 }
                 Event::CData(c) => {
                     let mut raw = b"<![CDATA[".to_vec();
-                    raw.extend_from_slice(&c.into_inner());
+                    raw.extend_from_slice(c.into_inner().as_bytes());
                     raw.extend_from_slice(b"]]>");
                     tree.push(Node::Raw(raw), stack.last().copied())?;
                 }
                 Event::Comment(c) => {
                     let mut raw = b"<!--".to_vec();
-                    raw.extend_from_slice(c.as_ref());
+                    raw.extend_from_slice(c.as_ref().as_bytes());
                     raw.extend_from_slice(b"-->");
                     tree.push(Node::Raw(raw), stack.last().copied())?;
                 }
                 Event::PI(p) => {
                     let mut raw = b"<?".to_vec();
-                    raw.extend_from_slice(p.as_ref());
+                    raw.extend_from_slice(p.as_ref().as_bytes());
                     raw.extend_from_slice(b"?>");
                     tree.push(Node::Raw(raw), stack.last().copied())?;
                 }
@@ -311,13 +315,13 @@ impl XmlTree {
                         ));
                     }
                     let mut raw = b"<?".to_vec();
-                    raw.extend_from_slice(d.as_ref());
+                    raw.extend_from_slice(d.as_ref().as_bytes());
                     raw.extend_from_slice(b"?>");
                     tree.push(Node::Raw(raw), stack.last().copied())?;
                 }
                 Event::DocType(d) => {
                     let mut raw = b"<!DOCTYPE ".to_vec();
-                    raw.extend_from_slice(d.as_ref());
+                    raw.extend_from_slice(d.as_ref().as_bytes());
                     raw.extend_from_slice(b">");
                     tree.push(Node::Raw(raw), stack.last().copied())?;
                 }
@@ -524,7 +528,7 @@ fn max_attrs() -> usize {
 /// Build an [`Node::Element`] from a quick-xml start/empty tag, capturing the raw
 /// qualified name and attributes (unescaped values) in source order.
 fn element_node(e: &quick_xml::events::BytesStart<'_>, self_closing: bool) -> Result<Node> {
-    let name = e.name().as_ref().to_vec();
+    let name = e.name().as_ref().as_bytes().to_vec();
     let mut attrs = Vec::new();
     let cap = max_attrs();
     for a in e.attributes() {
@@ -532,12 +536,12 @@ fn element_node(e: &quick_xml::events::BytesStart<'_>, self_closing: bool) -> Re
             return Err(Error::Docx("element has too many attributes".into()));
         }
         let a = a.map_err(|err| Error::Docx(format!("xml attr: {err}")))?;
-        let key = a.key.as_ref().to_vec();
+        let key = a.key.as_ref().as_bytes().to_vec();
         // Propagate (not swallow) a malformed entity reference: otherwise the raw `&`
         // survives, then re-serialization canonicalizes it to `&amp;` — silently
         // rewriting malformed XML the edit never targeted.
         let val = a
-            .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .map_err(|err| Error::Docx(format!("xml attr value: {err}")))?
             .into_owned()
             .into_bytes();
@@ -550,17 +554,16 @@ fn element_node(e: &quick_xml::events::BytesStart<'_>, self_closing: bool) -> Re
     })
 }
 
-/// Unescape XML entities in text bytes (UTF-8). **Errors** on non-UTF-8 or a malformed
-/// entity reference rather than falling back to the raw bytes — a raw `&` would otherwise
-/// be canonicalized to `&amp;` on re-serialization, silently rewriting malformed XML.
-fn unescape_bytes(raw: &[u8]) -> Result<Vec<u8>> {
-    let s = std::str::from_utf8(raw).map_err(|e| Error::Docx(format!("xml text utf-8: {e}")))?;
+/// Unescape XML entities in UTF-8 text. **Errors** on a malformed entity reference
+/// rather than falling back to the raw bytes — a raw `&` would otherwise be
+/// canonicalized to `&amp;` on re-serialization, silently rewriting malformed XML.
+fn unescape_str(s: &str) -> Result<Vec<u8>> {
     let c =
         quick_xml::escape::unescape(s).map_err(|e| Error::Docx(format!("xml text entity: {e}")))?;
     Ok(c.into_owned().into_bytes())
 }
 
-/// Resolve a quick-xml 0.41 `GeneralRef` event with the same predefined-only
+/// Resolve a quick-xml `GeneralRef` event with the same predefined-only
 /// policy used by the old text unescape API. External/custom entities stay errors.
 fn resolve_reference(reference: &quick_xml::events::BytesRef<'_>) -> Result<Vec<u8>> {
     if let Some(character) = reference
@@ -569,10 +572,8 @@ fn resolve_reference(reference: &quick_xml::events::BytesRef<'_>) -> Result<Vec<
     {
         return Ok(character.to_string().into_bytes());
     }
-    let name = reference
-        .decode()
-        .map_err(|e| Error::Docx(format!("xml text entity: {e}")))?;
-    quick_xml::escape::resolve_predefined_entity(&name)
+    let name = reference.as_ref();
+    quick_xml::escape::resolve_predefined_entity(name)
         .map(|value| value.as_bytes().to_vec())
         .ok_or_else(|| Error::Docx(format!("xml text entity: unknown entity '&{name};'")))
 }

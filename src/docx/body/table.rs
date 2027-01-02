@@ -828,28 +828,19 @@ impl TableBorderProps {
             match key {
                 b"color" if !color_seen_attr => {
                     color_seen_attr = true;
-                    if let Ok(v) = attr.decoded_and_normalized_value(
-                        quick_xml::XmlVersion::Implicit1_0,
-                        e.decoder(),
-                    ) {
+                    if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                         color = parse_rgb_hex_color(&v);
                     }
                 }
                 b"sz" if !sz_seen_attr => {
                     sz_seen_attr = true;
-                    if let Ok(v) = attr.decoded_and_normalized_value(
-                        quick_xml::XmlVersion::Implicit1_0,
-                        e.decoder(),
-                    ) {
+                    if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                         sz = v.trim().parse::<u16>().ok().filter(|v| *v > 0);
                     }
                 }
                 b"val" if !val_seen_attr => {
                     val_seen_attr = true;
-                    if let Ok(v) = attr.decoded_and_normalized_value(
-                        quick_xml::XmlVersion::Implicit1_0,
-                        e.decoder(),
-                    ) {
+                    if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                         style = TableBorderStyle::from_wml_value(&v);
                     }
                 }
@@ -1768,18 +1759,12 @@ pub(super) fn apply_tcpr_child(t: &mut TcPr, e: &BytesStart<'_>) {
                 match key {
                     b"val" if val.is_none() => {
                         val = attr
-                            .decoded_and_normalized_value(
-                                quick_xml::XmlVersion::Implicit1_0,
-                                e.decoder(),
-                            )
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                             .ok();
                     }
                     b"fill" if fill.is_none() => {
                         fill = attr
-                            .decoded_and_normalized_value(
-                                quick_xml::XmlVersion::Implicit1_0,
-                                e.decoder(),
-                            )
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                             .ok();
                     }
                     _ => {}
@@ -1811,18 +1796,12 @@ pub(super) fn apply_tcpr_child(t: &mut TcPr, e: &BytesStart<'_>) {
                 match key {
                     b"type" if ty.is_none() => {
                         ty = attr
-                            .decoded_and_normalized_value(
-                                quick_xml::XmlVersion::Implicit1_0,
-                                e.decoder(),
-                            )
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                             .ok();
                     }
                     b"w" if w.is_none() => {
                         w = attr
-                            .decoded_and_normalized_value(
-                                quick_xml::XmlVersion::Implicit1_0,
-                                e.decoder(),
-                            )
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                             .ok();
                     }
                     _ => {}
@@ -1940,12 +1919,12 @@ pub(super) fn cell_margin_value(e: &BytesStart<'_>) -> Option<u32> {
         match key {
             b"type" if ty.is_none() => {
                 ty = attr
-                    .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                     .ok();
             }
             b"w" if w.is_none() => {
                 w = attr
-                    .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                     .ok();
             }
             _ => {}

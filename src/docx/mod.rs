@@ -1272,16 +1272,24 @@ fn open_from_source(
         let comments_fk = comments_preflight.features.field_kinds;
         // If `comments.xml` contains fields referencing body bookmarks/notes/TOC,
         // lazily populate any body contexts skipped because the body had no fields.
+        if comments_has_fields {
+            fields::check_doc_info_field_expansion_budget(
+                xml,
+                field_properties,
+                limits.max_text_bytes,
+            )?;
+        }
         let lazy_body_bookmarks = if comments_has_fields
             && comments_fk.may_need_ref_targets
             && !body_computed_ref_targets
             && doc_preflight.features.has_bookmark
         {
-            Some(fields::ref_targets_with_properties(
+            Some(fields::ref_targets_with_properties_budgeted(
                 &doc_xml,
                 field_properties,
                 &legacy_form_context,
-            ))
+                limits.max_text_bytes,
+            )?)
         } else {
             None
         };
@@ -1306,12 +1314,13 @@ fn open_from_source(
         let doc_note_refs_for_comments = lazy_body_note_refs.as_ref().unwrap_or(&note_ref_context);
         let lazy_body_bookmarks_with_notes = if let Some(nr) = lazy_body_note_refs.as_ref() {
             if nr.has_targets() && doc_preflight.features.has_bookmark {
-                Some(fields::ref_targets_with_note_context(
+                Some(fields::ref_targets_with_note_context_budgeted(
                     &doc_xml,
                     field_properties,
                     &legacy_form_context,
                     nr,
-                ))
+                    limits.max_text_bytes,
+                )?)
             } else {
                 None
             }
@@ -1347,6 +1356,7 @@ fn open_from_source(
             fields::check_ref_expansion_budget(
                 xml,
                 doc_bookmarks_for_comments,
+                field_properties,
                 limits.max_text_bytes,
             )?;
         }
@@ -2138,6 +2148,10 @@ impl StoryFieldContexts {
         let has_fields = features.has_fields();
         let fk = features.field_kinds;
 
+        if has_fields {
+            fields::check_doc_info_field_expansion_budget(xml, properties, max_text_bytes)?;
+        }
+
         let legacy_form_context = if has_fields && fk.may_need_legacy_form {
             fields::legacy_form_context(xml, preserve_legacy_form_cache)
         } else {
@@ -2146,12 +2160,17 @@ impl StoryFieldContexts {
 
         let compute_ref_targets = has_fields && features.has_bookmark && fk.may_need_ref_targets;
         let raw_ref_targets = if compute_ref_targets {
-            fields::ref_targets_with_properties(xml, properties, &legacy_form_context)
+            fields::ref_targets_with_properties_budgeted(
+                xml,
+                properties,
+                &legacy_form_context,
+                max_text_bytes,
+            )?
         } else {
             HashMap::new()
         };
         if has_fields && fk.may_need_ref_pos_num && !raw_ref_targets.is_empty() {
-            fields::check_ref_expansion_budget(xml, &raw_ref_targets, max_text_bytes)?;
+            fields::check_ref_expansion_budget(xml, &raw_ref_targets, properties, max_text_bytes)?;
         }
 
         let ref_position_context = if has_fields && fk.may_need_ref_pos_num {
@@ -2185,12 +2204,13 @@ impl StoryFieldContexts {
         };
 
         let ref_targets = if compute_ref_targets && note_ref_context.has_targets() {
-            fields::ref_targets_with_note_context(
+            fields::ref_targets_with_note_context_budgeted(
                 xml,
                 properties,
                 &legacy_form_context,
                 &note_ref_context,
-            )
+                max_text_bytes,
+            )?
         } else {
             raw_ref_targets
         };
@@ -4948,10 +4968,12 @@ fn flatten_inline(blocks: &[Block], out: &mut String) {
 // --- shared XML helpers (namespace-prefix-agnostic, like the rxls .xlsx path) ---
 
 /// Strip a namespace prefix: `w:p` → `p`, `r:embed` → `embed`.
-pub(crate) fn local(name: &[u8]) -> &[u8] {
-    match name.iter().rposition(|&b| b == b':') {
-        Some(i) => &name[i + 1..],
-        None => name,
+#[inline]
+pub(crate) fn local<T: AsRef<[u8]> + ?Sized>(name: &T) -> &[u8] {
+    let bytes = name.as_ref();
+    match bytes.iter().rposition(|&b| b == b':') {
+        Some(i) => &bytes[i + 1..],
+        None => bytes,
     }
 }
 
@@ -4967,8 +4989,7 @@ pub(crate) fn attr_local_cow<'a>(
     }
     e.attributes().with_checks(false).flatten().find_map(|a| {
         if local(a.key.as_ref()) == key {
-            a.decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
-                .ok()
+            a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()
         } else {
             None
         }

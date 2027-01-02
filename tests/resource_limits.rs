@@ -1263,3 +1263,236 @@ fn docx_ppr_tabs_fields_and_anchors_match_full_scanners() {
     );
     assert_eq!(doc.floating_shapes()[1].name.as_deref(), Some("ShapeInPPr"));
 }
+
+#[cfg(feature = "docx")]
+#[test]
+fn docx_bookmark_docvariable_amplification_aborts_within_budget() {
+    let payload = "A".repeat(1 << 20);
+    let settings_xml = format!(
+        r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docVars><w:docVar w:name="BIG" w:val="{payload}"/></w:docVars></w:settings>"#
+    );
+    let rels_xml = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/></Relationships>"#;
+
+    let build_single_bm = |count: usize, with_ref: bool, complex: bool| -> Vec<u8> {
+        let mut xml = String::new();
+        xml.push_str(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:bookmarkStart w:id="0" w:name="BM"/>"#);
+        for _ in 0..count {
+            if complex {
+                xml.push_str(r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> DOCVARIABLE BIG </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>x</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#);
+            } else {
+                xml.push_str(r#"<w:fldSimple w:instr=" DOCVARIABLE BIG "><w:r><w:t>x</w:t></w:r></w:fldSimple>"#);
+            }
+        }
+        xml.push_str(r#"<w:bookmarkEnd w:id="0"/></w:p>"#);
+        if with_ref {
+            xml.push_str(r#"<w:p><w:fldSimple w:instr=" REF BM "><w:r><w:t>r</w:t></w:r></w:fldSimple></w:p>"#);
+        }
+        xml.push_str(r#"</w:body></w:document>"#);
+        docx_package(&[
+            ("word/_rels/document.xml.rels", rels_xml),
+            ("word/settings.xml", settings_xml.as_bytes()),
+            ("word/document.xml", xml.as_bytes()),
+        ])
+    };
+
+    for (count, with_ref, complex) in [
+        (20, true, false),
+        (20, false, false),
+        (20, true, true),
+        (100, true, false),
+        (200, true, false),
+        (200, true, true),
+    ] {
+        let bytes = build_single_bm(count, with_ref, complex);
+
+        let tight_err = OpenOptions::new()
+            .with_max_text_bytes(2 << 20)
+            .open(&bytes)
+            .expect_err("bookmark+DOCVARIABLE amplification must fail under tight max_text_bytes");
+        assert!(
+            tight_err.is_limit_exceeded(),
+            "unexpected error: {tight_err}"
+        );
+        assert!(
+            tight_err
+                .to_string()
+                .contains("extracted text exceeds limit"),
+            "unexpected error: {tight_err}"
+        );
+
+        let default_err = Document::open(&bytes).expect_err(
+            "20-200x 1 MiB DOCVARIABLE amplification must fail under default pre-expansion budget",
+        );
+        assert!(
+            default_err.is_limit_exceeded(),
+            "unexpected error: {default_err}"
+        );
+        assert!(
+            default_err
+                .to_string()
+                .contains("field pre-expansion exceeds limit"),
+            "unexpected error: {default_err}"
+        );
+
+        let fast_err = rwml::extract_text(&bytes)
+            .expect_err("extract_text must match Document::open on DOCVARIABLE amplification");
+        assert!(fast_err.is_limit_exceeded(), "unexpected error: {fast_err}");
+    }
+
+    // Legitimate small bookmark + DOCVARIABLE + REF still evaluates identically in open and extract_text.
+    let small_settings = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docVars><w:docVar w:name="CLIENT" w:val="Acme Corp"/></w:docVars></w:settings>"#;
+    let normal_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:bookmarkStart w:id="0" w:name="HeaderName"/><w:fldSimple w:instr=" DOCVARIABLE CLIENT "><w:r><w:t>stale</w:t></w:r></w:fldSimple><w:bookmarkEnd w:id="0"/></w:p><w:p><w:fldSimple w:instr=" REF HeaderName "><w:r><w:t>stale-ref</w:t></w:r></w:fldSimple></w:p></w:body></w:document>"#;
+    let normal_bytes = docx_package(&[
+        ("word/_rels/document.xml.rels", rels_xml),
+        ("word/settings.xml", small_settings.as_bytes()),
+        ("word/document.xml", normal_xml.as_bytes()),
+    ]);
+    let normal_doc = Document::open(&normal_bytes).expect("normal bookmark+DOCVARIABLE+REF opens");
+    assert_eq!(normal_doc.text(), "Acme Corp\nAcme Corp");
+    assert_eq!(
+        rwml::extract_text(&normal_bytes).expect("normal extract_text parity"),
+        normal_doc.text()
+    );
+}
+
+#[cfg(feature = "docx")]
+#[test]
+fn docx_nested_sequential_chained_and_comment_docvariable_amplification_abort_early() {
+    let payload = "B".repeat(1 << 20);
+    let settings_xml = format!(
+        r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docVars><w:docVar w:name="BIG" w:val="{payload}"/></w:docVars></w:settings>"#
+    );
+    let rels_xml = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/></Relationships>"#;
+
+    // 1. Sequential bookmarks each wrapping 1 MiB DOCVARIABLE (must not trigger O(F*B) cloning).
+    let mut seq_xml = String::from(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+    );
+    for i in 0..40 {
+        seq_xml.push_str(&format!(
+            r#"<w:p><w:bookmarkStart w:id="{i}" w:name="S{i}"/><w:fldSimple w:instr=" DOCVARIABLE BIG "><w:r><w:t>x</w:t></w:r></w:fldSimple><w:bookmarkEnd w:id="{i}"/></w:p>"#
+        ));
+    }
+    seq_xml.push_str(
+        r#"<w:p><w:fldSimple w:instr=" REF S0 "><w:r><w:t>r</w:t></w:r></w:fldSimple></w:p></w:body></w:document>"#,
+    );
+    let seq_bytes = docx_package(&[
+        ("word/_rels/document.xml.rels", rels_xml),
+        ("word/settings.xml", settings_xml.as_bytes()),
+        ("word/document.xml", seq_xml.as_bytes()),
+    ]);
+    let seq_err =
+        Document::open(&seq_bytes).expect_err("sequential bookmark DOCVARIABLE must fail");
+    assert!(seq_err.is_limit_exceeded(), "unexpected error: {seq_err}");
+
+    // 2. 10 nested bookmarks wrapping 4 x 1 MiB DOCVARIABLE (40 MiB bookmark storage > 32 MiB cap,
+    //    even though source DOCVARIABLE count is only 4 MiB < 16 MiB!).
+    let mut nested_xml = String::from(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+    );
+    for i in 0..10 {
+        nested_xml.push_str(&format!(r#"<w:bookmarkStart w:id="{i}" w:name="N{i}"/>"#));
+    }
+    for _ in 0..4 {
+        nested_xml.push_str(
+            r#"<w:fldSimple w:instr=" DOCVARIABLE BIG "><w:r><w:t>x</w:t></w:r></w:fldSimple>"#,
+        );
+    }
+    for i in (0..10).rev() {
+        nested_xml.push_str(&format!(r#"<w:bookmarkEnd w:id="{i}"/>"#));
+    }
+    nested_xml.push_str(
+        r#"</w:p><w:p><w:fldSimple w:instr=" REF N0 "><w:r><w:t>r</w:t></w:r></w:fldSimple></w:p></w:body></w:document>"#,
+    );
+    let nested_bytes = docx_package(&[
+        ("word/_rels/document.xml.rels", rels_xml),
+        ("word/settings.xml", settings_xml.as_bytes()),
+        ("word/document.xml", nested_xml.as_bytes()),
+    ]);
+    let nested_err =
+        Document::open(&nested_bytes).expect_err("nested bookmark amplification must fail");
+    assert!(
+        nested_err.is_limit_exceeded(),
+        "unexpected error: {nested_err}"
+    );
+    assert!(
+        nested_err
+            .to_string()
+            .contains("bookmark pre-expansion exceeds limit"),
+        "unexpected error: {nested_err}"
+    );
+
+    // 3. Chained bookmarks C0 (1 MiB DOCVARIABLE) -> C1 (5x REF C0) -> C2 (5x REF C1) -> C3 (5x REF C2).
+    let mut chain_xml = String::from(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:bookmarkStart w:id="0" w:name="C0"/><w:fldSimple w:instr=" DOCVARIABLE BIG "><w:r><w:t>x</w:t></w:r></w:fldSimple><w:bookmarkEnd w:id="0"/></w:p>"#,
+    );
+    for lvl in 1..=3 {
+        chain_xml.push_str(&format!(
+            r#"<w:p><w:bookmarkStart w:id="{lvl}" w:name="C{lvl}"/>"#
+        ));
+        for _ in 0..5 {
+            chain_xml.push_str(&format!(
+                r#"<w:fldSimple w:instr=" REF C{} "><w:r><w:t>x</w:t></w:r></w:fldSimple>"#,
+                lvl - 1
+            ));
+        }
+        chain_xml.push_str(&format!(r#"<w:bookmarkEnd w:id="{lvl}"/></w:p>"#));
+    }
+    chain_xml.push_str(r#"</w:body></w:document>"#);
+    let chain_bytes = docx_package(&[
+        ("word/_rels/document.xml.rels", rels_xml),
+        ("word/settings.xml", settings_xml.as_bytes()),
+        ("word/document.xml", chain_xml.as_bytes()),
+    ]);
+    let chain_err =
+        Document::open(&chain_bytes).expect_err("chained bookmark REF amplification must fail");
+    assert!(
+        chain_err.is_limit_exceeded(),
+        "unexpected error: {chain_err}"
+    );
+
+    // 4. Nested literal-text bookmark amplification (80 nested bookmarks over 1 MiB literal text).
+    let mut lit_nested = String::from(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+    );
+    for i in 0..80 {
+        lit_nested.push_str(&format!(r#"<w:bookmarkStart w:id="{i}" w:name="L{i}"/>"#));
+    }
+    lit_nested.push_str("<w:r><w:t>");
+    lit_nested.push_str(&payload);
+    lit_nested.push_str("</w:t></w:r>");
+    for i in (0..80).rev() {
+        lit_nested.push_str(&format!(r#"<w:bookmarkEnd w:id="{i}"/>"#));
+    }
+    lit_nested.push_str(
+        r#"</w:p><w:p><w:fldSimple w:instr=" REF L0 "><w:r><w:t>r</w:t></w:r></w:fldSimple></w:p></w:body></w:document>"#,
+    );
+    let lit_bytes = docx_package(&[("word/document.xml", lit_nested.as_bytes())]);
+    let lit_err = Document::open(&lit_bytes)
+        .expect_err("80x nested 1 MiB literal bookmarks must hit bookmark storage cap");
+    assert!(lit_err.is_limit_exceeded(), "unexpected error: {lit_err}");
+
+    // 5. Comments-only DOCVARIABLE amplification with fieldless body: fast_text must match open.
+    let plain_body = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#;
+    let mut comments_xml = String::from(
+        r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="0" w:author="T">"#,
+    );
+    for _ in 0..20 {
+        comments_xml.push_str(
+            r#"<w:p><w:fldSimple w:instr=" DOCVARIABLE BIG "><w:r><w:t>x</w:t></w:r></w:fldSimple></w:p>"#,
+        );
+    }
+    comments_xml.push_str(r#"</w:comment></w:comments>"#);
+    let comments_bytes = docx_package(&[
+        ("word/_rels/document.xml.rels", rels_xml),
+        ("word/settings.xml", settings_xml.as_bytes()),
+        ("word/document.xml", plain_body.as_bytes()),
+        ("word/comments.xml", comments_xml.as_bytes()),
+    ]);
+    let open_err = Document::open(&comments_bytes)
+        .expect_err("20x 1 MiB DOCVARIABLE in comments.xml must fail under default budget");
+    assert!(open_err.is_limit_exceeded(), "unexpected error: {open_err}");
+    let fast_err = rwml::extract_text(&comments_bytes)
+        .expect_err("extract_text must match Document::open on comments.xml DOCVARIABLE bomb");
+    assert!(fast_err.is_limit_exceeded(), "unexpected error: {fast_err}");
+}

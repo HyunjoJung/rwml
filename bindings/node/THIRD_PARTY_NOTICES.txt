@@ -5,7 +5,7 @@ Scope: bindings/node/Cargo.toml (--all-features, all target platforms);
 normal and build dependency edges, including proc-macro support and
 optional bundled font subsets; zero npm runtime dependencies.
 Legal texts are deduplicated by raw SHA-256 and displayed with LF newlines.
-Cargo.lock SHA-256: e8429c22f752721591bc9724812d59f8f3714ddfe719baf46b8988798118d6be
+Cargo.lock SHA-256: c884048704abd341956f9fe84cfa6f2354b0f7e82c29d019ab9bb96282f95558
 Third-party packages: 186; unique legal texts: 130
 
 
@@ -801,9 +801,9 @@ Legal files:
 - LICENSE-MIT: 058f01fe181608d027fcde7e528fc03ea3cf90f30903c407644b0a9bbc54f500
 
 ===============================================================================
-PACKAGE: quick-xml 0.41.0
+PACKAGE: quick-xml 0.43.0
 Declared license: MIT
-Registry archive SHA-256: e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1
+Registry archive SHA-256: d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7
 Legal files:
 - LICENSE-MIT.md: 5b2c207dcf571267ebe0bbdd5bf321f561ddc22ff597e7b363e96f4539507a29
 

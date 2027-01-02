@@ -300,7 +300,7 @@ pub(super) fn markup_warnings_inner(
         let event = reader.read_event();
         let (byte_offset, closed) = match &event {
             Ok(Event::Start(start)) => {
-                root.get_or_insert_with(|| start.name().as_ref().to_vec());
+                root.get_or_insert_with(|| start.name().as_ref().as_bytes().to_vec());
                 depth += 1;
                 continue;
             }
@@ -374,7 +374,7 @@ pub(super) fn preflight_auxiliary_xml(
                     return Err(depth_err());
                 }
                 if !root_closed {
-                    root.get_or_insert_with(|| start.name().as_ref().to_vec());
+                    root.get_or_insert_with(|| start.name().as_ref().as_bytes().to_vec());
                 }
                 depth += 1;
             }

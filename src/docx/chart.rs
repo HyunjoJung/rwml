@@ -27,17 +27,17 @@ pub(crate) fn parse(xml: &str) -> Option<Chart> {
         match reader.read_event() {
             Ok(Event::Start(start)) => {
                 break match start.name().as_ref() {
-                    b"c:chartSpace" if has_exact_attr(&start, b"xmlns:c", C_NS) => {
+                    "c:chartSpace" if has_exact_attr(&start, "xmlns:c", C_NS) => {
                         parse_core(&mut reader)
                     }
-                    b"cx:chartSpace" if has_exact_attr(&start, b"xmlns:cx", CX_NS) => {
+                    "cx:chartSpace" if has_exact_attr(&start, "xmlns:cx", CX_NS) => {
                         parse_extended(&mut reader)
                     }
                     _ => None,
                 }?;
             }
             Ok(Event::Decl(_) | Event::Comment(_) | Event::PI(_)) => {}
-            Ok(Event::Text(text)) if text.decode().ok()?.trim().is_empty() => {}
+            Ok(Event::Text(text)) if text.as_ref().trim().is_empty() => {}
             Ok(Event::Eof) | Err(_) => return None,
             _ => return None,
         }
@@ -46,18 +46,18 @@ pub(crate) fn parse(xml: &str) -> Option<Chart> {
         match reader.read_event() {
             Ok(Event::Eof) => return Some(chart),
             Ok(Event::Comment(_) | Event::PI(_)) => {}
-            Ok(Event::Text(text)) if text.decode().ok()?.trim().is_empty() => {}
+            Ok(Event::Text(text)) if text.as_ref().trim().is_empty() => {}
             Err(_) => return None,
             _ => return None,
         }
     }
 }
 
-fn has_exact_attr(element: &BytesStart<'_>, key: &[u8], value: &str) -> bool {
+fn has_exact_attr(element: &BytesStart<'_>, key: &str, value: &str) -> bool {
     element.attributes().flatten().any(|attribute| {
         attribute.key.as_ref() == key
             && attribute
-                .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, element.decoder())
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                 .ok()
                 .is_some_and(|actual| actual == value)
     })
@@ -185,8 +185,7 @@ fn parse_core(reader: &mut Reader<&[u8]>) -> Option<Chart> {
                 path.pop();
             }
             Ok(Event::Text(text)) => {
-                let value = text.decode().ok()?.into_owned();
-                state.text(&path, &value)?;
+                state.text(&path, text.as_ref())?;
             }
             Ok(Event::GeneralRef(reference)) => {
                 state.text(&path, &resolve_reference(&reference)?)?;
@@ -584,8 +583,7 @@ fn parse_extended(reader: &mut Reader<&[u8]>) -> Option<Chart> {
                 path.pop();
             }
             Ok(Event::Text(text)) => {
-                let value = text.decode().ok()?.into_owned();
-                state.text(&path, &value)?;
+                state.text(&path, text.as_ref())?;
             }
             Ok(Event::GeneralRef(reference)) => {
                 state.text(&path, &resolve_reference(&reference)?)?;
@@ -1008,15 +1006,13 @@ pub(crate) fn extract_text(xml: &str, text_budget: &TextBudget) -> String {
                 let _ = skip_alternate_content_branch(&mut alternate_content_stack, name);
             }
             Ok(Event::Text(text)) => {
-                let Ok(value) = text.decode() else {
-                    continue;
-                };
+                let value = text.as_ref();
                 if path.last().map(Vec::as_slice) == Some(b"t") && in_a_para {
-                    if !append_buffered(&mut current_a_para, &value, &mut buffered_bytes) {
+                    if !append_buffered(&mut current_a_para, value, &mut buffered_bytes) {
                         break;
                     }
                 } else if capturing_value
-                    && !append_buffered(&mut current_value, &value, &mut buffered_bytes)
+                    && !append_buffered(&mut current_value, value, &mut buffered_bytes)
                 {
                     break;
                 }

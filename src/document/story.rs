@@ -1070,22 +1070,18 @@ pub(super) fn max_comment_id_in_xml(xml: &[u8]) -> Option<u64> {
     use quick_xml::events::{BytesStart, Event};
     use quick_xml::Reader;
 
-    fn local(name: &[u8]) -> &[u8] {
-        name.iter()
+    fn local(name: &str) -> &[u8] {
+        let bytes = name.as_bytes();
+        bytes
+            .iter()
             .position(|&b| b == b':')
-            .map_or(name, |i| &name[i + 1..])
+            .map_or(bytes, |i| &bytes[i + 1..])
     }
 
     fn attr_id(e: &BytesStart<'_>) -> Option<u64> {
         e.attributes().flatten().find_map(|attr| {
             (local(attr.key.as_ref()) == b"id")
-                .then(|| {
-                    std::str::from_utf8(attr.value.as_ref())
-                        .ok()?
-                        .trim()
-                        .parse()
-                        .ok()
-                })
+                .then(|| attr.value.as_ref().trim().parse().ok())
                 .flatten()
         })
     }
@@ -1118,22 +1114,18 @@ pub(super) fn max_footnote_id_in_xml(xml: &[u8]) -> Option<u64> {
     use quick_xml::events::{BytesStart, Event};
     use quick_xml::Reader;
 
-    fn local(name: &[u8]) -> &[u8] {
-        name.iter()
+    fn local(name: &str) -> &[u8] {
+        let bytes = name.as_bytes();
+        bytes
+            .iter()
             .position(|&b| b == b':')
-            .map_or(name, |i| &name[i + 1..])
+            .map_or(bytes, |i| &bytes[i + 1..])
     }
 
     fn attr_id(e: &BytesStart<'_>) -> Option<u64> {
         e.attributes().flatten().find_map(|attr| {
             (local(attr.key.as_ref()) == b"id")
-                .then(|| {
-                    std::str::from_utf8(attr.value.as_ref())
-                        .ok()?
-                        .trim()
-                        .parse()
-                        .ok()
-                })
+                .then(|| attr.value.as_ref().trim().parse().ok())
                 .flatten()
         })
     }
@@ -1163,22 +1155,18 @@ pub(super) fn max_endnote_id_in_xml(xml: &[u8]) -> Option<u64> {
     use quick_xml::events::{BytesStart, Event};
     use quick_xml::Reader;
 
-    fn local(name: &[u8]) -> &[u8] {
-        name.iter()
+    fn local(name: &str) -> &[u8] {
+        let bytes = name.as_bytes();
+        bytes
+            .iter()
             .position(|&b| b == b':')
-            .map_or(name, |i| &name[i + 1..])
+            .map_or(bytes, |i| &bytes[i + 1..])
     }
 
     fn attr_id(e: &BytesStart<'_>) -> Option<u64> {
         e.attributes().flatten().find_map(|attr| {
             (local(attr.key.as_ref()) == b"id")
-                .then(|| {
-                    std::str::from_utf8(attr.value.as_ref())
-                        .ok()?
-                        .trim()
-                        .parse()
-                        .ok()
-                })
+                .then(|| attr.value.as_ref().trim().parse().ok())
                 .flatten()
         })
     }
