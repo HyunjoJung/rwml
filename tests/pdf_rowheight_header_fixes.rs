@@ -1,5 +1,6 @@
 #![cfg(feature = "docx")]
 
+#[cfg(feature = "render")]
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read, Write};
 
@@ -34,6 +35,7 @@ fn read_zip_part(bytes: &[u8], name: &str) -> Result<String, Box<dyn std::error:
     Ok(out)
 }
 
+#[cfg(feature = "render")]
 fn minimal_docx(
     doc_xml: &str,
     extra: &[(&str, &str)],
