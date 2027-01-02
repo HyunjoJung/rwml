@@ -457,6 +457,8 @@ pub(crate) struct DocxState {
     pub table_nested_pagination: Vec<crate::model::TableCellNestedPaginationHints>,
     /// Source-only resolved table-cell paragraph tab stops aligned to body model blocks.
     pub table_cell_tab_stops: Vec<crate::model::TableCellTabStopHints>,
+    /// Source-only top-level blank paragraphs omitted from `DocModel::blocks`.
+    pub blank_paragraphs: Vec<crate::model::BlankParagraphWriteHint>,
     /// Renderer-only document default tab interval from `word/settings.xml`.
     #[cfg(feature = "render")]
     pub default_tab_stop_pt: Option<f32>,
@@ -994,6 +996,8 @@ fn open_from_source(
     let column_break_offsets = body_hints.column_break_offsets;
     let table_nested_pagination = body_hints.table_nested;
     let source_block_anchors = body_hints.source_block_anchors;
+    let note_ref_block_anchors = body_hints.note_ref_block_anchors;
+    let blank_paragraphs = body_hints.blank_paragraphs;
     // Footnotes/endnotes live in their own parts. Keep them SEPARATE from the body
     // (not appended into `model.blocks`); their parts are preserved verbatim on save.
     // They are re-joined for the read/text views below and in `Document::model()`.
@@ -1419,6 +1423,7 @@ fn open_from_source(
     let fresh_conversion_notes = note_ref_scans.and_then(|(footnotes, endnotes)| {
         exact_fresh_conversion_notes_from_scans(
             &mut blocks,
+            &note_ref_block_anchors,
             &note_part.records,
             &note_part.source_entries,
             footnotes,
@@ -1696,6 +1701,7 @@ fn open_from_source(
         table_cell_line_spacing,
         table_nested_pagination,
         table_cell_tab_stops,
+        blank_paragraphs,
         #[cfg(feature = "render")]
         default_tab_stop_pt,
         #[cfg(feature = "render")]
@@ -1767,6 +1773,7 @@ impl DocxState {
             table_cell_line_spacing: Vec::new(),
             table_nested_pagination: Vec::new(),
             table_cell_tab_stops: Vec::new(),
+            blank_paragraphs: Vec::new(),
             #[cfg(feature = "render")]
             default_tab_stop_pt: None,
             #[cfg(feature = "render")]
@@ -2322,6 +2329,7 @@ fn read_headers_footers(
 
     for (section, refs) in hf_ref_sections.iter().enumerate() {
         let mut surfaces: [RunningSurface; 6] = Default::default();
+        let title_page = refs.title_page;
         for (is_footer, refs) in [(false, &refs.headers), (true, &refs.footers)] {
             let mut seen = HashSet::new();
             for reference in refs {
@@ -2330,6 +2338,9 @@ fn read_headers_footers(
                 };
                 let path = normalize_part_from(source_part, target);
                 let type_name = normalized_header_footer_type(&reference.type_name);
+                if type_name == "first" && !title_page {
+                    continue;
+                }
                 if !seen.insert((path.clone(), type_name)) {
                     continue;
                 }
@@ -4543,6 +4554,7 @@ fn copy_without_large_content(blocks: &mut [Block]) -> Vec<Block> {
 
 fn exact_fresh_conversion_notes_from_scans(
     blocks: &mut [Block],
+    source_block_anchors: &[Option<usize>],
     notes: &[Note],
     source_entries: &[NoteSourceEntry],
     footnotes: body::NoteRefPositionScan,
@@ -4551,7 +4563,11 @@ fn exact_fresh_conversion_notes_from_scans(
     if notes.is_empty() {
         return None;
     }
-    if footnotes.block_count != blocks.len() || endnotes.block_count != blocks.len() {
+    let use_anchor_map = footnotes.block_count == source_block_anchors.len()
+        && endnotes.block_count == source_block_anchors.len();
+    if !use_anchor_map
+        && (footnotes.block_count != blocks.len() || endnotes.block_count != blocks.len())
+    {
         return None;
     }
 
@@ -4603,13 +4619,21 @@ fn exact_fresh_conversion_notes_from_scans(
         }
         let note = note_by_key.get(&(note_kind_key(kind), reference.id.as_str()))?;
         let source = source_by_key.get(&(note_kind_key(kind), reference.id.as_str()))?;
-        let Some(Block::Paragraph(paragraph)) = blocks.get(reference.block_index) else {
+        let target_block = if use_anchor_map {
+            source_block_anchors
+                .get(reference.block_index)
+                .copied()
+                .flatten()?
+        } else {
+            reference.block_index
+        };
+        let Some(Block::Paragraph(paragraph)) = blocks.get(target_block) else {
             return None;
         };
         if paragraph.text() != reference.block_text {
             return None;
         }
-        notes_by_block[reference.block_index].push((
+        notes_by_block[target_block].push((
             reference.text_offset,
             AuthoredNote {
                 kind,

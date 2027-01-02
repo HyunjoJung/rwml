@@ -322,6 +322,7 @@ fn shape_nested_table(
             headers_break_alone,
             fresh_height: Some(state.fresh_height),
             depth,
+            page_context: state.page_context,
         },
         lists,
     );
@@ -372,6 +373,7 @@ pub(super) fn shape_cell_with_pagination(
         (PAGE_H - 2.0 * MARGIN).max(1.0),
         (PAGE_H - 2.0 * MARGIN).max(1.0),
         depth,
+        None,
         cx,
         capture,
         &mut lists,
@@ -391,6 +393,7 @@ fn shape_cell_with_pagination_and_lists(
     max_visual_height: f32,
     fresh_height: f32,
     depth: u32,
+    page_context: Option<PageRenderContext>,
     cx: &mut TextCx<'_>,
     capture: &mut LayoutCapture,
     lists: &mut ListState,
@@ -399,6 +402,7 @@ fn shape_cell_with_pagination_and_lists(
         fresh_height,
         next_paragraph_id: 0,
         next_cant_split_group_id: 1,
+        page_context,
     };
     shape_cell_in_scope(
         cell,
@@ -424,6 +428,7 @@ struct CellShapeState {
     fresh_height: f32,
     next_paragraph_id: usize,
     next_cant_split_group_id: usize,
+    page_context: Option<PageRenderContext>,
 }
 
 fn explicit_cell_spacing(value: Option<f32>) -> f32 {
@@ -510,7 +515,7 @@ fn shape_cell_in_scope(
                 let ShapedParagraph {
                     lines: mut paragraph_lines,
                     images: paragraph_images,
-                } = shape_paragraph_content(
+                } = shape_paragraph_content_with_page_fields(
                     p,
                     marker.as_deref(),
                     paragraph_tab_stops,
@@ -520,6 +525,8 @@ fn shape_cell_in_scope(
                     cx,
                     capture,
                     false,
+                    None,
+                    state.page_context,
                 );
                 if paragraph_lines.is_empty() && paragraph_images.is_empty() {
                     after_blank |= hint.is_some_and(|hint| !hint.keep_next);
@@ -626,6 +633,7 @@ pub(super) struct TablePaginationView<'a> {
     /// What a fresh page can hold of a nested table; `None` for a body table.
     pub(super) fresh_height: Option<f32>,
     pub(super) depth: u32,
+    pub(super) page_context: Option<PageRenderContext>,
 }
 
 fn table_placement(t: &Table, available_width: f32) -> (f32, f32) {
@@ -912,6 +920,7 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
                         (geom.bottom() - geom.top() - insets.top - insets.bottom).max(1.0),
                         fresh_height - insets.top - insets.bottom,
                         pagination.depth,
+                        pagination.page_context,
                         cx,
                         capture,
                         lists,
@@ -934,16 +943,44 @@ pub(super) fn layout_table_with_row_pagination_and_lists(
                 border_edges,
             });
         }
-        // A minimum row height so empty rows still draw a band.
-        row_h = row_h.max(14.0);
         let row_pagination = pagination.rows.and_then(|rows| rows.get(row_index));
+        let row_height_hint = row_pagination.and_then(|row| row.height);
+        let max_hint_h = if fresh_height.is_finite() {
+            fresh_height.max(14.0)
+        } else {
+            (geom.bottom() - geom.top()).max(14.0)
+        };
+        let mut clip_to_height = false;
+        let mut cant_split = row_pagination.is_none_or(|row| row.cant_split);
+        match row_height_hint {
+            Some(TableRowHeightHint {
+                twips,
+                rule: TableRowHeightRule::AtLeast,
+            }) => {
+                let min_h = (twips as f32 / 20.0).min(max_hint_h);
+                row_h = row_h.max(min_h).max(14.0);
+            }
+            Some(TableRowHeightHint {
+                twips,
+                rule: TableRowHeightRule::Exact,
+            }) => {
+                row_h = (twips as f32 / 20.0).clamp(1.0, max_hint_h);
+                clip_to_height = true;
+                cant_split = true;
+            }
+            None => {
+                // A minimum row height so empty rows still draw a band.
+                row_h = row_h.max(14.0);
+            }
+        }
         // Word does not keep the rows of a nested table together this way.
         let row_keeps_next =
             pagination.depth == 0 && row_pagination.is_some_and(|row| row.keep_next);
         rows.push(RowLayout {
             height: row_h,
             cells,
-            cant_split: row_pagination.is_none_or(|row| row.cant_split),
+            cant_split,
+            clip_to_height,
             // Word also keeps repeated headers with the first body row, which the
             // w:tblHeader definition in ECMA-376 leaves open.
             keep_next: row_keeps_next
@@ -1082,6 +1119,11 @@ fn fit_forced_cell_visual_to_budget(lines: &mut [LineLayout], budget: f32) {
 }
 
 pub(super) fn split_row(row: RowLayout, avail: f32) -> (RowLayout, Option<RowLayout>) {
+    if row.clip_to_height {
+        let mut frag = row;
+        frag.height = frag.height.min(avail.max(1.0));
+        return (frag, None);
+    }
     let cant_split = row.cant_split;
     let keep_next = row.keep_next;
     let border = row.border;
@@ -1166,6 +1208,7 @@ pub(super) fn split_row(row: RowLayout, avail: f32) -> (RowLayout, Option<RowLay
         height: avail,
         cells: frag_cells,
         cant_split,
+        clip_to_height: false,
         keep_next,
         border,
         table_id,
@@ -1179,6 +1222,7 @@ pub(super) fn split_row(row: RowLayout, avail: f32) -> (RowLayout, Option<RowLay
             height: rest_h.max(14.0),
             cells: rest_cells,
             cant_split,
+            clip_to_height: false,
             keep_next,
             border,
             table_id,

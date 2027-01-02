@@ -11,7 +11,7 @@
 //! Reference: [MS-DOC] 2.8.25 (PlcBtePapx), 2.9.137 (PapxInFkp), 2.6.2 (sprm).
 
 use crate::chpx::pchg_tabs_operand_len;
-use crate::model::Color;
+use crate::model::{Color, TableRowHeightHint, TableRowHeightRule};
 #[cfg(any(feature = "docx", feature = "render"))]
 use crate::model::{TabAlignment, TabLeader, TabStop, MAX_TAB_STOPS};
 use crate::table::TableDef;
@@ -70,6 +70,7 @@ const SPRM_P_OUT_LVL: u16 = 0x2640; // outline level 0..8, 9 = body (1-byte)
 const SPRM_P_ILVL: u16 = 0x260A;
 const SPRM_T_FCANT_SPLIT_90: u16 = 0x3403;
 const SPRM_T_TABLE_HEADER: u16 = 0x3404; // row repeats as a header (1-byte)
+const SPRM_T_DYA_ROW_HEIGHT: u16 = 0x9407; // signed twips: >0 atLeast, <0 exact, 0 auto
 const SPRM_T_FCANT_SPLIT: u16 = 0x3466;
 const SPRM_P_ILFO: u16 = 0x460B;
 const SPRM_T_F_BIDI: u16 = 0x560B;
@@ -536,6 +537,8 @@ struct PapEntry {
     table_header: bool,
     /// Resolved `sprmTFCantSplit` / `sprmTFCantSplit90` row property.
     table_cant_split: bool,
+    /// Resolved `sprmTDyaRowHeight` row height (`>0` atLeast, `<0` exact).
+    table_row_height: Option<TableRowHeightHint>,
     /// Resolved direct table direction from `sprmTFBiDi` / `sprmTFBiDi90`.
     table_bidi_visual: bool,
     /// Parsed `sprmTDefTable` row definition — present only on TTP paragraphs.
@@ -561,6 +564,7 @@ struct Pap {
     table_header: bool,
     table_cant_split_90: Option<bool>,
     table_cant_split: Option<bool>,
+    table_row_height: Option<TableRowHeightHint>,
     table_bidi: Option<bool>,
     table_bidi_90: Option<bool>,
 }
@@ -674,6 +678,11 @@ impl PapxTable {
         self.entry_at(fc)
             .map(|e| e.table_cant_split)
             .unwrap_or(false)
+    }
+
+    /// Explicit row height (`sprmTDyaRowHeight`) for the row ending at `fc`.
+    pub(crate) fn table_row_height_at(&self, fc: u32) -> Option<TableRowHeightHint> {
+        self.entry_at(fc).and_then(|e| e.table_row_height)
     }
 
     /// Whether the row ending at `fc` uses visual right-to-left table ordering.
@@ -859,6 +868,7 @@ fn parse_fkp(word: &[u8], page_off: usize, out: &mut Vec<PapEntry>) {
             pagination: pap.pagination,
             table_header: pap.table_header,
             table_cant_split: pap.resolved_cant_split(),
+            table_row_height: pap.table_row_height,
             table_bidi_visual: pap.resolved_table_bidi_visual(),
             #[cfg(any(feature = "docx", feature = "render"))]
             tab_stop_changes: pap.tab_stop_changes,
@@ -1035,6 +1045,22 @@ fn scan_grpprl(gp: &[u8], istd: u16) -> (Pap, Option<TableDef>) {
                 pap.table_cant_split_90 = Some(gp.get(op).copied().unwrap_or(0) != 0);
             }
             SPRM_T_TABLE_HEADER => pap.table_header = gp.get(op).copied().unwrap_or(0) != 0,
+            SPRM_T_DYA_ROW_HEIGHT => {
+                if let Some(raw) = u16le(gp, op) {
+                    let dya = raw as i16;
+                    pap.table_row_height = match dya.cmp(&0) {
+                        std::cmp::Ordering::Equal => None,
+                        std::cmp::Ordering::Greater => Some(TableRowHeightHint {
+                            twips: dya as u32,
+                            rule: TableRowHeightRule::AtLeast,
+                        }),
+                        std::cmp::Ordering::Less => Some(TableRowHeightHint {
+                            twips: u32::from(dya.unsigned_abs()),
+                            rule: TableRowHeightRule::Exact,
+                        }),
+                    };
+                }
+            }
             SPRM_T_FCANT_SPLIT => {
                 pap.table_cant_split = Some(gp.get(op).copied().unwrap_or(0) != 0);
             }
@@ -2697,6 +2723,7 @@ mod tests {
             tab_stop_changes: ParagraphTabStopChanges::default(),
             table_header: false,
             table_cant_split: false,
+            table_row_height: None,
             table_bidi_visual: false,
             table_def: None,
         };
@@ -2755,5 +2782,50 @@ mod tests {
             "entry cap did not bound the repeated-page bin table: {}",
             t.entries.len()
         );
+    }
+
+    #[test]
+    fn table_row_height_sprm_maps_positive_negative_zero_and_i16_min() {
+        let mut gp = Vec::new();
+        gp.extend_from_slice(&SPRM_T_DYA_ROW_HEIGHT.to_le_bytes());
+        gp.extend_from_slice(&2000i16.to_le_bytes());
+        let (pap, _) = scan_grpprl(&gp, 0);
+        assert_eq!(
+            pap.table_row_height,
+            Some(TableRowHeightHint {
+                twips: 2000,
+                rule: TableRowHeightRule::AtLeast,
+            })
+        );
+
+        let mut gp_exact = Vec::new();
+        gp_exact.extend_from_slice(&SPRM_T_DYA_ROW_HEIGHT.to_le_bytes());
+        gp_exact.extend_from_slice(&(-800i16).to_le_bytes());
+        let (pap, _) = scan_grpprl(&gp_exact, 0);
+        assert_eq!(
+            pap.table_row_height,
+            Some(TableRowHeightHint {
+                twips: 800,
+                rule: TableRowHeightRule::Exact,
+            })
+        );
+
+        let mut gp_min = Vec::new();
+        gp_min.extend_from_slice(&SPRM_T_DYA_ROW_HEIGHT.to_le_bytes());
+        gp_min.extend_from_slice(&i16::MIN.to_le_bytes());
+        let (pap, _) = scan_grpprl(&gp_min, 0);
+        assert_eq!(
+            pap.table_row_height,
+            Some(TableRowHeightHint {
+                twips: 32_768,
+                rule: TableRowHeightRule::Exact,
+            })
+        );
+
+        let mut gp_reset = gp_exact;
+        gp_reset.extend_from_slice(&SPRM_T_DYA_ROW_HEIGHT.to_le_bytes());
+        gp_reset.extend_from_slice(&0i16.to_le_bytes());
+        let (pap, _) = scan_grpprl(&gp_reset, 0);
+        assert_eq!(pap.table_row_height, None);
     }
 }

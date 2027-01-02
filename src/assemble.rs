@@ -27,15 +27,15 @@ use crate::model::{
     SectionSetup, SourceRegion, SourceRegionKind, Spacing, Stats, TableCellLineSpacingHints,
     TableCellPaginationHints, TableRowPaginationHint, TextDirection,
 };
-#[cfg(feature = "docx")]
-use crate::model::{
-    RunningBlockPaginationHints, RunningSurfaceColumnBreakHints, RunningSurfacePaginationHints,
-    RunningSurfaceParts, TableCellColumnBreakHints,
-};
 #[cfg(any(feature = "docx", feature = "render"))]
 use crate::model::{
-    RunningSurfaceLineSpacingHints, RunningSurfaceTabStopHints,
-    RunningSurfaceTableCellTabStopHints, TabStop, TableCellTabStopHints,
+    RunningBlockPaginationHints, RunningSurfaceLineSpacingHints, RunningSurfacePaginationHints,
+    RunningSurfaceTabStopHints, RunningSurfaceTableCellTabStopHints, TabStop,
+    TableCellTabStopHints,
+};
+#[cfg(feature = "docx")]
+use crate::model::{
+    RunningSurfaceColumnBreakHints, RunningSurfaceParts, TableCellColumnBreakHints,
 };
 use crate::papx::{
     PapxTable, ParagraphIndentOverrides, ParagraphJustification, ParagraphLineSpacing,
@@ -121,7 +121,7 @@ pub(crate) struct LegacyBuildOutput {
     pub(crate) render_table_cell_tab_stops: Vec<TableCellTabStopHints>,
     #[cfg(any(feature = "docx", feature = "render"))]
     pub(crate) running_line_spacing_hints: Vec<RunningSurfaceLineSpacingHints>,
-    #[cfg(feature = "docx")]
+    #[cfg(any(feature = "docx", feature = "render"))]
     pub(crate) running_pagination_hints: Vec<RunningSurfacePaginationHints>,
     #[cfg(feature = "docx")]
     pub(crate) running_column_break_offsets: Vec<RunningSurfaceColumnBreakHints>,
@@ -240,7 +240,7 @@ pub(crate) fn build_model_with_render_hints(
         &table_cell_line_spacing,
         shared_header_sections,
     );
-    #[cfg(feature = "docx")]
+    #[cfg(any(feature = "docx", feature = "render"))]
     let running_pagination_hints = legacy_running_pagination_from_regions(
         &blocks,
         &regions,
@@ -338,7 +338,7 @@ pub(crate) fn build_model_with_render_hints(
         render_table_cell_tab_stops,
         #[cfg(any(feature = "docx", feature = "render"))]
         running_line_spacing_hints,
-        #[cfg(feature = "docx")]
+        #[cfg(any(feature = "docx", feature = "render"))]
         running_pagination_hints,
         #[cfg(feature = "docx")]
         running_column_break_offsets,
@@ -1168,7 +1168,7 @@ fn legacy_header_footer_section_index(story_index: Option<usize>) -> Option<usiz
         .map(|index| index / 6)
 }
 
-#[cfg(feature = "docx")]
+#[cfg(any(feature = "docx", feature = "render"))]
 fn legacy_running_pagination_from_regions(
     blocks: &[Block],
     regions: &[SourceRegion],
@@ -1250,7 +1250,7 @@ fn legacy_running_pagination_from_regions(
     sections
 }
 
-#[cfg(feature = "docx")]
+#[cfg(any(feature = "docx", feature = "render"))]
 fn legacy_running_pagination_slot(
     hints: &mut RunningSurfacePaginationHints,
     story_index: Option<usize>,
@@ -1265,7 +1265,7 @@ fn legacy_running_pagination_slot(
     }
 }
 
-#[cfg(feature = "docx")]
+#[cfg(any(feature = "docx", feature = "render"))]
 fn legacy_running_pagination_section_slot(
     hints: &mut RunningSurfacePaginationHints,
     story_index: Option<usize>,
@@ -3378,6 +3378,7 @@ impl<'a, 'l> Asm<'a, 'l> {
             let row_pagination = TableRowPaginationHint {
                 cant_split: self.papx.table_cant_split_at(fc),
                 keep_next: leading_keep_next,
+                height: self.papx.table_row_height_at(fc),
             };
             if self
                 .cur_table_bidi_visual

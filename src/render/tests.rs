@@ -1078,6 +1078,7 @@ fn paragraph_lines_with_marker_and_tabs(
             line_spacing_hint: None,
             geom,
             page_field_indices: None,
+            page_context: None,
         },
         &mut flow,
         &mut tcx,
@@ -4032,10 +4033,10 @@ fn running_surface_static_and_dynamic_glyphs_enter_the_page_scene() {
         super::RunningSurfacePaintPlacement {
             vertical_bounds: (24.0, 100.0),
             geom,
-            page_number: PageDisplayNumber {
+            page_context: super::PageRenderContext::single_page(PageDisplayNumber {
                 value: 7,
                 format: Some(crate::model::PageNumberFormat::UpperRoman.into()),
-            },
+            }),
         },
         &mut tcx,
     )
@@ -4078,7 +4079,7 @@ fn running_surface_glyphs_propagate_page_scene_limits() {
         super::RunningSurfacePaintPlacement {
             vertical_bounds: (24.0, 100.0),
             geom,
-            page_number: PageDisplayNumber::decimal(1),
+            page_context: super::PageRenderContext::single_page(PageDisplayNumber::decimal(1)),
         },
         &mut tcx,
     );
@@ -4179,7 +4180,7 @@ fn running_line_background_and_leaders_enter_the_scene_before_glyphs() {
         super::RunningSurfacePaintPlacement {
             vertical_bounds: (top, 200.0),
             geom,
-            page_number: PageDisplayNumber::decimal(1),
+            page_context: super::PageRenderContext::single_page(PageDisplayNumber::decimal(1)),
         },
         &mut tcx,
     )
@@ -4335,7 +4336,7 @@ fn line_background_consumes_scene_capacity_before_glyphs() {
         super::RunningSurfacePaintPlacement {
             vertical_bounds: (24.0, 100.0),
             geom,
-            page_number: PageDisplayNumber::decimal(1),
+            page_context: super::PageRenderContext::single_page(PageDisplayNumber::decimal(1)),
         },
         &mut tcx,
     );
@@ -7928,6 +7929,7 @@ fn table_cells_choose_independent_legal_split_points() {
         height: protected.height.max(plain.height),
         cells: vec![protected.cells.remove(0), plain.cells.remove(0)],
         cant_split: false,
+        clip_to_height: false,
         keep_next: false,
         border: super::TableBorderPaints::default(),
         table_id: None,
@@ -10170,6 +10172,7 @@ fn pagination_table_row(cant_split: bool, line_count: usize) -> super::RowLayout
             border_edges: super::CellBorderEdges::outer(),
         }],
         cant_split,
+        clip_to_height: false,
         keep_next: false,
         border: super::TableBorderPaints::default(),
         table_id: None,
@@ -12138,7 +12141,9 @@ fn painted_table_scene(table: &Table, geom: Geom) -> (super::PageScene, Vec<(f32
             super::RowPaintPlacement {
                 x_offset: geom.left,
                 top,
-                page_number: super::PageDisplayNumber::decimal(1),
+                page_context: super::PageRenderContext::single_page(
+                    super::PageDisplayNumber::decimal(1),
+                ),
                 link_clip: super::LinkClip::Unbounded,
             },
             &mut tcx,

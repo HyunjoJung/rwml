@@ -586,12 +586,38 @@ impl PaginationHint {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableRowHeightRule {
+    AtLeast,
+    Exact,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TableRowHeightHint {
+    pub(crate) twips: u32,
+    pub(crate) rule: TableRowHeightRule,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TableRowPaginationHint {
     pub(crate) cant_split: bool,
     /// Word keeps a row with the next one when the first paragraph of its first
     /// cell has `w:keepNext`. The other cells and paragraphs do not matter.
     pub(crate) keep_next: bool,
+    /// Explicit row height (`w:trHeight` / legacy `sprmTDyaRowHeight`).
+    pub(crate) height: Option<TableRowHeightHint>,
+}
+
+#[cfg(feature = "docx")]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BlankParagraphWriteHint {
+    /// Emit before `model.blocks[before_block]`, or after the last block when
+    /// `before_block == model.blocks.len()`.
+    pub(crate) before_block: usize,
+    pub(crate) props: ParaProps,
+    pub(crate) line_spacing: Option<LineSpacingHint>,
+    pub(crate) pagination: PaginationHint,
+    pub(crate) tab_stops: Vec<TabStop>,
 }
 
 #[cfg(test)]
@@ -606,7 +632,7 @@ impl TableRowPaginationHint {
 
 pub(crate) type TableCellPaginationHints = Vec<Vec<Vec<Option<PaginationHint>>>>;
 
-#[cfg(feature = "docx")]
+#[cfg(any(feature = "docx", feature = "render"))]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct RunningBlockPaginationHints {
     pub(crate) paragraphs: Vec<PaginationHint>,
@@ -614,7 +640,7 @@ pub(crate) struct RunningBlockPaginationHints {
     pub(crate) table_cells: Vec<TableCellPaginationHints>,
 }
 
-#[cfg(feature = "docx")]
+#[cfg(any(feature = "docx", feature = "render"))]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct RunningSurfacePaginationHints {
     pub(crate) header: RunningBlockPaginationHints,

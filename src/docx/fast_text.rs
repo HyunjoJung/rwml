@@ -331,6 +331,7 @@ fn try_extract_text_fast_inner(
         for refs in &hf_ref_sections {
             let mut surfaces: [Vec<String>; 6] = Default::default();
             let mut surface_has_blocks = [false; 6];
+            let title_page = refs.title_page;
             for (is_footer, list) in [(false, &refs.headers), (true, &refs.footers)] {
                 let mut seen: HashSet<(String, &'static str)> = HashSet::new();
                 for reference in list {
@@ -339,6 +340,9 @@ fn try_extract_text_fast_inner(
                     };
                     let path = normalize_part_from(&main_document_path, target);
                     let type_name = normalized_header_footer_type(&reference.type_name);
+                    if type_name == "first" && !title_page {
+                        continue;
+                    }
                     if !seen.insert((path.clone(), type_name)) {
                         continue;
                     }
@@ -1297,6 +1301,7 @@ struct FastHfRef {
 struct FastHfSection {
     headers: Vec<FastHfRef>,
     footers: Vec<FastHfRef>,
+    title_page: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3465,6 +3470,10 @@ impl<'a> StoryStreamer<'a> {
                             record_fast_hf_ref(section, &e, name);
                             self.skip_subtree_plain(r)?;
                         }
+                        b"titlePg" => {
+                            section.title_page = attr_toggle(&e, b"val");
+                            self.skip_subtree_plain(r)?;
+                        }
                         _ => self.skip_subtree_plain(r)?,
                     }
                 }
@@ -3474,6 +3483,8 @@ impl<'a> StoryStreamer<'a> {
                     let name = local(qname.as_ref());
                     if matches!(name, b"headerReference" | b"footerReference") {
                         record_fast_hf_ref(section, &e, name);
+                    } else if name == b"titlePg" {
+                        section.title_page = attr_toggle(&e, b"val");
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -3836,7 +3847,7 @@ mod tests {
             r#"<w:document {W_NS} {R_NS}><w:body>
                 <w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rIdH1"/><w:footerReference w:type="default" r:id="rIdF1"/></w:sectPr></w:pPr><w:r><w:t>Sec1</w:t></w:r></w:p>
                 <w:p><w:r><w:t>Sec2</w:t></w:r></w:p>
-                <w:sectPr><w:footerReference w:type="first" r:id="rIdF2"/></w:sectPr>
+                <w:sectPr><w:titlePg/><w:footerReference w:type="first" r:id="rIdF2"/></w:sectPr>
             </w:body></w:document>"#
         );
         let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">

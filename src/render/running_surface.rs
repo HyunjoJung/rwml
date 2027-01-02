@@ -10,7 +10,7 @@ pub(super) fn draw_running_surface_items(
 ) -> Result<f32> {
     let (mut y, limit_y) = placement.vertical_bounds;
     let geom = placement.geom;
-    let page_number = placement.page_number;
+    let page_context = placement.page_context;
     for item in items {
         match item {
             RunningSurfaceItem::Gap(gap) => {
@@ -50,7 +50,7 @@ pub(super) fn draw_running_surface_items(
                         run,
                         x0,
                         baseline,
-                        page_number,
+                        page_context,
                         cx,
                     )?;
                 }
@@ -124,7 +124,7 @@ pub(super) fn draw_running_surface_items(
                         RowPaintPlacement {
                             x_offset: geom.left,
                             top: y,
-                            page_number,
+                            page_context,
                             link_clip: LinkClip::from_ltrb([0.0, row_top, geom.page_w, row_bottom]),
                         },
                         cx,
@@ -243,6 +243,21 @@ pub(super) fn running_surface_table_cell_tab_stops(
         (false, RunningSurfaceVariant::Default) => &hints.footer,
         (false, RunningSurfaceVariant::First) => &hints.first_footer,
         (false, RunningSurfaceVariant::Even) => &hints.even_footer,
+    }
+}
+
+pub(super) fn running_surface_table_rows(
+    hints: &RunningSurfacePaginationHints,
+    variant: RunningSurfaceVariant,
+    header: bool,
+) -> &[Vec<TableRowPaginationHint>] {
+    match (header, variant) {
+        (true, RunningSurfaceVariant::Default) => &hints.header.table_rows,
+        (true, RunningSurfaceVariant::First) => &hints.first_header.table_rows,
+        (true, RunningSurfaceVariant::Even) => &hints.even_header.table_rows,
+        (false, RunningSurfaceVariant::Default) => &hints.footer.table_rows,
+        (false, RunningSurfaceVariant::First) => &hints.first_footer.table_rows,
+        (false, RunningSurfaceVariant::Even) => &hints.even_footer.table_rows,
     }
 }
 

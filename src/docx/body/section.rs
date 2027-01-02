@@ -19,6 +19,7 @@ pub(crate) struct HeaderFooterRefs {
     pub footers: Vec<HeaderFooterRef>,
     pub header_distance_twips: Option<u32>,
     pub footer_distance_twips: Option<u32>,
+    pub title_page: bool,
 }
 
 /// Scan `word/document.xml` for every `<w:headerReference>` / `<w:footerReference>`
@@ -117,11 +118,16 @@ pub(super) fn read_hf_ref_section(r: &mut Xml<'_>) -> HeaderFooterRefs {
                     record_header_footer_distances(&mut refs, &e);
                     skip_subtree(r);
                 }
+                b"titlePg" => {
+                    refs.title_page = attr_toggle(&e, b"val");
+                    skip_subtree(r);
+                }
                 _ => skip_subtree(r),
             },
             Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"headerReference" | b"footerReference" => record_header_footer_ref(&mut refs, &e),
                 b"pgMar" => record_header_footer_distances(&mut refs, &e),
+                b"titlePg" => refs.title_page = attr_toggle(&e, b"val"),
                 _ => {}
             },
             Ok(Event::End(e)) if local(e.name().as_ref()) == b"sectPr" => break,
@@ -173,11 +179,16 @@ pub(super) fn read_hf_ref_alternate_content_branch(
                     record_header_footer_distances(refs, &e);
                     skip_subtree(r);
                 }
+                b"titlePg" => {
+                    refs.title_page = attr_toggle(&e, b"val");
+                    skip_subtree(r);
+                }
                 _ => skip_subtree(r),
             },
             Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"headerReference" | b"footerReference" => record_header_footer_ref(refs, &e),
                 b"pgMar" => record_header_footer_distances(refs, &e),
+                b"titlePg" => refs.title_page = attr_toggle(&e, b"val"),
                 _ => {}
             },
             Ok(Event::End(e)) if local(e.name().as_ref()) == branch => break,
@@ -841,10 +852,12 @@ pub(super) fn read_section_title_page(r: &mut Xml<'_>) -> bool {
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) if local(e.name().as_ref()) == b"AlternateContent" => {
-                title_page |= read_section_setup_alternate_content(r).title_page;
+                if let Some(value) = read_section_setup_alternate_content(r).title_page {
+                    title_page = value;
+                }
             }
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"titlePg" => {
-                title_page = true;
+                title_page = toggle_on(attr_local(&e, b"val"));
             }
             Ok(Event::Start(_)) => skip_subtree(r),
             Ok(Event::End(e)) if local(e.name().as_ref()) == b"sectPr" => break,
@@ -864,7 +877,7 @@ pub(super) struct SectionSetupScan {
     column_rtl: Option<bool>,
     text_direction: Option<Option<TextDirection>>,
     doc_grid: Option<Option<DocGrid>>,
-    title_page: bool,
+    title_page: Option<bool>,
 }
 
 pub(super) fn read_section_setup_alternate_content(r: &mut Xml<'_>) -> SectionSetupScan {
@@ -945,7 +958,9 @@ pub(super) fn merge_section_setup_scan(target: &mut SectionSetupScan, source: Se
     if source.doc_grid.is_some() {
         target.doc_grid = source.doc_grid;
     }
-    target.title_page |= source.title_page;
+    if source.title_page.is_some() {
+        target.title_page = source.title_page;
+    }
 }
 
 pub(super) fn record_section_setup_child(setup: &mut SectionSetupScan, e: &BytesStart<'_>) -> bool {
@@ -967,7 +982,7 @@ pub(super) fn record_section_setup_child(setup: &mut SectionSetupScan, e: &Bytes
             true
         }
         b"titlePg" => {
-            setup.title_page = true;
+            setup.title_page = Some(toggle_on(attr_local(e, b"val")));
             true
         }
         _ => false,

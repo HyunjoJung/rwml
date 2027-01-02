@@ -32,17 +32,18 @@ use crate::docx::{
 };
 use crate::model::{
     normalize_field_instruction, referenceable_bookmark_name, Align, AuthoredComment,
-    AuthoredContentControl, AuthoredNote, AuthoredRevision, Block, CellMargins, CharProps, Chart,
-    ChartKind, ChartSeries, ChartShape, Color, DocSetup, FieldRole, FieldUnsupportedReason, Image,
-    Indent, LineSpacingHint, NoteWritePayload, PaginationHint, ParaProps, Paragraph,
-    ParagraphStyle, RunningBlockPaginationHints, RunningSurfaceColumnBreakHints,
-    RunningSurfaceDistanceHints, RunningSurfaceLineSpacingHints, RunningSurfacePaginationHints,
-    RunningSurfaceParts, RunningSurfaceTabStopHints, RunningSurfaceTableCellTabStopHints,
-    RunningSurfaceTableLayoutHints, RunningTableLayoutHints, SectionBreakKind,
-    SectionColumnLayoutHints, SectionSetup, Spacing, TabAlignment, TabLeader, TabStop, Table,
-    TableBorderSide, TableBorderStyle, TableCellColumnBreakHints, TableCellLineSpacingHints,
-    TableCellNestedPaginationHints, TableCellPaginationHints, TableCellTabStopHints,
-    TablePaginationHints, TableRowPaginationHint, VertAlign, WebExtensionTaskPane, MAX_TAB_STOPS,
+    AuthoredContentControl, AuthoredNote, AuthoredRevision, BlankParagraphWriteHint, Block,
+    CellMargins, CharProps, Chart, ChartKind, ChartSeries, ChartShape, Color, DocSetup, FieldRole,
+    FieldUnsupportedReason, Image, Indent, LineSpacingHint, NoteWritePayload, PaginationHint,
+    ParaProps, Paragraph, ParagraphStyle, RunningBlockPaginationHints,
+    RunningSurfaceColumnBreakHints, RunningSurfaceDistanceHints, RunningSurfaceLineSpacingHints,
+    RunningSurfacePaginationHints, RunningSurfaceParts, RunningSurfaceTabStopHints,
+    RunningSurfaceTableCellTabStopHints, RunningSurfaceTableLayoutHints, RunningTableLayoutHints,
+    SectionBreakKind, SectionColumnLayoutHints, SectionSetup, Spacing, TabAlignment, TabLeader,
+    TabStop, Table, TableBorderSide, TableBorderStyle, TableCellColumnBreakHints,
+    TableCellLineSpacingHints, TableCellNestedPaginationHints, TableCellPaginationHints,
+    TableCellTabStopHints, TablePaginationHints, TableRowHeightHint, TableRowHeightRule,
+    TableRowPaginationHint, VertAlign, WebExtensionTaskPane, MAX_TAB_STOPS,
 };
 use crate::{FieldKind, NoteKind, RevisionKind};
 
@@ -222,6 +223,7 @@ pub(crate) struct SourceWriteHints<'a> {
     pub(crate) table_cell_line_spacing: &'a [TableCellLineSpacingHints],
     pub(crate) table_nested_pagination: &'a [TableCellNestedPaginationHints],
     pub(crate) table_cell_tab_stops: &'a [TableCellTabStopHints],
+    pub(crate) blank_paragraphs: &'a [BlankParagraphWriteHint],
 }
 
 impl<'a> SourceWriteHints<'a> {
@@ -1709,23 +1711,28 @@ impl Ctx {
                 column_break_offsets: running_column_breaks.map(|hints| hints.header.as_slice()),
             },
         );
-        self.write_header_ref(
-            &mut refs,
-            "first",
-            &setup.first_header,
-            parts(1),
-            RunningBlockWriteHints {
-                line_spacing: running_spacing.map(|hints| hints.first_header.as_slice()),
-                pagination: running_pagination.map(|hints| &hints.first_header),
-                tab_stops: running_tabs.map(|hints| hints.first_header.as_slice()),
-                table_cell_line_spacing: running_spacing
-                    .map(|hints| hints.first_header_table_cells.as_slice()),
-                table_cell_tab_stops: running_table_tabs.map(|hints| hints.first_header.as_slice()),
-                table_layout: running_table_layout.map(|hints| &hints.first_header),
-                column_break_offsets: running_column_breaks
-                    .map(|hints| hints.first_header.as_slice()),
-            },
-        );
+        let emit_title_pg =
+            setup.title_page || !setup.first_header.is_empty() || !setup.first_footer.is_empty();
+        if emit_title_pg {
+            self.write_header_ref(
+                &mut refs,
+                "first",
+                &setup.first_header,
+                parts(1),
+                RunningBlockWriteHints {
+                    line_spacing: running_spacing.map(|hints| hints.first_header.as_slice()),
+                    pagination: running_pagination.map(|hints| &hints.first_header),
+                    tab_stops: running_tabs.map(|hints| hints.first_header.as_slice()),
+                    table_cell_line_spacing: running_spacing
+                        .map(|hints| hints.first_header_table_cells.as_slice()),
+                    table_cell_tab_stops: running_table_tabs
+                        .map(|hints| hints.first_header.as_slice()),
+                    table_layout: running_table_layout.map(|hints| &hints.first_header),
+                    column_break_offsets: running_column_breaks
+                        .map(|hints| hints.first_header.as_slice()),
+                },
+            );
+        }
         self.write_header_ref(
             &mut refs,
             "even",
@@ -1760,24 +1767,27 @@ impl Ctx {
             },
             setup.page_numbers,
         );
-        self.write_footer_ref(
-            &mut refs,
-            "first",
-            &setup.first_footer,
-            parts(4),
-            RunningBlockWriteHints {
-                line_spacing: running_spacing.map(|hints| hints.first_footer.as_slice()),
-                pagination: running_pagination.map(|hints| &hints.first_footer),
-                tab_stops: running_tabs.map(|hints| hints.first_footer.as_slice()),
-                table_cell_line_spacing: running_spacing
-                    .map(|hints| hints.first_footer_table_cells.as_slice()),
-                table_cell_tab_stops: running_table_tabs.map(|hints| hints.first_footer.as_slice()),
-                table_layout: running_table_layout.map(|hints| &hints.first_footer),
-                column_break_offsets: running_column_breaks
-                    .map(|hints| hints.first_footer.as_slice()),
-            },
-            false,
-        );
+        if emit_title_pg {
+            self.write_footer_ref(
+                &mut refs,
+                "first",
+                &setup.first_footer,
+                parts(4),
+                RunningBlockWriteHints {
+                    line_spacing: running_spacing.map(|hints| hints.first_footer.as_slice()),
+                    pagination: running_pagination.map(|hints| &hints.first_footer),
+                    tab_stops: running_tabs.map(|hints| hints.first_footer.as_slice()),
+                    table_cell_line_spacing: running_spacing
+                        .map(|hints| hints.first_footer_table_cells.as_slice()),
+                    table_cell_tab_stops: running_table_tabs
+                        .map(|hints| hints.first_footer.as_slice()),
+                    table_layout: running_table_layout.map(|hints| &hints.first_footer),
+                    column_break_offsets: running_column_breaks
+                        .map(|hints| hints.first_footer.as_slice()),
+                },
+                false,
+            );
+        }
         self.write_footer_ref(
             &mut refs,
             "even",
@@ -1797,7 +1807,6 @@ impl Ctx {
             false,
         );
 
-        let has_first_variant = !setup.first_header.is_empty() || !setup.first_footer.is_empty();
         let has_even_variant = !setup.even_header.is_empty() || !setup.even_footer.is_empty();
         if has_even_variant {
             self.has_even_header_footer = true;
@@ -1837,11 +1846,7 @@ impl Ctx {
             .or(fallback_break)
             .map(|kind| format!(r#"<w:type w:val="{}"/>"#, kind.wml_value()))
             .unwrap_or_default();
-        let title_pg = if setup.title_page || has_first_variant {
-            "<w:titlePg/>"
-        } else {
-            ""
-        };
+        let title_pg = if emit_title_pg { "<w:titlePg/>" } else { "" };
         out.push_str(&format!(
             r#"<w:sectPr>{start}{refs}{title_pg}<w:pgSz w:w="{w}" w:h="{h}"{orient}/><w:pgMar w:top="{mt}" w:right="{mr}" w:bottom="{mb}" w:left="{ml}" w:header="{header_distance}" w:footer="{footer_distance}" w:gutter="0"/>{text_direction}{bidi}{page_number_type}{columns}{doc_grid}</w:sectPr>"#
         ));
@@ -1882,6 +1887,24 @@ impl Ctx {
             );
         }
         out.push_str("</w:p>");
+    }
+
+    fn write_blank_paragraph_hint(&mut self, out: &mut String, hint: &BlankParagraphWriteHint) {
+        let mut ppr = String::new();
+        self.write_ppr(
+            &mut ppr,
+            &hint.props,
+            hint.line_spacing,
+            Some(hint.pagination),
+            (!hint.tab_stops.is_empty()).then_some(hint.tab_stops.as_slice()),
+        );
+        if ppr.is_empty() {
+            out.push_str("<w:p/>");
+        } else {
+            out.push_str("<w:p>");
+            out.push_str(&ppr);
+            out.push_str("</w:p>");
+        }
     }
 
     fn write_ppr(
@@ -2755,10 +2778,9 @@ impl Ctx {
 
         for (ri, row) in t.rows.iter().enumerate() {
             let is_header = ri < t.header_rows;
-            let cant_split = hints
-                .row_pagination
-                .and_then(|hints| hints.get(ri))
-                .is_some_and(|hint| hint.cant_split);
+            let row_hint = hints.row_pagination.and_then(|hints| hints.get(ri));
+            let cant_split = row_hint.is_some_and(|hint| hint.cant_split);
+            let row_height = row_hint.and_then(|hint| hint.height);
             let mut row_xml = String::new();
             let mut col = 0usize;
             let mut ci = 0usize;
@@ -2889,10 +2911,21 @@ impl Ctx {
             active.sort_by_key(|a| a.col);
 
             rows_xml.push_str("<w:tr>");
-            if cant_split || is_header {
+            if cant_split || is_header || row_height.is_some() {
                 rows_xml.push_str("<w:trPr>");
                 if cant_split {
                     rows_xml.push_str("<w:cantSplit/>");
+                }
+                if let Some(TableRowHeightHint { twips, rule }) = row_height {
+                    if twips > 0 {
+                        let rule = match rule {
+                            TableRowHeightRule::AtLeast => "atLeast",
+                            TableRowHeightRule::Exact => "exact",
+                        };
+                        rows_xml.push_str(&format!(
+                            r#"<w:trHeight w:val="{twips}" w:hRule="{rule}"/>"#
+                        ));
+                    }
                 }
                 if is_header {
                     rows_xml.push_str("<w:tblHeader/>");
@@ -4806,8 +4839,17 @@ fn render_body(model: &crate::DocModel, source_hints: Option<SourceWriteHints<'_
         source_hints.and_then(|hints| hints.aligned_table_nested_pagination(model.blocks.len()));
     let table_cell_tab_stops =
         source_hints.and_then(|hints| hints.aligned_table_cell_tab_stops(model.blocks.len()));
+    let blank_paragraphs = source_hints.map_or(&[][..], |hints| hints.blank_paragraphs);
+    let mut blank_cursor = 0usize;
     let mut section_index = 0;
     for (index, block) in model.blocks.iter().enumerate() {
+        while let Some(blank) = blank_paragraphs
+            .get(blank_cursor)
+            .filter(|blank| blank.before_block <= index)
+        {
+            ctx.write_blank_paragraph_hint(&mut body, blank);
+            blank_cursor += 1;
+        }
         ctx.write_top_level_block(
             &mut body,
             block,
@@ -4847,6 +4889,12 @@ fn render_body(model: &crate::DocModel, source_hints: Option<SourceWriteHints<'_
         if matches!(block, Block::SectionBreak(_)) {
             section_index += 1;
         }
+    }
+    while let Some(blank) = blank_paragraphs.get(blank_cursor) {
+        if blank.before_block <= model.blocks.len() {
+            ctx.write_blank_paragraph_hint(&mut body, blank);
+        }
+        blank_cursor += 1;
     }
 
     // word/document.xml

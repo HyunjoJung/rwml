@@ -161,6 +161,13 @@ impl LinkClip {
         SceneLinkRect::from_ltrb(bounds).map_or(Self::Hidden, Self::Bounded)
     }
 
+    pub(super) fn intersect_ltrb(self, bounds: [f32; 4]) -> Self {
+        let Some(rect) = SceneLinkRect::from_ltrb(bounds) else {
+            return Self::Hidden;
+        };
+        self.apply(rect).map_or(Self::Hidden, Self::Bounded)
+    }
+
     fn apply(self, rect: SceneLinkRect) -> Option<SceneLinkRect> {
         match self {
             Self::Unbounded => Some(rect),

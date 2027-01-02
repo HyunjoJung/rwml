@@ -76,11 +76,12 @@ use crate::annotation::{
 use crate::model::{
     Align, Block, Cell, CellMargins, CharProps, Chart, ChartKind, ChartShape, Color, DocModel,
     FieldRole, Image, LineSpacingHint, ListInfo, PageSetup, PaginationHint, ParaProps, Paragraph,
-    Run, RunningSurfaceDistanceHints, RunningSurfaceLineSpacingHints, RunningSurfaceTabStopHints,
-    RunningSurfaceTableCellTabStopHints, SectionBreakKind, SectionColumnLayoutHints, SectionSetup,
-    Spacing, TabAlignment, TabLeader, TabStop, Table, TableBorderSide, TableCellLineSpacingHints,
-    TableCellNestedPaginationHints, TableCellPaginationHints, TableCellTabStopHints,
-    TablePaginationHints, TableRowPaginationHint, VCell, VertAlign,
+    Run, RunningSurfaceDistanceHints, RunningSurfaceLineSpacingHints,
+    RunningSurfacePaginationHints, RunningSurfaceTabStopHints, RunningSurfaceTableCellTabStopHints,
+    SectionBreakKind, SectionColumnLayoutHints, SectionSetup, Spacing, TabAlignment, TabLeader,
+    TabStop, Table, TableBorderSide, TableCellLineSpacingHints, TableCellNestedPaginationHints,
+    TableCellPaginationHints, TableCellTabStopHints, TablePaginationHints, TableRowHeightHint,
+    TableRowHeightRule, TableRowPaginationHint, VCell, VertAlign,
 };
 use crate::page_number::{format_page_number, PageNumberFormat};
 use crate::report::{self, FeatureInventory, RenderReport, RenderWarning, RenderedPdf};
@@ -231,6 +232,7 @@ pub(crate) struct SourceRenderHints<'a> {
     pub(crate) table_nested_pagination: &'a [TableCellNestedPaginationHints],
     pub(crate) table_cell_tab_stops: &'a [TableCellTabStopHints],
     pub(crate) running_line_spacing: &'a [RunningSurfaceLineSpacingHints],
+    pub(crate) running_pagination: &'a [RunningSurfacePaginationHints],
     pub(crate) running_tab_stops: &'a [RunningSurfaceTabStopHints],
     pub(crate) running_table_cell_tab_stops: &'a [RunningSurfaceTableCellTabStopHints],
     pub(crate) running_surface_distances: &'a [RunningSurfaceDistanceHints],
@@ -239,6 +241,8 @@ pub(crate) struct SourceRenderHints<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DynamicTextKind {
     PageNumber,
+    NumPages,
+    SectionPages,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +258,24 @@ struct DynamicTextRun {
 struct PageDisplayNumber {
     value: usize,
     format: Option<PageNumberFormat>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageRenderContext {
+    page: PageDisplayNumber,
+    total_pages: usize,
+    section_pages: usize,
+}
+
+impl PageRenderContext {
+    #[cfg(test)]
+    fn single_page(page: PageDisplayNumber) -> Self {
+        Self {
+            page,
+            total_pages: page.value.max(1),
+            section_pages: page.value.max(1),
+        }
+    }
 }
 
 impl PageDisplayNumber {
@@ -572,6 +594,9 @@ struct RowLayout {
     height: f32,
     cells: Vec<CellBox>,
     cant_split: bool,
+    /// Fixed `w:trHeight w:hRule="exact"` (or negative legacy `dyaRowHeight`) row
+    /// whose content is clipped to `height` rather than growing or splitting.
+    clip_to_height: bool,
     /// Keep the whole row on the same page as the start of what follows it.
     keep_next: bool,
     border: TableBorderPaints,
@@ -1649,21 +1674,33 @@ fn dynamic_text_for_field(
     page_field_index: Option<usize>,
 ) -> Option<DynamicTextRun> {
     match field {
-        FieldRole::Simple { instruction }
-            if FieldKind::from_instruction(instruction) == FieldKind::Page =>
-        {
+        FieldRole::Simple { instruction } => {
             let tokens = instruction_parts(instruction);
             let mut parts = tokens.iter().map(String::as_str);
-            let kind = parts.next()?;
-            if !kind.eq_ignore_ascii_case("PAGE") {
-                return None;
-            }
+            let kind_token = parts.next()?;
+            let kind = match FieldKind::from_instruction(instruction) {
+                FieldKind::Page if kind_token.eq_ignore_ascii_case("PAGE") => {
+                    DynamicTextKind::PageNumber
+                }
+                FieldKind::DocumentInfo(ref name)
+                    if name == "NUMPAGES" && kind_token.eq_ignore_ascii_case("NUMPAGES") =>
+                {
+                    DynamicTextKind::NumPages
+                }
+                FieldKind::DocumentStructure(ref name)
+                    if name == "SECTIONPAGES"
+                        && kind_token.eq_ignore_ascii_case("SECTIONPAGES") =>
+                {
+                    DynamicTextKind::SectionPages
+                }
+                _ => return None,
+            };
             let format = page_field_format_syntax_tail(&mut parts)?;
             let mut props = props.clone();
             props.caps = false;
             props.small_caps = false;
             Some(DynamicTextRun {
-                kind: DynamicTextKind::PageNumber,
+                kind,
                 page_field_index,
                 number_format: format.number_format.map(Into::into),
                 text_format: format.text_format,
@@ -1674,13 +1711,26 @@ fn dynamic_text_for_field(
     }
 }
 
+fn dynamic_page_context_text(
+    dynamic: &DynamicTextRun,
+    page_context: PageRenderContext,
+) -> Option<String> {
+    let (value, fallback_format) = match dynamic.kind {
+        DynamicTextKind::PageNumber => (page_context.page.value, page_context.page.format),
+        DynamicTextKind::NumPages => (page_context.total_pages, None),
+        DynamicTextKind::SectionPages => (page_context.section_pages, None),
+    };
+    let format = dynamic.number_format.or(fallback_format);
+    let text = format_page_number(value, format)?;
+    Some(apply_field_text_format(text, dynamic.text_format))
+}
+
+#[cfg(test)]
 fn dynamic_page_number_text(
     dynamic: &DynamicTextRun,
     page_number: PageDisplayNumber,
 ) -> Option<String> {
-    let format = dynamic.number_format.or(page_number.format);
-    let text = format_page_number(page_number.value, format)?;
-    Some(apply_field_text_format(text, dynamic.text_format))
+    dynamic_page_context_text(dynamic, PageRenderContext::single_page(page_number))
 }
 
 /// The hyperlink URL covering byte `pos`, if any. Like color, a link is not a
@@ -1808,32 +1858,6 @@ struct ShapedParagraph<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn shape_paragraph_content<'a>(
-    p: &'a Paragraph,
-    marker: Option<&str>,
-    tab_stops: &[TabStop],
-    default_tab_stop_pt: Option<f32>,
-    line_spacing_hint: Option<LineSpacingHint>,
-    available_width: f32,
-    cx: &mut TextCx<'_>,
-    capture: &mut LayoutCapture,
-    track_source_ranges: bool,
-) -> ShapedParagraph<'a> {
-    shape_paragraph_content_with_page_fields(
-        p,
-        marker,
-        tab_stops,
-        default_tab_stop_pt,
-        line_spacing_hint,
-        available_width,
-        cx,
-        capture,
-        track_source_ranges,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn shape_paragraph_content_with_page_fields<'a>(
     p: &'a Paragraph,
     marker: Option<&str>,
@@ -1845,6 +1869,7 @@ fn shape_paragraph_content_with_page_fields<'a>(
     capture: &mut LayoutCapture,
     track_source_ranges: bool,
     page_field_indices: Option<&[Option<usize>]>,
+    page_context: Option<PageRenderContext>,
 ) -> ShapedParagraph<'a> {
     let list_level = p.props.list.as_ref().map(|l| l.level).unwrap_or(0) as f32;
     let indent = paragraph_indent_layout(&p.props, available_width, list_level * LIST_INDENT);
@@ -1900,25 +1925,41 @@ fn shape_paragraph_content_with_page_fields<'a>(
             Some(indices) => indices.get(run_index).copied().flatten(),
             None => page_field_index_for_field(&r.field, capture),
         };
-        if r.text.is_empty() {
+        let dynamic = dynamic_text_for_field(&r.field, &r.props, page_field_index);
+        let resolved_dynamic_text = dynamic
+            .as_ref()
+            .zip(page_context)
+            .and_then(|(dynamic, ctx)| dynamic_page_context_text(dynamic, ctx));
+        let (run_text, run_props): (&str, Cow<'_, CharProps>) =
+            if let Some(resolved) = resolved_dynamic_text.as_deref() {
+                let mut props = r.props.clone();
+                props.caps = false;
+                props.small_caps = false;
+                (resolved, Cow::Owned(props))
+            } else if dynamic.is_some() && r.text.is_empty() {
+                ("0", Cow::Borrowed(&r.props))
+            } else {
+                (r.text.as_str(), Cow::Borrowed(&r.props))
+            };
+        if run_text.is_empty() {
             continue;
         }
-        if r.props.rtl {
+        if run_props.rtl {
             append_directional_control(
                 &mut text,
                 &mut ranges,
                 source_char_ranges.as_mut(),
-                r.props.clone(),
+                run_props.as_ref().clone(),
                 RIGHT_TO_LEFT_ISOLATE,
                 source_chars,
             );
         }
         let s = text.len();
-        let font_installed = r.props.font.as_deref().is_some_and(|font| {
-            r.text.chars().any(symbols::is_private_use)
+        let font_installed = run_props.font.as_deref().is_some_and(|font| {
+            run_text.chars().any(symbols::is_private_use)
                 && cx.font_cx.collection.family_id(font).is_some()
         });
-        for segment in styled_display_segments(&r.props, &r.text, font_installed) {
+        for segment in styled_display_segments(run_props.as_ref(), run_text, font_installed) {
             let segment_start = text.len();
             text.push_str(&segment.text);
             ranges.push((segment_start, text.len(), segment.props));
@@ -1946,15 +1987,17 @@ fn shape_paragraph_content_with_page_fields<'a>(
         if let FieldRole::Hyperlink { url } = &r.field {
             links.push((s, text.len(), Rc::from(url.as_str())));
         }
-        if let Some(dynamic) = dynamic_text_for_field(&r.field, &r.props, page_field_index) {
-            dynamic_ranges.push((s, text.len(), dynamic));
+        if resolved_dynamic_text.is_none() {
+            if let Some(dynamic) = dynamic {
+                dynamic_ranges.push((s, text.len(), dynamic));
+            }
         }
-        if r.props.rtl {
+        if run_props.rtl {
             append_directional_control(
                 &mut text,
                 &mut ranges,
                 source_char_ranges.as_mut(),
-                r.props.clone(),
+                run_props.as_ref().clone(),
                 POP_DIRECTIONAL_ISOLATE,
                 source_chars,
             );
@@ -2044,9 +2087,11 @@ enum RunningSurfaceItem {
 struct RunningSurfaceLayoutHints<'a> {
     line_spacing: &'a [Option<LineSpacingHint>],
     tab_stops: &'a [Vec<TabStop>],
+    table_row_pagination: &'a [Vec<TableRowPaginationHint>],
     table_cell_line_spacing: &'a [TableCellLineSpacingHints],
     table_cell_tab_stops: &'a [TableCellTabStopHints],
     default_tab_stop_pt: Option<f32>,
+    page_context: Option<PageRenderContext>,
 }
 
 /// Lay out compact running-surface content while retaining paragraph gaps,
@@ -2069,9 +2114,11 @@ fn layout_running_surface_items(
         BlockCollectionOptions {
             line_spacing_hints: Some(hints.line_spacing),
             tab_stops: Some(hints.tab_stops),
+            table_row_pagination: Some(hints.table_row_pagination),
             table_cell_line_spacing: Some(hints.table_cell_line_spacing),
             table_cell_tab_stops: Some(hints.table_cell_tab_stops),
             default_tab_stop_pt: hints.default_tab_stop_pt,
+            page_context: hints.page_context,
             ..BlockCollectionOptions::default()
         },
     );
@@ -2282,6 +2329,7 @@ struct BlockCollectionOptions<'source, 'options> {
     table_nested_pagination: Option<&'source [TableCellNestedPaginationHints]>,
     table_cell_tab_stops: Option<&'source [TableCellTabStopHints]>,
     top_bottom_bands: Option<&'options [Vec<TopBottomBand>]>,
+    page_context: Option<PageRenderContext>,
 }
 
 struct BodyCollectionSidecars<'source, 'options> {
@@ -2341,6 +2389,7 @@ fn collect_blocks_with_block_anchors<'source, 'options, S: BlockFlowSink<'source
             table_nested_pagination: Some(sidecars.table_nested_pagination),
             table_cell_tab_stops: Some(sidecars.table_cell_tab_stops),
             top_bottom_bands: Some(sidecars.top_bottom_bands),
+            page_context: None,
         },
     );
 }
@@ -2479,6 +2528,7 @@ fn collect_blocks_inner<'source, 'options, S: BlockFlowSink<'source>>(
                         line_spacing_hint,
                         geom: paragraph_geom,
                         page_field_indices,
+                        page_context: options.page_context,
                     },
                     cx,
                     capture,
@@ -2521,6 +2571,7 @@ fn collect_blocks_inner<'source, 'options, S: BlockFlowSink<'source>>(
                     headers_break_alone: options.table_headers_break_alone,
                     fresh_height: None,
                     depth: 0,
+                    page_context: options.page_context,
                 };
                 let lists_before = lists.clone();
                 let capture_start = capture.checkpoint();
@@ -2991,6 +3042,7 @@ struct CellContentPlacement {
     x: f32,
     top: f32,
     row_height: f32,
+    clip_to_height: bool,
     link_clip: LinkClip,
 }
 
@@ -2998,7 +3050,7 @@ struct CellContentPlacement {
 struct RowPaintPlacement {
     x_offset: f32,
     top: f32,
-    page_number: PageDisplayNumber,
+    page_context: PageRenderContext,
     link_clip: LinkClip,
 }
 
@@ -3006,7 +3058,7 @@ struct RowPaintPlacement {
 struct RunningSurfacePaintPlacement {
     vertical_bounds: (f32, f32),
     geom: Geom,
-    page_number: PageDisplayNumber,
+    page_context: PageRenderContext,
 }
 
 fn cell_lines_extent(lines: &[LineLayout]) -> f32 {
@@ -3031,11 +3083,24 @@ fn draw_table_cell_underlay(
     x: f32,
     top: f32,
     row_height: f32,
+    clip_to_height: bool,
 ) -> Result<()> {
+    let row_clip = if clip_to_height {
+        if !push_page_scene_clip(scene, x, top, row_height, cell.width)? {
+            return Ok(());
+        }
+        true
+    } else {
+        false
+    };
+    let row_bottom = top + row_height;
     let offset = cell_vertical_offset(cell, row_height);
     let mut line_top = top + cell.insets.top + offset;
     for line in &cell.lines {
         line_top += line.cell_spacing.before;
+        if clip_to_height && line_top >= row_bottom {
+            break;
+        }
         let line_x = cell_line_origin(x, cell.insets, line);
         if line.background.is_some() {
             let clip = line.clip_to_height
@@ -3092,6 +3157,9 @@ fn draw_table_cell_underlay(
         }
         line_top += line.height + line.cell_spacing.after;
     }
+    if row_clip {
+        pop_page_scene_clip(scene)?;
+    }
     Ok(())
 }
 
@@ -3102,9 +3170,34 @@ fn draw_table_cell_content(
     scene: &mut PageScene,
     cell: CellBox,
     placement: CellContentPlacement,
-    page_number: PageDisplayNumber,
+    page_context: PageRenderContext,
     cx: &mut TextCx<'_>,
 ) -> Result<()> {
+    let row_clip = if placement.clip_to_height {
+        if !push_page_scene_clip(
+            scene,
+            placement.x,
+            placement.top,
+            placement.row_height,
+            cell.width,
+        )? {
+            return Ok(());
+        }
+        true
+    } else {
+        false
+    };
+    let row_bottom = placement.top + placement.row_height;
+    let effective_link_clip = if placement.clip_to_height {
+        placement.link_clip.intersect_ltrb([
+            placement.x,
+            placement.top,
+            placement.x + cell.width,
+            row_bottom,
+        ])
+    } else {
+        placement.link_clip
+    };
     let offset = cell_vertical_offset(&cell, placement.row_height);
     let clip_left = placement.x;
     let clip_width = cell.width;
@@ -3112,6 +3205,9 @@ fn draw_table_cell_content(
     let mut previous_nested_borders: Option<RenderedRowBorders> = None;
     for line in cell.lines {
         line_top += line.cell_spacing.before;
+        if placement.clip_to_height && line_top >= row_bottom {
+            break;
+        }
         let baseline = line_top + line.baseline;
         let line_height = line.height;
         let after = line.cell_spacing.after;
@@ -3165,8 +3261,8 @@ fn draw_table_cell_content(
                     RowPaintPlacement {
                         x_offset: line_x,
                         top: line_top,
-                        page_number,
-                        link_clip: placement.link_clip,
+                        page_context,
+                        link_clip: effective_link_clip,
                     },
                     cx,
                     previous_nested_borders.as_ref(),
@@ -3181,7 +3277,7 @@ fn draw_table_cell_content(
                         scene.push_link_ltrb(
                             [left, line_top, left + run.width(), line_top + line_height],
                             url,
-                            placement.link_clip,
+                            effective_link_clip,
                         )?;
                     }
                     project_page_scene_run_with_page_context(
@@ -3189,7 +3285,7 @@ fn draw_table_cell_content(
                         run,
                         line_x,
                         baseline,
-                        page_number,
+                        page_context,
                         cx,
                     )?;
                 }
@@ -3199,6 +3295,9 @@ fn draw_table_cell_content(
             pop_page_scene_clip(scene)?;
         }
         line_top += line_height + after;
+    }
+    if row_clip {
+        pop_page_scene_clip(scene)?;
     }
     Ok(())
 }
@@ -3236,7 +3335,14 @@ fn draw_row_underlay(
         )?;
     }
     for cell in &row.cells {
-        draw_table_cell_underlay(scene, cell, x_offset + cell.x, top, row.height)?;
+        draw_table_cell_underlay(
+            scene,
+            cell,
+            x_offset + cell.x,
+            top,
+            row.height,
+            row.clip_to_height,
+        )?;
     }
     Ok(())
 }
@@ -3251,6 +3357,7 @@ fn draw_row_overlay(
     let table_id = row.table_id;
     let border = row.border;
     let row_height = row.height;
+    let clip_to_height = row.clip_to_height;
     let bottom = placement.top + row_height;
     let current_vertical = row_vertical_border_lines(&row, placement.x_offset);
     let junctions = match (table_id, previous) {
@@ -3292,9 +3399,10 @@ fn draw_row_overlay(
                 x: cell_x,
                 top: placement.top,
                 row_height,
+                clip_to_height,
                 link_clip: placement.link_clip,
             },
-            placement.page_number,
+            placement.page_context,
             cx,
         )?;
     }
@@ -3446,17 +3554,14 @@ fn project_page_scene_run_with_page_context(
     run: RunDraw,
     x_abs: f32,
     baseline_y: f32,
-    page_number: PageDisplayNumber,
+    page_context: PageRenderContext,
     tcx: &mut TextCx<'_>,
 ) -> Result<()> {
     let Some(dynamic) = run.dynamic.clone() else {
         return project_page_scene_glyph_run(scene, run, x_abs, baseline_y);
     };
 
-    let text = match dynamic.kind {
-        DynamicTextKind::PageNumber => dynamic_page_number_text(&dynamic, page_number),
-    };
-    let Some(text) = text else {
+    let Some(text) = dynamic_page_context_text(&dynamic, page_context) else {
         return project_page_scene_glyph_run(scene, run, x_abs, baseline_y);
     };
     let Some(line) = shape(
@@ -4792,6 +4897,15 @@ fn render_pdf_with_font_context(
     // Emit.
     let mut document = PdfDoc::new();
     let page_count = pages.len();
+    let fallback_section_index = source_hints.running_line_spacing.len().saturating_sub(1);
+    let mut section_page_counts: HashMap<usize, usize> = HashMap::new();
+    for page_index in 0..page_count {
+        let section_index = page_sections
+            .get(page_index)
+            .and_then(Option::as_ref)
+            .map_or(fallback_section_index, |section| section.section_index);
+        *section_page_counts.entry(section_index).or_insert(0) += 1;
+    }
     for (page_index, page_items) in pages.into_iter().enumerate() {
         let page_number = page_index + 1;
         let display_page_number = page_display_numbers
@@ -4805,10 +4919,19 @@ fn render_pdf_with_font_context(
                 fallback_page_section = RenderPageSection {
                     setup: final_section_setup.clone(),
                     first_page_index: section_start_page_index,
-                    section_index: source_hints.running_line_spacing.len().saturating_sub(1),
+                    section_index: fallback_section_index,
                 };
                 &fallback_page_section
             }
+        };
+        let page_context = PageRenderContext {
+            page: display_page_number,
+            total_pages: page_count.max(1),
+            section_pages: section_page_counts
+                .get(&page_section.section_index)
+                .copied()
+                .unwrap_or(page_count)
+                .max(1),
         };
         let page_geom = page_geometries.get(page_index).copied().unwrap_or(geom);
         let Some(settings) = PageSettings::from_wh(page_geom.page_w, page_geom.page_h) else {
@@ -4828,6 +4951,9 @@ fn render_pdf_with_font_context(
         let running_spacing = source_hints
             .running_line_spacing
             .get(page_section.section_index);
+        let running_pagination = source_hints
+            .running_pagination
+            .get(page_section.section_index);
         let running_tabs = source_hints
             .running_tab_stops
             .get(page_section.section_index);
@@ -4844,6 +4970,12 @@ fn render_pdf_with_font_context(
             .unwrap_or_default();
         let footer_spacing = running_spacing
             .map(|hints| running_surface_line_spacing(hints, footer_variant, false))
+            .unwrap_or_default();
+        let header_table_rows = running_pagination
+            .map(|hints| running_surface_table_rows(hints, header_variant, true))
+            .unwrap_or_default();
+        let footer_table_rows = running_pagination
+            .map(|hints| running_surface_table_rows(hints, footer_variant, false))
             .unwrap_or_default();
         let header_tabs = running_tabs
             .map(|hints| running_surface_tab_stops(hints, header_variant, true))
@@ -4868,9 +5000,11 @@ fn render_pdf_with_font_context(
             RunningSurfaceLayoutHints {
                 line_spacing: header_spacing,
                 tab_stops: header_tabs,
+                table_row_pagination: header_table_rows,
                 table_cell_line_spacing: header_table_cell_spacing,
                 table_cell_tab_stops: header_table_cell_tabs,
                 default_tab_stop_pt: source_hints.default_tab_stop_pt,
+                page_context: Some(page_context),
             },
             page_geom,
             &mut tcx,
@@ -4880,9 +5014,11 @@ fn render_pdf_with_font_context(
             RunningSurfaceLayoutHints {
                 line_spacing: footer_spacing,
                 tab_stops: footer_tabs,
+                table_row_pagination: footer_table_rows,
                 table_cell_line_spacing: footer_table_cell_spacing,
                 table_cell_tab_stops: footer_table_cell_tabs,
                 default_tab_stop_pt: source_hints.default_tab_stop_pt,
+                page_context: Some(page_context),
             },
             page_geom,
             &mut tcx,
@@ -4914,7 +5050,7 @@ fn render_pdf_with_font_context(
             RunningSurfacePaintPlacement {
                 vertical_bounds: header_bounds,
                 geom: page_geom,
-                page_number: display_page_number,
+                page_context,
             },
             &mut tcx,
         )?;
@@ -4924,7 +5060,7 @@ fn render_pdf_with_font_context(
             RunningSurfacePaintPlacement {
                 vertical_bounds: footer_bounds,
                 geom: page_geom,
-                page_number: display_page_number,
+                page_context,
             },
             &mut tcx,
         )?;
@@ -5007,7 +5143,7 @@ fn render_pdf_with_font_context(
                             run,
                             x0,
                             baseline,
-                            display_page_number,
+                            page_context,
                             &mut tcx,
                         )?;
                     }
@@ -5022,7 +5158,7 @@ fn render_pdf_with_font_context(
                         RowPaintPlacement {
                             x_offset: page_geom.left + column_x,
                             top,
-                            page_number: display_page_number,
+                            page_context,
                             link_clip: LinkClip::Unbounded,
                         },
                         &mut tcx,

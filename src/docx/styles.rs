@@ -17,11 +17,12 @@ use super::xml_text::{
     MAX_WML_XML_DEPTH,
 };
 use super::{
-    attr_local_cow, attr_local_trimmed, attr_toggle, attr_u16, attr_u8, local, parse_rgb_hex_color,
+    attr_local_cow, attr_local_trimmed, attr_toggle, attr_u16, attr_u32, attr_u8, local,
+    parse_rgb_hex_color,
 };
 use crate::model::{
     CharProps, Color, Indent, LineSpacingHint, Spacing, TabAlignment, TabLeader, TabStop,
-    VertAlign, MAX_TAB_STOPS,
+    TableRowHeightHint, TableRowHeightRule, VertAlign, MAX_TAB_STOPS,
 };
 use crate::stsh::heading_from_name;
 
@@ -272,6 +273,53 @@ impl Styles {
             overlay_cant_split(&mut value, props.south_east);
         }
         value
+    }
+
+    pub(crate) fn table_row_height_for_regions(
+        &self,
+        style_id: Option<&str>,
+        regions: TableRowStyleRegions,
+    ) -> Option<TableRowHeightHint> {
+        let props = style_id.and_then(|style_id| self.table_row.get(style_id))?;
+        let mut value = props.direct.height;
+        overlay_row_height(&mut value, props.whole_table);
+        if regions.band1_horizontal {
+            overlay_row_height(&mut value, props.band1_horizontal);
+        }
+        if regions.band2_horizontal {
+            overlay_row_height(&mut value, props.band2_horizontal);
+        }
+        if regions.band1_vertical {
+            overlay_row_height(&mut value, props.band1_vertical);
+        }
+        if regions.band2_vertical {
+            overlay_row_height(&mut value, props.band2_vertical);
+        }
+        if regions.first_column {
+            overlay_row_height(&mut value, props.first_column);
+        }
+        if regions.last_column {
+            overlay_row_height(&mut value, props.last_column);
+        }
+        if regions.first_row {
+            overlay_row_height(&mut value, props.first_row);
+        }
+        if regions.last_row {
+            overlay_row_height(&mut value, props.last_row);
+        }
+        if regions.north_west {
+            overlay_row_height(&mut value, props.north_west);
+        }
+        if regions.north_east {
+            overlay_row_height(&mut value, props.north_east);
+        }
+        if regions.south_west {
+            overlay_row_height(&mut value, props.south_west);
+        }
+        if regions.south_east {
+            overlay_row_height(&mut value, props.south_east);
+        }
+        value.flatten()
     }
 
     #[cfg(test)]
@@ -2118,7 +2166,7 @@ fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styl
                 if let (Some(style), Some(region)) = (&mut cur_style, region) {
                     if style.kind == Some(StyleKind::Table) {
                         let values = read_conditional_table_region(&mut r, b"tblStylePr", 0);
-                        if values.row.cant_split.is_some() {
+                        if values.row.has_any() {
                             let trp = style
                                 .table_row_props
                                 .get_or_insert_with(|| Box::new(TableRowStyleProps::default()));
@@ -2149,7 +2197,7 @@ fn parse_inner(xml: &str, enforce_depth_limit: bool) -> std::result::Result<Styl
                 if let Some(style) = &mut cur_style {
                     if style.kind == Some(StyleKind::Table) {
                         let row = read_table_row_props(&mut r, b"trPr");
-                        if row.cant_split.is_some() {
+                        if row.has_any() {
                             let trp = style
                                 .table_row_props
                                 .get_or_insert_with(|| Box::new(TableRowStyleProps::default()));
@@ -2447,12 +2495,20 @@ impl StyleKind {
 #[derive(Debug, Clone, Copy, Default)]
 struct TableRowProps {
     cant_split: Option<bool>,
+    height: Option<Option<TableRowHeightHint>>,
 }
 
 impl TableRowProps {
+    fn has_any(self) -> bool {
+        self.cant_split.is_some() || self.height.is_some()
+    }
+
     fn overlay(&mut self, other: Self) {
         if other.cant_split.is_some() {
             self.cant_split = other.cant_split;
+        }
+        if other.height.is_some() {
+            self.height = other.height;
         }
     }
 }
@@ -2602,20 +2658,20 @@ impl TableStyleCellProps {
 
 impl TableRowStyleProps {
     fn has_any(self) -> bool {
-        self.direct.cant_split.is_some()
-            || self.whole_table.cant_split.is_some()
-            || self.band1_horizontal.cant_split.is_some()
-            || self.band2_horizontal.cant_split.is_some()
-            || self.band1_vertical.cant_split.is_some()
-            || self.band2_vertical.cant_split.is_some()
-            || self.first_column.cant_split.is_some()
-            || self.last_column.cant_split.is_some()
-            || self.first_row.cant_split.is_some()
-            || self.last_row.cant_split.is_some()
-            || self.north_west.cant_split.is_some()
-            || self.north_east.cant_split.is_some()
-            || self.south_west.cant_split.is_some()
-            || self.south_east.cant_split.is_some()
+        self.direct.has_any()
+            || self.whole_table.has_any()
+            || self.band1_horizontal.has_any()
+            || self.band2_horizontal.has_any()
+            || self.band1_vertical.has_any()
+            || self.band2_vertical.has_any()
+            || self.first_column.has_any()
+            || self.last_column.has_any()
+            || self.first_row.has_any()
+            || self.last_row.has_any()
+            || self.north_west.has_any()
+            || self.north_east.has_any()
+            || self.south_west.has_any()
+            || self.south_east.has_any()
             || self.row_band_size.is_some()
     }
 
@@ -2699,6 +2755,35 @@ impl TableStyleRegion {
 fn overlay_cant_split(value: &mut Option<bool>, props: TableRowProps) {
     if props.cant_split.is_some() {
         *value = props.cant_split;
+    }
+}
+
+fn overlay_row_height(value: &mut Option<Option<TableRowHeightHint>>, props: TableRowProps) {
+    if props.height.is_some() {
+        *value = props.height;
+    }
+}
+
+pub(crate) fn parse_tr_height(e: &BytesStart<'_>) -> Option<Option<TableRowHeightHint>> {
+    let h_rule = attr_local_trimmed(e, b"hRule");
+    let val = attr_u32(e, b"val");
+    match h_rule.as_deref() {
+        Some("auto") => Some(None),
+        Some("exact") => Some(val.filter(|v| *v > 0).map(|twips| TableRowHeightHint {
+            twips,
+            rule: TableRowHeightRule::Exact,
+        })),
+        Some("atLeast") => Some(val.filter(|v| *v > 0).map(|twips| TableRowHeightHint {
+            twips,
+            rule: TableRowHeightRule::AtLeast,
+        })),
+        None => val.map(|twips| {
+            (twips > 0).then_some(TableRowHeightHint {
+                twips,
+                rule: TableRowHeightRule::AtLeast,
+            })
+        }),
+        Some(_) => None,
     }
 }
 
@@ -3415,6 +3500,13 @@ fn read_table_row_props(r: &mut StylesXmlReader<'_>, end: &[u8]) -> TableRowProp
                 if local(e.name().as_ref()) == b"cantSplit" =>
             {
                 props.cant_split = Some(attr_toggle(&e, b"val"));
+            }
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if local(e.name().as_ref()) == b"trHeight" =>
+            {
+                if let Some(height) = parse_tr_height(&e) {
+                    props.height = Some(height);
+                }
             }
             Ok(Event::End(e)) if local(e.name().as_ref()) == end => break,
             Ok(Event::Eof) | Err(_) => break,

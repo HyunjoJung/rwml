@@ -39,14 +39,15 @@ use crate::annotation::{
     page_ref_field_syntax, ref_field_syntax, toc_field_syntax, FieldKind,
 };
 use crate::model::{
-    Align, AuthoredContentControl, Block, Cell, CellMargins, CharProps, Chart, Color, DocGrid,
-    DocGridType, FieldRole, FieldUnsupportedReason, Image, Indent, LineSpacingHint, ListInfo,
-    PageNumberFormat, PageSetup, PaginationHint, ParaProps, Paragraph, Row, Run, SectionBreakKind,
-    SectionColumnHint, SectionColumnLayoutHints, SectionSetup, TabAlignment, TabStop, Table,
-    TableBorderColors, TableBorderSide, TableBorderSizes, TableBorderStyle, TableBorderStyles,
-    TableCellColumnBreakHints, TableCellLineSpacingHints, TableCellNestedPaginationHints,
-    TableCellPaginationHints, TableCellTabStopHints, TablePaginationHints, TableRowPaginationHint,
-    TextDirection, VCell, MAX_TAB_STOPS,
+    Align, AuthoredContentControl, BlankParagraphWriteHint, Block, Cell, CellMargins, CharProps,
+    Chart, Color, DocGrid, DocGridType, FieldRole, FieldUnsupportedReason, Image, Indent,
+    LineSpacingHint, ListInfo, PageNumberFormat, PageSetup, PaginationHint, ParaProps, Paragraph,
+    Row, Run, SectionBreakKind, SectionColumnHint, SectionColumnLayoutHints, SectionSetup,
+    TabAlignment, TabStop, Table, TableBorderColors, TableBorderSide, TableBorderSizes,
+    TableBorderStyle, TableBorderStyles, TableCellColumnBreakHints, TableCellLineSpacingHints,
+    TableCellNestedPaginationHints, TableCellPaginationHints, TableCellTabStopHints,
+    TablePaginationHints, TableRowHeightHint, TableRowPaginationHint, TextDirection, VCell,
+    MAX_TAB_STOPS,
 };
 use crate::text;
 use crate::CoreProperties;
@@ -102,6 +103,8 @@ pub(super) struct PaginationCapture {
     table_nested_pagination: Vec<TableCellNestedPaginationHints>,
     table_cell_tab_stops: Vec<TableCellTabStopHints>,
     source_block_anchors: Vec<Option<usize>>,
+    note_ref_block_anchors: Vec<Option<usize>>,
+    blank_paragraphs: Vec<BlankParagraphWriteHint>,
     /// An empty paragraph without `w:keepNext` was dropped after the last block.
     unkept_blank: bool,
     suspended: usize,
@@ -137,11 +140,14 @@ pub(crate) struct BodyLayoutHints {
     pub(crate) table_nested: Vec<TableCellNestedPaginationHints>,
     pub(crate) table_cell_tabs: Vec<TableCellTabStopHints>,
     pub(super) source_block_anchors: Vec<Option<usize>>,
+    pub(super) note_ref_block_anchors: Vec<Option<usize>>,
+    pub(crate) blank_paragraphs: Vec<BlankParagraphWriteHint>,
 }
 
 impl BodyLayoutHints {
     /// Append a copy of `other`, for blocks that follow the ones described so far.
     pub(super) fn extend_from(&mut self, other: &Self) {
+        let base_blocks = self.pagination.len();
         let Self {
             pagination,
             line_spacing,
@@ -154,6 +160,8 @@ impl BodyLayoutHints {
             table_nested,
             table_cell_tabs,
             source_block_anchors,
+            note_ref_block_anchors,
+            blank_paragraphs,
         } = other;
         self.pagination.extend_from_slice(pagination);
         self.line_spacing.extend_from_slice(line_spacing);
@@ -170,6 +178,17 @@ impl BodyLayoutHints {
         self.table_cell_tabs.extend_from_slice(table_cell_tabs);
         self.source_block_anchors
             .extend_from_slice(source_block_anchors);
+        self.note_ref_block_anchors.extend(
+            note_ref_block_anchors
+                .iter()
+                .copied()
+                .map(|anchor| anchor.map(|idx| idx.saturating_add(base_blocks))),
+        );
+        self.blank_paragraphs
+            .extend(blank_paragraphs.iter().cloned().map(|mut hint| {
+                hint.before_block = hint.before_block.saturating_add(base_blocks);
+                hint
+            }));
     }
 }
 
@@ -382,6 +401,8 @@ impl Ctx<'_> {
                 table_nested: capture.table_nested_pagination,
                 table_cell_tabs: capture.table_cell_tab_stops,
                 source_block_anchors: capture.source_block_anchors,
+                note_ref_block_anchors: capture.note_ref_block_anchors,
+                blank_paragraphs: capture.blank_paragraphs,
             })
             .unwrap_or_default()
     }
@@ -611,7 +632,9 @@ impl Ctx<'_> {
         }
         if let Some(capture) = self.pagination_capture.borrow_mut().as_mut() {
             if capture.suspended == 0 {
-                capture.source_block_anchors.push(Some(capture.hints.len()));
+                let index = capture.hints.len();
+                capture.source_block_anchors.push(Some(index));
+                capture.note_ref_block_anchors.push(Some(index));
                 capture.hints.push(PaginationHint {
                     after_blank: std::mem::take(&mut capture.unkept_blank),
                     ..PaginationHint::default()
@@ -638,6 +661,7 @@ impl Ctx<'_> {
     fn capture_single_paragraph_block(
         &self,
         has_paragraph: bool,
+        props: &ParaProps,
         pagination: PaginationHint,
         line_spacing: Option<LineSpacingHint>,
         tab_stops: &[TabStop],
@@ -647,8 +671,17 @@ impl Ctx<'_> {
                 if has_paragraph {
                     let index = capture.hints.len();
                     capture.source_block_anchors.push(Some(index));
+                    capture.note_ref_block_anchors.push(Some(index));
                 } else {
                     capture.source_block_anchors.push(None);
+                    capture.note_ref_block_anchors.push(None);
+                    capture.blank_paragraphs.push(BlankParagraphWriteHint {
+                        before_block: capture.hints.len(),
+                        props: props.clone(),
+                        line_spacing,
+                        pagination,
+                        tab_stops: tab_stops.to_vec(),
+                    });
                     if !pagination.keep_next {
                         capture.unkept_blank = true;
                     }
@@ -683,6 +716,44 @@ impl Ctx<'_> {
         }
     }
 
+    fn capture_empty_paragraph_element(&self) {
+        if let Some(capture) = self.pagination_capture.borrow_mut().as_mut() {
+            if capture.suspended == 0 {
+                capture.unkept_blank = true;
+                capture.blank_paragraphs.push(BlankParagraphWriteHint {
+                    before_block: capture.hints.len(),
+                    props: ParaProps::default(),
+                    line_spacing: None,
+                    pagination: PaginationHint {
+                        widow_control: true,
+                        ..PaginationHint::default()
+                    },
+                    tab_stops: Vec::new(),
+                });
+            }
+        }
+    }
+
+    fn capture_dropped_blank_paragraph(
+        &self,
+        props: &ParaProps,
+        pagination: PaginationHint,
+        line_spacing: Option<LineSpacingHint>,
+        tab_stops: &[TabStop],
+    ) {
+        if let Some(capture) = self.pagination_capture.borrow_mut().as_mut() {
+            if capture.suspended == 0 {
+                capture.blank_paragraphs.push(BlankParagraphWriteHint {
+                    before_block: capture.hints.len(),
+                    props: props.clone(),
+                    line_spacing,
+                    pagination,
+                    tab_stops: tab_stops.to_vec(),
+                });
+            }
+        }
+    }
+
     fn capture_source_paragraph_anchor(&self, blocks: &[Block]) {
         if let Some(capture) = self.pagination_capture.borrow_mut().as_mut() {
             if capture.suspended != 0 {
@@ -700,6 +771,7 @@ impl Ctx<'_> {
                 first.filter(|_| paragraphs.next().is_none())
             };
             capture.source_block_anchors.push(anchor);
+            capture.note_ref_block_anchors.push(anchor);
         }
     }
 
@@ -2014,7 +2086,7 @@ fn read_blocks_with_mode(
             Ok(Event::Empty(e)) if matches!(local(e.name().as_ref()), b"p" | b"tbl") => {
                 ctx.capture_empty_source_block();
                 if local(e.name().as_ref()) == b"p" {
-                    ctx.capture_unkept_blank();
+                    ctx.capture_empty_paragraph_element();
                     batch.push_empty_paragraph();
                 }
             }
@@ -2118,7 +2190,7 @@ fn read_content_control_blocks_with_mode(
             Ok(Event::Empty(e)) if matches!(local(e.name().as_ref()), b"p" | b"tbl") => {
                 ctx.capture_empty_source_block();
                 if local(e.name().as_ref()) == b"p" {
-                    ctx.capture_unkept_blank();
+                    ctx.capture_empty_paragraph_element();
                     batch.push_empty_paragraph();
                 }
             }
@@ -2262,7 +2334,7 @@ fn read_content_control_blocks_alternate_content_branch(
             Ok(Event::Empty(e)) if matches!(local(e.name().as_ref()), b"p" | b"tbl") => {
                 ctx.capture_empty_source_block();
                 if local(e.name().as_ref()) == b"p" {
-                    ctx.capture_unkept_blank();
+                    ctx.capture_empty_paragraph_element();
                     batch.push_empty_paragraph();
                 }
             }
@@ -2555,7 +2627,13 @@ fn read_paragraph_into_batch(
         })
     {
         let keep = !paragraph.is_blank() || paragraph_has_field_runs(&paragraph);
-        ctx.capture_single_paragraph_block(keep, pagination, line_spacing, &tab_stops);
+        ctx.capture_single_paragraph_block(
+            keep,
+            &paragraph.props,
+            pagination,
+            line_spacing,
+            &tab_stops,
+        );
         if keep {
             batch.unkept_blank = false;
             batch.push_block_with_hints(
@@ -2574,6 +2652,7 @@ fn read_paragraph_into_batch(
         return;
     }
 
+    let blank_props = paragraph.props.clone();
     let mut split = if !charts.is_empty() && paragraph.runs.is_empty() {
         let blocks = charts.into_iter().map(Block::Chart).collect::<Vec<_>>();
         let column_break_offsets = vec![Vec::new(); blocks.len()];
@@ -2610,6 +2689,14 @@ fn read_paragraph_into_batch(
         column_break_offsets: split.column_break_offsets,
     };
     ctx.capture_paragraph_blocks(&data);
+    if data.blocks.is_empty() {
+        ctx.capture_dropped_blank_paragraph(
+            &blank_props,
+            data.pagination,
+            data.line_spacing,
+            &data.tab_stops,
+        );
+    }
     let unkept_blank = data.blocks.is_empty() && !data.pagination.keep_next;
     if data.blocks.is_empty() {
         batch.unkept_blank |= unkept_blank;
@@ -2976,12 +3063,21 @@ fn preserves_computed_field_instruction(instruction: &str, ctx: &Ctx<'_>) -> boo
 
 fn preserves_context_free_computed_field_instruction(instruction: &str) -> bool {
     preserves_computed_empty_field_instruction(instruction)
+        || preserves_dynamic_page_field_instruction(instruction)
         || super::fields::supports_computed_symbol_field_syntax(instruction)
         || super::fields::supports_quote_field_syntax(instruction)
         || super::fields::supports_context_free_if_compare_field_syntax(instruction)
         || super::fields::supports_context_free_formula_field_syntax(instruction)
         || super::fields::supports_context_free_fill_in_field_syntax(instruction)
         || super::fields::supports_context_free_display_field_syntax(instruction)
+}
+
+fn preserves_dynamic_page_field_instruction(instruction: &str) -> bool {
+    match FieldKind::from_instruction(instruction) {
+        FieldKind::DocumentInfo(kind) => kind.eq_ignore_ascii_case("NUMPAGES"),
+        FieldKind::DocumentStructure(kind) => kind.eq_ignore_ascii_case("SECTIONPAGES"),
+        _ => false,
+    }
 }
 
 fn preserves_computed_empty_field_instruction(instruction: &str) -> bool {
@@ -4064,7 +4160,7 @@ fn apply_sect_pr_child(section: &mut ParsedSectionSetup, e: &BytesStart<'_>) {
             section.setup.doc_grid = doc_grid_from_attrs(e);
         }
         b"titlePg" => {
-            section.setup.title_page = true;
+            section.setup.title_page = toggle_on(attr_local(e, b"val"));
         }
         b"bidi" => {
             section.column_rtl = toggle_on(attr_local(e, b"val"));
@@ -4516,6 +4612,7 @@ struct RowRaw {
 struct RowProps {
     header: Option<bool>,
     cant_split: Option<bool>,
+    height: Option<Option<TableRowHeightHint>>,
     style_regions: Option<TableRowStyleRegions>,
     cell_margins: Option<CellMarginSpec>,
 }
@@ -4527,6 +4624,9 @@ impl RowProps {
         }
         if other.cant_split.is_some() {
             self.cant_split = other.cant_split;
+        }
+        if other.height.is_some() {
+            self.height = other.height;
         }
         if other.style_regions.is_some() {
             self.style_regions = other.style_regions;
@@ -4545,10 +4645,16 @@ impl RowProps {
         }
     }
 
-    fn pagination(self, style_cant_split: Option<bool>, keep_next: bool) -> TableRowPaginationHint {
+    fn pagination(
+        self,
+        style_cant_split: Option<bool>,
+        style_height: Option<TableRowHeightHint>,
+        keep_next: bool,
+    ) -> TableRowPaginationHint {
         TableRowPaginationHint {
             cant_split: self.cant_split.or(style_cant_split).unwrap_or(false),
             keep_next,
+            height: self.height.unwrap_or(style_height),
         }
     }
 }

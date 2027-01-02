@@ -178,6 +178,9 @@ pub(super) fn first_row_fragment_height(row: &RowLayout) -> f32 {
 /// [`first_row_fragment_height`] for a fragment that holds at least `least` points of
 /// lines from every cell that has as many.
 pub(super) fn row_fragment_height(row: &RowLayout, least: f32) -> f32 {
+    if row.clip_to_height {
+        return row.height;
+    }
     row.cells
         .iter()
         .map(|cell| {
@@ -978,6 +981,7 @@ fn table_flow_items_equivalent(left: &FlowItem, right: &FlowItem) -> bool {
 fn row_layouts_equivalent(left: &RowLayout, right: &RowLayout) -> bool {
     same_f32(left.height, right.height)
         && left.cant_split == right.cant_split
+        && left.clip_to_height == right.clip_to_height
         && left.keep_next == right.keep_next
         && left.border == right.border
         && left.table_id == right.table_id

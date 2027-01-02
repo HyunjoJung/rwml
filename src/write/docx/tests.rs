@@ -906,6 +906,7 @@ fn source_section_distance_writer_rejects_misaligned_vector() {
             table_cell_line_spacing: &[],
             table_nested_pagination: &[],
             table_cell_tab_stops: &[],
+            blank_paragraphs: &[],
         }),
     );
     let document_xml = String::from_utf8(rendered.document_xml).unwrap();
@@ -964,6 +965,7 @@ fn source_paragraph_spacing_writer_rejects_misaligned_vector() {
             table_cell_line_spacing: &[],
             table_nested_pagination: &[],
             table_cell_tab_stops: &[],
+            blank_paragraphs: &[],
         }),
     );
     let document_xml = String::from_utf8(rendered.document_xml).unwrap();
@@ -1083,6 +1085,7 @@ fn source_paragraph_tab_writer_rejects_misalignment_independently() {
                     table_cell_line_spacing: &[],
                     table_nested_pagination: &[],
                     table_cell_tab_stops: &[],
+                    blank_paragraphs: &[],
                 }),
             )
             .document_xml,
@@ -1239,6 +1242,7 @@ fn source_running_line_spacing_writer_aligns_sections_and_isolates_variants() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                blank_paragraphs: &[],
             }),
         )
     };
@@ -1385,6 +1389,7 @@ fn source_running_pagination_writer_rejects_misaligned_aggregate() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                blank_paragraphs: &[],
             }),
         )
     };
@@ -1516,6 +1521,7 @@ fn source_running_tab_writer_aligns_sections_and_isolates_variants() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                blank_paragraphs: &[],
             }),
         )
     };
@@ -1838,6 +1844,7 @@ fn source_running_table_cell_writer_aligns_sections_and_isolates_tables() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                blank_paragraphs: &[],
             }),
         )
     };
@@ -2196,6 +2203,7 @@ fn source_note_payloads_validate_alignment_components_and_siblings() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                blank_paragraphs: &[],
             }),
         );
         (
@@ -2638,6 +2646,7 @@ fn source_note_table_payloads_validate_components_leaves_and_siblings() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                blank_paragraphs: &[],
             }),
         );
         (
@@ -2862,6 +2871,7 @@ fn source_column_break_writer_validates_offsets_and_preserves_wrappers() {
                     table_cell_line_spacing: &[],
                     table_nested_pagination: &[],
                     table_cell_tab_stops: &[],
+                    blank_paragraphs: &[],
                 }),
             )
             .document_xml,
@@ -3024,6 +3034,7 @@ fn source_table_cell_column_break_writer_validates_tree_and_leaves_independently
                     table_cell_line_spacing: &line_spacing,
                     table_nested_pagination: &[],
                     table_cell_tab_stops: &[],
+                    blank_paragraphs: &[],
                 }),
             )
             .document_xml,
@@ -3129,6 +3140,7 @@ fn source_paragraph_pagination_writer_rejects_misalignment_and_orders_controls()
                     table_cell_line_spacing: &[],
                     table_nested_pagination: &[],
                     table_cell_tab_stops: &[],
+                    blank_paragraphs: &[],
                 }),
             )
             .document_xml,
@@ -3198,6 +3210,7 @@ fn source_body_paragraph_hints_exclude_running_surfaces() {
             table_cell_line_spacing: &[],
             table_nested_pagination: &[],
             table_cell_tab_stops: &[],
+            blank_paragraphs: &[],
         }),
     );
     let document_xml = String::from_utf8(rendered.document_xml).unwrap();
@@ -3277,6 +3290,7 @@ fn source_table_row_pagination_writer_rejects_misalignment_and_orders_controls()
                     table_cell_line_spacing: &[],
                     table_nested_pagination: &[],
                     table_cell_tab_stops: &[],
+                    blank_paragraphs: &[],
                 }),
             )
             .document_xml,
@@ -3358,6 +3372,7 @@ fn source_table_cell_line_writer_rejects_misalignment_and_non_paragraph_hints() 
                     table_cell_line_spacing,
                     table_nested_pagination: &[],
                     table_cell_tab_stops: &[],
+                    blank_paragraphs: &[],
                 }),
             )
             .document_xml,
@@ -3451,6 +3466,7 @@ fn source_table_cell_pagination_writer_rejects_misalignment_independently() {
                     table_cell_line_spacing,
                     table_nested_pagination: &[],
                     table_cell_tab_stops: &[],
+                    blank_paragraphs: &[],
                 }),
             )
             .document_xml,
@@ -3578,6 +3594,7 @@ fn source_table_cell_tab_writer_rejects_misalignment_independently() {
                     table_cell_line_spacing: &cell_line_spacing,
                     table_nested_pagination: &[],
                     table_cell_tab_stops,
+                    blank_paragraphs: &[],
                 }),
             )
             .document_xml,
@@ -3694,6 +3711,7 @@ fn source_table_cell_line_writer_tracks_surviving_vertical_merge_cells() {
                 table_cell_line_spacing: &table_cell_line_spacing,
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                blank_paragraphs: &[],
             }),
         )
         .document_xml,
@@ -3779,6 +3797,7 @@ fn source_table_cell_pagination_writer_tracks_surviving_vertical_merge_cells() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                blank_paragraphs: &[],
             }),
         )
         .document_xml,
@@ -3866,6 +3885,7 @@ fn source_table_cell_tab_writer_tracks_surviving_vertical_merge_cells() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &table_cell_tab_stops,
+                blank_paragraphs: &[],
             }),
         )
         .document_xml,
@@ -3994,6 +4014,7 @@ fn source_table_cell_hints_include_nested_but_exclude_running_surface_tables() {
             table_cell_line_spacing: &table_cell_line_spacing,
             table_nested_pagination: &table_nested_pagination,
             table_cell_tab_stops: &table_cell_tab_stops,
+            blank_paragraphs: &[],
         }),
     );
     let document_xml = String::from_utf8(rendered.document_xml).unwrap();
@@ -4101,6 +4122,7 @@ fn source_running_column_break_hints_validate_sections_variants_and_leaves() {
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                blank_paragraphs: &[],
             }),
         )
     };
@@ -4229,6 +4251,7 @@ fn source_running_nested_table_hints_validate_slots_and_components_independently
                 table_cell_line_spacing: &[],
                 table_nested_pagination: &[],
                 table_cell_tab_stops: &[],
+                blank_paragraphs: &[],
             }),
         );
         generated_running_part(&rendered, "D1").1.to_string()
@@ -4368,6 +4391,7 @@ fn source_nested_table_hints_validate_trees_and_components_independently() {
                     table_cell_line_spacing: &outer_lines,
                     table_nested_pagination: nested,
                     table_cell_tab_stops: &outer_tabs,
+                    blank_paragraphs: &[],
                 }),
             )
             .document_xml,

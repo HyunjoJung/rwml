@@ -118,8 +118,12 @@ pub(super) fn read_table(
             let style_cant_split = ctx
                 .styles
                 .table_row_cant_split_for_regions(props.style_id.as_deref(), regions);
+            let style_height = ctx
+                .styles
+                .table_row_height_for_regions(props.style_id.as_deref(), regions);
             let keep_next = row.cells.first().is_some_and(|cell| cell.leading_keep_next);
-            row.props.pagination(style_cant_split, keep_next)
+            row.props
+                .pagination(style_cant_split, style_height, keep_next)
         })
         .collect();
     let style_cell_props = ctx.styles.table_cell_props(props.style_id.as_deref());
@@ -1378,6 +1382,13 @@ pub(super) fn read_trpr(r: &mut Xml<'_>) -> RowProps {
                 props.cant_split = Some(toggle_on(attr_local(&e, b"val")));
             }
             Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if local(e.name().as_ref()) == b"trHeight" =>
+            {
+                if let Some(height) = crate::docx::styles::parse_tr_height(&e) {
+                    props.height = Some(height);
+                }
+            }
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
                 if local(e.name().as_ref()) == b"cnfStyle" =>
             {
                 if let Some(regions) = read_row_style_regions(&e) {
@@ -1437,6 +1448,13 @@ pub(super) fn read_trpr_alternate_content_branch(r: &mut Xml<'_>, branch: &[u8])
                 if local(e.name().as_ref()) == b"cantSplit" =>
             {
                 props.cant_split = Some(toggle_on(attr_local(&e, b"val")));
+            }
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if local(e.name().as_ref()) == b"trHeight" =>
+            {
+                if let Some(height) = crate::docx::styles::parse_tr_height(&e) {
+                    props.height = Some(height);
+                }
             }
             Ok(Event::Start(e)) | Ok(Event::Empty(e))
                 if local(e.name().as_ref()) == b"cnfStyle" =>
