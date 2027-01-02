@@ -773,7 +773,15 @@ pub(crate) struct RunningSurfaceColumnBreakHints {
 }
 
 #[cfg(feature = "docx")]
-pub(crate) type TableCellBlankParagraphHints = Vec<Vec<Vec<BlankParagraphWriteHint>>>;
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CellBlankParagraphHint {
+    pub(crate) row: usize,
+    pub(crate) cell: usize,
+    pub(crate) hint: BlankParagraphWriteHint,
+}
+
+#[cfg(feature = "docx")]
+pub(crate) type TableCellBlankParagraphHints = Vec<CellBlankParagraphHint>;
 
 #[cfg(feature = "docx")]
 #[derive(Debug, Clone, PartialEq)]

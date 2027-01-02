@@ -39,15 +39,15 @@ use crate::annotation::{
     page_ref_field_syntax, ref_field_syntax, toc_field_syntax, FieldKind,
 };
 use crate::model::{
-    Align, AuthoredContentControl, BlankParagraphWriteHint, Block, Cell, CellMargins, CharProps,
-    Chart, Color, DocGrid, DocGridType, FieldRole, FieldUnsupportedReason, Image, Indent,
-    LineSpacingHint, ListInfo, PageNumberFormat, PageSetup, PaginationHint, ParaProps, Paragraph,
-    Row, Run, SectionBreakKind, SectionColumnHint, SectionColumnLayoutHints, SectionSetup,
-    TabAlignment, TabStop, Table, TableBorderColors, TableBorderSide, TableBorderSizes,
-    TableBorderStyle, TableBorderStyles, TableCellBlankParagraphHints, TableCellColumnBreakHints,
-    TableCellLineSpacingHints, TableCellNestedPaginationHints, TableCellPaginationHints,
-    TableCellTabStopHints, TablePaginationHints, TableRowHeightHint, TableRowPaginationHint,
-    TextDirection, VCell, MAX_TAB_STOPS,
+    Align, AuthoredContentControl, BlankParagraphWriteHint, Block, Cell, CellBlankParagraphHint,
+    CellMargins, CharProps, Chart, Color, DocGrid, DocGridType, FieldRole, FieldUnsupportedReason,
+    Image, Indent, LineSpacingHint, ListInfo, PageNumberFormat, PageSetup, PaginationHint,
+    ParaProps, Paragraph, Row, Run, SectionBreakKind, SectionColumnHint, SectionColumnLayoutHints,
+    SectionSetup, TabAlignment, TabStop, Table, TableBorderColors, TableBorderSide,
+    TableBorderSizes, TableBorderStyle, TableBorderStyles, TableCellBlankParagraphHints,
+    TableCellColumnBreakHints, TableCellLineSpacingHints, TableCellNestedPaginationHints,
+    TableCellPaginationHints, TableCellTabStopHints, TablePaginationHints, TableRowHeightHint,
+    TableRowPaginationHint, TextDirection, VCell, MAX_TAB_STOPS,
 };
 use crate::text;
 use crate::CoreProperties;

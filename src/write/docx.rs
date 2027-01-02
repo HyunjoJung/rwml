@@ -33,17 +33,18 @@ use crate::docx::{
 use crate::model::{
     normalize_field_instruction, referenceable_bookmark_name, Align, AuthoredComment,
     AuthoredContentControl, AuthoredNote, AuthoredRevision, BlankParagraphWriteHint, Block,
-    CellMargins, CharProps, Chart, ChartKind, ChartSeries, ChartShape, Color, DocSetup, FieldRole,
-    FieldUnsupportedReason, Image, Indent, LineSpacingHint, NoteWritePayload, PaginationHint,
-    ParaProps, Paragraph, ParagraphStyle, RunningBlockPaginationHints,
-    RunningSurfaceColumnBreakHints, RunningSurfaceDistanceHints, RunningSurfaceLineSpacingHints,
-    RunningSurfacePaginationHints, RunningSurfaceParts, RunningSurfaceTabStopHints,
-    RunningSurfaceTableCellTabStopHints, RunningSurfaceTableLayoutHints, RunningTableLayoutHints,
-    SectionBreakKind, SectionColumnLayoutHints, SectionSetup, Spacing, TabAlignment, TabLeader,
-    TabStop, Table, TableBorderSide, TableBorderStyle, TableCellBlankParagraphHints,
-    TableCellColumnBreakHints, TableCellLineSpacingHints, TableCellNestedPaginationHints,
-    TableCellPaginationHints, TableCellTabStopHints, TablePaginationHints, TableRowHeightHint,
-    TableRowHeightRule, TableRowPaginationHint, VertAlign, WebExtensionTaskPane, MAX_TAB_STOPS,
+    CellBlankParagraphHint, CellMargins, CharProps, Chart, ChartKind, ChartSeries, ChartShape,
+    Color, DocSetup, FieldRole, FieldUnsupportedReason, Image, Indent, LineSpacingHint,
+    NoteWritePayload, PaginationHint, ParaProps, Paragraph, ParagraphStyle,
+    RunningBlockPaginationHints, RunningSurfaceColumnBreakHints, RunningSurfaceDistanceHints,
+    RunningSurfaceLineSpacingHints, RunningSurfacePaginationHints, RunningSurfaceParts,
+    RunningSurfaceTabStopHints, RunningSurfaceTableCellTabStopHints,
+    RunningSurfaceTableLayoutHints, RunningTableLayoutHints, SectionBreakKind,
+    SectionColumnLayoutHints, SectionSetup, Spacing, TabAlignment, TabLeader, TabStop, Table,
+    TableBorderSide, TableBorderStyle, TableCellBlankParagraphHints, TableCellColumnBreakHints,
+    TableCellLineSpacingHints, TableCellNestedPaginationHints, TableCellPaginationHints,
+    TableCellTabStopHints, TablePaginationHints, TableRowHeightHint, TableRowHeightRule,
+    TableRowPaginationHint, VertAlign, WebExtensionTaskPane, MAX_TAB_STOPS,
 };
 use crate::{FieldKind, NoteKind, RevisionKind};
 
@@ -194,7 +195,7 @@ struct CellWriteHints<'a> {
     column_break_offsets: Option<&'a [Vec<usize>]>,
     nested_tables: Option<&'a [Option<TablePaginationHints>]>,
     tab_stops: Option<&'a [Vec<TabStop>]>,
-    blank_paragraphs: Option<&'a [BlankParagraphWriteHint]>,
+    blank_paragraphs: Option<&'a [CellBlankParagraphHint]>,
 }
 
 #[derive(Clone, Copy)]
@@ -762,13 +763,7 @@ fn render_hf_body(
         .unwrap_or(&[]);
     let mut blank_cursor = 0usize;
     for (index, block) in blocks.iter().enumerate() {
-        while let Some(blank) = blank_paragraphs
-            .get(blank_cursor)
-            .filter(|blank| blank.before_block <= index)
-        {
-            ctx.write_blank_paragraph_hint(&mut out, blank);
-            blank_cursor += 1;
-        }
+        ctx.write_blank_paragraphs_until(&mut out, blank_paragraphs, &mut blank_cursor, index);
         ctx.write_hf_block(
             &mut out,
             block,
@@ -801,10 +796,7 @@ fn render_hf_body(
             },
         );
     }
-    while let Some(blank) = blank_paragraphs.get(blank_cursor) {
-        ctx.write_blank_paragraph_hint(&mut out, blank);
-        blank_cursor += 1;
-    }
+    ctx.write_blank_paragraphs_until(&mut out, blank_paragraphs, &mut blank_cursor, usize::MAX);
     if page_numbers {
         out.push_str(
             r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>"#,
@@ -1937,6 +1929,7 @@ impl Ctx {
         out.push_str("</w:p>");
     }
 
+    #[inline(never)]
     fn write_blank_paragraph_hint(&mut self, out: &mut String, hint: &BlankParagraphWriteHint) {
         let mut ppr = String::new();
         self.write_ppr(
@@ -1955,6 +1948,47 @@ impl Ctx {
         }
     }
 
+    #[inline(never)]
+    fn write_blank_paragraphs_until(
+        &mut self,
+        out: &mut String,
+        blanks: &[BlankParagraphWriteHint],
+        cursor: &mut usize,
+        max_before: usize,
+    ) -> bool {
+        let mut emitted = false;
+        while let Some(blank) = blanks
+            .get(*cursor)
+            .filter(|blank| blank.before_block <= max_before)
+        {
+            self.write_blank_paragraph_hint(out, blank);
+            *cursor += 1;
+            emitted = true;
+        }
+        emitted
+    }
+
+    #[inline(never)]
+    fn write_cell_blank_paragraphs_until(
+        &mut self,
+        out: &mut String,
+        blanks: &[CellBlankParagraphHint],
+        cursor: &mut usize,
+        max_before: usize,
+    ) -> bool {
+        let mut emitted = false;
+        while let Some(entry) = blanks
+            .get(*cursor)
+            .filter(|entry| entry.hint.before_block <= max_before)
+        {
+            self.write_blank_paragraph_hint(out, &entry.hint);
+            *cursor += 1;
+            emitted = true;
+        }
+        emitted
+    }
+
+    #[inline(never)]
     fn write_ppr(
         &mut self,
         out: &mut String,
@@ -2210,13 +2244,12 @@ impl Ctx {
         let mut blank_cursor = 0usize;
         let mut body = String::new();
         for (index, block) in blocks.iter().enumerate() {
-            while let Some(blank) = blank_paragraphs
-                .get(blank_cursor)
-                .filter(|blank| blank.before_block <= index)
-            {
-                self.write_blank_paragraph_hint(&mut body, blank);
-                blank_cursor += 1;
-            }
+            self.write_blank_paragraphs_until(
+                &mut body,
+                blank_paragraphs,
+                &mut blank_cursor,
+                index,
+            );
             let table_hints = table_pagination
                 .and_then(|hints| hints.get(index))
                 .and_then(Option::as_ref);
@@ -2247,10 +2280,12 @@ impl Ctx {
                 },
             );
         }
-        while let Some(blank) = blank_paragraphs.get(blank_cursor) {
-            self.write_blank_paragraph_hint(&mut body, blank);
-            blank_cursor += 1;
-        }
+        self.write_blank_paragraphs_until(
+            &mut body,
+            blank_paragraphs,
+            &mut blank_cursor,
+            usize::MAX,
+        );
         (!body.is_empty()).then_some(body)
     }
 
@@ -2558,6 +2593,7 @@ impl Ctx {
 
     /// Cell content: at least one paragraph; a cell ending in a table needs a
     /// trailing empty paragraph (OOXML requires `w:tc` to end with `w:p`).
+    #[inline(never)]
     fn write_cell_blocks_with_source_hints(
         &mut self,
         out: &mut String,
@@ -2566,24 +2602,20 @@ impl Ctx {
     ) {
         let blank_paragraphs = hints.blank_paragraphs.unwrap_or(&[]);
         if blocks.is_empty() {
-            if blank_paragraphs.is_empty() {
+            let mut cursor = 0usize;
+            if !self.write_cell_blank_paragraphs_until(
+                out,
+                blank_paragraphs,
+                &mut cursor,
+                usize::MAX,
+            ) {
                 out.push_str("<w:p/>");
-            } else {
-                for blank in blank_paragraphs {
-                    self.write_blank_paragraph_hint(out, blank);
-                }
             }
             return;
         }
         let mut blank_cursor = 0usize;
         for (index, block) in blocks.iter().enumerate() {
-            while let Some(blank) = blank_paragraphs
-                .get(blank_cursor)
-                .filter(|blank| blank.before_block <= index)
-            {
-                self.write_blank_paragraph_hint(out, blank);
-                blank_cursor += 1;
-            }
+            self.write_cell_blank_paragraphs_until(out, blank_paragraphs, &mut blank_cursor, index);
             match block {
                 Block::Paragraph(paragraph) => self.write_paragraph_with_source_hints(
                     out,
@@ -2636,19 +2668,18 @@ impl Ctx {
                 _ => self.write_block(out, block),
             }
         }
-        let mut emitted_trailing_blank = false;
-        while let Some(blank) = blank_paragraphs.get(blank_cursor) {
-            if blank.before_block <= blocks.len() {
-                self.write_blank_paragraph_hint(out, blank);
-                emitted_trailing_blank = true;
-            }
-            blank_cursor += 1;
-        }
+        let emitted_trailing_blank = self.write_cell_blank_paragraphs_until(
+            out,
+            blank_paragraphs,
+            &mut blank_cursor,
+            blocks.len(),
+        );
         if matches!(blocks.last(), Some(Block::Table(_))) && !emitted_trailing_blank {
             out.push_str("<w:p/>");
         }
     }
 
+    #[inline(never)]
     fn write_hf_cell_blocks(
         &mut self,
         out: &mut String,
@@ -2658,24 +2689,20 @@ impl Ctx {
     ) {
         let blank_paragraphs = hints.blank_paragraphs.unwrap_or(&[]);
         if blocks.is_empty() {
-            if blank_paragraphs.is_empty() {
+            let mut cursor = 0usize;
+            if !self.write_cell_blank_paragraphs_until(
+                out,
+                blank_paragraphs,
+                &mut cursor,
+                usize::MAX,
+            ) {
                 out.push_str("<w:p/>");
-            } else {
-                for blank in blank_paragraphs {
-                    self.write_blank_paragraph_hint(out, blank);
-                }
             }
             return;
         }
         let mut blank_cursor = 0usize;
         for (index, block) in blocks.iter().enumerate() {
-            while let Some(blank) = blank_paragraphs
-                .get(blank_cursor)
-                .filter(|blank| blank.before_block <= index)
-            {
-                self.write_blank_paragraph_hint(out, blank);
-                blank_cursor += 1;
-            }
+            self.write_cell_blank_paragraphs_until(out, blank_paragraphs, &mut blank_cursor, index);
             let nested = hints
                 .nested_tables
                 .and_then(|hints| hints.get(index))
@@ -2713,14 +2740,12 @@ impl Ctx {
                 },
             );
         }
-        let mut emitted_trailing_blank = false;
-        while let Some(blank) = blank_paragraphs.get(blank_cursor) {
-            if blank.before_block <= blocks.len() {
-                self.write_blank_paragraph_hint(out, blank);
-                emitted_trailing_blank = true;
-            }
-            blank_cursor += 1;
-        }
+        let emitted_trailing_blank = self.write_cell_blank_paragraphs_until(
+            out,
+            blank_paragraphs,
+            &mut blank_cursor,
+            blocks.len(),
+        );
         if matches!(blocks.last(), Some(Block::Table(_))) && !emitted_trailing_blank {
             out.push_str("<w:p/>");
         }
@@ -2796,23 +2821,13 @@ impl Ctx {
         table: &Table,
         hints: &TableCellBlankParagraphHints,
     ) -> bool {
-        if hints.len() != table.rows.len() {
-            return false;
-        }
-        for (row, row_hints) in table.rows.iter().zip(hints) {
-            if row_hints.len() != row.cells.len() {
-                return false;
-            }
-            for (cell, cell_hints) in row.cells.iter().zip(row_hints) {
-                if cell_hints
-                    .iter()
-                    .any(|blank| blank.before_block > cell.blocks.len())
-                {
-                    return false;
-                }
-            }
-        }
-        true
+        hints.iter().all(|entry| {
+            table
+                .rows
+                .get(entry.row)
+                .and_then(|row| row.cells.get(entry.cell))
+                .is_some_and(|cell| entry.hint.before_block <= cell.blocks.len())
+        })
     }
 
     fn table_cell_paragraph_hints_align<T>(table: &Table, hints: &[Vec<Vec<Option<T>>>]) -> bool {
@@ -2970,11 +2985,14 @@ impl Ctx {
                         .and_then(|rows| rows.get(ri))
                         .and_then(|row| row.get(ci))
                         .map(Vec::as_slice);
-                    let source_blank_paragraphs = hints
-                        .cell_blank_paragraphs
-                        .and_then(|rows| rows.get(ri))
-                        .and_then(|row| row.get(ci))
-                        .map(Vec::as_slice);
+                    let source_blank_paragraphs = hints.cell_blank_paragraphs.and_then(|all| {
+                        let start = all.iter().position(|e| e.row == ri && e.cell == ci)?;
+                        let len = all[start..]
+                            .iter()
+                            .take_while(|e| e.row == ri && e.cell == ci)
+                            .count();
+                        Some(&all[start..start + len])
+                    });
                     let source_nested_tables = hints
                         .nested_tables
                         .and_then(|rows| rows.get(ri))
@@ -5001,13 +5019,7 @@ fn render_body(model: &crate::DocModel, source_hints: Option<SourceWriteHints<'_
     let mut blank_cursor = 0usize;
     let mut section_index = 0;
     for (index, block) in model.blocks.iter().enumerate() {
-        while let Some(blank) = blank_paragraphs
-            .get(blank_cursor)
-            .filter(|blank| blank.before_block <= index)
-        {
-            ctx.write_blank_paragraph_hint(&mut body, blank);
-            blank_cursor += 1;
-        }
+        ctx.write_blank_paragraphs_until(&mut body, blank_paragraphs, &mut blank_cursor, index);
         ctx.write_top_level_block(
             &mut body,
             block,
@@ -5050,12 +5062,12 @@ fn render_body(model: &crate::DocModel, source_hints: Option<SourceWriteHints<'_
             section_index += 1;
         }
     }
-    while let Some(blank) = blank_paragraphs.get(blank_cursor) {
-        if blank.before_block <= model.blocks.len() {
-            ctx.write_blank_paragraph_hint(&mut body, blank);
-        }
-        blank_cursor += 1;
-    }
+    ctx.write_blank_paragraphs_until(
+        &mut body,
+        blank_paragraphs,
+        &mut blank_cursor,
+        model.blocks.len(),
+    );
 
     // word/document.xml
     let mut doc = String::new();

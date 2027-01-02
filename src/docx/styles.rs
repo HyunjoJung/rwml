@@ -2764,6 +2764,7 @@ fn overlay_row_height(value: &mut Option<Option<TableRowHeightHint>>, props: Tab
     }
 }
 
+#[inline(never)]
 pub(crate) fn parse_tr_height(e: &BytesStart<'_>) -> Option<Option<TableRowHeightHint>> {
     let h_rule = attr_local_trimmed(e, b"hRule");
     let val = attr_u32(e, b"val");

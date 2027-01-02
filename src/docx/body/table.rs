@@ -2149,14 +2149,12 @@ pub(super) fn build_table(
     let row_count = grid.len();
     let mut any_line_spacing = false;
     let mut any_column_breaks = false;
-    let mut any_blank_paragraphs = false;
     let mut any_nested = false;
     let mut any_tab_stops = false;
     for row in &grid {
         for p in row.iter().filter(|p| !p.dropped) {
             any_line_spacing |= !p.line_spacing.is_empty();
             any_column_breaks |= !p.column_break_offsets.is_empty();
-            any_blank_paragraphs |= !p.blank_paragraphs.is_empty();
             any_nested |= !p.nested_tables.is_empty();
             any_tab_stops |= !p.tab_stops.is_empty();
         }
@@ -2174,11 +2172,7 @@ pub(super) fn build_table(
     } else {
         Vec::new()
     };
-    let mut table_cell_blank_paragraphs = if any_blank_paragraphs {
-        Vec::with_capacity(row_count)
-    } else {
-        Vec::new()
-    };
+    let mut table_cell_blank_paragraphs = Vec::new();
     let mut table_nested_pagination = if any_nested {
         Vec::with_capacity(row_count)
     } else {
@@ -2200,11 +2194,6 @@ pub(super) fn build_table(
             Vec::new()
         };
         let mut cell_column_breaks = if any_column_breaks {
-            Vec::with_capacity(surviving)
-        } else {
-            Vec::new()
-        };
-        let mut cell_blank_paragraphs = if any_blank_paragraphs {
             Vec::with_capacity(surviving)
         } else {
             Vec::new()
@@ -2247,8 +2236,13 @@ pub(super) fn build_table(
                 }
                 cell_column_breaks.push(p.column_break_offsets);
             }
-            if any_blank_paragraphs {
-                cell_blank_paragraphs.push(p.blank_paragraphs);
+            let cell_index = cells.len();
+            for hint in p.blank_paragraphs {
+                table_cell_blank_paragraphs.push(CellBlankParagraphHint {
+                    row: row_index,
+                    cell: cell_index,
+                    hint,
+                });
             }
             if any_nested {
                 while p.nested_tables.len() < block_len {
@@ -2299,9 +2293,6 @@ pub(super) fn build_table(
         }
         if any_column_breaks {
             table_cell_column_breaks.push(cell_column_breaks);
-        }
-        if any_blank_paragraphs {
-            table_cell_blank_paragraphs.push(cell_blank_paragraphs);
         }
         if any_nested {
             table_nested_pagination.push(cell_nested_pagination);
