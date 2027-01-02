@@ -8,6 +8,34 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- PDF table row heights (`w:trHeight` / legacy `.doc` `dyaRowHeight`), live
+  `NUMPAGES` / `SECTIONPAGES` rendering, inactive `titlePg` first-page
+  headers/footers, and `Document::to_docx()` empty paragraph preservation:
+  - Propagate DOCX `w:trPr/w:trHeight` (`w:val` + `w:hRule`, with omitted
+    `w:hRule` defaulting to `atLeast` and `auto` resetting inherited style
+    heights) and Word 97–2003 `sprmTDyaRowHeight` (`0x9407`: positive
+    `atLeast`, negative `exact`, zero `auto`) through `DocModel` hints to both
+    PDF layout and `Document::to_docx()`.
+  - Honor `atLeast` (with cell `vAlign` top/center/bottom positioning inside
+    the expanded band, including nested tables and page-bottom breaks) and
+    `exact` (fixed height bounded to page height, non-splitting, with full
+    `vMerge` span height clipping and giant repeating-header fallback) without
+    breaking row splitting or panicking on extreme values.
+  - Render `NUMPAGES` and `SECTIONPAGES` fields using actual post-pagination
+    PDF total and per-section page counts rather than stale cached values or
+    `docProps/app.xml` counts, deduplicating multi-run cached dynamic fields
+    and shifting following inline runs horizontally when expanded counts widen.
+  - Suppress inactive `w:type="first"` header/footer references when a DOCX
+    section has `w:titlePg` disabled and inactive `w:type="even"` references
+    when `word/settings.xml` has `w:evenAndOddHeaders` disabled across PDF
+    output, `Document::to_docx()`, `Document::text()`, and `extract_text()`
+    while preserving active variants and multi-section inheritance/reset
+    semantics.
+  - Preserve intentional empty paragraphs (count, position, and paragraph
+    properties) in top-level body, table cells, headers/footers, and
+    footnotes/endnotes when saving opened `.docx` documents via
+    `Document::to_docx()` without conflicting with footnote/endnote anchors
+    (including empty `<w:tbl></w:tbl>` blocks) or running-surface reset parts.
 - DOCX corrupt/missing auxiliary part diagnostics and legacy `.doc` header
   symbol-warning accounting:
   - Emit structured `ContentWarning` (`TruncatedPart`, `MalformedPart`,

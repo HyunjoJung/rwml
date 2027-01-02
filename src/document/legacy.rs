@@ -529,6 +529,7 @@ fn legacy_note_write_payload(
                         .table_cell_column_break_offsets
                         .get(index)?
                         .clone(),
+                    cell_blank_paragraphs: Vec::new(),
                     nested: Vec::new(),
                     cell_tabs: assembled.table_cell_tab_stops.get(index)?.clone(),
                     after_blank: false,
@@ -546,6 +547,7 @@ fn legacy_note_write_payload(
         tab_stops: assembled.tab_stops.get(range.clone())?.to_vec(),
         column_break_offsets: assembled.column_break_offsets.get(range)?.to_vec(),
         table_pagination,
+        blank_paragraphs: Vec::new(),
     })
 }
 

@@ -135,8 +135,11 @@ fn table_row_fragment_cursor_preserves_move_split_and_terminal_state() {
             shading: None,
             valign: VCell::Top,
             border_edges: CellBorderEdges::outer(),
+            vmerge_span_height: None,
         }],
+        min_height: 0.0,
         cant_split: true,
+        clip_to_height: false,
         keep_next: false,
         border: TableBorderPaints::default(),
         table_id: Some(7),
@@ -201,8 +204,11 @@ fn table_continuation_cursor_owns_headers_rows_and_first_page() {
             shading: None,
             valign: VCell::Top,
             border_edges: CellBorderEdges::outer(),
+            vmerge_span_height: None,
         }],
+        min_height: 0.0,
         cant_split: false,
+        clip_to_height: false,
         keep_next: false,
         border: TableBorderPaints::default(),
         table_id: Some(table_id),
@@ -939,8 +945,11 @@ fn content_as_tall_as_the_page_always_ends() {
             shading: None,
             valign: VCell::Top,
             border_edges: CellBorderEdges::outer(),
+            vmerge_span_height: None,
         }],
+        min_height: 0.0,
         cant_split,
+        clip_to_height: false,
         keep_next: false,
         border: TableBorderPaints::default(),
         table_id: None,
@@ -1106,8 +1115,11 @@ fn a_kept_group_that_ends_on_the_bottom_margin_stays_whole() {
             shading: None,
             valign: VCell::Top,
             border_edges: CellBorderEdges::outer(),
+            vmerge_span_height: None,
         }],
+        min_height: 0.0,
         cant_split: true,
+        clip_to_height: false,
         keep_next,
         border: TableBorderPaints::default(),
         table_id: None,
@@ -1418,6 +1430,7 @@ fn streamed_body_metrics_match_the_legacy_scan_for_mixed_entries() {
         line_spacing_hint: None,
         geom,
         page_field_indices,
+        page_context: None,
     };
     let mut flow = BodyFlowQueue::default();
     flow.push_ready(FlowItem::PaginationBoundary);
@@ -1505,6 +1518,7 @@ fn lowered_body_flow_retains_requests_with_exact_fallback_ranges() {
         line_spacing_hint: None,
         geom,
         page_field_indices: None,
+        page_context: None,
     });
     flow.push_ready(FlowItem::Gap(3.0));
     flow.push_paragraph(ParagraphFlowRequest {
@@ -1516,6 +1530,7 @@ fn lowered_body_flow_retains_requests_with_exact_fallback_ranges() {
         line_spacing_hint: None,
         geom,
         page_field_indices: None,
+        page_context: None,
     });
 
     let mut font_cx = strict_font_context(rwml_fonts::noto_sans_kr_subset().to_vec());
@@ -1664,6 +1679,7 @@ fn retained_table_replay_isolatedly_matches_layout_and_side_effects() {
         headers_break_alone: false,
         fresh_height: None,
         depth: 0,
+        page_context: None,
     };
     let geom = Geom::from_setup(&PageSetup::default());
     let mut font_cx = strict_font_context(rwml_fonts::noto_sans_kr_subset().to_vec());
@@ -1758,6 +1774,7 @@ fn pagination_plan_transports_retained_paragraph_fallbacks() {
         line_spacing_hint: None,
         geom: request_geom,
         page_field_indices: None,
+        page_context: None,
     });
 
     let mut font_cx = strict_font_context(rwml_fonts::noto_sans_kr_subset().to_vec());
@@ -1855,6 +1872,7 @@ fn paragraph_fragment_classification_accepts_supported_request_state() {
         line_spacing_hint: Some(LineSpacingHint::AtLeast(14.0)),
         geom: request_geom,
         page_field_indices,
+        page_context: None,
     });
 
     let mut font_cx = strict_font_context(rwml_fonts::noto_sans_kr_subset().to_vec());
@@ -1928,6 +1946,7 @@ fn paragraph_fragment_classification_keeps_breaks_and_media_on_fallback() {
         line_spacing_hint: None,
         geom,
         page_field_indices: None,
+        page_context: None,
     };
     let mut flow = BodyFlowQueue::default();
     flow.push_ready(FlowItem::BlockStart {
@@ -2065,6 +2084,7 @@ fn pagination_item_cursor_preserves_eager_order_and_skips_exact_span() {
         line_spacing_hint: None,
         geom,
         page_field_indices: None,
+        page_context: None,
     };
     let paragraphs = vec![
         PlannedParagraphFlow {

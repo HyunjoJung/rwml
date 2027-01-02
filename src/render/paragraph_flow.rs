@@ -14,6 +14,7 @@ pub(super) struct ParagraphFlowRequest<'a> {
     pub(super) line_spacing_hint: Option<LineSpacingHint>,
     pub(super) geom: Geom,
     pub(super) page_field_indices: Option<Rc<[Option<usize>]>>,
+    pub(super) page_context: Option<PageRenderContext>,
 }
 
 pub(super) struct TableFlowRequest<'a> {
@@ -220,6 +221,7 @@ pub(super) fn shape_paragraph_fragment_with_pagination(
         capture,
         true,
         Some(&tail_page_field_indices),
+        None,
     );
     let shaped_line_count = shaped.lines.len();
 
@@ -564,6 +566,7 @@ pub(super) fn layout_paragraph(
         capture,
         true,
         request.page_field_indices.as_deref(),
+        request.page_context,
     );
     let mut column_breaks = request.column_break_offsets.iter().copied().peekable();
     for line in shaped.lines {
@@ -768,6 +771,7 @@ mod tests {
             line_spacing_hint: None,
             geom,
             page_field_indices,
+            page_context: None,
         };
 
         let mut font_cx = strict_font_context(rwml_fonts::noto_sans_kr_subset().to_vec());
@@ -816,6 +820,7 @@ mod tests {
             line_spacing_hint: None,
             geom: Geom::from_setup(&PageSetup::default()),
             page_field_indices: None,
+            page_context: None,
         };
         let mut font_cx = strict_font_context(rwml_fonts::noto_sans_kr_subset().to_vec());
         let mut layout_cx: LayoutContext<rgb::Color> = LayoutContext::new();
@@ -863,6 +868,7 @@ mod tests {
             line_spacing_hint: None,
             geom,
             page_field_indices: None,
+            page_context: None,
         });
         queue.push_ready(FlowItem::Table {
             rows: Vec::new(),
@@ -916,6 +922,7 @@ mod tests {
             line_spacing_hint: None,
             geom,
             page_field_indices: first_indices,
+            page_context: None,
         });
         queue.push_ready(FlowItem::Table {
             rows: Vec::new(),
@@ -930,6 +937,7 @@ mod tests {
             line_spacing_hint: None,
             geom,
             page_field_indices: second_indices,
+            page_context: None,
         });
         queue.push_ready(FlowItem::PaginationBoundary);
 
@@ -1022,6 +1030,7 @@ mod tests {
                 headers_break_alone: false,
                 fresh_height: None,
                 depth: 0,
+                page_context: None,
             },
             geom,
             lists_before,

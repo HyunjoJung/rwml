@@ -69,7 +69,7 @@ fn header_footer_variants_docx() -> Vec<u8> {
         ),
         (
             "word/document.xml",
-            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>BODY</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rIdDefaultHeader"/><w:headerReference w:type=" first " r:id="rIdFirstHeader"/><w:headerReference w:type=" even " r:id="rIdEvenHeader"/><w:footerReference w:type="default" r:id="rIdDefaultFooter"/><w:footerReference w:type=" first " r:id="rIdFirstFooter"/><w:footerReference w:type=" even " r:id="rIdEvenFooter"/></w:sectPr></w:body></w:document>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>BODY</w:t></w:r></w:p><w:sectPr><w:titlePg/><w:headerReference w:type="default" r:id="rIdDefaultHeader"/><w:headerReference w:type=" first " r:id="rIdFirstHeader"/><w:headerReference w:type=" even " r:id="rIdEvenHeader"/><w:footerReference w:type="default" r:id="rIdDefaultFooter"/><w:footerReference w:type=" first " r:id="rIdFirstFooter"/><w:footerReference w:type=" even " r:id="rIdEvenFooter"/></w:sectPr></w:body></w:document>"#,
         ),
         (
             "word/header1.xml",
@@ -94,6 +94,10 @@ fn header_footer_variants_docx() -> Vec<u8> {
         (
             "word/footer3.xml",
             r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>EVEN FOOT</w:t></w:r></w:p></w:ftr>"#,
+        ),
+        (
+            "word/settings.xml",
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders/></w:settings>"#,
         ),
     ])
 }
@@ -159,7 +163,7 @@ fn running_surface_pagination_docx(include_pagination: bool) -> Vec<u8> {
         ),
         (
             "word/document.xml",
-            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>BODY</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rIdDefaultHeader"/><w:headerReference w:type="first" r:id="rIdFirstHeader"/><w:headerReference w:type="even" r:id="rIdEvenHeader"/><w:footerReference w:type="default" r:id="rIdDefaultFooter"/><w:footerReference w:type="first" r:id="rIdFirstFooter"/><w:footerReference w:type="even" r:id="rIdEvenFooter"/></w:sectPr></w:body></w:document>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>BODY</w:t></w:r></w:p><w:sectPr><w:titlePg/><w:headerReference w:type="default" r:id="rIdDefaultHeader"/><w:headerReference w:type="first" r:id="rIdFirstHeader"/><w:headerReference w:type="even" r:id="rIdEvenHeader"/><w:footerReference w:type="default" r:id="rIdDefaultFooter"/><w:footerReference w:type="first" r:id="rIdFirstFooter"/><w:footerReference w:type="even" r:id="rIdEvenFooter"/></w:sectPr></w:body></w:document>"#,
         ),
         ("word/header1.xml", &default_header),
         ("word/header2.xml", &first_header),
@@ -167,6 +171,10 @@ fn running_surface_pagination_docx(include_pagination: bool) -> Vec<u8> {
         ("word/footer1.xml", &default_footer),
         ("word/footer2.xml", &first_footer),
         ("word/footer3.xml", &even_footer),
+        (
+            "word/settings.xml",
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders/></w:settings>"#,
+        ),
     ])
 }
 
@@ -284,7 +292,8 @@ fn opened_docx_running_surface_pagination_roundtrips_through_fresh_conversion() 
 }
 
 /// An empty paragraph above a nested table or a page break in a cell is dropped from
-/// the model. The converted document must not depend on it.
+/// the model, yet fresh conversion preserves both all pagination properties and the
+/// blank paragraph itself.
 #[test]
 fn an_empty_paragraph_in_a_cell_does_not_drop_pagination_from_the_converted_docx() {
     const KEPT: &str = r#"<w:pPr><w:keepNext/><w:keepLines/><w:widowControl w:val="0"/></w:pPr>"#;
@@ -321,16 +330,19 @@ fn an_empty_paragraph_in_a_cell_does_not_drop_pagination_from_the_converted_docx
     };
     let nested = table(&paragraph("inner")) + "<w:p/>";
     let page_break = r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#.to_string();
+    let collect_word_xml = |parts: &std::collections::BTreeMap<String, Vec<u8>>| {
+        parts
+            .iter()
+            .filter(|(name, _)| name.starts_with("word/"))
+            .map(|(_, part)| String::from_utf8_lossy(part))
+            .collect::<String>()
+    };
     for in_header in [false, true] {
         for (below, kept) in [(&nested, 3), (&page_break, 2)] {
             let story =
                 |blank: &str| paragraph("above") + &table(&(paragraph("outer") + blank + below));
             let expected = convert(&story(""), in_header);
-            let xml = expected
-                .iter()
-                .filter(|(name, _)| name.starts_with("word/"))
-                .map(|(_, part)| String::from_utf8_lossy(part))
-                .collect::<String>();
+            let xml = collect_word_xml(&expected);
             for property in [
                 "<w:keepNext/>",
                 "<w:keepLines/>",
@@ -343,14 +355,38 @@ fn an_empty_paragraph_in_a_cell_does_not_drop_pagination_from_the_converted_docx
                 );
             }
             assert_eq!(xml.matches("<w:cantSplit/>").count(), kept - 1);
-            for blank in [
-                "<w:p/>",
-                "<w:p></w:p>",
-                "<w:p><w:pPr><w:keepNext/></w:pPr></w:p>",
+            for (blank, extra_keep_next) in [
+                ("<w:p/>", 0usize),
+                ("<w:p></w:p>", 0usize),
+                ("<w:p><w:pPr><w:keepNext/></w:pPr></w:p>", 1usize),
             ] {
+                let with_blank = convert(&story(blank), in_header);
+                let with_blank_xml = collect_word_xml(&with_blank);
+                assert_eq!(
+                    with_blank_xml.matches("<w:keepNext/>").count(),
+                    kept + extra_keep_next,
+                    "keepNext dropped for {blank} {in_header}"
+                );
+                assert_eq!(
+                    with_blank_xml.matches("<w:keepLines/>").count(),
+                    kept,
+                    "keepLines dropped for {blank} {in_header}"
+                );
+                assert_eq!(
+                    with_blank_xml
+                        .matches(r#"<w:widowControl w:val="0"/>"#)
+                        .count(),
+                    kept,
+                    "widowControl dropped for {blank} {in_header}"
+                );
+                assert_eq!(
+                    with_blank_xml.matches("<w:cantSplit/>").count(),
+                    kept - 1,
+                    "cantSplit dropped for {blank} {in_header}"
+                );
                 assert!(
-                    convert(&story(blank), in_header) == expected,
-                    "{blank} {in_header}"
+                    with_blank != expected,
+                    "blank paragraph should be preserved in cell for {blank} {in_header}"
                 );
             }
         }
@@ -373,7 +409,7 @@ fn header_footer_alternate_content_refs_docx() -> Vec<u8> {
         ),
         (
             "word/document.xml",
-            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><w:r><w:t>BODY</w:t></w:r></w:p><w:sectPr><mc:AlternateContent><mc:Choice Requires="w14"><w:headerReference w:type="default" r:id="rIdChoiceHeader"/><w:footerReference w:type="first" r:id="rIdChoiceFooter"/></mc:Choice><mc:Fallback><w:headerReference w:type="default" r:id="rIdFallbackHeader"/><w:footerReference w:type="first" r:id="rIdFallbackFooter"/></mc:Fallback></mc:AlternateContent></w:sectPr></w:body></w:document>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><w:r><w:t>BODY</w:t></w:r></w:p><w:sectPr><w:titlePg/><mc:AlternateContent><mc:Choice Requires="w14"><w:headerReference w:type="default" r:id="rIdChoiceHeader"/><w:footerReference w:type="first" r:id="rIdChoiceFooter"/></mc:Choice><mc:Fallback><w:headerReference w:type="default" r:id="rIdFallbackHeader"/><w:footerReference w:type="first" r:id="rIdFallbackFooter"/></mc:Fallback></mc:AlternateContent></w:sectPr></w:body></w:document>"#,
         ),
         (
             "word/header1.xml",
@@ -509,6 +545,10 @@ fn multi_section_variant_header_footer_docx() -> Vec<u8> {
         (
             "word/footer4.xml",
             r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>SECOND FOOT</w:t></w:r></w:p></w:ftr>"#,
+        ),
+        (
+            "word/settings.xml",
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders/></w:settings>"#,
         ),
     ])
 }
@@ -1297,6 +1337,10 @@ fn running_surface_line_spacing_docx(
         ("word/header1.xml", &ending_header),
         ("word/header2.xml", &final_header),
         ("word/footer1.xml", &even_footer),
+        (
+            "word/settings.xml",
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders/></w:settings>"#,
+        ),
     ])
 }
 
@@ -1449,6 +1493,10 @@ fn running_surface_table_line_spacing_docx(
         ("word/header1.xml", &header),
         ("word/footer1.xml", &footer),
         ("word/footer2.xml", &even_footer),
+        (
+            "word/settings.xml",
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders/></w:settings>"#,
+        ),
     ])
 }
 
@@ -1597,7 +1645,7 @@ fn running_surface_paragraph_tab_docx(
         paragraph("EVEN FOOTER MARKER", even_footer_tabs)
     );
     let settings = format!(
-        r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:defaultTabStop w:val="{default_tab_stop_twips}"/></w:settings>"#
+        r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders/><w:defaultTabStop w:val="{default_tab_stop_twips}"/></w:settings>"#
     );
     docx_fixture(&[
         (
@@ -1797,7 +1845,7 @@ fn running_surface_table_tab_docx(
         table(even_footer_tabs)
     );
     let settings = format!(
-        r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:defaultTabStop w:val="{default_tab_stop_twips}"/></w:settings>"#
+        r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders/><w:defaultTabStop w:val="{default_tab_stop_twips}"/></w:settings>"#
     );
     docx_fixture(&[
         (
@@ -2152,7 +2200,7 @@ fn running_surface_six_variant_nested_table_docx() -> Vec<u8> {
         ),
         (
             "word/document.xml",
-            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>SECTION ONE</w:t></w:r></w:p><w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/><w:headerReference w:type="default" r:id="rIdDefaultHeader"/><w:headerReference w:type="first" r:id="rIdFirstHeader"/><w:headerReference w:type="even" r:id="rIdEvenHeader"/><w:footerReference w:type="default" r:id="rIdDefaultFooter"/><w:footerReference w:type="first" r:id="rIdFirstFooter"/><w:footerReference w:type="even" r:id="rIdEvenFooter"/></w:sectPr></w:pPr></w:p><w:p><w:r><w:t>SECTION TWO</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>SECTION ONE</w:t></w:r></w:p><w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/><w:titlePg/><w:headerReference w:type="default" r:id="rIdDefaultHeader"/><w:headerReference w:type="first" r:id="rIdFirstHeader"/><w:headerReference w:type="even" r:id="rIdEvenHeader"/><w:footerReference w:type="default" r:id="rIdDefaultFooter"/><w:footerReference w:type="first" r:id="rIdFirstFooter"/><w:footerReference w:type="even" r:id="rIdEvenFooter"/></w:sectPr></w:pPr></w:p><w:p><w:r><w:t>SECTION TWO</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
         ),
         ("word/header1.xml", &default_header),
         ("word/header2.xml", &first_header),
@@ -2163,6 +2211,10 @@ fn running_surface_six_variant_nested_table_docx() -> Vec<u8> {
         (
             "word/_rels/header1.xml.rels",
             r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/running-nested" TargetMode="External"/></Relationships>"#,
+        ),
+        (
+            "word/settings.xml",
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders/></w:settings>"#,
         ),
     ])
 }

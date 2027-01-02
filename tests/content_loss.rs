@@ -141,6 +141,9 @@ fn sectioned_package(sections: &[SectionRefs<'_>]) -> Vec<u8> {
             )
         })
         .collect();
+    let has_even = sections
+        .iter()
+        .any(|refs| refs.iter().any(|(_, variant, _)| *variant == "even"));
     let mut files = vec![
         ("word/document.xml".to_string(), document(&body)),
         (
@@ -150,6 +153,12 @@ fn sectioned_package(sections: &[SectionRefs<'_>]) -> Vec<u8> {
             ),
         ),
     ];
+    if has_even {
+        files.push((
+            "word/settings.xml".to_string(),
+            format!(r#"<w:settings {W}><w:evenAndOddHeaders/></w:settings>"#),
+        ));
+    }
     for (part, kind) in &parts {
         let root = if kind == "header" { "hdr" } else { "ftr" };
         let words = part.trim_end_matches(['X', 'Y']);
@@ -707,6 +716,10 @@ fn unmapped_symbols_in_headers_footers_and_notes_are_counted_once_per_surface() 
     );
     let doc = Document::open(&package(&[
         ("word/document.xml", document(&body)),
+        (
+            "word/settings.xml",
+            format!(r#"<w:settings {W}><w:evenAndOddHeaders/></w:settings>"#),
+        ),
         (
             "word/_rels/document.xml.rels",
             format!(

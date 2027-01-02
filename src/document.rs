@@ -381,7 +381,7 @@ fn doc_model_from_doc_state(state: &DocState) -> DocModel {
             render_table_cell_tab_stops: _render_table_cell_tab_stops,
         #[cfg(any(feature = "docx", feature = "render"))]
             running_line_spacing_hints: _running_line_spacing_hints,
-        #[cfg(feature = "docx")]
+        #[cfg(any(feature = "docx", feature = "render"))]
             running_pagination_hints: _running_pagination_hints,
         #[cfg(feature = "docx")]
             running_column_break_offsets: _running_column_break_offsets,
@@ -1455,6 +1455,9 @@ impl Document {
                         table_cell_line_spacing: &assembled.table_cell_line_spacing,
                         table_nested_pagination: &[],
                         table_cell_tab_stops: &assembled.table_cell_tab_stops,
+                        table_cell_blank_paragraphs: &[],
+                        blank_paragraphs: &[],
+                        blank_paragraphs_source_blocks: 0,
                     }),
                 )
             }
@@ -1501,6 +1504,9 @@ impl Document {
                         table_cell_line_spacing: &state.table_cell_line_spacing,
                         table_nested_pagination: &state.table_nested_pagination,
                         table_cell_tab_stops: &state.table_cell_tab_stops,
+                        table_cell_blank_paragraphs: &state.table_cell_blank_paragraphs,
+                        blank_paragraphs: &state.blank_paragraphs,
+                        blank_paragraphs_source_blocks: state.model.blocks.len(),
                     }),
                 )
             }
@@ -3834,6 +3840,7 @@ impl Document {
                         tab_stops: &assembled.render_tab_stops,
                         table_cell_tab_stops: &assembled.render_table_cell_tab_stops,
                         running_line_spacing: &assembled.running_line_spacing_hints,
+                        running_pagination: &assembled.running_pagination_hints,
                         running_tab_stops: &assembled.running_tab_stops,
                         running_table_cell_tab_stops: &assembled.running_table_cell_tab_stops,
                         running_surface_distances: &assembled.running_surface_distances,
@@ -3929,6 +3936,7 @@ impl Document {
                         table_nested_pagination: &table_nested_pagination,
                         table_cell_tab_stops: &table_cell_tab_stops,
                         running_line_spacing: &d.running_line_spacing_hints,
+                        running_pagination: &d.running_pagination_hints,
                         running_tab_stops: &d.running_tab_stops,
                         running_table_cell_tab_stops: &d.running_table_cell_tab_stops,
                         running_surface_distances: &d.running_surface_distances,

@@ -457,6 +457,10 @@ pub(crate) struct DocxState {
     pub table_nested_pagination: Vec<crate::model::TableCellNestedPaginationHints>,
     /// Source-only resolved table-cell paragraph tab stops aligned to body model blocks.
     pub table_cell_tab_stops: Vec<crate::model::TableCellTabStopHints>,
+    /// Source-only cell blank paragraphs omitted from `DocModel` table cells.
+    pub table_cell_blank_paragraphs: Vec<crate::model::TableCellBlankParagraphHints>,
+    /// Source-only top-level blank paragraphs omitted from `DocModel::blocks`.
+    pub blank_paragraphs: Vec<crate::model::BlankParagraphWriteHint>,
     /// Renderer-only document default tab interval from `word/settings.xml`.
     #[cfg(feature = "render")]
     pub default_tab_stop_pt: Option<f32>,
@@ -828,6 +832,9 @@ fn open_from_source(
     let preserve_legacy_form_cache = settings_xml
         .as_deref()
         .is_some_and(settings_preserves_legacy_form_cache);
+    let even_and_odd_headers = settings_xml
+        .as_deref()
+        .is_some_and(parse_even_and_odd_headers);
     // Document-level footnote/endnote numbering (numStart/numFmt) applies to the
     // main body only; header/footer/note parts keep their own per-part local
     // numbering restarting at 1.
@@ -993,7 +1000,10 @@ fn open_from_source(
     let table_cell_tab_stops = body_hints.table_cell_tabs;
     let column_break_offsets = body_hints.column_break_offsets;
     let table_nested_pagination = body_hints.table_nested;
+    let table_cell_blank_paragraphs = body_hints.table_cell_blank_paragraphs;
     let source_block_anchors = body_hints.source_block_anchors;
+    let note_ref_block_anchors = body_hints.note_ref_block_anchors;
+    let blank_paragraphs = body_hints.blank_paragraphs;
     // Footnotes/endnotes live in their own parts. Keep them SEPARATE from the body
     // (not appended into `model.blocks`); their parts are preserved verbatim on save.
     // They are re-joined for the read/text views below and in `Document::model()`.
@@ -1016,6 +1026,7 @@ fn open_from_source(
         endnotes_path: &endnotes_path,
         footnotes_required,
         endnotes_required,
+        even_and_odd_headers,
     };
     let mut note_part = read_notes(
         source,
@@ -1419,6 +1430,7 @@ fn open_from_source(
     let fresh_conversion_notes = note_ref_scans.and_then(|(footnotes, endnotes)| {
         exact_fresh_conversion_notes_from_scans(
             &mut blocks,
+            &note_ref_block_anchors,
             &note_part.records,
             &note_part.source_entries,
             footnotes,
@@ -1696,6 +1708,8 @@ fn open_from_source(
         table_cell_line_spacing,
         table_nested_pagination,
         table_cell_tab_stops,
+        table_cell_blank_paragraphs,
+        blank_paragraphs,
         #[cfg(feature = "render")]
         default_tab_stop_pt,
         #[cfg(feature = "render")]
@@ -1767,6 +1781,8 @@ impl DocxState {
             table_cell_line_spacing: Vec::new(),
             table_nested_pagination: Vec::new(),
             table_cell_tab_stops: Vec::new(),
+            table_cell_blank_paragraphs: Vec::new(),
+            blank_paragraphs: Vec::new(),
             #[cfg(feature = "render")]
             default_tab_stop_pt: None,
             #[cfg(feature = "render")]
@@ -1989,6 +2005,7 @@ impl ModelRunningSurfaces {
                     paragraphs: take(&mut s.hints.pagination),
                     table_rows: take(&mut s.hints.table_rows),
                     table_cells: take(&mut s.hints.table_cells),
+                    blank_paragraphs: take(&mut s.hints.blank_paragraphs),
                 }
             });
         self.pagination
@@ -2025,6 +2042,7 @@ impl ModelRunningSurfaces {
         let [header, first_header, even_header, footer, first_footer, even_footer] =
             each(&mut surfaces, |s| crate::model::RunningTableLayoutHints {
                 cell_column_breaks: take(&mut s.hints.table_cell_column_breaks),
+                cell_blank_paragraphs: take(&mut s.hints.table_cell_blank_paragraphs),
                 nested_tables: take(&mut s.hints.table_nested),
             });
         self.table_layout
@@ -2090,6 +2108,7 @@ struct PartParseEnv<'a> {
     endnotes_path: &'a str,
     footnotes_required: bool,
     endnotes_required: bool,
+    even_and_odd_headers: bool,
 }
 
 struct StoryFieldBuildEnv<'a> {
@@ -2315,6 +2334,7 @@ fn read_headers_footers(
     part_env: PartParseEnv<'_>,
 ) -> Result<HeaderFooterRead> {
     let source_part = part_env.main_document_path;
+    let even_and_odd_headers = part_env.even_and_odd_headers;
     let mut read = HeaderFooterRead::default();
     let mut parts: HashMap<String, Option<Rc<HeaderFooterPart>>> = HashMap::new();
     let mut seen_records = HashSet::new();
@@ -2322,6 +2342,7 @@ fn read_headers_footers(
 
     for (section, refs) in hf_ref_sections.iter().enumerate() {
         let mut surfaces: [RunningSurface; 6] = Default::default();
+        let title_page = refs.title_page;
         for (is_footer, refs) in [(false, &refs.headers), (true, &refs.footers)] {
             let mut seen = HashSet::new();
             for reference in refs {
@@ -2330,6 +2351,11 @@ fn read_headers_footers(
                 };
                 let path = normalize_part_from(source_part, target);
                 let type_name = normalized_header_footer_type(&reference.type_name);
+                if (type_name == "first" && !title_page)
+                    || (type_name == "even" && !even_and_odd_headers)
+                {
+                    continue;
+                }
                 if !seen.insert((path.clone(), type_name)) {
                     continue;
                 }
@@ -2523,6 +2549,7 @@ fn read_header_footer_part(
         endnotes_path: _,
         footnotes_required: _,
         endnotes_required: _,
+        even_and_odd_headers: _,
     } = env;
     let Some((xml, mut part_preflight)) = content_parts.referenced(source, path)? else {
         return Ok(None);
@@ -2866,6 +2893,7 @@ fn read_notes(
         endnotes_path,
         footnotes_required,
         endnotes_required,
+        even_and_odd_headers: _,
     } = env;
     let (name, tag, required): (&str, &[u8], bool) = match kind {
         NoteKind::Footnote => (footnotes_path, b"footnote", footnotes_required),
@@ -3127,14 +3155,21 @@ fn read_notes(
     let mut block_offset = 0usize;
     #[cfg(feature = "render")]
     let mut entry_starts = Vec::with_capacity(note_entries.len());
-    for (id, mut note_blocks) in note_entries {
+    for (id, mut note_blocks, note_blanks) in note_entries {
         placer.place(store, &mut note_blocks);
         #[cfg(feature = "render")]
         if !note_blocks.is_empty() {
             entry_starts.push(block_offset);
         }
         let text = blocks_text(&note_blocks);
-        let payload = note_write_payload(kind, &text, &note_blocks, &layout_hints, block_offset);
+        let payload = note_write_payload(
+            kind,
+            &text,
+            &note_blocks,
+            &layout_hints,
+            block_offset,
+            note_blanks,
+        );
         block_offset = block_offset.saturating_add(note_blocks.len());
         source_entries.push(NoteSourceEntry {
             id: id.clone(),
@@ -3182,7 +3217,7 @@ fn read_notes(
         ctx.begin_pagination_capture();
         let mut rendered = Vec::new();
         let mut starts = Vec::new();
-        for (_, mut entry) in
+        for (_, mut entry, _) in
             body::parse_note_entries_with_well_formed(&xml, &ctx, tag, part_preflight.well_formed)
         {
             TakenContent::take(&mut entry);
@@ -3236,6 +3271,7 @@ fn note_write_payload(
     blocks: &[Block],
     hints: &body::BodyLayoutHints,
     block_offset: usize,
+    blank_paragraphs: Vec<crate::model::BlankParagraphWriteHint>,
 ) -> Option<NotePayload> {
     if blocks.is_empty() {
         return None;
@@ -3254,6 +3290,7 @@ fn note_write_payload(
                     cells: hints.table_cells.get(index)?.clone(),
                     cell_line_spacing: hints.table_cell_line_spacing.get(index)?.clone(),
                     cell_column_breaks: hints.table_cell_column_breaks.get(index)?.clone(),
+                    cell_blank_paragraphs: hints.table_cell_blank_paragraphs.get(index)?.clone(),
                     nested: hints.table_nested.get(index)?.clone(),
                     cell_tabs: hints.table_cell_tabs.get(index)?.clone(),
                     after_blank: false,
@@ -3274,6 +3311,7 @@ fn note_write_payload(
             .get(block_offset..block_end)?
             .to_vec(),
         table_pagination,
+        blank_paragraphs,
     };
     Some(NotePayload {
         notes: block_offset..block_end,
@@ -3571,6 +3609,23 @@ fn parse_document_variables(xml: &str) -> HashMap<String, String> {
         }
     }
     vars
+}
+
+pub(crate) fn parse_even_and_odd_headers(xml: &str) -> bool {
+    let mut r = Reader::from_str(xml);
+    let mut enabled = false;
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if local(e.name().as_ref()) == b"evenAndOddHeaders" =>
+            {
+                enabled = attr_toggle(&e, b"val");
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    enabled
 }
 
 fn settings_preserves_legacy_form_cache(xml: &str) -> bool {
@@ -4543,6 +4598,7 @@ fn copy_without_large_content(blocks: &mut [Block]) -> Vec<Block> {
 
 fn exact_fresh_conversion_notes_from_scans(
     blocks: &mut [Block],
+    source_block_anchors: &[Option<usize>],
     notes: &[Note],
     source_entries: &[NoteSourceEntry],
     footnotes: body::NoteRefPositionScan,
@@ -4551,7 +4607,11 @@ fn exact_fresh_conversion_notes_from_scans(
     if notes.is_empty() {
         return None;
     }
-    if footnotes.block_count != blocks.len() || endnotes.block_count != blocks.len() {
+    let use_anchor_map = footnotes.block_count == source_block_anchors.len()
+        && endnotes.block_count == source_block_anchors.len();
+    if !use_anchor_map
+        && (footnotes.block_count != blocks.len() || endnotes.block_count != blocks.len())
+    {
         return None;
     }
 
@@ -4603,13 +4663,21 @@ fn exact_fresh_conversion_notes_from_scans(
         }
         let note = note_by_key.get(&(note_kind_key(kind), reference.id.as_str()))?;
         let source = source_by_key.get(&(note_kind_key(kind), reference.id.as_str()))?;
-        let Some(Block::Paragraph(paragraph)) = blocks.get(reference.block_index) else {
+        let target_block = if use_anchor_map {
+            source_block_anchors
+                .get(reference.block_index)
+                .copied()
+                .flatten()?
+        } else {
+            reference.block_index
+        };
+        let Some(Block::Paragraph(paragraph)) = blocks.get(target_block) else {
             return None;
         };
         if paragraph.text() != reference.block_text {
             return None;
         }
-        notes_by_block[reference.block_index].push((
+        notes_by_block[target_block].push((
             reference.text_offset,
             AuthoredNote {
                 kind,

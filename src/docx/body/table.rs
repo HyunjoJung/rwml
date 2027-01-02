@@ -15,7 +15,7 @@ pub(super) fn read_table_block(
     let (table, pagination) = read_table(r, ctx, depth);
     ctx.resume_block_captures();
     if table.rows.is_empty() {
-        ctx.capture_empty_source_block();
+        ctx.capture_empty_table_block();
         None
     } else {
         let returned = if need_return_hints {
@@ -118,8 +118,12 @@ pub(super) fn read_table(
             let style_cant_split = ctx
                 .styles
                 .table_row_cant_split_for_regions(props.style_id.as_deref(), regions);
+            let style_height = ctx
+                .styles
+                .table_row_height_for_regions(props.style_id.as_deref(), regions);
             let keep_next = row.cells.first().is_some_and(|cell| cell.leading_keep_next);
-            row.props.pagination(style_cant_split, keep_next)
+            row.props
+                .pagination(style_cant_split, style_height, keep_next)
         })
         .collect();
     let style_cell_props = ctx.styles.table_cell_props(props.style_id.as_deref());
@@ -143,6 +147,7 @@ pub(super) fn read_table(
         cell_pagination,
         cell_line_spacing,
         cell_column_breaks,
+        cell_blank_paragraphs,
         nested_pagination,
         cell_tab_stops,
     ) = build_table(
@@ -161,6 +166,7 @@ pub(super) fn read_table(
             cells: cell_pagination,
             cell_line_spacing,
             cell_column_breaks,
+            cell_blank_paragraphs,
             nested: nested_pagination,
             cell_tabs: cell_tab_stops,
             after_blank: false,
@@ -1378,6 +1384,13 @@ pub(super) fn read_trpr(r: &mut Xml<'_>) -> RowProps {
                 props.cant_split = Some(toggle_on(attr_local(&e, b"val")));
             }
             Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if local(e.name().as_ref()) == b"trHeight" =>
+            {
+                if let Some(height) = crate::docx::styles::parse_tr_height(&e) {
+                    props.height = Some(height);
+                }
+            }
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
                 if local(e.name().as_ref()) == b"cnfStyle" =>
             {
                 if let Some(regions) = read_row_style_regions(&e) {
@@ -1439,6 +1452,13 @@ pub(super) fn read_trpr_alternate_content_branch(r: &mut Xml<'_>, branch: &[u8])
                 props.cant_split = Some(toggle_on(attr_local(&e, b"val")));
             }
             Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if local(e.name().as_ref()) == b"trHeight" =>
+            {
+                if let Some(height) = crate::docx::styles::parse_tr_height(&e) {
+                    props.height = Some(height);
+                }
+            }
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
                 if local(e.name().as_ref()) == b"cnfStyle" =>
             {
                 if let Some(regions) = read_row_style_regions(&e) {
@@ -1464,6 +1484,7 @@ pub(super) fn read_cell(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> CellRaw {
             nested_tables: Vec::new(),
             tab_stops: Vec::new(),
             column_break_offsets: Vec::new(),
+            blank_paragraphs: Vec::new(),
             col_span: 1,
             vmerge: VMerge::None,
             shading: None,
@@ -1523,6 +1544,7 @@ pub(super) fn read_cell(r: &mut Xml<'_>, ctx: &Ctx<'_>, depth: u32) -> CellRaw {
         nested_tables: batch.nested_tables,
         tab_stops: batch.tab_stops,
         column_break_offsets: batch.column_break_offsets,
+        blank_paragraphs: batch.blank_paragraphs,
         col_span: tc.gs,
         vmerge: tc.vm,
         shading: tc.shading,
@@ -2026,6 +2048,7 @@ pub(super) fn build_table(
     TableCellPaginationHints,
     TableCellLineSpacingHints,
     TableCellColumnBreakHints,
+    TableCellBlankParagraphHints,
     TableCellNestedPaginationHints,
     TableCellTabStopHints,
 ) {
@@ -2039,6 +2062,7 @@ pub(super) fn build_table(
         pagination: Vec<Option<PaginationHint>>,
         line_spacing: Vec<Option<LineSpacingHint>>,
         column_break_offsets: Vec<Vec<usize>>,
+        blank_paragraphs: Vec<BlankParagraphWriteHint>,
         nested_tables: Vec<Option<TablePaginationHints>>,
         tab_stops: Vec<Vec<TabStop>>,
         col: usize,
@@ -2072,6 +2096,7 @@ pub(super) fn build_table(
                 pagination: c.pagination,
                 line_spacing: c.line_spacing,
                 column_break_offsets: c.column_break_offsets,
+                blank_paragraphs: c.blank_paragraphs,
                 nested_tables: c.nested_tables,
                 tab_stops: c.tab_stops,
                 col,
@@ -2147,6 +2172,7 @@ pub(super) fn build_table(
     } else {
         Vec::new()
     };
+    let mut table_cell_blank_paragraphs = Vec::new();
     let mut table_nested_pagination = if any_nested {
         Vec::with_capacity(row_count)
     } else {
@@ -2209,6 +2235,14 @@ pub(super) fn build_table(
                     p.column_break_offsets.resize_with(block_len, Vec::new);
                 }
                 cell_column_breaks.push(p.column_break_offsets);
+            }
+            let cell_index = cells.len();
+            for hint in p.blank_paragraphs {
+                table_cell_blank_paragraphs.push(CellBlankParagraphHint {
+                    row: row_index,
+                    cell: cell_index,
+                    hint,
+                });
             }
             if any_nested {
                 while p.nested_tables.len() < block_len {
@@ -2287,6 +2321,7 @@ pub(super) fn build_table(
         table_cell_pagination,
         table_cell_line_spacing,
         table_cell_column_breaks,
+        table_cell_blank_paragraphs,
         table_nested_pagination,
         table_cell_tab_stops,
     )

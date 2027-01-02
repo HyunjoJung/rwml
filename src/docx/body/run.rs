@@ -1234,6 +1234,12 @@ pub(super) fn read_fldsimple(
             }
             return runs;
         }
+        let collapse_dynamic_page =
+            computed.is_none() && runs.len() > 1 && is_dynamic_page_field_instruction(&instruction);
+        let unsupported_reason = computed
+            .is_none()
+            .then(|| unsupported_simple_field_reason_hint(&instruction, ctx))
+            .flatten();
         for (index, run) in runs.iter_mut().enumerate() {
             if let Some(text) = computed.as_deref() {
                 run.field = if index == 0 && preserve_result_instruction {
@@ -1249,12 +1255,26 @@ pub(super) fn read_fldsimple(
                 } else {
                     String::new()
                 };
+            } else if collapse_dynamic_page {
+                if index == 0 {
+                    run.field = FieldRole::Simple {
+                        instruction: instruction.clone(),
+                    };
+                    run.field_unsupported_reason = unsupported_reason;
+                    run.text = current_result.clone();
+                } else if run.image.is_none() && run.note.is_none() {
+                    run.field = FieldRole::Other;
+                    run.field_unsupported_reason = None;
+                    run.text.clear();
+                } else {
+                    run.field = FieldRole::Other;
+                    run.field_unsupported_reason = None;
+                }
             } else {
                 run.field = FieldRole::Simple {
                     instruction: instruction.clone(),
                 };
-                run.field_unsupported_reason =
-                    unsupported_simple_field_reason_hint(&instruction, ctx);
+                run.field_unsupported_reason = unsupported_reason;
             }
         }
     }

@@ -321,6 +321,44 @@ fn try_extract_text_fast_inner(
 
     // 3. Referenced headers and footers in section order.
     if !hf_ref_sections.is_empty() {
+        let has_any_even_ref = hf_ref_sections.iter().any(|refs| {
+            refs.headers
+                .iter()
+                .chain(&refs.footers)
+                .any(|reference| normalized_header_footer_type(&reference.type_name) == "even")
+        });
+        let even_and_odd_headers = if has_any_even_ref {
+            let settings_path = resolve_related_part(
+                &main_document_path,
+                &typed_main_rels,
+                &[
+                    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings",
+                    "http://purl.oclc.org/ooxml/officeDocument/relationships/settings",
+                ],
+                "word/settings.xml",
+            );
+            match read_referenced_xml_part(
+                &mut zip,
+                &index,
+                &settings_path,
+                &mut decomp,
+                limits.max_xml_general_refs,
+                &mut read_indices,
+            )? {
+                RefXmlPart::Xml(xml) => super::parse_even_and_odd_headers(&xml),
+                RefXmlPart::Missing => false,
+                RefXmlPart::Fallback => {
+                    return Ok(FastExtractInternal::Fallback(Some(
+                        super::PreloadedMainPart {
+                            path: main_document_path,
+                            xml: doc_xml,
+                        },
+                    )));
+                }
+            }
+        } else {
+            false
+        };
         let rels = main_rels_xml.as_deref().map(parse_rels).unwrap_or_default();
         let mut hf_cache: HashMap<String, Option<FastHfPart>> = HashMap::new();
         let mut sections_surfaces: Vec<[Vec<String>; 6]> =
@@ -331,6 +369,7 @@ fn try_extract_text_fast_inner(
         for refs in &hf_ref_sections {
             let mut surfaces: [Vec<String>; 6] = Default::default();
             let mut surface_has_blocks = [false; 6];
+            let title_page = refs.title_page;
             for (is_footer, list) in [(false, &refs.headers), (true, &refs.footers)] {
                 let mut seen: HashSet<(String, &'static str)> = HashSet::new();
                 for reference in list {
@@ -339,6 +378,11 @@ fn try_extract_text_fast_inner(
                     };
                     let path = normalize_part_from(&main_document_path, target);
                     let type_name = normalized_header_footer_type(&reference.type_name);
+                    if (type_name == "first" && !title_page)
+                        || (type_name == "even" && !even_and_odd_headers)
+                    {
+                        continue;
+                    }
                     if !seen.insert((path.clone(), type_name)) {
                         continue;
                     }
@@ -1297,6 +1341,7 @@ struct FastHfRef {
 struct FastHfSection {
     headers: Vec<FastHfRef>,
     footers: Vec<FastHfRef>,
+    title_page: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3465,6 +3510,10 @@ impl<'a> StoryStreamer<'a> {
                             record_fast_hf_ref(section, &e, name);
                             self.skip_subtree_plain(r)?;
                         }
+                        b"titlePg" => {
+                            section.title_page = attr_toggle(&e, b"val");
+                            self.skip_subtree_plain(r)?;
+                        }
                         _ => self.skip_subtree_plain(r)?,
                     }
                 }
@@ -3474,6 +3523,8 @@ impl<'a> StoryStreamer<'a> {
                     let name = local(qname.as_ref());
                     if matches!(name, b"headerReference" | b"footerReference") {
                         record_fast_hf_ref(section, &e, name);
+                    } else if name == b"titlePg" {
+                        section.title_page = attr_toggle(&e, b"val");
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -3836,7 +3887,7 @@ mod tests {
             r#"<w:document {W_NS} {R_NS}><w:body>
                 <w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rIdH1"/><w:footerReference w:type="default" r:id="rIdF1"/></w:sectPr></w:pPr><w:r><w:t>Sec1</w:t></w:r></w:p>
                 <w:p><w:r><w:t>Sec2</w:t></w:r></w:p>
-                <w:sectPr><w:footerReference w:type="first" r:id="rIdF2"/></w:sectPr>
+                <w:sectPr><w:titlePg/><w:footerReference w:type="first" r:id="rIdF2"/></w:sectPr>
             </w:body></w:document>"#
         );
         let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
